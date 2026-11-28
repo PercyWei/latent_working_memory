@@ -106,6 +106,12 @@ sdcc_gamma=1.0
 uv run --frozen python -m "$pkg.summarize_results" --input-root "$out" --output-dir "$out/report"
 ```
 
+**交互式看板（Dashboard）**可直接读取 `artifacts/v3-3/exploration` 下的已完成运行及正在运行中的实时记录，按 Step 1 / Step 2 / Step 3 可视化相变曲线、逐层四区注意力、校准效果与同题多条件生成结果对照（无需等待全部跑完或看原始 JSONL）：
+
+```bash
+bash src/latent_working_memory/v3_3/exploration/scripts/dashboard.sh --input-root artifacts/v3-3/exploration
+```
+
 ## 参数与读出协议
 
 | 参数 | 含义 |
