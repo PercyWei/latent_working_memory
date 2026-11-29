@@ -10,14 +10,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import zstandard
+from tqdm import tqdm
 from transformers import AutoTokenizer
 
 
 DATA_DIR = Path("data/reproductions/icae")
 
 
-def clean_rows(paths, fields, tokenizer):
+def sample_progress(desc, total=None):
+    return tqdm(desc=desc, total=total, unit="sample", mininterval=0.5, dynamic_ncols=True)
+
+
+def clean_rows(paths, fields, tokenizer, progress):
     for path in paths:
+        progress.set_postfix_str(path.name)
         with path.open("rb") as source:
             reader = source
             if path.suffix == ".zst":
@@ -42,15 +48,16 @@ def clean_rows(paths, fields, tokenizer):
                     yield {key: row[key] for key in fields}
 
 
-def write_jsonl(path, rows):
+def write_jsonl(path, rows, progress):
     count = 0
-    with path.open("w", encoding="utf-8") as handle:
+    with progress, path.open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             count += 1
+            progress.update()
     if not count:
         raise ValueError(f"No valid samples for {path.name}")
-    print(f"{path.name}: {count} samples")
+    print(f"{path.name}: {count} samples", flush=True)
 
 
 def prepare_pretrain(source, target, tokenizer, max_samples):
@@ -60,37 +67,44 @@ def prepare_pretrain(source, target, tokenizer, max_samples):
             raise FileNotFoundError(f"No training shards matching {source}/train/*.jsonl.zst")
     else:
         train_files = [source]
-    write_jsonl(
-        target / "train.jsonl", islice(clean_rows(train_files, ("text",), tokenizer), max_samples)
-    )
+    splits = {"train.jsonl": train_files}
     validation = source / "val.jsonl.zst"
     if validation.is_file():
-        dev = clean_rows([validation], ("text",), tokenizer)
-        write_jsonl(target / "dev.jsonl", islice(dev, max_samples))
+        splits["dev.jsonl"] = [validation]
+    for name, paths in splits.items():
+        total = max_samples if name == "train.jsonl" else None
+        progress = sample_progress(f"pretrain/{name}", total)
+        rows = clean_rows(paths, ("text",), tokenizer, progress)
+        write_jsonl(target / name, islice(rows, max_samples), progress)
 
 
 def prepare_finetune(source, target, tokenizer, dev_ratio, seed):
-    rows = clean_rows([source], ("input", "prompt", "answer"), tokenizer)
+    progress = sample_progress("finetune/clean" if dev_ratio else "finetune/train.jsonl")
+    rows = clean_rows([source], ("input", "prompt", "answer"), tokenizer, progress)
     if not dev_ratio:
-        write_jsonl(target / "train.jsonl", rows)
+        write_jsonl(target / "train.jsonl", rows, progress)
         return
 
     groups = defaultdict(list)
-    for row in rows:
-        groups[row["input"]].append((row["prompt"], row["answer"]))
+    with progress:
+        for row in rows:
+            groups[row["input"]].append((row["prompt"], row["answer"]))
+            progress.update()
     if len(groups) < 2:
         raise ValueError("--dev-ratio requires at least two distinct valid input documents")
     dev_count = max(1, min(len(groups) - 1, round(dev_ratio * len(groups))))
     dev_documents = set(random.Random(seed).sample(sorted(groups), dev_count))
     for split in ("train", "dev"):
+        documents = [doc for doc in groups if (doc in dev_documents) == (split == "dev")]
+        total = sum(len(groups[doc]) for doc in documents)
         write_jsonl(
             target / f"{split}.jsonl",
             (
                 {"input": document, "prompt": prompt, "answer": answer}
-                for document, instructions in groups.items()
-                if (document in dev_documents) == (split == "dev")
-                for prompt, answer in instructions
+                for document in documents
+                for prompt, answer in groups[document]
             ),
+            sample_progress(f"finetune/{split}.jsonl", total),
         )
 
 
