@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261128 15:18:06 Asia/Shanghai
+最后修订时间：20261129 19:36:23 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -50,8 +50,8 @@ hf download sggetao/icae mistral_7b_pretrained_icae.safetensors mistral_7b_ft_ic
 ### 2.2 自行训练 ICAE v2
 
 - **基座与权重**：下例使用 Qwen3-4B-Instruct-2507 的基座与 tokenizer。指令微调加载第一步在同一 Qwen 基座上训练的 ICAE 权重，LoCoMo 评估加载第二步的微调权重。训练与评估共用 LoRA rank 512。
-- **并行与批量**：每张可见 GPU 启动一个进程，每卡每个微批处理一篇正文。默认按进程数自动设置梯度累积，使全局有效批量为 `256`，双卡时累积 `128` 次。显式指定 `--gradient-accumulation-steps` 可调整批量。
-- **优化配置**：训练采用 BF16 和 AdamW，默认按更新步数执行。学习率、更新步数、批量、warmup 和梯度裁剪参考[论文附录 A](https://arxiv.org/html/2307.06945v4#A1) 的 Llama 系列实验，并非作者完整披露的 Mistral v2 训练配置。
+- **并行与批量**：目标硬件为双卡 A100 40 GB。默认每卡训练和验证各处理 1 篇正文，双卡梯度累积 128 次，全局有效 batch 为 256。若每卡训练可以容纳 2 篇，传 `--per-device-train-batch-size 2` 即自动改为累积 64 次。验证微批可独立调整。
+- **优化配置**：训练采用 BF16、FlashAttention 2 和 AdamW。学习率、更新步数、全局批量、warmup 和梯度裁剪参考论文附录 A 的 Llama 实验。作者报告 AE 与 LM 联合预训练的效果优于单目标，AE 权重在 0.4–0.6 时最佳。实际预训练推荐显式传 `--lm-ratio 0.5`，代码默认值保持 `0.0`。该参数控制尝试续写的概率，续文过短等条件会回到重建目标。[论文 §3.2.2](https://arxiv.org/html/2307.06945v4#S3.SS2.SSS2) · [附录 A](https://arxiv.org/html/2307.06945v4#A1)
 
 **训练数据准备**
 
@@ -75,11 +75,20 @@ hf download sggetao/PwC PwC_train.jsonl PwC_test.jsonl --repo-type dataset \
   --local-dir data/reproductions/icae/raw/pwc
 ```
 
-将下载文件按以下规则整理为训练命令使用的 JSONL，每行一个 JSON 对象，输出路径均相对于 `data/reproductions/icae/`。
+在项目根目录用 ICAE 环境运行清洗命令。两种模式都保留原始文本，过滤缺失、空或纯空白字段。指定 `--model-path` 时，再使用本地基座 tokenizer 排除正文为零 token 的样本。
 
-- **预训练数据**：使用 Zstandard 解压 `raw/the-pile/train/*.jsonl.zst`，从各训练分片提取非空 `text` 并合并为 `pretrain/train.jsonl`。每篇一行，如 `{"text":"The Nile flows into the Mediterranean Sea."}`。训练脚本从正文自动构造重建或续写目标。
-- **指令微调数据**：作者公开的 PwC 由 GPT-4 根据 The Pile 文本生成指令和答案。从 `raw/pwc/PwC_train.jsonl` 保留 `input`（正文）、`prompt`（指令）和 `answer`（答案）三个字段，保存为 `finetune/train.jsonl`。`PwC_test.jsonl` 留作测试。[PwC 数据文件](https://huggingface.co/datasets/sggetao/PwC/tree/main) · [论文附录 C](https://arxiv.org/html/2307.06945v4#A3)
-- **可选验证集**：预训练可解压 `raw/the-pile/val.jsonl.zst`，提取非空 `text` 保存为 `pretrain/dev.jsonl`。指令微调可将 `PwC_train.jsonl` 按相同 `input` 分组后划分为 `finetune/train.jsonl` 和 `finetune/dev.jsonl`，使同一正文的所有指令落在同一划分。
+```bash
+python -m reproductions.icae.prepare_data pretrain --model-path ~/models/Qwen3-4B-Instruct-2507
+python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
+  --model-path ~/models/Qwen3-4B-Instruct-2507
+```
+
+| 模式 | 输入与输出 |
+|---|---|
+| `pretrain` | 默认流式解压 `raw/the-pile/train/*.jsonl.zst`，每篇输出一行 `{"text": ...}` 至 `pretrain/train.jsonl`。存在 `raw/the-pile/val.jsonl.zst` 时同样生成 `pretrain/dev.jsonl`。`--input` 可指定含 `train/` 的根目录或单个训练分片，`--max-samples` 限制每个划分写出的有效样本数。 |
+| `finetune` | 默认从 `raw/pwc/PwC_train.jsonl` 提取 `input`、`prompt`、`answer`，写入 `finetune/train.jsonl`。`--input` 可指定其他训练文件。`--dev-ratio` 默认为 0，指定正比例时按不同正文抽样写入 `finetune/dev.jsonl`。相同正文的所有指令共用划分，`--seed` 默认为 42。官方 `PwC_test.jsonl` 留作测试。 |
+
+表中默认路径均相对于 `data/reproductions/icae/`。两种模式都支持 `--output <目录>`，例如试整理时使用 `pretrain --max-samples 1000 --output /tmp/icae-pretrain-1k`。
 
 下表按原始数据逐条统计，包含空字段。长度为 Qwen3-4B-Instruct-2507 tokenizer 对完整字段文本的分词数，不含聊天模板或额外的特殊 token。
 
@@ -104,15 +113,36 @@ hf download sggetao/PwC PwC_train.jsonl PwC_test.jsonl --repo-type dataset \
 | `--fixed-mem-size` | 每块的记忆槽数，默认 `128`，须为 2 的幂。微调及评估沿用预训练设置 |
 | `--mean-compression-rate` | 目标压缩率，默认 `4`，表示每个记忆槽平均对应 4 个正文 token。微调及评估沿用预训练设置 |
 | `--model-max-length` | Writer 的正文 token 上限，默认 `5120`。预训练随机截取超长训练文本；预训练验证和指令微调使用正文开头。Reader 输入仍须放入基座窗口 |
-| `--lm-ratio` | 仅预训练，采样后文续写目标的概率，默认 `0`（重建原文）；验证始终使用重建目标 |
+| `--lm-ratio` | 仅预训练，采样后文续写目标的概率，默认 `0.0`，推荐训练显式传 `0.5`。预训练验证始终使用重建目标 |
 | `--num-train-epochs` | 训练轮数，默认 `1`，仅在 `--max-steps -1` 时生效 |
 | `--max-steps` | 优化器更新总步数，预训练默认 `200000`，指令微调默认 `30000`；设为 `-1` 时按训练轮数执行 |
 | `--learning-rate` | 学习率，预训练默认 `1e-4`，指令微调默认 `5e-5` |
-| `--gradient-accumulation-steps` | 每次优化器更新前累积的微批数，默认按 `256 / WORLD_SIZE` 计算，`WORLD_SIZE` 为训练进程数；无法整除时须显式指定 |
+| `--per-device-train-batch-size`、`--per-device-eval-batch-size` | 每卡训练和验证的正文数，均默认 `1` |
+| `--gradient-accumulation-steps` | 默认 `256 // (WORLD_SIZE × per_device_train_batch_size)`，须能整除。显式指定时，全局批量为训练进程数、每卡训练批量与累积步数三者的乘积 |
+| `--optim` | CUDA 默认 `adamw_torch_fused`，也支持 `adamw_torch`。A100 允许 FP32 矩阵乘使用 TF32 |
+| `--writer-gradient-checkpointing` | 对 Writer 开启非重入梯度检查点，通过反向重算降低激活显存。默认关闭 |
+| `--dataloader-num-workers`、`--pin-memory` / `--no-pin-memory` | 每进程数据加载 worker 数默认 `0`，CUDA 默认开启固定内存 |
+| `--streaming` | 顺序读取本地训练 JSONL，用 1,000 篇正文的缓冲区打乱数据，循环供给至正数 `--max-steps`。验证集仍用有限长度数据集。单个 JSONL 每个 rank 最多一个读取 worker。续训会从流开头跳过已消费的微批 |
+| `--logging-steps`、`--eval-steps` | 每隔多少个 optimizer step 记录训练指标（默认 `10`）或验证（默认 `0`）。提供 `--validation-file` 时总会计算最终验证 loss；指定正数 `--eval-steps` 可追加周期验证 |
 | `--warmup-steps` | 学习率预热的优化器更新步数，默认 `300` |
 | `--max-grad-norm` | 梯度裁剪范数上限，默认 `2.0` |
 | `--save-steps` | 每隔多少个优化器更新步保存一次训练断点，默认 `500` |
 | `--seed` | 随机种子，默认 `42` |
+
+**SwanLab 与本地曲线**
+
+`--swanlab-mode` 默认为 `disabled`，主进程仍将标量写入 `<output-dir>/metrics.jsonl`。选择 `offline` 或 `online` 时须同时指定已确认的 `--swanlab-project` 与实验系列 `--swanlab-group`，可重复传 `--swanlab-tag`，并可用 `--swanlab-run-id` 指定身份。在线模式通过项目凭据函数读取根目录 `.env` 或环境变量 `SWANLAB_API_KEY`。离线模式在 `<output-dir>/swanlab/` 保存记录。
+
+启用 SwanLab 需要仓库根目录的 `.venv/bin/python` 及已声明的 `swanlab`、`python-dotenv`。主进程通过独立的本地进程写曲线，训练 RNG 与 SDK 隔离。支持 `define_metric` 的仓库版 SDK 在 Linux/Python 3.11 依赖 protobuf 6，ICAE 环境保留 `protobuf==4.25.8`。[SwanLab 0.10.0 发布说明](https://github.com/SwanHubX/SwanLab/releases/tag/v0.10.0) · [SDK 依赖](https://pypi.org/pypi/swanlab/0.10.0/json)
+
+训练与验证共用一个 `job_type=train` 的 run，以输出目录名命名，自动附加 `scope:reproduction`、`method:icae-v2` 和当前阶段标签。配置记录基座、训练目标、LoRA、批量、并行与优化超参。`train` 分区记录 loss、学习率、梯度范数与 epoch，`dev/loss` 在实际验证的 step 写入。关闭梯度裁剪时省略梯度范数。在流式模式下，Trainer 的 epoch 表示当前步数占目标步数的比例。CUDA 的 `resources` 分区记录日志窗口内每次更新的平均耗时、各卡实际 Writer 正文 token 总吞吐和各卡已分配显存峰值的最大值。时间包含窗口内的验证与保存。横轴均为 optimizer step。
+
+**训练效率与取舍**
+
+- 整个微批内的全部正文段左填充后只执行一次 Writer 前向，按文档和段顺序取回记忆槽。Reader 对变长输入带掩码计算注意力，仅对有效监督位置投影原词表。微调短答案时，词表投影行数由整段 Reader 长度降到答案及 EOS 的长度。单步返回字典中的 `logits` 形状为 `[有效监督 token 总数, 词表大小]`。
+- 损失先对每篇的有效监督 token 求均值，再按文档等权汇总。FlashAttention 2 的浮点归约与 LoRA dropout 的随机数顺序可随批量改变。多段并行也会增加 Writer 同时驻留的激活，显存紧张时可以开启 Writer 梯度检查点。
+- 保留独立冻结 Reader。共享约可节省一份 4B 基座的 BF16 权重（约 8 GB），但 Reader 在反向的 checkpoint 重算可能发生在 `disable_adapter()` 退出之后，届时 adapter 状态已恢复。在 DDP 下共享参数还需验证梯度同步。当前实现让 Reader 的参数与 adapter 状态独立。
+- 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。项目 v1/v2 的 verl 接入主要承担 DDP 初始化与优化器管理；ICAE 已具备这些能力，根环境的 `verl==0.8.0` 默认组合使用 Torch 2.6 / CUDA 12.4、FlashAttention 2.7.4，与 ICAE 的 Torch 2.8 / CUDA 12.8、FlashAttention 2.8.3 需要不同的二进制 wheel。ICAE 保持独立环境。
 
 **预训练**
 
@@ -120,7 +150,8 @@ hf download sggetao/PwC PwC_train.jsonl PwC_test.jsonl --repo-type dataset \
 CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/pretrain.sh \
   --model-path ~/models/Qwen3-4B-Instruct-2507 \
   --train-file data/reproductions/icae/pretrain/train.jsonl \
-  --output-dir artifacts/reproductions/icae/train/qwen3_4b_instruct_2507_pretrained_icae_mem128_cr4
+  --lm-ratio 0.5 --streaming \
+  --output-dir artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4
 ```
 
 **指令微调**
@@ -128,12 +159,12 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/pretrain.sh \
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/instruction_finetune.sh \
   --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --checkpoint artifacts/reproductions/icae/train/qwen3_4b_instruct_2507_pretrained_icae_mem128_cr4/model.safetensors \
+  --checkpoint artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4/model.safetensors \
   --train-file data/reproductions/icae/finetune/train.jsonl \
-  --output-dir artifacts/reproductions/icae/train/qwen3_4b_instruct_2507_ft_icae_mem128_cr4
+  --output-dir artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune_mem128-cr4
 ```
 
-- **训练产物**：最终权重在 `<output-dir>/model.safetensors`，包含 Writer 的 LoRA 和记忆及控制标记嵌入。训练断点位于 `checkpoint-<step>/`。中断后用相同参数和输出目录重新启动会从最新断点恢复优化器和步数；新实验或新阶段请使用各自的输出目录。
+- **训练产物**：最终权重在 `<output-dir>/model.safetensors`，包含 Writer 的 LoRA 和记忆及控制标记嵌入。训练断点位于 `checkpoint-<step>/`。中断后用相同参数和输出目录重新启动，沿用最新断点的优化器和步数。启用 SwanLab 的 run 会核对 `swanlab.json` 中的 project、group、job_type、tags 并沿用原 ID。续训跳过同一指标在相同步数已记录的点，保留中断前已发表的值。离线续训在同一 ID 下生成新的本地日志段。各阶段使用独立输出目录。
 
 ## 三、通用功能
 

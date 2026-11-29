@@ -8,10 +8,12 @@ transformers==4.57.3
 peft==0.18.0
 accelerate==1.10.1
 datasets==3.6.0
+zstandard==0.22.0
 # PyArrow 24 supports the NumPy 1.26 runtime used by ICAE.
 pyarrow==24.0.0
 safetensors==0.8.0
 sentencepiece==0.2.0
+# SwanLab and python-dotenv run in the repository .venv with the SDK's own protobuf.
 protobuf==4.25.8
 numpy==1.26.4
 nltk==3.9.2

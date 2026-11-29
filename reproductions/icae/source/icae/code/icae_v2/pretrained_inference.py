@@ -4,7 +4,6 @@ from tqdm import tqdm
 from transformers import HfArgumentParser
 from peft import LoraConfig
 from modeling_icae_multi_span import ICAE, ModelArguments, DataArguments, TrainingArguments
-import sys
 from safetensors.torch import load_file
 
 # Set the computation device
