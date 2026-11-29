@@ -47,7 +47,9 @@ def parse_args(stage, argv):
     parser.add_argument("--optim", choices=["adamw_torch", "adamw_torch_fused"])
     parser.add_argument("--dataloader-num-workers", type=int, default=0)
     parser.add_argument("--pin-memory", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--writer-gradient-checkpointing", action="store_true")
+    parser.add_argument(
+        "--writer-gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True
+    )
     parser.add_argument("--streaming", action="store_true", help="流式读取本地训练 JSONL")
     parser.add_argument("--save-steps", type=int, default=500)
     parser.add_argument("--logging-steps", type=int, default=10)

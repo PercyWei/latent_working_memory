@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261129 21:09:34 Asia/Shanghai
+最后修订时间：20261130 00:05:15 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -13,7 +13,7 @@
 在 Linux x86-64 GPU 服务器的项目根目录运行以下命令，创建或更新独立的 ICAE v2 环境。Qwen3 自行训练和 Mistral 公开权重评估共用该环境。
 
 - **GPU 依赖**：Python 3.11、PyTorch `2.8.0+cu128`、FlashAttention `2.8.3`。安装脚本使用与 Torch 2.8、CUDA 12 和 C++11 ABI（`TRUE`）匹配的预编译 wheel。
-- **训练依赖**：Transformers `4.57.3`、PEFT `0.18.0`、Accelerate `1.10.1` 和 Datasets `3.6.0`。[完整依赖](requirements-eval.txt)
+- **训练依赖**：Transformers `4.57.3`、PEFT `0.18.0`、Accelerate `1.10.1`、Datasets `3.6.0` 和 [Cut Cross-Entropy（固定官方提交 `3de376c`）](https://github.com/apple/ml-cross-entropy/tree/3de376c106a1916bc5e1b619f9c77c87a461ee1c)。CCE 使用 Torch 2.8 配套的 Triton 3.4，不安装其 Transformers 扩展。[完整依赖](requirements-eval.txt)
 
 ```bash
 bash reproductions/setup_eval_env.sh icae
@@ -120,7 +120,7 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 | `--per-device-train-batch-size`、`--per-device-eval-batch-size` | 每卡训练和验证的正文数，均默认 `1` |
 | `--gradient-accumulation-steps` | 默认 `256 // (WORLD_SIZE × per_device_train_batch_size)`，须能整除。显式指定时，全局批量为训练进程数、每卡训练批量与累积步数三者的乘积 |
 | `--optim` | CUDA 默认 `adamw_torch_fused`，也支持 `adamw_torch`。A100 允许 FP32 矩阵乘使用 TF32 |
-| `--writer-gradient-checkpointing` | 对 Writer 开启非重入梯度检查点，通过反向重算降低激活显存。默认关闭 |
+| `--writer-gradient-checkpointing` / `--no-writer-gradient-checkpointing` | 默认开启 Writer 非重入梯度检查点，以反向重算降低激活显存；显存充足时可显式关闭。Reader 训练时始终开启 |
 | `--dataloader-num-workers`、`--pin-memory` / `--no-pin-memory` | 每进程数据加载 worker 数默认 `0`，CUDA 默认开启固定内存 |
 | `--streaming` | 顺序读取本地训练 JSONL，用 1,000 篇正文的缓冲区打乱数据，循环供给至正数 `--max-steps`。验证集仍用有限长度数据集。单个 JSONL 每个 rank 最多一个读取 worker。续训会从流开头跳过已消费的微批 |
 | `--logging-steps`、`--eval-steps` | 每隔多少个 optimizer step 记录训练指标（默认 `10`）或验证（默认 `0`）。提供 `--validation-file` 时总会计算最终验证 loss；指定正数 `--eval-steps` 可追加周期验证 |
@@ -139,8 +139,9 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 
 **训练效率与取舍**
 
-- 整个微批内的全部正文段左填充后只执行一次 Writer 前向，按文档和段顺序取回记忆槽。Reader 对变长输入带掩码计算注意力，仅对有效监督位置投影原词表。微调短答案时，词表投影行数由整段 Reader 长度降到答案及 EOS 的长度。单步返回字典中的 `logits` 形状为 `[有效监督 token 总数, 词表大小]`。
-- 损失先对每篇的有效监督 token 求均值，再按文档等权汇总。FlashAttention 2 的浮点归约与 LoRA dropout 的随机数顺序可随批量改变。多段并行也会增加 Writer 同时驻留的激活，显存紧张时可以开启 Writer 梯度检查点。
+- **正文编码**：整个微批内的全部正文段左填充后只执行一次 Writer 前向，按文档和段顺序取回记忆槽。Reader 对变长输入带掩码计算注意力。Writer 与 Reader 默认均启用非重入梯度检查点，以反向重算减少激活显存。
+- **损失计算**：仅对有效监督位置使用 CCE 融合词表投影与交叉熵，不保存完整 logits，训练与验证只返回 loss。采用 `cce_exact`，关闭梯度过滤并以 FP32 累加输入梯度；冻结 Reader 权重仍保留对记忆的反向传播。
+- **训练目标**：损失先对每篇的有效监督 token 求均值，再按文档等权汇总，梯度累积按窗口内的文档数归一化。融合算子、FlashAttention 2 的浮点归约以及不同批量下 LoRA dropout 的随机数顺序可能带来数值差异。
 - 保留独立冻结 Reader。共享约可节省一份 4B 基座的 BF16 权重（约 8 GB），但 Reader 在反向的 checkpoint 重算可能发生在 `disable_adapter()` 退出之后，届时 adapter 状态已恢复。在 DDP 下共享参数还需验证梯度同步。当前实现让 Reader 的参数与 adapter 状态独立。
 - 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。项目 v1/v2 的 verl 接入主要承担 DDP 初始化与优化器管理；ICAE 已具备这些能力，根环境的 `verl==0.8.0` 默认组合使用 Torch 2.6 / CUDA 12.4、FlashAttention 2.7.4，与 ICAE 的 Torch 2.8 / CUDA 12.8、FlashAttention 2.8.3 需要不同的二进制 wheel。ICAE 保持独立环境。
 

@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261129 21:09:34 Asia/Shanghai
+最后修订时间：20261130 00:05:15 Asia/Shanghai
 
 ## ICAE v2
 
@@ -15,7 +15,7 @@ Writer 和训练用 Reader 通过 Transformers 的 `attn_implementation="flash_a
 | 基座和 tokenizer | [mistralai/Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/tree/63a8b081895390a26e140280378bc85ec8bce07a)，Apache-2.0 |
 | Writer LoRA 和记忆槽 | [sggetao/icae](https://huggingface.co/sggetao/icae/tree/c95c70d670c8a284550610b49b0f26d2a3b2d1e3)，模型卡标注 Apache-2.0 |
 
-项目的预训练与指令微调入口沿用官方 v2 的训练目标，均从命令行接收基座、训练集和可选的验证集路径。提供验证集时在训练结束时计算验证 loss，亦可按更新步数周期验证。指令微调从预训练权重初始化，按基座 tokenizer 的聊天模板拼接记忆、`[FT]` 和问题，对答案及 EOS 计算损失。每卡训练微批默认一篇正文，梯度累积按进程数和每卡批量自动计算，默认全局有效批量为 256。训练时并行编码微批内的全部正文段，只在 Reader 的有效监督位置计算词表投影。[数据与训练实现](source/icae/code/icae_v2/training_utils.py) · [训练示例](README.md#二原论文复现)
+项目的预训练与指令微调入口沿用官方 v2 的训练目标，均从命令行接收基座、训练集和可选的验证集路径。提供验证集时在训练结束时计算验证 loss，亦可按更新步数周期验证。指令微调从预训练权重初始化，按基座 tokenizer 的聊天模板拼接记忆、`[FT]` 和问题，对答案及 EOS 计算损失。每卡训练微批默认一篇正文，梯度累积按进程数和每卡批量自动计算，默认全局有效批量为 256。训练时并行编码微批内的全部正文段，Writer 与 Reader 默认均启用非重入梯度检查点；有效监督位置使用 Cut Cross-Entropy 的 `cce_exact` 融合词表投影与交叉熵，保留每篇文档等权的目标，只返回 loss。[数据与训练实现](source/icae/code/icae_v2/training_utils.py) · [训练示例](README.md#二原论文复现)
 
 优化超参数参考[论文附录 A](https://arxiv.org/html/2307.06945v4#A1) 的 Llama 系列实验：预训练默认学习率 `1e-4`、更新 `200000` 步，指令微调默认学习率 `5e-5`、更新 `30000` 步，均使用 AdamW、BF16、300 步 warmup 和 `2.0` 的梯度裁剪范数。这些是项目采用的论文参考配置，并非作者完整披露的 Mistral v2 训练配置。
 

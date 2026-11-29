@@ -7,8 +7,8 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import transformers
+from cut_cross_entropy import linear_cross_entropy
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file
 from torch.nn.utils.rnn import pad_sequence
@@ -36,7 +36,7 @@ class DataArguments:
 class TrainingArguments(transformers.TrainingArguments):
     cache_dir: Optional[str] = field(default=None)
     optim: str = field(default="adamw_torch")
-    writer_gradient_checkpointing: bool = False
+    writer_gradient_checkpointing: bool = True
     model_max_length: int = field(
         default=28000,
         metadata={"help": "Maximum document length before dynamic right padding."},
@@ -219,13 +219,19 @@ class ICAE(torch.nn.Module):
             targets = labels[:, 1:]
             supervised = targets.ne(-100) & reader_mask[:, 1:]
             rows, positions = supervised.nonzero(as_tuple=True)
-            logits = reader.lm_head(reader_hidden[rows, positions])
-        token_losses = F.cross_entropy(logits.float(), targets[rows, positions], reduction="none")
+            token_losses = linear_cross_entropy(
+                reader_hidden[rows, positions],
+                reader.lm_head.weight,
+                targets[rows, positions],
+                bias=reader.lm_head.bias,
+                reduction="none",
+                impl="cce_exact",
+            )
         # 原实现每篇正文内先对监督 token 求均值，再按正文等权累积梯度。
         token_counts = supervised.sum(dim=1)
         documents = labels.size(0) if num_items_in_batch is None else num_items_in_batch
         loss = (token_losses / token_counts[rows]).sum() / documents
-        return {"loss": loss, "logits": logits}
+        return {"loss": loss}
 
     def tokens_to_embeddings(self, token_ids):
         embeddings = self.icae.get_base_model().model.embed_tokens(token_ids)
