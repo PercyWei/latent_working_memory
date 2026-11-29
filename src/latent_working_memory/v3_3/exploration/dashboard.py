@@ -308,12 +308,11 @@ def render_step1(entries):
     any_judged = any(e["cohorts"]["answerable"]["judged_samples"] > 0 for e in step1)
     metric_options = {
         "judge_accuracy": "官方裁判准确率 (Judge Acc)",
-        "contains_rate": "参考答案包含率 (本地免裁判)",
         "local_token_f1": "本地参考 Token F1",
     }
     default_idx = 0 if any_judged else 1
     score_key = st.radio(
-        "任务表现指标（裁判未完成时可先看本地包含率/F1）",
+        "任务表现指标",
         list(metric_options),
         index=default_idx,
         format_func=metric_options.__getitem__,
@@ -474,7 +473,6 @@ def render_step1(entries):
                         "复读率": s["repetition_rate"],
                         "Δ_eos": s["delta_eos"],
                         "裁判准确率": s["judge_accuracy"],
-                        "参考包含率": s["contains_rate"],
                         "本地 F1": s["local_token_f1"],
                     }
                 )
@@ -484,7 +482,7 @@ def render_step1(entries):
             width="stretch",
             column_config={
                 k: st.column_config.NumberColumn(format="percent", step=0.001)
-                for k in ("空串率", "复读率", "裁判准确率", "参考包含率", "本地 F1")
+                for k in ("空串率", "复读率", "裁判准确率", "本地 F1")
             },
         )
 
@@ -668,7 +666,6 @@ def render_step2(entries):
                     "空串率": s["first_eos_rate"],
                     "复读率": s["repetition_rate"],
                     "裁判准确率": s["judge_accuracy"],
-                    "参考包含率": s["contains_rate"],
                 }
             )
         st.dataframe(
@@ -685,7 +682,6 @@ def render_step2(entries):
                     "空串率",
                     "复读率",
                     "裁判准确率",
-                    "参考包含率",
                 )
             },
         )
@@ -708,8 +704,8 @@ def render_step3(entries):
             e["_series"] = series_label(e["condition"], include_demean=True)
         domain, colors = _palette_order(lme)
         any_judged = any(e["cohorts"]["answerable"]["judged_samples"] > 0 for e in lme)
-        score_key = "judge_accuracy" if any_judged else "contains_rate"
-        score_title = "可答题裁判准确率" if any_judged else "可答题参考包含率（待裁判）"
+        score_key = "judge_accuracy" if any_judged else "local_token_f1"
+        score_title = "可答题裁判准确率" if any_judged else "可答题本地参考 Token F1（待裁判）"
 
         gammas = sorted(
             {f"γ={e['condition']['gamma']:g}" for e in lme},

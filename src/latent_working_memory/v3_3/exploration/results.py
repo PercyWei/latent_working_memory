@@ -11,7 +11,6 @@ def generation_metrics(token_ids, reason, hypothesis, reference):
     """三元组独特比例低于 0.2 且耗尽预算时标记复读。token_ids 含生成的 EOS。"""
     grams = list(zip(token_ids, token_ids[1:], token_ids[2:]))
     distinct = len(set(grams)) / len(grams) if grams else None
-    target = normalize_answer(str(reference))
     answer = normalize_answer(hypothesis)
     return {
         "generated_tokens": len(token_ids),
@@ -20,7 +19,6 @@ def generation_metrics(token_ids, reason, hypothesis, reference):
         "distinct_trigram_ratio": distinct,
         "budget_repetition": reason == "max_new_tokens" and distinct is not None and distinct < 0.2,
         "token_f1": float(f1_score(hypothesis, str(reference))),
-        "contains_reference": bool(target) and f" {target} " in f" {answer} ",
         "template_refusal": answer == "no information available",
     }
 

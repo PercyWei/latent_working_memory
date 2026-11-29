@@ -54,7 +54,6 @@ def _sample_record(qid="q1"):
         "budget_repetition": False,
         "delta_eos": -10.0,
         "token_f1": 1.0,
-        "contains_reference": True,
         "template_refusal": False,
         "reader_tokens": 20,
         "reader_window": 4096,

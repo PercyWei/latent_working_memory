@@ -199,6 +199,6 @@ def test_generation_metrics_distinguish_terminal_eos_budget_and_repetition():
     assert empty["first_eos"] and empty["generated_tokens"] == 1
     assert not empty["template_refusal"] and not empty["budget_repetition"]
     repeated = generation_metrics([3, 4] * 20, "max_new_tokens", "red apples", "apples")
-    assert repeated["budget_repetition"] and repeated["contains_reference"]
+    assert repeated["budget_repetition"] and "contains_reference" not in repeated
     assert repeated["token_f1"] == pytest.approx(2 / 3)
     assert generation_metrics([1, 2], "eos", "No information available.", "x")["template_refusal"]

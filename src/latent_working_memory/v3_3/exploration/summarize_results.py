@@ -75,7 +75,7 @@ def _cohort(rows, condition, labels):
             "reader_tokens": row["reader_tokens"], "generated_tokens": row["generated_tokens"],
             "first_eos_rate": row["first_eos"], "repetition_rate": row["budget_repetition"],
             "delta_eos": row["delta_eos"], "local_token_f1": row["token_f1"],
-            "contains_rate": row["contains_reference"], "refusal_rate": row["template_refusal"],
+            "refusal_rate": row["template_refusal"],
             "judge_accuracy": labels.get(qid), "locomo_f1": row.get("score"),
             **{f"deep_{name}": _mean(layer[name] for layer in deep) for name in LAYER_METRICS},
         }

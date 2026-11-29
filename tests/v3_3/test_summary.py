@@ -19,7 +19,7 @@ def record(qid, h=None, empty=False):
         "reader_window": 10, "budget_exceeds_window": True, "generated_tokens": 1 if empty else 4,
         "stop_reason": "eos", "first_eos": empty, "budget_repetition": False,
         "delta_eos": 2 if empty else -2, "token_f1": int(not empty),
-        "contains_reference": not empty, "template_refusal": False, "layers": [],
+        "template_refusal": False, "layers": [],
     }
     if h is not None:
         row["hidden_state"] = h
