@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261130 00:05:15 Asia/Shanghai
+最后修订时间：20261130 00:13:33 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -13,7 +13,18 @@
 在 Linux x86-64 GPU 服务器的项目根目录运行以下命令，创建或更新独立的 ICAE v2 环境。Qwen3 自行训练和 Mistral 公开权重评估共用该环境。
 
 - **GPU 依赖**：Python 3.11、PyTorch `2.8.0+cu128`、FlashAttention `2.8.3`。安装脚本使用与 Torch 2.8、CUDA 12 和 C++11 ABI（`TRUE`）匹配的预编译 wheel。
-- **训练依赖**：Transformers `4.57.3`、PEFT `0.18.0`、Accelerate `1.10.1`、Datasets `3.6.0` 和 [Cut Cross-Entropy（固定官方提交 `3de376c`）](https://github.com/apple/ml-cross-entropy/tree/3de376c106a1916bc5e1b619f9c77c87a461ee1c)。CCE 使用 Torch 2.8 配套的 Triton 3.4，不安装其 Transformers 扩展。[完整依赖](requirements-eval.txt)
+- **训练依赖**：Transformers `4.57.3`、PEFT `0.18.0`、Accelerate `1.10.1`、Datasets `3.6.0` 和 [Cut Cross-Entropy `25.9.3`（固定官方提交 `3de376c`）](https://github.com/apple/ml-cross-entropy/tree/3de376c106a1916bc5e1b619f9c77c87a461ee1c)。CCE 使用 Torch 2.8 配套的 Triton 3.4，不安装其 Transformers 扩展。[完整依赖](requirements-eval.txt)
+- **CCE wheel**：安装前将 `cut_cross_entropy-25.9.3-py3-none-any.whl` 放入服务器 `~/wheels/`，安装器直接读取本地文件，无需为 CCE 连接 GitHub。若设置了 `UV_FIND_LINKS`，则放入其指定目录。其余依赖沿用现有镜像与 wheel 缓存。
+
+首次准备 CCE wheel 时，在可访问 GitHub 的机器上从固定提交构建，再将产物复制到服务器的 `~/wheels/`：
+
+```bash
+git clone https://github.com/apple/ml-cross-entropy.git /tmp/icae-cce
+git -C /tmp/icae-cce checkout 3de376c106a1916bc5e1b619f9c77c87a461ee1c
+uv build --wheel --out-dir ~/wheels /tmp/icae-cce
+```
+
+服务器安装或更新环境：
 
 ```bash
 bash reproductions/setup_eval_env.sh icae
