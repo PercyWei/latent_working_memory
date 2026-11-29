@@ -9,6 +9,7 @@ from latent_working_memory.v3_3.exploration.dashboard import (
     parse_args,
     series_color,
     series_label,
+    stamp_vega_spec,
 )
 
 
@@ -133,3 +134,13 @@ def test_k_label_and_color_family_separation():
     c_sdcc_text = series_color("sdcc", "dynamic", "text")
     assert len({c_icae, c_sdcc, c_sdcc_text}) == 3
     assert str(parse_args([]).input_root) == "artifacts/v3-3/exploration"
+
+
+def test_stamp_vega_spec_separates_same_shape_models():
+    spec = {"mark": "bar"}
+    icae_rows = [{"条件": "k=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.851}]
+    sdcc_rows = [{"条件": "k=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.132}]
+    s_icae = stamp_vega_spec(icae_rows, spec)
+    s_sdcc = stamp_vega_spec(sdcc_rows, spec)
+    assert s_icae["data"]["name"] != s_sdcc["data"]["name"]
+    assert s_icae["usermeta"]["data_hash"] != s_sdcc["usermeta"]["data_hash"]

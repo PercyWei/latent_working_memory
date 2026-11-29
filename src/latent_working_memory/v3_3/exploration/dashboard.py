@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 from colorsys import hls_to_rgb
+import hashlib
 import json
 from pathlib import Path
 
@@ -102,9 +103,26 @@ def _read_jsonl_safe(path):
     return rows
 
 
-def load_dashboard_data(input_root, include_incomplete=True):
-    """直接从各条件目录构建可视化视图，无需等待全局汇总完成。"""
-    root = Path(input_root).expanduser().resolve()
+def _dir_signature(root, include_incomplete):
+    """用文件大小与修改时间生成轻量快照签名，兼顾秒级交互响应与实时落盘自动失效。"""
+    sig = []
+    for cond_path in sorted(root.rglob("condition.json")):
+        directory = cond_path.parent
+        complete = (directory / "predictions.jsonl").is_file()
+        if not complete and not include_incomplete:
+            continue
+        files = []
+        for name in ("condition.json", "records.jsonl", "predictions.jsonl", "details.jsonl"):
+            fp = directory / name
+            if fp.is_file():
+                st_info = fp.stat()
+                files.append((name, st_info.st_size, st_info.st_mtime_ns))
+        sig.append((str(directory.relative_to(root)), tuple(files)))
+    return tuple(sig)
+
+
+def _load_entries_uncached(root_str, include_incomplete):
+    root = Path(root_str)
     entries = []
     for cond_path in sorted(root.rglob("condition.json")):
         directory = cond_path.parent
@@ -148,6 +166,38 @@ def load_dashboard_data(input_root, include_incomplete=True):
             }
         )
     return entries
+
+
+@st.cache_data(show_spinner="正在加载实验记录...", max_entries=4)
+def _load_entries_cached(root_str, include_incomplete, _signature):
+    return _load_entries_uncached(root_str, include_incomplete)
+
+
+def load_dashboard_data(input_root, include_incomplete=True):
+    """直接从各条件目录构建可视化视图，通过文件签名缓存加速切换响应。"""
+    root = Path(input_root).expanduser().resolve()
+    if not root.exists():
+        return []
+    signature = _dir_signature(root, include_incomplete)
+    return _load_entries_cached(str(root), include_incomplete, signature)
+
+
+def stamp_vega_spec(data, spec):
+    """注入数据内容哈希与命名数据集，修复 Streamlit Quiver 同形状同字节长切换不刷新的问题。"""
+    digest = hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    ds_name = f"ds_{digest}"
+    return {
+        **spec,
+        "data": {"name": ds_name},
+        "datasets": {ds_name: data},
+        "usermeta": {**spec.get("usermeta", {}), "data_hash": digest},
+    }
+
+
+def _render_vega(data, spec):
+    st.vega_lite_chart(stamp_vega_spec(data, spec), width="stretch")
 
 
 def _line_chart(
@@ -209,7 +259,7 @@ def _line_chart(
                 "encoding": {"y": {"datum": 0}},
             }
         )
-    st.vega_lite_chart(data, {"layer": layers, "height": height}, width="stretch")
+    _render_vega(data, {"layer": layers, "height": height})
 
 
 def _grouped_bar(
@@ -222,7 +272,7 @@ def _grouped_bar(
     if pct:
         y_enc["scale"] = {"domain": [0, 1]}
         y_enc["axis"] = {"format": ".0%"}
-    st.vega_lite_chart(
+    _render_vega(
         data,
         {
             "encoding": {
@@ -270,7 +320,6 @@ def _grouped_bar(
             ],
             "height": height,
         },
-        width="stretch",
     )
 
 
@@ -533,7 +582,7 @@ def render_step2(entries):
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("**中深层四区域注意力占比（总和 100%）**")
-        st.vega_lite_chart(
+        _render_vega(
             stack_rows,
             {
                 "mark": "bar",
@@ -567,7 +616,6 @@ def render_step2(entries):
                 },
                 "height": 300,
             },
-            width="stretch",
         )
     with c2:
         st.markdown("**原软前缀 vs. 等长普通文本的异常生成率（空串 + 复读）**")
@@ -913,6 +961,7 @@ def main(argv=None):
 
     include_live = st.sidebar.checkbox("包含正在运行中的条件（实时预览）", value=True)
     if st.sidebar.button("刷新最新磁盘数据"):
+        _load_entries_cached.clear()
         st.rerun()
 
     entries = load_dashboard_data(args.input_root, include_incomplete=include_live)
