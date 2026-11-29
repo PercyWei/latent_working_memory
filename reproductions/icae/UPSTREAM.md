@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261129 19:28:17 Asia/Shanghai
+最后修订时间：20261129 21:09:34 Asia/Shanghai
 
 ## ICAE v2
 
@@ -19,7 +19,7 @@ Writer 和训练用 Reader 通过 Transformers 的 `attn_implementation="flash_a
 
 优化超参数参考[论文附录 A](https://arxiv.org/html/2307.06945v4#A1) 的 Llama 系列实验：预训练默认学习率 `1e-4`、更新 `200000` 步，指令微调默认学习率 `5e-5`、更新 `30000` 步，均使用 AdamW、BF16、300 步 warmup 和 `2.0` 的梯度裁剪范数。这些是项目采用的论文参考配置，并非作者完整披露的 Mistral v2 训练配置。
 
-两个阶段均冻结基座和 Reader，更新 Writer LoRA 和记忆及控制标记的嵌入。Trainer 将这些可训练参数写入 `model.safetensors`，与公开 ICAE v2 权重使用相同的参数名。微调与评估共用权重加载逻辑，训练中间的 `checkpoint-<step>/` 同时保留 Trainer 的续训状态。[模型与 checkpoint 加载](source/icae/code/icae_v2/modeling_icae_multi_span.py)
+两个阶段均冻结基座和 Reader，更新 Writer LoRA 和记忆及控制标记的嵌入。Trainer 以输出目录名作为 `<run_name>`，将最终可训练参数写入 `<output-dir>/<run_name>.safetensors`。第 `<step>` 步的权重写入 `<output-dir>/checkpoint-<step>/<run_name>_step-<step>.safetensors`，同目录保留 Trainer 的续训状态。两种权重文件均沿用公开 ICAE v2 权重的参数名，微调与评估共用加载逻辑。[模型与 checkpoint 加载](source/icae/code/icae_v2/modeling_icae_multi_span.py)
 
 [模型适配](evaluation/model.py)和[会话适配](evaluation/locomo_adapter.py)负责 LoCoMo 问答、完整对话的压缩与 reader 缓存复用。它沿用官方 LoRA rank 512，通过 `--fixed-mem-size` 和 `--mean-compression-rate` 设置每块记忆槽数与平均压缩率，默认分别为 128 和 4，分段仍由官方实现计算。模型与特殊 token ID 使用同一槽数配置，checkpoint 按实际权重键和形状加载。原预训练示例用 `[AE]` 展示文本重建，项目以冻结指令基座直接读取预训练的槽回答问题，报告零样本 QA。微调权重沿用官方 v2 推理的 `[FT]`。与上游 5,120-token 演示的另一处差异是编码完整历史，并对压缩后的 reader 输入执行位置窗口检查。
 

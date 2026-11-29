@@ -7,10 +7,17 @@ from safetensors.torch import save_file
 from transformers import Trainer
 from transformers.trainer import TRAINING_ARGS_NAME
 from transformers.trainer_utils import get_last_checkpoint
-from transformers.utils import SAFE_WEIGHTS_NAME
 
 from reproductions.icae.formatting import icae_input_format
 from .modeling_icae_multi_span import segment_count
+
+
+def weights_path(directory: Path) -> Path:
+    directory = Path(directory).resolve()
+    prefix, _, step = directory.name.partition("-")
+    if prefix == "checkpoint" and step:
+        return directory / f"{directory.parent.name}_step-{step}.safetensors"
+    return directory / f"{directory.name}.safetensors"
 
 
 class ICAETrainer(Trainer):
@@ -29,7 +36,7 @@ class ICAETrainer(Trainer):
         weights = {name: state_dict[name].detach().cpu().contiguous() for name in parameters}
         directory = Path(output_dir or self.args.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        target = directory / SAFE_WEIGHTS_NAME
+        target = weights_path(directory)
         temporary = target.with_suffix(".safetensors.tmp")
         save_file(weights, str(temporary), metadata={"format": "pt"})
         temporary.replace(target)
@@ -38,7 +45,7 @@ class ICAETrainer(Trainer):
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         # 基座与冻结的解码器已经从 model_name_or_path 初始化。
         target = self.model if model is None else self.accelerator.unwrap_model(model)
-        target.load_adapter_weights(Path(resume_from_checkpoint) / SAFE_WEIGHTS_NAME)
+        target.load_adapter_weights(weights_path(resume_from_checkpoint))
 
     def _load_best_model(self):
         self._load_from_checkpoint(self.state.best_model_checkpoint)

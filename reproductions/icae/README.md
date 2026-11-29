@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261129 19:36:23 Asia/Shanghai
+最后修订时间：20261129 21:09:34 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -159,12 +159,13 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/pretrain.sh \
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/instruction_finetune.sh \
   --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --checkpoint artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4/model.safetensors \
+  --checkpoint artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4/qwen3-4b-instruct-2507_pretrain_mem128-cr4.safetensors \
   --train-file data/reproductions/icae/finetune/train.jsonl \
   --output-dir artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune_mem128-cr4
 ```
 
-- **训练产物**：最终权重在 `<output-dir>/model.safetensors`，包含 Writer 的 LoRA 和记忆及控制标记嵌入。训练断点位于 `checkpoint-<step>/`。中断后用相同参数和输出目录重新启动，沿用最新断点的优化器和步数。启用 SwanLab 的 run 会核对 `swanlab.json` 中的 project、group、job_type、tags 并沿用原 ID。续训跳过同一指标在相同步数已记录的点，保留中断前已发表的值。离线续训在同一 ID 下生成新的本地日志段。各阶段使用独立输出目录。
+- **训练产物**按阶段保存到独立的 `<output-dir>`，`<run_name>` 取该目录的末级目录名。最终权重位于 `<output-dir>/<run_name>.safetensors`，包含 Writer 的 LoRA 和记忆及控制标记嵌入。第 `<step>` 步的权重位于 `<output-dir>/checkpoint-<step>/<run_name>_step-<step>.safetensors`，同目录保存 Trainer 的续训状态。
+- **恢复训练**时用相同参数和输出目录重新启动，从步数最大的断点恢复权重、优化器和步数。启用 SwanLab 的 run 会核对 `swanlab.json` 中的 project、group、job_type、tags 并沿用原 ID。续训跳过同一指标在相同步数已记录的点，保留中断前已发表的值。离线续训在同一 ID 下生成新的本地日志段。
 
 ## 三、通用功能
 
