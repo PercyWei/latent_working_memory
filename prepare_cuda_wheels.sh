@@ -6,20 +6,9 @@ if [[ $# -gt 1 ]]; then
   exit 2
 fi
 
-download_dir="${XDG_CACHE_HOME:-$HOME/.cache}/latent-working-memory/wheels"
-if [[ $# -eq 1 ]]; then
-  wheel_dirs=("$1")
-  download_dir="$1"
-else
-  wheel_dirs=("$download_dir" "$HOME/wheels")
-fi
-for index in "${!wheel_dirs[@]}"; do
-  if [[ "${wheel_dirs[$index]}" != /* ]]; then
-    wheel_dirs[$index]="$PWD/${wheel_dirs[$index]}"
-  fi
-done
-if [[ "$download_dir" != /* ]]; then
-  download_dir="$PWD/$download_dir"
+wheel_dir="${1:-$HOME/wheels}"
+if [[ "$wheel_dir" != /* ]]; then
+  wheel_dir="$PWD/$wheel_dir"
 fi
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$project_root"
@@ -33,17 +22,9 @@ for wheel_url in \
     printf '已准备 wheel：%s\n' "$target"
     continue
   fi
-  wheel=""
-  for wheel_dir in "${wheel_dirs[@]}"; do
-    candidate="$wheel_dir/$wheel_name"
-    if [[ -f "$candidate" ]]; then
-      wheel="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$wheel" ]]; then
-    mkdir -p -- "$download_dir"
-    wheel="$download_dir/$wheel_name"
+  wheel="$wheel_dir/$wheel_name"
+  if [[ ! -f "$wheel" ]]; then
+    mkdir -p -- "$wheel_dir"
     partial_file="$wheel.part"
     trap 'rm -f -- "$partial_file"' EXIT
     printf '下载 wheel：%s\n' "$wheel_name"
@@ -51,9 +32,7 @@ for wheel_url in \
     mv -- "$partial_file" "$wheel"
     trap - EXIT
   fi
-  if [[ ! -f "$target" ]]; then
-    ln -sfn -- "$wheel" "$target"
-  fi
+  ln -sfn -- "$wheel" "$target"
   printf '准备本地 wheel：%s -> %s\n' "$target" "$wheel"
 done
 

@@ -52,7 +52,7 @@ if [[ ! -f $uv_config_file ]]; then
 fi
 
 environment_dir="$env_root/envs/$environment_name"
-wheel_dir="${XDG_CACHE_HOME:-$HOME/.cache}/latent-working-memory/wheels"
+wheel_dir="$HOME/wheels"
 export UV_PYTHON_DOWNLOADS=never
 if [[ ! -e $environment_dir ]]; then
   uv --config-file "$uv_config_file" venv --python "$python_minor" --seed "$environment_dir"
@@ -70,9 +70,6 @@ while IFS= read -r wheel_url; do
   wheel_name="${wheel_url##*/}"
   wheel_name="${wheel_name//%2B/+}"
   wheel_file="$wheel_dir/$wheel_name"
-  if [[ ! -f $wheel_file && -f "$HOME/wheels/$wheel_name" ]]; then
-    wheel_file="$HOME/wheels/$wheel_name"
-  fi
   if [[ ! -f $wheel_file ]]; then
     mkdir -p "$wheel_dir"
     printf '下载 wheel：%s\n' "$wheel_name"

@@ -1,6 +1,6 @@
 # 20260912_latent_working_memory
 
-最后修订时间：20261127 20:46:57 Asia/Shanghai
+最后修订时间：20261130 01:10:41 Asia/Shanghai
 
 本项目用于研究 streaming mutable latent working memory，并开展 matched-budget context compression 实验。论文复现与新方法分开管理，入口见 [reproductions](reproductions/README.md)。Full-context 和六种复现基线支持 LoCoMo、LongMemEval-S 和 LongMemEval-Oracle。Full-context、ICAE、AutoCompressors 和 SDCC 还支持 QASPER 论文全文问答和 MuSiQue-Ans 多跳问答。[软上下文压缩复现](reproductions/README.md#软上下文压缩的-locomo-评估) · [LongMemEval 评估协议](benchmarks/longmemeval/README.md#评估约定) · [QASPER 评估协议](benchmarks/qasper/README.md#评估约定) · [MuSiQue 评估协议](benchmarks/musique/README.md#评估约定)
 
@@ -36,7 +36,7 @@ uv run --frozen pytest tests/v3 tests/v4
 
 首次配置环境时，先准备本地 wheel，再执行 `uv sync`；已有 Python 3.11 可省略第一条命令。uv 按默认依赖组同步 `.venv`，配置未变时沿用锁定版本。两个 CUDA wheel 属于正式依赖，Linux x86_64 环境同步时会保留并安装它们。训练和评估入口使用 `uv run --frozen`。
 
-[wheel 准备脚本](prepare_cuda_wheels.sh)按顺序查找 `${XDG_CACHE_HOME:-$HOME/.cache}/latent-working-memory/wheels/` 和 `~/wheels/`，为找到的文件在项目 `.wheels/` 下建立软链接。缺失的文件从官方 GitHub Release 下载到缓存目录，再建立软链接：
+[wheel 准备脚本](prepare_cuda_wheels.sh)在 `~/wheels/` 查找文件，并在项目 `.wheels/` 下建立软链接。缺失的文件从官方 GitHub Release 下载到 `~/wheels/`。服务器可提前接收上传的 wheel，再运行：
 
 ```bash
 bash prepare_cuda_wheels.sh
@@ -47,7 +47,7 @@ bash prepare_cuda_wheels.sh
 - `flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl`
 - `flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl`
 
-准备脚本只管理文件，安装由 `uv sync` 完成。`.wheels/` 不提交 Git，缓存中的文件需保留；每个 checkout 各自建立软链接。uv 的跨平台依赖解析需要读取本地 wheel 元数据，因此 macOS 首次同步或更新锁文件前也需准备文件，实际只安装 macOS 对应依赖。
+准备脚本只管理文件，安装由 `uv sync` 完成。`.wheels/` 不提交 Git，`~/wheels/` 或指定目录中的源文件需保留；每个 checkout 各自建立软链接。uv 的跨平台依赖解析需要读取本地 wheel 元数据，因此 macOS 首次同步或更新锁文件前也需准备文件，实际只安装 macOS 对应依赖。
 
 wheel 已准备后，直接运行 `uv sync` 或 `uv run --frozen`；这两个包从本地路径安装，不再访问 GitHub。更新 wheel 版本或构建时，同步修改 `pyproject.toml` 中的路径及准备脚本中的下载地址，并重新生成 `uv.lock`。
 
