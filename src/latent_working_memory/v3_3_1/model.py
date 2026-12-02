@@ -1,0 +1,763 @@
+"""共享 Qwen3 上的独立写入、紧凑读取、显式动作和各阶段监督前向。"""
+
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import random
+import re
+
+import torch
+from peft import LoraConfig, get_peft_model
+from peft.tuners.lora import LoraLayer
+from torch import Tensor, nn
+from torch.nn.utils.rnn import pad_sequence
+from transformers import Qwen3ForCausalLM
+
+from .attention import UnitKV, prefill_units, suffix_forward
+from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
+
+from .config import ExperimentConfig
+from .losses import (
+    answer_loss,
+    explicit_action_loss,
+    halting_loss,
+    routing_kl,
+    stage0_loss,
+    stage_b_loss,
+    stage_c_loss,
+)
+from .modules import (
+    AdaptiveMeanPoolCompressor,
+    AttentionRouter,
+    BoundarySinkEmbeddings,
+    CrossSpaceProjector,
+    DualTowerRouter,
+    GistCompressor,
+    HaltingGateHead,
+    InterRoundResidual,
+    LatentTokenEmbeddings,
+)
+
+
+@dataclass
+class ContextMemory:
+    token_ids: tuple[Tensor, ...]
+    raw_token_count: int
+    system_kv: list[UnitKV]
+    coarse_kv: list[UnitKV]
+    coarse: Tensor | None
+    id_lengths: tuple[int, ...]
+    explicit: bool
+    expanded_kv: OrderedDict[int, UnitKV] = field(default_factory=OrderedDict)
+
+
+@dataclass
+class _View:
+    units: list[UnitKV]
+    remaining: list[int]
+    columns: list[int]
+    bias: Tensor | None
+
+
+_ACTION = re.compile(
+    r"\s*(?:<think>.*?</think>\s*)?(?:<expand>\s*(\d+)\s*</expand>|<answer>(.*?)</answer>)\s*",
+    re.DOTALL,
+)
+
+
+class MemoryCoupledLatentLoopModel(nn.Module):
+    def __init__(self, config: ExperimentConfig, backbone=None, tokenizer=None, device=None):
+        super().__init__()
+        self.config = config
+        self.tokenizer = tokenizer
+        m = config.model
+        dtype = getattr(torch, m.backbone_dtype)
+        if device is None:
+            device = (
+                backbone.device
+                if backbone is not None
+                else "cuda"
+                if torch.cuda.is_available()
+                else "cpu"
+            )
+        device = torch.device(device)
+        if device.type == "cuda":
+            device = initialize_device(device)
+            if dtype != torch.bfloat16:
+                raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
+        if backbone is None:
+            backbone = Qwen3ForCausalLM.from_pretrained(
+                m.model_name_or_path,
+                local_files_only=True,
+                dtype=dtype,
+                attn_implementation="flash_attention_2" if device.type == "cuda" else "sdpa",
+                device_map={"": device},
+            )
+        base = backbone.config
+        if base.model_type != "qwen3" or any(t != "full_attention" for t in base.layer_types):
+            raise ValueError("compact prefill requires a full-attention Qwen3 backbone")
+        if (base.rope_scaling or {}).get("rope_type", "default") != "default":
+            raise ValueError("compact prefill requires fixed default RoPE")
+        if base.attention_dropout:
+            raise ValueError("chunk replay requires zero backbone attention dropout")
+        self.router_layers = m.router_layers or (base.num_hidden_layers - 1,)
+        if max(self.router_layers) >= base.num_hidden_layers:
+            raise ValueError("router_layers exceeds Qwen3 layer count")
+
+        # 只转换权重；RoPE 的 FP32 inv_freq 在长上下文上需要保留原有精度。
+        backbone.requires_grad_(False)
+        for p in backbone.parameters():
+            if p.dtype != dtype:
+                p.data = p.data.to(dtype)
+        projections = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        self.backbone = get_peft_model(
+            backbone,
+            LoraConfig(
+                r=m.m1_lora_rank,
+                lora_alpha=m.m1_lora_alpha,
+                lora_dropout=m.m1_lora_dropout,
+                target_modules=projections,
+            ),
+            adapter_name="compressor",
+        )
+        self.backbone.add_adapter(
+            "decoder",
+            LoraConfig(
+                r=m.m5_lora_rank,
+                lora_alpha=m.m5_lora_alpha,
+                lora_dropout=m.m5_lora_dropout,
+                target_modules=projections,
+            ),
+        )
+        d = base.hidden_size
+        self.m2 = (
+            AdaptiveMeanPoolCompressor(m.num_coarse_tokens)
+            if m.m2_type == "mean_pool"
+            else GistCompressor(m.num_coarse_tokens, d)
+        )
+        self.m3 = CrossSpaceProjector(d)
+        self.m4 = BoundarySinkEmbeddings(d, m.m4_type, m.num_sink_tokens, m.drop_coarse_start_kv)
+        self.m6 = LatentTokenEmbeddings(m.num_latent_tokens, d)
+        self.m7 = InterRoundResidual(d)
+        self.m8 = (
+            AttentionRouter(self.router_layers, base.num_attention_heads, m.readout_scope)
+            if m.m8_type == "attention"
+            else DualTowerRouter(d, m.readout_scope)
+        )
+        self.m9 = HaltingGateHead(d, m.readout_scope, m.halt_pool)
+        self._lora_layers = [
+            layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
+        ]
+        self.place_on_device(device)
+        self.configure_stage()
+
+    def place_on_device(self, device):
+        self.to(device)
+        if device.type == "cuda":
+            if self.decoder.embed_tokens.weight.dtype != torch.bfloat16:
+                raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
+            self.backbone.get_base_model().set_attn_implementation("flash_attention_2")
+        elif self.decoder.config._attn_implementation == "flash_attention_2":
+            self.backbone.get_base_model().set_attn_implementation("sdpa")
+
+    @property
+    def decoder(self):
+        return self.backbone.get_base_model().model
+
+    @property
+    def lm_head(self):
+        return self.backbone.get_base_model().lm_head
+
+    @property
+    def device(self):
+        return self.decoder.embed_tokens.weight.device
+
+    def module_parameters(self):
+        return {
+            "m1": self._adapter_parameters("compressor"),
+            "m5": self._adapter_parameters("decoder"),
+            **{
+                name: list(getattr(self, name).parameters())
+                for name in ("m2", "m3", "m4", "m6", "m7", "m8", "m9")
+            },
+        }
+
+    def configure_stage(self):
+        t = self.config.training
+        stages = {
+            "stage0_1": {2, 3, 4},
+            "stage0_2": {1, 2, 3, 4},
+            "stage_a": {4, 5},
+            "stage_b": {5, 6, 7, 8, 9},
+            "stage_b_explicit": {5},
+            "stage_c": set(range(1, 10)),
+        }
+        active = stages[t.stage]
+        if t.attribution_control == "c1_frozen_comp":
+            active -= {1, 2, 3}
+        elif t.attribution_control == "c3_single_step_q":
+            active = {1, 2, 3}
+        if self.config.model.num_latent_tokens == 0:
+            active -= {6, 7}
+        self._adapter_grad = {"compressor": 1 in active, "decoder": 5 in active}
+        for name, params in self.module_parameters().items():
+            for p in params:
+                p.requires_grad_(int(name[1:]) in active)
+        if t.stage in {"stage0_1", "stage0_2"}:
+            self.m4.fine_start.requires_grad_(False)
+            self.m4.fine_end.requires_grad_(False)
+            if self.m4.private:
+                self.m4.sink.requires_grad_(False)
+        self.train(self.training)
+
+    def train(self, mode=True):
+        super().train(mode)
+        # 冻结的写入端在 A/B 保持确定性。只有确实在训练的 LoRA 才采样 dropout。
+        for layer in self._lora_layers:
+            for name, dropout in layer.lora_dropout.items():
+                dropout.train(mode and self._adapter_grad[name])
+        return self
+
+    def _adapter_parameters(self, name):
+        return [
+            p
+            for layer in self._lora_layers
+            for p in (layer.lora_A[name].weight, layer.lora_B[name].weight)
+        ]
+
+    def _restore_adapter_grads(self):
+        for name, trainable in self._adapter_grad.items():
+            for p in self._adapter_parameters(name):
+                p.requires_grad_(trainable)
+
+    def _activate(self, name):
+        if self.backbone.active_adapter != name:
+            self.backbone.set_adapter(name)
+            # PEFT 会冻结另一套 LoRA；两条已构建的计算图反传时仍须能累加叶子梯度。
+            self._restore_adapter_grads()
+
+    def _method_parameters(self):
+        method = {id(p) for group in self.module_parameters().values() for p in group}
+        return {k: p for k, p in self.named_parameters() if id(p) in method}
+
+    def trainable_state_dict(self):
+        return {k: p.detach().cpu().clone() for k, p in self._method_parameters().items()}
+
+    @torch.no_grad()
+    def load_trainable_state_dict(self, state):
+        params = self._method_parameters()
+        if params.keys() != state.keys() or any(
+            state[k].shape != p.shape or state[k].dtype != p.dtype for k, p in params.items()
+        ):
+            raise ValueError("method parameter names, shapes or dtypes differ")
+        for k, p in params.items():
+            p.copy_(state[k])
+
+    def _ids(self, ids):
+        return torch.as_tensor(ids, device=self.device, dtype=torch.long)
+
+    def _embed(self, ids):
+        return self.decoder.embed_tokens(self._ids(ids))
+
+    def encode_chunks(self, chunks):
+        if not chunks or any(
+            len(c.token_ids) > self.config.chunking.max_chunk_tokens for c in chunks
+        ):
+            raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
+        self._activate("compressor")
+        width = self.config.training.recompute_batch_size
+        if self.training and self._adapter_grad["compressor"] and self.config.model.m1_lora_dropout:
+            width = 1
+        result = []
+        for start in range(0, len(chunks), width):
+            inputs = [self._embed(c.token_ids) for c in chunks[start : start + width]]
+            if isinstance(self.m2, GistCompressor):
+                inputs = [torch.cat((x, self.m2.weight.to(x.dtype))) for x in inputs]
+            padded = pad_sequence(inputs, batch_first=True)
+            hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
+            pooled = torch.stack(
+                [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
+            )
+            result.append(self.m3(pooled))
+        return torch.cat(result)
+
+    def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False):
+        if coarse is None:
+            coarse = self.encode_chunks(chunks)
+        if (
+            coarse.shape
+            != (len(chunks), self.config.model.num_coarse_tokens, self.decoder.config.hidden_size)
+            or not chunks
+        ):
+            raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
+        self._activate("decoder")
+        labels = [()] * len(chunks)
+        if explicit:
+            if self.tokenizer is None:
+                raise ValueError("explicit actions require a tokenizer")
+            labels = [
+                self.tokenizer.encode(f"[{j + 1}]", add_special_tokens=False)
+                for j in range(len(chunks))
+            ]
+        units = []
+        for c, label in zip(coarse, labels, strict=True):
+            if label:
+                c = torch.cat((self._embed(label), c))
+            units.append(self.m4.coarse(c))
+        coarse_kv = prefill_units(self.decoder, units, [self.m4.drop_prefix] * len(chunks))
+        system = self._embed(system_ids)
+        if self.m4.private:
+            system = torch.cat((system, self.m4.mem_start))
+        return ContextMemory(
+            tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in chunks),
+            sum(c.raw_token_count for c in chunks),
+            prefill_units(self.decoder, [system] if len(system) else []),
+            coarse_kv,
+            coarse if isinstance(self.m8, DualTowerRouter) else None,
+            tuple(map(len, labels)),
+            explicit,
+        )
+
+    def _view(self, memory, expanded, gates=None):
+        """图内 KV 仅在当前样本复用；推理按访问顺序保留展开块。"""
+        self._activate("decoder")
+        wanted = sorted(expanded)
+        if any(j < 0 or j >= len(memory.token_ids) for j in wanted):
+            raise ValueError("expanded chunk index out of range")
+        missing = [j for j in wanted if j not in memory.expanded_kv]
+        raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
+        memory.expanded_kv.update(zip(missing, prefill_units(self.decoder, raw), strict=True))
+        units = list(memory.system_kv)
+        offset = sum(u[0][0].size(2) for u in units)
+        columns, remaining = [], []
+        biases = []
+        if gates:
+            zero = next(iter(gates.values())).new_zeros(())
+            biases.append(zero.expand(offset))
+        for j, kv in enumerate(memory.coarse_kv):
+            if j in expanded:
+                kv = memory.expanded_kv[j]
+                memory.expanded_kv.move_to_end(j)
+            else:
+                remaining.append(j)
+                first = offset + self.m4.content_offset + memory.id_lengths[j]
+                columns.extend(range(first, first + self.config.model.num_coarse_tokens))
+            length = kv[0][0].size(2)
+            if gates:
+                biases.append(gates.get(j, zero).expand(length))
+            units.append(kv)
+            offset += length
+        while len(memory.expanded_kv) > self.config.loop.max_cached_expanded:
+            memory.expanded_kv.popitem(last=False)
+        return _View(units, remaining, columns, torch.cat(biases) if gates else None)
+
+    def _question(self, ids):
+        if not len(ids):
+            raise ValueError("the question must contain a readout token")
+        q = self._embed(ids)
+        return torch.cat((self.m4.mem_end, q)) if self.m4.private else q
+
+    def _decision(self, memory, expanded, prefix, previous, use_latent=True):
+        k = self.config.model.num_latent_tokens if use_latent else 0
+        if k:
+            latent = self.m6.weight
+            if previous is not None:
+                latent = latent + self.m7(previous[0])
+            prefix = torch.cat((prefix, latent))
+        view = self._view(memory, expanded)
+        rows = k if k and self.config.model.readout_scope == "all_tokens" else 1
+        attention = isinstance(self.m8, AttentionRouter)
+        hidden, slices = suffix_forward(
+            self.decoder,
+            view.units,
+            prefix[None],
+            self.router_layers if attention else (),
+            torch.arange(len(prefix) - rows, len(prefix), device=self.device),
+            self._ids(view.columns),
+        )
+        z = hidden[:, -max(k, 1) :]
+        if attention:
+            scores = self.m8(slices, len(view.remaining))[0]
+        else:
+            scores = self.m8(z, memory.coarse[view.remaining])[0]
+        full = scores.new_full((len(memory.token_ids),), -torch.inf)
+        full = full.scatter(0, self._ids(view.remaining), scores)
+        return prefix, z, full, self.m9(z)[0]
+
+    def _ecr(self, memory, expanded):
+        overhead = sum(u[0][0].size(2) for u in memory.system_kv) + int(self.m4.private)
+        # 从实际 KV 宽度计数，已自然包含保留的粗块边界与编号。
+        mixed = sum(
+            len(memory.token_ids[j]) + 2 if j in expanded else kv[0][0].size(2)
+            for j, kv in enumerate(memory.coarse_kv)
+        )
+        return memory.raw_token_count / (mixed + overhead)
+
+    def _permitted(self, memory, expanded, j):
+        loop = self.config.loop
+        return (
+            0 <= j < len(memory.token_ids)
+            and j not in expanded
+            and len(expanded) < loop.max_total_expanded
+            and (not loop.min_ecr or self._ecr(memory, expanded | {j}) >= loop.min_ecr)
+        )
+
+    def _select(self, memory, expanded, scores):
+        probs = scores.detach().softmax(0)
+        selected, mass = set(), 0.0
+        for j in probs.argsort(descending=True, stable=True).tolist():
+            if not self._permitted(memory, expanded | selected, j):
+                continue
+            selected.add(j)
+            mass += float(probs[j])
+            if (
+                mass >= self.config.loop.cum_prob_threshold
+                or len(selected) >= self.config.loop.max_expand_per_round
+            ):
+                break
+        return tuple(sorted(selected))
+
+    def _generate(self, view, prefix, max_new_tokens, action=False):
+        tokens = []
+        eos = self.backbone.get_base_model().generation_config.eos_token_id
+        for _ in range(max_new_tokens):
+            h, _ = suffix_forward(self.decoder, view.units, prefix[None])
+            token = int(self.lm_head(h[0, -1]).argmax())
+            tokens.append(token)
+            if token in (eos if isinstance(eos, list) else [eos]):
+                break
+            if action and _ACTION.fullmatch(
+                self.tokenizer.decode(tokens, skip_special_tokens=False)
+            ):
+                break
+            prefix = torch.cat((prefix, self._embed([token])))
+        return tokens
+
+    @torch.no_grad()
+    def read_loop(self, memory, question_ids, max_new_tokens=32):
+        if memory.explicit or max_new_tokens < 1:
+            raise ValueError(
+                "implicit reading requires ordinary memory and a positive token budget"
+            )
+        prefix, z = self._question(question_ids), None
+        expanded, trace = set(), []
+        for r in range(self.config.loop.max_rounds):
+            prefix, z, scores, halt = self._decision(memory, expanded, prefix, z)
+            if (
+                halt.sigmoid() >= self.config.loop.halt_threshold
+                or r + 1 == self.config.loop.max_rounds
+                or len(expanded) == len(memory.token_ids)
+            ):
+                break
+            added = self._select(memory, expanded, scores)
+            if not added:
+                break
+            trace.append(added)
+            expanded.update(added)
+        ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens)
+        return {"token_ids": ids, "expansions": tuple(trace), "ecr": self._ecr(memory, expanded)}
+
+    @torch.no_grad()
+    def explicit_read_loop(self, memory, question_ids, max_new_tokens=64):
+        if not memory.explicit or max_new_tokens < 1:
+            raise ValueError(
+                "explicit reading requires numbered memory and a positive token budget"
+            )
+        expanded, trace = set(), []
+        prefix = self._question(question_ids)
+        answer, status = None, "round_limit"
+        for r in range(self.config.loop.max_rounds):
+            ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
+            action = _ACTION.fullmatch(self.tokenizer.decode(ids, skip_special_tokens=False))
+            if action is None:
+                status = "invalid_action"
+                break
+            if action[2] is not None:
+                answer, status = action[2].strip(), "answer"
+                break
+            if r + 1 == self.config.loop.max_rounds:
+                break
+            j = int(action[1]) - 1
+            if not self._permitted(memory, expanded, j):
+                status = "invalid_expansion"
+                break
+            expanded.add(j)
+            trace.append((j,))
+            prefix = torch.cat((prefix, self._embed(ids)))
+        return {
+            "answer": answer,
+            "status": status,
+            "token_ids": ids,
+            "expansions": tuple(trace),
+            "ecr": self._ecr(memory, expanded),
+        }
+
+    def _predict(self, view, prefix, targets):
+        if not len(targets):
+            raise ValueError("a supervised answer/action must contain at least one token")
+        suffix = torch.cat((prefix, self._embed(targets[:-1])))
+        h, _ = suffix_forward(self.decoder, view.units, suffix[None], context_bias=view.bias)
+        return self.lm_head(h[0, -len(targets) :])
+
+    def _answer(self, memory, expanded, prefix, targets, gates=None):
+        logits = self._predict(self._view(memory, expanded, gates), prefix, targets)
+        return answer_loss(logits, self._ids(targets))
+
+    def _native(self, sample):
+        self._activate("decoder")
+        targets = sample["answer_ids"]
+        prompt = (*sample.get("system_ids", ()), *sample["question_ids"])
+        if not prompt or not len(targets):
+            raise ValueError("native supervision requires nonempty prompt and answer")
+        ids = self._ids((*prompt, *targets[:-1]))
+        h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
+        return answer_loss(self.lm_head(h[0, -len(targets) :]), self._ids(targets))
+
+    @staticmethod
+    def stage0_token_count(sample):
+        if sample["kind"] == "ae":
+            return len(sample["answer_ids"])
+        if sample["kind"] == "ntp":
+            return sum(len(c.token_ids) for c in sample["chunks"][1::2])
+        raise ValueError("stage 0 requires ntp or ae")
+
+    def forward_stage0(self, sample):
+        chunks = sample["chunks"]
+        if self.stage0_token_count(sample) < 1:
+            raise ValueError("stage 0 requires supervised tokens")
+        ntp = sample["kind"] == "ntp"
+        coarse = self.encode_chunks(chunks[::2] if ntp else chunks)
+        segments = []
+        labels = []
+
+        def append(x, targets=None):
+            segments.append(x)
+            labels.append(
+                self._ids(targets)
+                if targets is not None
+                else torch.full((len(x),), -100, device=self.device, dtype=torch.long)
+            )
+
+        append(self._embed(sample.get("system_ids", ())))
+        for j, c in enumerate(coarse):
+            if self.m4.private:
+                if ntp or j == 0:
+                    append(self.m4.mem_start)
+                append(c)
+                if ntp or j == len(coarse) - 1:
+                    append(self.m4.mem_end)
+            else:
+                append(self.m4.coarse(c))
+            if ntp and 2 * j + 1 < len(chunks):
+                raw = chunks[2 * j + 1].token_ids
+                append(self._embed(raw), raw)
+        if not ntp:
+            append(self._embed(sample["question_ids"]))
+            append(self._embed(sample["answer_ids"]), sample["answer_ids"])
+        x = torch.cat(segments).to(self.decoder.embed_tokens.weight.dtype)
+        target = torch.cat(labels)[1:]
+        try:
+            with self.backbone.disable_adapter():
+                h = self.decoder(inputs_embeds=x[None, :-1], use_cache=False).last_hidden_state
+        finally:
+            self._restore_adapter_grads()
+        valid = target != -100
+        return stage0_loss(self.lm_head(h[0, valid]), target[valid])
+
+    def forward_stage_a(self, sample):
+        if sample["kind"] == "native_anchor":
+            return self._native(sample)
+        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
+        expanded = set(sample.get("expanded", sample.get("evidence", ())))
+        if sample["kind"] == "zero_expand_reg":
+            expanded.clear()
+        return self._answer(
+            memory, expanded, self._question(sample["question_ids"]), sample["answer_ids"]
+        )
+
+    def _candidate_pool(self, scores, available, remaining, label_free):
+        limit = self.config.training.candidate_pool_size
+        ranked = [
+            j
+            for j in scores.detach().argsort(descending=True, stable=True).tolist()
+            if j in available
+        ]
+        if label_free:
+            return ranked[:limit]
+        positives = remaining[: min(2, limit)]
+        negatives = [j for j in ranked if j not in remaining]
+        return (positives + negatives)[:limit]
+
+    def _collaborate(self, sample, coarse, stage_c):
+        cfg = self.config.training
+        control = cfg.attribution_control
+        label_free_gate = control == "c4_soft_gate_only"
+        supervised_halt = "evidence" in sample or not label_free_gate
+        evidence = list(sample["evidence"]) if supervised_halt else []
+        n = len(sample["chunks"])
+        if len(set(evidence)) != len(evidence) or any(j < 0 or j >= n for j in evidence):
+            raise ValueError("evidence must contain distinct zero-based chunk indices")
+        system = sample.get("system_ids", ())
+        # C-2 只在决策图的写入边界停止梯度，M5/M8 仍可由路由和软门控训练。
+        stop_route = (
+            control == "c2_no_route_grad" and coarse.requires_grad and torch.is_grad_enabled()
+        )
+        replay = stop_route and self.training and self.config.model.m5_lora_dropout > 0
+        before_prefill = capture_rng(self.device) if replay else None
+        decision = self.prefill_memory(
+            sample["chunks"], system, coarse.detach() if stop_route else coarse
+        )
+        single = control == "c3_single_step_q"
+        route_only = control == "c4_route_only"
+        use_pool = stage_c and not route_only and not single
+        prefix, z = self._question(sample["question_ids"]), None
+        expanded, routes, halts, targets = set(), [], [], []
+        gates = None
+        for r in range(self.config.loop.max_rounds):
+            prefix, z, scores, halt = self._decision(decision, expanded, prefix, z, not single)
+            remaining = [j for j in evidence if j not in expanded]
+            if remaining and not label_free_gate:
+                routes.append(
+                    routing_kl(scores, remaining, sample.get("loo_scores"), cfg.loo_temperature)
+                )
+            if single:
+                return cfg.route_weight * routes[0] if routes else coarse.new_zeros(())
+            halts.append(halt)
+            targets.append(not remaining)
+            last = r + 1 == self.config.loop.max_rounds
+            terminal = (
+                (not remaining)
+                if not label_free_gate
+                else bool(halt.detach().sigmoid() >= self.config.loop.halt_threshold)
+            )
+            if use_pool and (last or terminal or (len(remaining) == 1 and not label_free_gate)):
+                if remaining or label_free_gate:
+                    pool = self._candidate_pool(
+                        scores, set(range(n)) - expanded, remaining, label_free_gate
+                    )
+                    if pool:
+                        log_g = ((scores[pool] / cfg.gate_temperature).softmax(0) + 1e-8).log()
+                        gates = dict(zip(pool, log_g, strict=True))
+                        expanded.update(pool)
+                break
+            if last or terminal:
+                break
+            p_self = sample.get("self_probability", 0.0)
+            if label_free_gate or (p_self and random.random() < p_self):
+                added = self._select(decision, expanded, scores)
+            else:
+                added = [j for j in remaining if self._permitted(decision, expanded, j)][:1]
+            if not added:
+                break
+            expanded.update(added)
+        answer_memory = decision
+        if stop_route and len(expanded) < n:
+            # 重用同一份 M5 dropout，使 C-2 与 full 的前向值及后续随机流一致。
+            after_decision = capture_rng(self.device) if replay else None
+            try:
+                if replay:
+                    restore_rng(before_prefill, self.device)
+                answer_memory = self.prefill_memory(sample["chunks"], system, coarse)
+            finally:
+                if replay:
+                    restore_rng(after_decision, self.device)
+            answer_memory.expanded_kv = decision.expanded_kv
+        answer = self._answer(answer_memory, expanded, prefix, sample["answer_ids"], gates)
+        route = torch.stack(routes).mean() if routes else answer.new_zeros(())
+        halt = (
+            halting_loss(torch.stack(halts), targets, cfg.halt_pos_weight)
+            if supervised_halt
+            else answer.new_zeros(())
+        )
+        if not stage_c:
+            return stage_b_loss(answer, route, halt, cfg)
+        loss = stage_c_loss("qa_collab", answer, route, halt, cfg)
+        if (route_only or (label_free_gate and supervised_halt)) and (
+            torch.is_grad_enabled() and coarse.requires_grad
+        ):
+            # C-4 保留读端的完整监督，仅消除指定损失项在 C 边界处的梯度。
+            excluded = cfg.halt_weight * halt + (answer if route_only else 0)
+            (grad,) = torch.autograd.grad(excluded, coarse, retain_graph=True, allow_unused=True)
+            if grad is not None:
+                loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()
+        return loss
+
+    def forward_stage_b(self, sample):
+        if sample["kind"] == "native_anchor":
+            return self._native(sample)
+        return self._collaborate(sample, self.encode_chunks(sample["chunks"]), False)
+
+    def forward_stage_c(self, sample, coarse=None):
+        cfg = self.config.training
+        kind = sample["kind"]
+        if cfg.attribution_control == "c3_single_step_q" and (
+            kind != "qa_collab" or not sample["evidence"]
+        ):
+            return self.m6.weight.new_zeros(())
+        if kind == "native_anchor":
+            return stage_c_loss(kind, self._native(sample), None, None, cfg)
+        if coarse is None:
+            coarse = self.encode_chunks(sample["chunks"])
+        if cfg.attribution_control == "c1_frozen_comp":
+            coarse = coarse.detach()
+        if kind == "qa_collab":
+            return self._collaborate(sample, coarse, True)
+        if kind != "zero_expand_reg":
+            raise ValueError(f"unexpected Stage C microbatch {kind!r}")
+        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+        answer = self._answer(
+            memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
+        )
+        return stage_c_loss(kind, answer, None, None, cfg)
+
+    def forward_stage_b_explicit(self, sample):
+        if sample["kind"] == "native_anchor":
+            return self._native(sample)
+        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), explicit=True)
+        prefix = self._question(sample["question_ids"])
+        expanded, logits, labels = set(), [], []
+        scripted = sample.get("actions")
+        if scripted is not None and (not scripted or len(scripted) > self.config.loop.max_rounds):
+            raise ValueError("explicit trajectory must fit the round budget")
+        for r in range(self.config.loop.max_rounds):
+            remaining = [
+                j for j in sample.get("evidence", ()) if self._permitted(memory, expanded, j)
+            ]
+            if scripted is not None:
+                text = scripted[r]
+            elif remaining and r + 1 < self.config.loop.max_rounds:
+                text = f"<expand>{remaining[0] + 1}</expand>"
+            else:
+                answer = self.tokenizer.decode(sample["answer_ids"], skip_special_tokens=True)
+                text = f"<answer>{answer}</answer>"
+            action = _ACTION.fullmatch(text)
+            if action is None:
+                raise ValueError(f"invalid explicit training action {text!r}")
+            ids = self.tokenizer.encode(text, add_special_tokens=False)
+            view = self._view(memory, expanded)
+            logits.append(self._predict(view, prefix, ids))
+            labels.append(self._ids(ids))
+            if action[2] is not None:
+                if scripted is not None and r != len(scripted) - 1:
+                    raise ValueError("explicit answer must terminate the trajectory")
+                break
+            if scripted is not None and r + 1 == len(scripted):
+                raise ValueError("explicit trajectory must end with an answer")
+            j = int(action[1]) - 1
+            if not self._permitted(memory, expanded, j):
+                raise ValueError(f"illegal teacher expansion {j + 1}")
+            p_self = sample.get("self_probability", 0.0)
+            if scripted is None and p_self and random.random() < p_self:
+                with torch.no_grad():
+                    rollin = self._generate(view, prefix, len(ids), action=True)
+                parsed = _ACTION.fullmatch(self.tokenizer.decode(rollin, skip_special_tokens=False))
+                if parsed and parsed[1] and self._permitted(memory, expanded, int(parsed[1]) - 1):
+                    j, ids = int(parsed[1]) - 1, rollin
+            expanded.add(j)
+            prefix = torch.cat((prefix, self._embed(ids)))
+        return explicit_action_loss(torch.cat(logits), torch.cat(labels))
+
+    def forward(self, sample):
+        stage = self.config.training.stage
+        if stage in {"stage0_1", "stage0_2"}:
+            return self.forward_stage0(sample)
+        return getattr(self, f"forward_{stage}")(sample)

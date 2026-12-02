@@ -1,0 +1,72 @@
+"""各阶段监督目标。logits 的每一行已与要预测的词元对齐。"""
+
+import torch
+from torch.nn import functional as F
+
+
+def stage0_loss(logits, labels):
+    """交错续写与 AE 共用一个监督词元均值，提示及连续嵌入位置标为 -100。"""
+    return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1))
+
+
+explicit_action_loss = stage0_loss
+
+
+def answer_loss(logits, labels):
+    """训练方案 §5.2 的答案序列负对数似然。"""
+    return F.cross_entropy(
+        logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1), reduction="sum"
+    )
+
+
+def routing_kl(scores, remaining, loo_scores=None, temperature=1.0):
+    """单轮 KL(q || p)。已展开块在 scores 中为 -inf，remaining 仅含未覆盖正例。"""
+    indices = torch.tensor(list(remaining), dtype=torch.long, device=scores.device)
+    if not indices.numel():
+        raise ValueError("routing KL requires an uncovered positive")
+    log_p = scores.float().log_softmax(dim=0)[indices]
+    values = torch.zeros_like(log_p)
+    if loo_scores is not None:
+        values = torch.as_tensor(loo_scores, device=scores.device, dtype=log_p.dtype)[indices]
+    log_q = (values / temperature).log_softmax(dim=0)
+    return (log_q.exp() * (log_q - log_p)).sum()
+
+
+def halting_loss(halt_logits, halt_targets, pos_weight=1.0):
+    logits = halt_logits.float()
+    targets = torch.as_tensor(halt_targets, dtype=logits.dtype, device=logits.device)
+    return F.binary_cross_entropy_with_logits(
+        logits, targets, pos_weight=logits.new_tensor(pos_weight)
+    )
+
+
+def stage_b_loss(answer, route, halt, config):
+    return answer + config.route_weight * route + config.halt_weight * halt
+
+
+def stage_c_loss(kind, answer, route, halt, config):
+    if kind == "qa_collab":
+        return stage_b_loss(answer, route, halt, config)
+    if kind in {"zero_expand_reg", "native_anchor"}:
+        return config.reg_weight * answer
+    raise ValueError(f"unknown Stage C microbatch kind {kind!r}")
+
+
+@torch.no_grad()
+def coarse_effective_rank(coarse):
+    """每块 m×d 矩阵的奇异值熵有效秩，在块间取平均。全零块的秩记为零。"""
+    singular = torch.linalg.svdvals(coarse.float())
+    total = singular.sum(dim=-1, keepdim=True)
+    p = singular / total.clamp_min(torch.finfo(singular.dtype).tiny)
+    ranks = (-torch.special.xlogy(p, p).sum(dim=-1)).exp()
+    return ranks.masked_fill(total.squeeze(-1) == 0, 0).mean()
+
+
+@torch.no_grad()
+def inter_chunk_cosine_similarity(coarse):
+    """对不同块的均值嵌入计算两两余弦，再取平均。"""
+    n = len(coarse)
+    if n < 2:
+        raise ValueError("inter-chunk cosine requires at least two chunks")
+    vectors = F.normalize(coarse.float().mean(dim=1), dim=-1)
+    return (vectors.sum(0).square().sum() - vectors.square().sum()) / (n * (n - 1))
