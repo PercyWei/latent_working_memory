@@ -1,9 +1,13 @@
 """Qwen3 独立单元的 Pre-RoPE KV，以及对紧凑上下文的短后缀前向。"""
 
+from contextlib import nullcontext
+from itertools import accumulate
+
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.checkpoint import checkpoint
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3.modeling_qwen3 import (
     apply_rotary_pos_emb,
@@ -121,3 +125,111 @@ def suffix_forward(
         attended = torch.einsum("bhgqk,bhkd->bqhgd", weights, v)
         hidden = _finish_layer(layer, hidden, attended)
     return decoder.norm(hidden), slices
+
+
+def _gist_step(layer, attention, k_raw, v_raw, gist_h, gist_cos, gist_sin, gather_idx, invalid):
+    q_g, k_g, v_g = _qkv(layer, gist_h)
+    q_g, k_g = apply_rotary_pos_emb(q_g, k_g, gist_cos, gist_sin)
+    k_chunk = k_raw[0, :, gather_idx].transpose(0, 1)
+    v_chunk = v_raw[0, :, gather_idx].transpose(0, 1)
+    k_all = torch.cat((k_chunk, k_g), dim=2)
+    v_all = torch.cat((v_chunk, v_g), dim=2)
+    q_g = q_g.unflatten(1, (k_all.size(1), attention.num_key_value_groups))
+    scores = torch.einsum("bhgqd,bhkd->bhgqk", q_g.float(), k_all.float()) * attention.scaling
+    probs = scores.masked_fill(invalid, -torch.inf).softmax(dim=-1)
+    weights = F.dropout(
+        probs.to(v_all.dtype), p=attention.attention_dropout, training=attention.training
+    )
+    attended = torch.einsum("bhgqk,bhkd->bqhgd", weights, v_all)
+    return _finish_layer(layer, gist_h, attended)
+
+
+def contextualized_encode(
+    decoder,
+    raw_chunks,
+    target_indices,
+    gist_weight=None,
+    use_checkpoint=False,
+    step_context=nullcontext,
+):
+    """原文走全局因果，各块汇聚仅读取本块原文隐态。"""
+    offsets = [0, *accumulate(len(c) for c in raw_chunks)]
+    dtype = decoder.embed_tokens.weight.dtype
+    raw_hidden = torch.cat(raw_chunks, dim=0)[None].to(dtype)
+    if gist_weight is None and not use_checkpoint:
+        hidden = decoder(inputs_embeds=raw_hidden, use_cache=False).last_hidden_state
+        return [hidden[0, offsets[j] : offsets[j + 1]] for j in target_indices]
+
+    total = offsets[-1]
+    device = raw_hidden.device
+    raw_pos = torch.arange(total, device=device)[None]
+    raw_cos, raw_sin = decoder.rotary_emb(raw_hidden, raw_pos)
+    backend = decoder.config._attn_implementation
+    interface = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
+    raw_mask = (
+        raw_hidden.new_full((total, total), -torch.inf).triu(1)[None, None]
+        if backend == "eager"
+        else None
+    )
+
+    gist_hidden = gist_cos = gist_sin = gather_idx = invalid = None
+    if gist_weight is not None:
+        m = gist_weight.size(0)
+        gist_hidden = gist_weight.to(dtype).unsqueeze(0).expand(len(target_indices), -1, -1)
+        gist_pos = torch.stack(
+            [torch.arange(offsets[j + 1], offsets[j + 1] + m, device=device) for j in target_indices]
+        )
+        gist_cos, gist_sin = decoder.rotary_emb(gist_hidden, gist_pos)
+        lengths = [offsets[j + 1] - offsets[j] for j in target_indices]
+        max_len = max(lengths)
+        gather_idx = torch.zeros((len(target_indices), max_len), device=device, dtype=torch.long)
+        for row, (j, length) in enumerate(zip(target_indices, lengths, strict=True)):
+            gather_idx[row, max_len - length :] = torch.arange(offsets[j], offsets[j + 1], device=device)
+        cols = torch.arange(max_len + m, device=device)
+        pad_mask = cols[None, :] < (max_len - torch.tensor(lengths, device=device)[:, None])
+        future_mask = cols[None, :] > (max_len + torch.arange(m, device=device)[:, None])
+        invalid = (pad_mask[:, None, :] | future_mask[None, :, :])[:, None, None]
+
+    last = len(decoder.layers) - 1
+    for index, layer in enumerate(decoder.layers):
+        advance_raw = gist_hidden is None or index < last
+
+        def step(raw_h, gist_h=None, _layer=layer, _advance=advance_raw):
+            with step_context():
+                q_raw, k_raw, v_raw = _qkv(_layer, raw_h)
+                q_raw, k_raw = apply_rotary_pos_emb(q_raw, k_raw, raw_cos, raw_sin)
+                attention = _layer.self_attn
+                if gist_h is not None:
+                    gist_h = _gist_step(
+                        _layer,
+                        attention,
+                        k_raw,
+                        v_raw,
+                        gist_h,
+                        gist_cos,
+                        gist_sin,
+                        gather_idx,
+                        invalid,
+                    )
+                if _advance:
+                    attended, _ = interface(
+                        attention,
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        raw_mask,
+                        scaling=attention.scaling,
+                        dropout=attention.attention_dropout if attention.training else 0.0,
+                    )
+                    raw_h = _finish_layer(_layer, raw_h, attended)
+                return raw_h, gist_h
+
+        if use_checkpoint:
+            raw_hidden, gist_hidden = checkpoint(step, raw_hidden, gist_hidden, use_reentrant=False)
+        else:
+            raw_hidden, gist_hidden = step(raw_hidden, gist_hidden)
+
+    if gist_hidden is not None:
+        return decoder.norm(gist_hidden)
+    hidden = decoder.norm(raw_hidden)
+    return [hidden[0, offsets[j] : offsets[j + 1]] for j in target_indices]

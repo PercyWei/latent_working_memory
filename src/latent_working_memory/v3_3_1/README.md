@@ -2,13 +2,13 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261202 21:25:00 Asia/Shanghai
+最后修订时间：20261202 23:35:00 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
 | 文件 | 职责 |
 | --- | --- |
-| `config.py` | 实验配置及 JSON 读写。模型配置选择 M2、M4、M8 和读出范围。`router_layers` 从零编号，默认为最后一层。 |
+| `config.py` | 实验配置及 JSON 读写。模型配置选择 `encoding_mask_type`（`chunk_independent` / `contextualized`）、M2、M4、M8 和读出范围。`router_layers` 从零编号，默认为最后一层。 |
 | `chunking.py` | 每次切分一个文档或会话。输入段落保留原文分隔符。`continuation_header` 传入由同一 tokenizer 编码的短标题或会话日期头。`pack_multihop` 用连续的多跳样本序号控制分散比例，返回重排后的块和从零编号的证据集合。 |
 | `modules.py` | M2 汇聚、M3 投影、M4 边界、M6–M9 控制器。`num_latent_tokens=0` 时读取问题末位。 |
 | `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。私有 sink 在局部因果预填后移除。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |

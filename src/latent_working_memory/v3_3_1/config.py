@@ -26,6 +26,7 @@ class ModelConfig:
     model_name_or_path: str = "~/models/Qwen3-4B-Instruct-2507"
     backbone_dtype: str = "bfloat16"
     num_coarse_tokens: int = 16
+    encoding_mask_type: str = "chunk_independent"
     m2_type: str = "mean_pool"
     m4_type: str = "private_sink"
     num_sink_tokens: int = 1
@@ -50,6 +51,7 @@ class ModelConfig:
         )
         choices = {
             "backbone_dtype": ("bfloat16", "float32"),
+            "encoding_mask_type": ("chunk_independent", "contextualized"),
             "m2_type": ("mean_pool", "gist"),
             "m4_type": ("private_sink", "symmetric_bounds"),
             "m8_type": ("attention", "dual_tower"),

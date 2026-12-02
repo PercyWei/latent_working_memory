@@ -144,6 +144,7 @@ class TrainingEngine(BaseEngine):
 
         chunks = sample["chunks"]
         replay = self.model.config.model.m1_lora_dropout > 0
+        contextualized = self.model.config.model.encoding_mask_type == "contextualized"
         label_free = self.config.attribution_control == "c4_soft_gate_only"
         positives = set(sample["evidence"]) if kind == "qa_collab" and not label_free else set()
         top_count = self.config.num_hard_negatives
@@ -154,12 +155,17 @@ class TrainingEngine(BaseEngine):
         width = 1 if replay or sparse else self.config.recompute_batch_size
         states, writes = [], []
         with torch.no_grad():
-            for start in range(0, len(chunks), width):
+            if contextualized:
                 if replay:
                     states.append(capture_rng(self.device))
-                writes.append(self.model.encode_chunks(chunks[start : start + width]))
-            coarse = torch.cat(writes)
-        del writes
+                coarse = self.model.encode_chunks(chunks)
+            else:
+                for start in range(0, len(chunks), width):
+                    if replay:
+                        states.append(capture_rng(self.device))
+                    writes.append(self.model.encode_chunks(chunks[start : start + width]))
+                coarse = torch.cat(writes)
+                del writes
         train_writer = self.config.attribution_control != "c1_frozen_comp"
         coarse.requires_grad_(train_writer)
         loss = self.model.forward_stage_c(sample, coarse, metrics)
@@ -179,17 +185,31 @@ class TrainingEngine(BaseEngine):
         # Pass 3 重放只影响重算。下一样本继续使用 Pass 2 结束时的随机流。
         after_reader = capture_rng(self.device) if replay else None
         try:
-            batch_size = self.config.recompute_batch_size
-            for start in range(0, len(selected), batch_size):
-                batch = selected[start : start + batch_size]
-                outputs, upstream = [], []
-                for offset in range(0, len(batch), width):
-                    indices = batch[offset : offset + width]
-                    if replay:
-                        restore_rng(states[indices[0]], self.device)
-                    outputs.append(self.model.encode_chunks([chunks[j] for j in indices]))
-                    upstream.append(gradients[indices])
-                torch.autograd.backward(outputs, upstream)
+            if contextualized:
+                if replay:
+                    restore_rng(states[0], self.device)
+                    outputs = self.model.encode_chunks(chunks)
+                    if sparse:
+                        upstream = torch.zeros_like(gradients)
+                        upstream[selected] = gradients[selected]
+                    else:
+                        upstream = gradients
+                    torch.autograd.backward(outputs, upstream)
+                else:
+                    outputs = self.model.encode_chunks(chunks, selected)
+                    torch.autograd.backward(outputs, gradients[selected])
+            else:
+                batch_size = self.config.recompute_batch_size
+                for start in range(0, len(selected), batch_size):
+                    batch = selected[start : start + batch_size]
+                    outputs, upstream = [], []
+                    for offset in range(0, len(batch), width):
+                        indices = batch[offset : offset + width]
+                        if replay:
+                            restore_rng(states[indices[0]], self.device)
+                        outputs.append(self.model.encode_chunks([chunks[j] for j in indices]))
+                        upstream.append(gradients[indices])
+                    torch.autograd.backward(outputs, upstream)
         finally:
             if replay:
                 restore_rng(after_reader, self.device)

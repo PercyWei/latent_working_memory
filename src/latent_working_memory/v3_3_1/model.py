@@ -1,6 +1,7 @@
 """共享 Qwen3 上的独立写入、紧凑读取、显式动作和各阶段监督前向。"""
 
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import random
 import re
@@ -12,7 +13,7 @@ from torch import Tensor, nn
 from torch.nn.utils.rnn import pad_sequence
 from transformers import Qwen3ForCausalLM
 
-from .attention import UnitKV, prefill_units, suffix_forward
+from .attention import UnitKV, contextualized_encode, prefill_units, suffix_forward
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
 from .config import ExperimentConfig
@@ -243,6 +244,20 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             # PEFT 会冻结另一套 LoRA；两条已构建的计算图反传时仍须能累加叶子梯度。
             self._restore_adapter_grads()
 
+    @contextmanager
+    def _compressor_scope(self):
+        # 检查点重算可能在切换到 decoder 后触发，须临时恢复 compressor 路由且不改 requires_grad。
+        saved = [(layer._active_adapter, layer._disable_adapters) for layer in self._lora_layers]
+        for layer in self._lora_layers:
+            layer._active_adapter = ["compressor"]
+            layer._disable_adapters = False
+        try:
+            yield
+        finally:
+            for layer, (active, disabled) in zip(self._lora_layers, saved, strict=True):
+                layer._active_adapter = active
+                layer._disable_adapters = disabled
+
     def _method_parameters(self):
         method = {id(p) for group in self.module_parameters().values() for p in group}
         return {k: p for k, p in self.named_parameters() if id(p) in method}
@@ -266,18 +281,37 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def _embed(self, ids):
         return self.decoder.embed_tokens(self._ids(ids))
 
-    def encode_chunks(self, chunks):
+    def encode_chunks(self, chunks, chunk_indices=None):
         if not chunks or any(
             len(c.token_ids) > self.config.chunking.max_chunk_tokens for c in chunks
         ):
             raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
+        indices = tuple(range(len(chunks)) if chunk_indices is None else chunk_indices)
+        if (
+            not indices
+            or any(not 0 <= j < len(chunks) for j in indices)
+            or any(a >= b for a, b in zip(indices, indices[1:]))
+        ):
+            raise ValueError("chunk_indices must be nonempty, strictly increasing, and in range")
         self._activate("compressor")
+        if self.config.model.encoding_mask_type == "contextualized":
+            gist = self.m2.weight if isinstance(self.m2, GistCompressor) else None
+            use_ckpt = torch.is_grad_enabled() and (
+                self._adapter_grad["compressor"] or (gist is not None and gist.requires_grad)
+            )
+            raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
+            ctx = self._compressor_scope if use_ckpt else nullcontext
+            encoded = contextualized_encode(self.decoder, raw, indices, gist, use_ckpt, ctx)
+            if gist is not None:
+                return self.m3(encoded)
+            return self.m3(torch.stack([self.m2(h) for h in encoded]))
+        selected = [chunks[j] for j in indices]
         width = self.config.training.recompute_batch_size
         if self.training and self._adapter_grad["compressor"] and self.config.model.m1_lora_dropout:
             width = 1
         result = []
-        for start in range(0, len(chunks), width):
-            inputs = [self._embed(c.token_ids) for c in chunks[start : start + width]]
+        for start in range(0, len(selected), width):
+            inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
             if isinstance(self.m2, GistCompressor):
                 inputs = [torch.cat((x, self.m2.weight.to(x.dtype))) for x in inputs]
             padded = pad_sequence(inputs, batch_first=True)
@@ -533,7 +567,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if self.stage0_token_count(sample) < 1:
             raise ValueError("stage 0 requires supervised tokens")
         ntp = sample["kind"] == "ntp"
-        coarse = self.encode_chunks(chunks[::2] if ntp else chunks)
+        coarse = self.encode_chunks(chunks, range(0, len(chunks), 2) if ntp else None)
         segments = []
         labels = []
 

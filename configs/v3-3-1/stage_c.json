@@ -4,6 +4,7 @@
     "model_name_or_path": "~/models/Qwen3-4B-Instruct-2507",
     "backbone_dtype": "bfloat16",
     "num_coarse_tokens": 16,
+    "encoding_mask_type": "chunk_independent",
     "m4_type": "private_sink",
     "m8_type": "attention",
     "router_layers": [

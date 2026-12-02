@@ -214,22 +214,86 @@ def test_read_loops_and_ecr():
         assert result["ecr"] == 9 / (4 + 2 * (3 + 2) + 6 + 2)
 
 
+@pytest.mark.parametrize("m2_type", ("mean_pool", "gist"))
+@torch.no_grad()
+def test_contextualized_mask_matches_4d_reference(m2_type):
+    chunks = [Chunk((10, 11, 12), 3), Chunk((20, 21, 22, 23, 24), 5), Chunk((30, 31), 2)]
+    m = 2
+    model = tiny_model(
+        model_options={"encoding_mask_type": "contextualized", "m2_type": m2_type, "num_coarse_tokens": m}
+    ).eval()
+    decoder = model.decoder
+    decoder.set_attn_implementation("eager")
+    actual = model.encode_chunks(chunks)
+    assert torch.allclose(model.encode_chunks(chunks, (0, 2)), actual[[0, 2]], atol=1e-6, rtol=1e-5)
+
+    model._activate("compressor")
+    raw = [model._embed(c.token_ids) for c in chunks]
+    if m2_type == "mean_pool":
+        hidden = decoder(inputs_embeds=torch.cat(raw)[None], use_cache=False).last_hidden_state[0]
+        offsets = [0, 3, 8, 10]
+        expected = model.m3(torch.stack([model.m2(hidden[a:b]) for a, b in zip(offsets, offsets[1:])]))
+        torch.testing.assert_close(actual, expected)
+        return
+
+    # Gist contextualized: raw sees all prior raw (never prior gist); gist sees only its own chunk.
+    gist = model.m2.weight.to(decoder.embed_tokens.weight.dtype)
+    parts, pos, raw_cols, spans = [], [], [], []
+    cursor, raw_pos = 0, 0
+    for r_emb in raw:
+        n = len(r_emb)
+        parts.extend([r_emb, gist])
+        pos.extend([torch.arange(raw_pos, raw_pos + n), torch.arange(raw_pos + n, raw_pos + n + m)])
+        r_slice = slice(cursor, cursor + n)
+        g_slice = slice(cursor + n, cursor + n + m)
+        raw_cols.extend(range(cursor, cursor + n))
+        spans.append((r_slice, g_slice))
+        cursor += n + m
+        raw_pos += n
+    mask = torch.zeros(cursor, cursor, dtype=torch.bool)
+    for r_slice, g_slice in spans:
+        mask[r_slice, : r_slice.stop] = torch.tril(torch.ones(r_slice.stop, r_slice.stop, dtype=torch.bool))[r_slice]
+        for row in range(r_slice.start, r_slice.stop):
+            allowed = torch.tensor([c in raw_cols and c <= row for c in range(cursor)])
+            mask[row] = allowed
+        mask[g_slice, r_slice] = True
+        mask[g_slice, g_slice] = torch.tril(torch.ones(m, m, dtype=torch.bool))
+    mask4d = torch.zeros_like(mask, dtype=torch.float).masked_fill(~mask, -torch.inf)
+    out = decoder(
+        inputs_embeds=torch.cat(parts)[None],
+        attention_mask=mask4d[None, None],
+        position_ids=torch.cat(pos)[None],
+        use_cache=False,
+    ).last_hidden_state[0]
+    expected = model.m3(torch.stack([out[g_slice] for _, g_slice in spans]))
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize(
-    ("kind", "dropout", "n"),
+    ("kind", "dropout", "n", "mask_type", "m2_type"),
     [
-        ("qa_collab", 0.2, 4),
-        ("zero_expand_reg", 0.15, 9),
-        ("qa_collab", 0.0, 9),
+        ("qa_collab", 0.2, 4, "chunk_independent", "mean_pool"),
+        ("zero_expand_reg", 0.15, 9, "chunk_independent", "mean_pool"),
+        ("qa_collab", 0.0, 9, "chunk_independent", "mean_pool"),
+        ("qa_collab", 0.2, 7, "contextualized", "gist"),
+        ("qa_collab", 0.0, 7, "contextualized", "mean_pool"),
     ],
 )
-def test_gradcache_matches_autograd(kind, dropout, n):
-    model = tiny_model(model_options={"m1_lora_dropout": dropout, "m8_type": "dual_tower"})
+def test_gradcache_matches_autograd(kind, dropout, n, mask_type, m2_type):
+    model = tiny_model(
+        model_options={
+            "m1_lora_dropout": dropout,
+            "encoding_mask_type": mask_type,
+            "m2_type": m2_type,
+            "m8_type": "dual_tower",
+        }
+    )
     engine = TrainingEngine(model)
     sample = {**tiny_sample(n), "kind": kind}
     start = capture_rng(engine.device)
     coarse = model.encode_chunks(sample["chunks"])
     loss = model.forward_stage_c(sample, coarse)
-    if n == 9 and kind == "qa_collab":
+    if n >= 6 and kind == "qa_collab":
         # The sparse estimator equals direct autograd stopped only at omitted C_j rows.
         g = torch.autograd.grad(loss, coarse, retain_graph=True)[0]
         negatives = [i for i in range(n) if i not in sample["evidence"]]
