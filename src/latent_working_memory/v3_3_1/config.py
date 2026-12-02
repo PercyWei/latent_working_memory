@@ -121,8 +121,47 @@ class LoopConfig:
 
 
 @dataclass(frozen=True)
+class DataConfig:
+    lm_path: str | None = None
+    qa_path: str | None = None
+    anchor_path: str | None = None
+    dev_lm_path: str | None = None
+    dev_qa_path: str | None = None
+    dev_anchor_path: str | None = None
+    ntp_token_share: float = 0.82
+    qa_ratio: float = 0.60
+    zero_expand_ratio: float = 0.25
+    anchor_ratio: float = 0.15
+    easy_ratio_b2: float = 0.30
+    length_curriculum: tuple[int, ...] = ()
+    max_train_samples: int | None = None
+    max_dev_samples: int | None = None
+
+    def __post_init__(self):
+        for name in ("lm_path", "qa_path", "anchor_path", "dev_lm_path", "dev_qa_path",
+                     "dev_anchor_path"):
+            path = getattr(self, name)
+            if path is not None and (not isinstance(path, str) or not path.strip()):
+                raise ValueError(f"{name} must be a nonempty path or null")
+        _number("ntp_token_share", self.ntp_token_share, 0.8, 1)
+        for name in ("qa_ratio", "zero_expand_ratio", "anchor_ratio", "easy_ratio_b2"):
+            _number(name, getattr(self, name), maximum=1)
+        if not math.isclose(self.qa_ratio + self.zero_expand_ratio + self.anchor_ratio, 1.0):
+            raise ValueError("qa_ratio, zero_expand_ratio and anchor_ratio must sum to one")
+        for n in self.length_curriculum:
+            _integer("length curriculum token budget", n)
+        curriculum = tuple(self.length_curriculum)
+        if curriculum != tuple(sorted(set(curriculum))):
+            raise ValueError("length_curriculum must have strictly increasing token budgets")
+        object.__setattr__(self, "length_curriculum", curriculum)
+        for name in ("max_train_samples", "max_dev_samples"):
+            if getattr(self, name) is not None:
+                _integer(name, getattr(self, name))
+
+
+@dataclass(frozen=True)
 class TrainingConfig:
-    stage: str = "stage0_1"
+    stage: str = "stage0"
     attribution_control: str = "full"
     route_weight: float = 1.0
     halt_weight: float = 0.5
@@ -137,9 +176,33 @@ class TrainingConfig:
     warmup_steps: int | None = None
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
+    stage0_proj_warmup_steps: int | None = None
+    stage0_proj_warmup_ratio: float = 0.15
+    stage0_phase1_max_tokens: int = 4096
+    stage0_phase2_max_tokens: int = 8192
+    output_root: str = "artifacts/v3-3-1"
+    run_id: str | None = None
+    init_checkpoint: str | None = None
+    micro_batch_size: int = 1
+    gradient_accumulation_steps: int = 8
+    gate_temp_end: float = 0.4
+    min_lr_ratio: float = 0.1
+    dev_every: int = 100
+    save_every: int = 200
+    save_total_limit: int = 3
+    tracking: str = "swanlab"
+    swanlab_project: str = "latent-working-memory-v3.3"
+    group: str | None = None
+    tags: tuple[str, ...] = ()
+
+    @property
+    def stage0_warmup_steps(self):
+        if self.stage0_proj_warmup_steps is not None:
+            return self.stage0_proj_warmup_steps
+        return round(self.total_steps * self.stage0_proj_warmup_ratio)
 
     def __post_init__(self):
-        stages = ("stage0_1", "stage0_2", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
+        stages = ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
         if self.stage not in stages:
             raise ValueError(f"stage must be one of {stages}")
         controls = (
@@ -155,8 +218,30 @@ class TrainingConfig:
         if self.attribution_control != "full" and self.stage != "stage_c":
             raise ValueError("attribution controls require stage_c")
         _integer("num_hard_negatives", self.num_hard_negatives, 0)
-        for name in ("total_steps", "candidate_pool_size", "recompute_batch_size"):
+        for name in (
+            "total_steps", "candidate_pool_size", "recompute_batch_size", "micro_batch_size",
+            "gradient_accumulation_steps", "stage0_phase1_max_tokens", "stage0_phase2_max_tokens",
+            "dev_every", "save_every", "save_total_limit",
+        ):
             _integer(name, getattr(self, name))
+        _number("stage0_proj_warmup_ratio", self.stage0_proj_warmup_ratio, maximum=1)
+        if self.stage == "stage0":
+            _integer("stage0_warmup_steps", self.stage0_warmup_steps, 0, self.total_steps - 1)
+        if self.stage0_phase2_max_tokens < self.stage0_phase1_max_tokens:
+            raise ValueError("stage0_phase2_max_tokens must cover the phase 1 token budget")
+        _number("gate_temp_end", self.gate_temp_end, positive=True)
+        _number("min_lr_ratio", self.min_lr_ratio, maximum=1)
+        if self.tracking not in ("swanlab", "disabled"):
+            raise ValueError("tracking must be swanlab or disabled")
+        if self.run_id is not None and (
+            not self.run_id or Path(self.run_id).name != self.run_id or self.run_id in (".", "..")
+        ):
+            raise ValueError("run_id must be a directory name")
+        if not isinstance(self.tags, (tuple, list)) or not all(
+            isinstance(tag, str) and tag.strip() for tag in self.tags
+        ):
+            raise ValueError("tags must be a sequence of nonempty strings")
+        object.__setattr__(self, "tags", tuple(self.tags))
         if self.warmup_steps is not None:
             _integer("warmup_steps", self.warmup_steps, 0, self.total_steps - 1)
         for name in ("weight_decay", "route_weight", "halt_weight", "reg_weight"):
@@ -171,19 +256,28 @@ class ExperimentConfig:
     chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
     loop: LoopConfig = field(default_factory=LoopConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
+    seed: int = 42
+    data: DataConfig = field(default_factory=DataConfig)
 
     def __post_init__(self):
+        _integer("seed", self.seed, 0, 2**32 - 1)
         for name, cls in self.__annotations__.items():
             if not isinstance(getattr(self, name), cls):
                 raise ValueError(f"{name} must be a {cls.__name__}")
 
 
-def load_config(path) -> ExperimentConfig:
-    sections = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+def config_from_dict(sections) -> ExperimentConfig:
     types = ExperimentConfig.__annotations__
     if not isinstance(sections, dict) or sections.keys() != types.keys():
-        raise ValueError("config must contain exactly model, chunking, loop and training")
-    return ExperimentConfig(**{name: cls(**sections[name]) for name, cls in types.items()})
+        raise ValueError(f"config must contain exactly {', '.join(types)}")
+    return ExperimentConfig(**{
+        name: sections[name] if name == "seed" else cls(**sections[name])
+        for name, cls in types.items()
+    })
+
+
+def load_config(path) -> ExperimentConfig:
+    return config_from_dict(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
 
 
 def save_config(config: ExperimentConfig, path):

@@ -1,0 +1,239 @@
+"""按 JSONL 字节偏移读取样本，在运行时分块并调度各阶段的监督任务。"""
+
+from collections import Counter
+from copy import deepcopy
+from hashlib import blake2b
+import json
+from pathlib import Path
+import random
+
+from .samples import (
+    ContextBudgetError, continuation_sample, lm_chunks, pack_qa, qa_ids, reconstruction_sample,
+)
+
+
+class _Pool:
+    """仅常驻行偏移和分桶索引。恢复时按已选行的内容识别相同数据。"""
+
+    def __init__(self, path, name, limit, dev):
+        self.path = Path(path).expanduser().resolve()
+        self.offsets = []
+        self.ids = set()
+        self.buckets = {"easy": [], "hard": []}
+        digest = blake2b(digest_size=16)
+        with self.path.open("rb") as stream:
+            while limit is None or len(self.offsets) < limit:
+                offset = stream.tell()
+                line = stream.readline()
+                if not line:
+                    break
+                row = json.loads(line)
+                if row["split"] not in ({"train", "dev"} if dev else {"train"}):
+                    raise ValueError(f"ineligible split in {self.path}: {row['split']!r}")
+                source = row.get("source", "")
+                if not dev and source == "musique-dev-ext":
+                    raise ValueError("MuSiQue-dev-ext belongs exclusively to validation")
+                if "id" in row:
+                    identifier = str(row["id"])
+                    if name == "lm" and identifier.startswith(f"{source}:"):
+                        # 一个原始文档的不同 part 必须属于同一划分。
+                        identifier = identifier.rsplit(":", 1)[0]
+                    self.ids.add((source.removesuffix("-dev-ext"), identifier))
+                elif name == "anchor":
+                    self.ids.add(("anchor", (row["question"], row["answer"])))
+                bucket = row.get("bucket", "hard")
+                self.buckets[bucket].append(len(self.offsets))
+                self.offsets.append(offset)
+                digest.update(line)
+        self.identity = digest.hexdigest()
+        if not self.offsets:
+            raise ValueError(f"empty sample pool: {self.path}")
+
+    def __getitem__(self, index):
+        with self.path.open("rb") as stream:
+            stream.seek(self.offsets[index])
+            return json.loads(stream.readline())
+
+
+def load_pools(config, dev=False):
+    data = config.data
+    limit = data.max_dev_samples if dev else data.max_train_samples
+    pools = {}
+    for name in ("lm", "qa", "anchor"):
+        path = getattr(data, f"{'dev_' if dev else ''}{name}_path")
+        if path:
+            pools[name] = _Pool(path, name, limit, dev)
+    return pools
+
+
+def context_cap(config, step):
+    t = config.training
+    if t.stage == "stage0":
+        return (
+            t.stage0_phase1_max_tokens
+            if step < t.stage0_warmup_steps
+            else t.stage0_phase2_max_tokens
+        )
+    levels = config.data.length_curriculum or (4096, 16384, 32768)
+    if t.stage == "stage_a":
+        return levels[min(len(levels) - 1, step * len(levels) // t.total_steps)]
+    return levels[-1]
+
+
+class MixedSampleCursor:
+    def __init__(self, config, tokenizer):
+        self.config, self.tokenizer = config, tokenizer
+        self.rng = random.Random(config.seed)
+        self.train_pools = load_pools(config)
+        self.dev_pools = load_pools(config, dev=True)
+        for train in self.train_pools.values():
+            for dev in self.dev_pools.values():
+                if train.path == dev.path or train.ids & dev.ids:
+                    raise ValueError("training and dev pools must be disjoint")
+        self.identity = {k: p.identity for k, p in self.train_pools.items()}
+        self.identity.update({f"dev_{k}": p.identity for k, p in self.dev_pools.items()})
+        self.order = {}
+        for name, pool in self.train_pools.items():
+            if name == "qa":
+                self.order.update({k: v.copy() for k, v in pool.buckets.items() if v})
+            else:
+                self.order[name] = list(range(len(pool.offsets)))
+        for order in self.order.values():
+            self.rng.shuffle(order)
+        t, d = config.training, config.data
+        if t.stage == "stage0":
+            if "lm" not in self.order:
+                raise ValueError("stage0 requires lm_path")
+        else:
+            if d.qa_ratio and config.chunking.dispersion_ratio < 0.90:
+                raise ValueError("QA training requires at least 90% multihop dispersion")
+            if d.qa_ratio and "qa" not in self.train_pools:
+                raise ValueError("QA sampling requires qa_path")
+            if d.zero_expand_ratio and "lm" not in self.order and "easy" not in self.order:
+                raise ValueError("zero-expand sampling requires LM data or Easy QA")
+            if d.anchor_ratio and "anchor" not in self.order:
+                raise ValueError("native anchor sampling requires anchor_path")
+        self.step = self.multihop_index = 0
+        self.epoch = dict.fromkeys(self.order, 0)
+        self.offsets = dict.fromkeys(self.order, 0)
+        self.task_counts = Counter()
+        self.tokens = Counter()
+
+    def state_dict(self):
+        return {
+            "identity": self.identity.copy(),
+            "step": self.step,
+            "epoch": self.epoch.copy(),
+            "offsets": self.offsets.copy(),
+            "order": deepcopy(self.order),
+            "rng": self.rng.getstate(),
+            "multihop_index": self.multihop_index,
+            "task_counts": dict(self.task_counts),
+            "tokens": dict(self.tokens),
+        }
+
+    def load_state_dict(self, state):
+        if state["identity"] != self.identity:
+            raise ValueError("cursor checkpoint belongs to different training data")
+        self.step, self.multihop_index = state["step"], state["multihop_index"]
+        self.offsets, self.epoch = state["offsets"].copy(), state["epoch"].copy()
+        self.order = deepcopy(state["order"])
+        self.rng.setstate(state["rng"])
+        self.task_counts = Counter(state["task_counts"])
+        self.tokens = Counter(state["tokens"])
+
+    def _take(self, name):
+        order = self.order[name]
+        if self.offsets[name] == len(order):
+            self.rng.shuffle(order)
+            self.epoch[name] += 1
+            self.offsets[name] = 0
+        index = order[self.offsets[name]]
+        self.offsets[name] += 1
+        pool = self.train_pools["qa" if name in {"hard", "easy"} else name]
+        return pool[index]
+
+    def _kind(self):
+        d = self.config.data
+        ratios = {
+            "qa_collab": d.qa_ratio,
+            "zero_expand_reg": d.zero_expand_ratio,
+            "native_anchor": d.anchor_ratio,
+        }
+        n = 1 + self.task_counts.total()
+        kind = max(
+            (k for k in ratios if ratios[k]), key=lambda k: n * ratios[k] - self.task_counts[k]
+        )
+        self.task_counts[kind] += 1
+        return kind
+
+    def _sample(self, kind, cap):
+        cfg, tok, rng = self.config, self.tokenizer, self.rng
+        stage = cfg.training.stage
+        if stage == "stage0":
+            chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
+            sample = reconstruction_sample(chunks, tok, rng)
+            count = len(sample["answer_ids"])
+            # 每次分配后保证 AE 占累计监督 token 的比例不超过设定值。
+            if (self.tokens["ae"] + count) > (1 - cfg.data.ntp_token_share) * (
+                self.tokens.total() + count
+            ):
+                sample = {"kind": "ntp", "chunks": chunks}
+                count = sum(len(c.token_ids) for c in chunks[1::2])
+            self.tokens[sample["kind"]] += count
+            return sample
+        if kind == "native_anchor":
+            return {"kind": kind, **qa_ids(self._take("anchor"), tok)}
+        zero = kind == "zero_expand_reg"
+        if zero:
+            cap = min(cap, 8192)
+            if "lm" in self.order and ("easy" not in self.order or rng.random() < 0.5):
+                chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
+                return continuation_sample(chunks, tok)
+        b_stage = stage in {"stage_b", "stage_b_explicit"}
+        b2 = b_stage and (self.step + 1) / cfg.training.total_steps > 0.4
+        if zero or "hard" not in self.order:
+            bucket = "easy"
+        elif "easy" not in self.order:
+            bucket = "hard"
+        elif b_stage:
+            bucket = "easy" if b2 and rng.random() < cfg.data.easy_ratio_b2 else "hard"
+        else:
+            bucket = rng.choices(("easy", "hard"), [len(self.order[k]) for k in ("easy", "hard")])[
+                0
+            ]
+        # 当前轮剩余部分和一次完整重排覆盖桶中每个样本，允许超窗证据递延到下一档课程。
+        size = len(self.order[bucket])
+        for _ in range(2 * size - self.offsets[bucket]):
+            row = self._take(bucket)
+            try:
+                sample = pack_qa(row, tok, cfg, cap, self.multihop_index, rng.getrandbits(63))
+                break
+            except ContextBudgetError:
+                if stage != "stage_a" or cap >= context_cap(cfg, cfg.training.total_steps):
+                    raise
+        else:
+            raise ValueError(f"no eligible {bucket} QA sample fits the {cap}-token curriculum")
+        self.multihop_index += len(set(row["supporting_indices"])) > 1
+        sample["kind"] = kind
+        if zero or (bucket == "easy" and (b2 or stage == "stage_c")):
+            sample["evidence"] = []
+            if "actions" in sample:
+                sample["actions"] = sample["actions"][-1:]
+        elif stage == "stage_a":
+            other = sorted(set(range(len(sample["chunks"]))) - set(sample["evidence"]))
+            extra = rng.sample(other, rng.randint(0, min(len(other), 2)))
+            sample["expanded"] = [*sample["evidence"], *extra]
+        return sample
+
+    def next_step(self, world_size=1):
+        t = self.config.training
+        cap = context_cap(self.config, self.step)
+        batches = []
+        for _ in range(t.gradient_accumulation_steps):
+            kind = None if t.stage == "stage0" else self._kind()
+            batches.append(
+                [self._sample(kind, cap) for _ in range(t.micro_batch_size * world_size)]
+            )
+        self.step += 1
+        return batches

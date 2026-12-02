@@ -3,6 +3,7 @@
 from .chunking import Chunk, chunk_document, honest_ecr, pack_multihop
 from .config import (
     ChunkingConfig,
+    DataConfig,
     ExperimentConfig,
     LoopConfig,
     ModelConfig,
@@ -17,6 +18,7 @@ __all__ = [
     "Chunk",
     "ChunkingConfig",
     "ContextMemory",
+    "DataConfig",
     "ExperimentConfig",
     "LoopConfig",
     "MemoryCoupledLatentLoopModel",

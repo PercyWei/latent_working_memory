@@ -89,6 +89,7 @@ def pack_multihop(
     multihop_index: int,
     config: ChunkingConfig = ChunkingConfig(),
     seed: int = 0,
+    paragraph_to_chunk: dict[int, int] | None = None,
 ) -> tuple[list[Chunk], set[int]]:
     """按多跳样本从零开始的连续序号分配分散配额，返回重排后的块及其真值证据索引。"""
     limit = config.max_chunk_tokens
@@ -131,6 +132,8 @@ def pack_multihop(
         if is_support:
             evidence_chunks.add(len(chunks))
         for i in unit:
+            if paragraph_to_chunk is not None:
+                paragraph_to_chunk[i] = len(chunks)
             body.extend(paragraphs[i])
     chunks.append(Chunk(tuple(body), len(body)))
     return chunks, evidence_chunks

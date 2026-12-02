@@ -1,0 +1,53 @@
+{
+  "seed": 42,
+  "model": {
+    "model_name_or_path": "~/models/Qwen3-4B-Instruct-2507",
+    "backbone_dtype": "bfloat16",
+    "num_coarse_tokens": 16,
+    "m4_type": "private_sink",
+    "m8_type": "attention",
+    "router_layers": [
+      17,
+      26,
+      32
+    ]
+  },
+  "chunking": {
+    "max_chunk_tokens": 512,
+    "dispersion_ratio": 0.9
+  },
+  "loop": {
+    "max_rounds": 3
+  },
+  "data": {
+    "lm_path": "data/v3-3-1/train/lm.jsonl",
+    "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
+    "qa_path": "data/v3-3-1/train/qa.jsonl",
+    "anchor_path": "data/v3-3-1/train/anchor.jsonl",
+    "dev_qa_path": "data/v3-3-1/dev/qa.jsonl",
+    "dev_anchor_path": "data/v3-3-1/dev/anchor.jsonl",
+    "qa_ratio": 0.6,
+    "zero_expand_ratio": 0.25,
+    "anchor_ratio": 0.15,
+    "length_curriculum": [
+      4096,
+      16384,
+      32768
+    ]
+  },
+  "training": {
+    "stage": "stage_a",
+    "output_root": "artifacts/v3-3-1",
+    "run_id": null,
+    "init_checkpoint": null,
+    "micro_batch_size": 1,
+    "gradient_accumulation_steps": 8,
+    "total_steps": 1000,
+    "min_lr_ratio": 0.1,
+    "dev_every": 100,
+    "save_every": 200,
+    "save_total_limit": 3,
+    "tracking": "swanlab",
+    "swanlab_project": "latent-working-memory-v3.3"
+  }
+}

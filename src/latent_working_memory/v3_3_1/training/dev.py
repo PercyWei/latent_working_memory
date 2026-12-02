@@ -1,0 +1,183 @@
+"""分片验证：闭环贪心作答、逐跳路由探针以及写入、停机与读取诊断。"""
+
+from collections import defaultdict
+import random
+
+import torch
+import torch.distributed as dist
+
+from latent_working_memory.runtime import capture_rng, restore_rng
+
+from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
+from ..model import _ACTION
+from ..scoring import score_answer
+from .data import context_cap, load_pools
+from .samples import continuation_sample, lm_chunks, pack_qa, qa_ids, reconstruction_sample
+
+
+def _write_metrics(coarse, add):
+    add("write/coarse_effective_rank", coarse_effective_rank(coarse), len(coarse))
+    if len(coarse) > 1:
+        add("write/inter_chunk_cos", inter_chunk_cosine_similarity(coarse))
+
+
+def _route_metrics(model, memory, sample, ordered, add):
+    # 教师展开先前真值跳，分别测量首跳与读后桥接能力，避免 M9 提前停机删去难跳。
+    prefix, z = model._question(sample["question_ids"]), None
+    expanded = set()
+    hops = sample["evidence_hops"]
+    for hop, target in enumerate(hops[: model.config.loop.max_rounds]):
+        remaining = set(target) - expanded
+        if not remaining:
+            continue
+        prefix, z, scores, _ = model._decision(memory, expanded, prefix, z)
+        top = scores.argsort(descending=True, stable=True)[: min(4, len(scores) - len(expanded))]
+        positives = remaining if ordered else set(sample["evidence"]) - expanded
+        hit = len(positives.intersection(top.tolist())) / len(positives)
+        add("route/recall_at_1", int(int(top[0]) in positives) / len(positives))
+        add("route/recall_at_k", hit)
+        if ordered or len(hops) == 1:
+            add("route/hop1_recall_at_k" if hop == 0 else "route/bridge_recall_at_k", hit)
+        expanded.update(remaining)
+
+
+def _qa_metrics(model, row, sample, add):
+    stage, tok = model.config.training.stage, model.tokenizer
+    explicit = stage == "stage_b_explicit"
+    chunks = sample["chunks"]
+    coarse = model.encode_chunks(chunks)
+    _write_metrics(coarse, add)
+    memory = model.prefill_memory(chunks, sample["system_ids"], coarse=coarse, explicit=explicit)
+    question = sample["question_ids"]
+    prefix = model._question(question)
+    references = [row["answer"], *row.get("answer_aliases", [])]
+    view = model._view(memory, set())
+    if explicit:
+        direct = model._generate(view, prefix, 64, action=True)
+        action = _ACTION.fullmatch(tok.decode(direct, skip_special_tokens=False))
+        coarse_text = action[2] if action else None
+    else:
+        direct = model._generate(view, prefix, 32)
+        coarse_text = tok.decode(direct, skip_special_tokens=True)
+    coarse_em = score_answer(coarse_text, references)[1] if coarse_text is not None else 0
+    add("read/zero_expand_coarse_acc", coarse_em)
+
+    if stage in {"stage_b", "stage_c"}:
+        _route_metrics(model, memory, sample, bool(row.get("hop_order")), add)
+        result = model.read_loop(memory, question)
+        prediction = tok.decode(result["token_ids"], skip_special_tokens=True)
+    elif explicit:
+        result = model.explicit_read_loop(memory, question)
+        prediction = result["answer"]
+    else:
+        expanded = set(sample["evidence"]) if stage == "stage_a" else set()
+        prediction = coarse_text
+        if expanded:
+            ids = model._generate(model._view(memory, expanded), prefix, 32)
+            prediction = tok.decode(ids, skip_special_tokens=True)
+        result = {"ecr": model._ecr(memory, expanded)}
+    if "expansions" in result:
+        rounds = len(result["expansions"])
+        if row.get("bucket") == "easy":
+            add("halt/easy_r0_rate", rounds == 0 and prediction is not None)
+        else:
+            add("halt/avg_rounds", rounds)
+    add("read/ecr", result["ecr"])
+    f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
+    add("dev/em", em)
+    add("dev/f1", f1)
+
+
+@torch.no_grad()
+def validate(model, completed_steps, pools=None):
+    cfg, tok = model.config, model.tokenizer
+    if pools is None:
+        pools = load_pools(cfg, dev=True)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    totals = defaultdict(lambda: [0.0, 0])
+    state = capture_rng(model.device)
+    training = model.training
+    stage = cfg.training.stage
+    # QA 始终使用最终档长度，以便跨训练步比较同一组题与同一组干扰段。
+    qa_cap = (cfg.data.length_curriculum or (32768,))[-1]
+    lm_cap = (
+        context_cap(cfg, max(0, completed_steps - 1)) if stage == "stage0" else min(qa_cap, 8192)
+    )
+
+    def add(key, value, weight=1):
+        totals[key][0] += float(value) * weight
+        totals[key][1] += weight
+
+    model.eval()
+    error = None
+    try:
+        for name, pool in pools.items():
+            for i in range(rank, len(pool.offsets), world):
+                row = pool[i]
+                if name == "qa":
+                    sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
+                    _qa_metrics(model, row, sample, add)
+                    b2 = (
+                        stage in {"stage_b", "stage_b_explicit"}
+                        and completed_steps / cfg.training.total_steps > 0.4
+                    )
+                    if row.get("bucket") == "easy" and (b2 or stage == "stage_c"):
+                        sample["evidence"] = []
+                        if "actions" in sample:
+                            sample["actions"] = sample["actions"][-1:]
+                elif name == "anchor":
+                    sample = {"kind": "native_anchor", **qa_ids(row, tok)}
+                    model._activate("decoder")
+                    prompt = model._ids(sample["system_ids"] + sample["question_ids"])[None]
+                    generated = model.backbone.generate(
+                        input_ids=prompt,
+                        attention_mask=torch.ones_like(prompt),
+                        do_sample=False,
+                        max_new_tokens=32,
+                        pad_token_id=tok.eos_token_id,
+                    )
+                    text = tok.decode(
+                        generated[0, prompt.size(1) :].tolist(), skip_special_tokens=True
+                    )
+                    refs = [row["answer"], *row.get("answer_aliases", [])]
+                    add("read/uncompressed_anchor_acc", score_answer(text, refs)[1])
+                else:
+                    chunks = lm_chunks(row, tok, cfg, lm_cap)
+                    _write_metrics(model.encode_chunks(chunks), add)
+                    if stage == "stage0":
+                        ae = reconstruction_sample(chunks, tok, random.Random(cfg.seed + i))
+                        ntp = {"kind": "ntp", "chunks": chunks}
+                        for sample in (ntp, ae):
+                            add(sample["kind"], model(sample), model.stage0_token_count(sample))
+                        continue
+                    sample = continuation_sample(chunks, tok)
+                if stage != "stage0":
+                    add("dev/loss", model(sample))
+    except Exception as exc:
+        error = exc
+    finally:
+        model.train(training)
+        restore_rng(state, model.device)
+
+    if world > 1:
+        metadata = [None] * world
+        dist.all_gather_object(metadata, (tuple(totals), str(error) if error else None))
+        errors = [msg for _, msg in metadata if msg is not None]
+        if errors:
+            raise RuntimeError(f"distributed validation failed: {errors}") from error
+        keys = sorted({key for names, _ in metadata for key in names})
+        if keys:
+            values = torch.tensor(
+                [totals[k] for k in keys], dtype=torch.float64, device=model.device
+            )
+            dist.all_reduce(values)
+            totals = dict(zip(keys, values.tolist(), strict=True))
+    elif error is not None:
+        raise error
+
+    result = {name: total / count for name, (total, count) in totals.items()}
+    if "ntp" in result:
+        ntp_share = cfg.data.ntp_token_share
+        result["dev/loss"] = ntp_share * result.pop("ntp") + (1 - ntp_share) * result.pop("ae")
+    return result

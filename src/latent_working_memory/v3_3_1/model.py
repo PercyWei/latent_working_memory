@@ -147,6 +147,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         self._lora_layers = [
             layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
         ]
+        self.gate_temperature = config.training.gate_temperature
         self.place_on_device(device)
         self.configure_stage()
 
@@ -181,11 +182,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             },
         }
 
-    def configure_stage(self):
+    def configure_stage(self, stage0_phase=None):
         t = self.config.training
+        if t.stage == "stage0":
+            if stage0_phase is None:
+                stage0_phase = 1 if t.stage0_warmup_steps else 2
+            if stage0_phase not in (1, 2):
+                raise ValueError("stage0_phase must be 1 or 2")
+        elif stage0_phase is not None:
+            raise ValueError("stage0_phase only applies to stage0")
+        self.stage0_phase = stage0_phase
         stages = {
-            "stage0_1": {2, 3, 4},
-            "stage0_2": {1, 2, 3, 4},
+            "stage0": {2, 3, 4} if stage0_phase == 1 else {1, 2, 3, 4},
             "stage_a": {4, 5},
             "stage_b": {5, 6, 7, 8, 9},
             "stage_b_explicit": {5},
@@ -202,7 +210,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         for name, params in self.module_parameters().items():
             for p in params:
                 p.requires_grad_(int(name[1:]) in active)
-        if t.stage in {"stage0_1", "stage0_2"}:
+        if t.stage == "stage0":
             self.m4.fine_start.requires_grad_(False)
             self.m4.fine_end.requires_grad_(False)
             if self.m4.private:
@@ -587,7 +595,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         negatives = [j for j in ranked if j not in remaining]
         return (positives + negatives)[:limit]
 
-    def _collaborate(self, sample, coarse, stage_c):
+    def _collaborate(self, sample, coarse, stage_c, metrics):
         cfg = self.config.training
         control = cfg.attribution_control
         label_free_gate = control == "c4_soft_gate_only"
@@ -620,7 +628,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     routing_kl(scores, remaining, sample.get("loo_scores"), cfg.loo_temperature)
                 )
             if single:
-                return cfg.route_weight * routes[0] if routes else coarse.new_zeros(())
+                route = routes[0] if routes else coarse.new_zeros(())
+                if metrics is not None:
+                    metrics["route_loss"] = route.detach()
+                return cfg.route_weight * route
             halts.append(halt)
             targets.append(not remaining)
             last = r + 1 == self.config.loop.max_rounds
@@ -635,7 +646,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                         scores, set(range(n)) - expanded, remaining, label_free_gate
                     )
                     if pool:
-                        log_g = ((scores[pool] / cfg.gate_temperature).softmax(0) + 1e-8).log()
+                        log_g = ((scores[pool] / self.gate_temperature).softmax(0) + 1e-8).log()
                         gates = dict(zip(pool, log_g, strict=True))
                         expanded.update(pool)
                 break
@@ -668,6 +679,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if supervised_halt
             else answer.new_zeros(())
         )
+        if metrics is not None:
+            metrics["ans_loss"] = answer.detach()
+            if routes:
+                metrics["route_loss"] = route.detach()
+            if supervised_halt:
+                metrics["halt_loss"] = halt.detach()
         if not stage_c:
             return stage_b_loss(answer, route, halt, cfg)
         loss = stage_c_loss("qa_collab", answer, route, halt, cfg)
@@ -681,12 +698,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()
         return loss
 
-    def forward_stage_b(self, sample):
+    def forward_stage_b(self, sample, metrics=None):
         if sample["kind"] == "native_anchor":
             return self._native(sample)
-        return self._collaborate(sample, self.encode_chunks(sample["chunks"]), False)
+        if sample["kind"] == "zero_expand_reg":
+            sample = {**sample, "evidence": ()}
+        return self._collaborate(sample, self.encode_chunks(sample["chunks"]), False, metrics)
 
-    def forward_stage_c(self, sample, coarse=None):
+    def forward_stage_c(self, sample, coarse=None, metrics=None):
         cfg = self.config.training
         kind = sample["kind"]
         if cfg.attribution_control == "c3_single_step_q" and (
@@ -694,24 +713,31 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         ):
             return self.m6.weight.new_zeros(())
         if kind == "native_anchor":
-            return stage_c_loss(kind, self._native(sample), None, None, cfg)
+            answer = self._native(sample)
+            if metrics is not None:
+                metrics["reg_loss"] = answer.detach()
+            return stage_c_loss(kind, answer, None, None, cfg)
         if coarse is None:
             coarse = self.encode_chunks(sample["chunks"])
         if cfg.attribution_control == "c1_frozen_comp":
             coarse = coarse.detach()
         if kind == "qa_collab":
-            return self._collaborate(sample, coarse, True)
+            return self._collaborate(sample, coarse, True, metrics)
         if kind != "zero_expand_reg":
             raise ValueError(f"unexpected Stage C microbatch {kind!r}")
         memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
         answer = self._answer(
             memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
         )
+        if metrics is not None:
+            metrics["reg_loss"] = answer.detach()
         return stage_c_loss(kind, answer, None, None, cfg)
 
     def forward_stage_b_explicit(self, sample):
         if sample["kind"] == "native_anchor":
             return self._native(sample)
+        if sample["kind"] == "zero_expand_reg":
+            sample = {**sample, "evidence": (), "actions": None}
         memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), explicit=True)
         prefix = self._question(sample["question_ids"])
         expanded, logits, labels = set(), [], []
@@ -756,8 +782,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             prefix = torch.cat((prefix, self._embed(ids)))
         return explicit_action_loss(torch.cat(logits), torch.cat(labels))
 
-    def forward(self, sample):
+    def forward(self, sample, metrics=None):
         stage = self.config.training.stage
-        if stage in {"stage0_1", "stage0_2"}:
-            return self.forward_stage0(sample)
-        return getattr(self, f"forward_{stage}")(sample)
+        if stage == "stage_c":
+            return self.forward_stage_c(sample, metrics=metrics)
+        if stage == "stage_b":
+            loss = self.forward_stage_b(sample, metrics)
+        else:
+            loss = getattr(self, f"forward_{stage}")(sample)
+        if metrics is not None and not metrics:
+            metrics["ans_loss"] = loss.detach()
+        return loss

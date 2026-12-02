@@ -1,0 +1,198 @@
+"""阶段 0 粗读分桶与带真实证据校验的 E-CoT 轨迹。"""
+
+import argparse
+from pathlib import Path
+import random
+import re
+
+import torch
+import torch.distributed as dist
+from transformers import AutoTokenizer
+
+from latent_working_memory.devices import visible_devices
+from latent_working_memory.runtime import initialize_device
+
+from ..config import config_from_dict
+from ..model import MemoryCoupledLatentLoopModel
+from ..scoring import score_answer
+from ..training.samples import pack_qa
+
+from .loo import short_context
+from .records import paragraph_text
+from .records import atomic_output, read_rows, write_row
+
+
+@torch.inference_mode()
+def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32):
+    if model.config.training.stage != "stage0" or not 0 <= confidence <= 1 or max_new_tokens < 1:
+        raise ValueError("bucketing requires stage0, confidence in [0,1] and a generation budget")
+    model.eval()
+    sample = pack_qa(row, tokenizer, model.config, max_tokens=float("inf"))
+    memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
+    view = model._view(memory, set())
+    query = model._question(sample["question_ids"])
+    generated = model._generate(view, query, max_new_tokens)
+    prediction = tokenizer.decode(generated, skip_special_tokens=True).strip()
+    logits = model._predict(view, query, generated).float()
+    avg_logp = logits.log_softmax(-1).gather(-1, model._ids(generated)[:, None]).mean()
+    probability = avg_logp.exp().item()
+    _, exact = score_answer(prediction, [row["answer"], *row.get("answer_aliases", [])])
+    easy = (
+        bool(prediction)
+        and exact
+        and probability >= confidence
+        and len(set(row["supporting_indices"])) <= 1
+    )
+    return dict(row, bucket="easy" if easy else "hard", coarse_confidence=probability)
+
+
+_ACTION = re.compile(
+    r"\s*(?:<think>([^<>]+)</think>\s*)?"
+    r"(?:<expand>\s*(\d+)\s*</expand>|<answer>([^<>]+)</answer>)",
+    re.DOTALL,
+)
+
+
+def verify_actions(text, supporting_indices, answers, max_rounds=3):
+    actions, expanded, offset = [], set(), 0
+    has_reason = False
+    text = text.strip()
+    while offset < len(text) and len(actions) < max_rounds:
+        match = _ACTION.match(text, offset)
+        if match is None:
+            return None
+        has_reason |= bool(match[1] and match[1].strip())
+        actions.append(match[0].strip())
+        offset = match.end()
+        if match[3] is not None:
+            if (
+                offset == len(text)
+                and expanded == set(supporting_indices)
+                and (not expanded or has_reason)
+            ):
+                if score_answer(match[3], answers)[1]:
+                    return actions
+            return None
+        idx = int(match[2]) - 1
+        if idx not in supporting_indices or idx in expanded:
+            return None
+        expanded.add(idx)
+    return None
+
+
+@torch.inference_mode()
+def synthesize_actions(
+    teacher, tokenizer, row, min_tokens=4096, max_tokens=16384, max_rounds=3, max_new_tokens=256
+):
+    parts = short_context(tokenizer, row, min_tokens, max_tokens, prefer_native=False)
+    supports = set(row["supporting_indices"])
+    if not parts or len(supports) + 1 > max_rounds or any(i >= len(parts) for i in supports):
+        return None
+    order = list(range(len(parts)))
+    random.Random(row["id"]).shuffle(order)
+    passages = "".join(f"Passage {j + 1}: " + paragraph_text(row["paragraphs"][j]) for j in order)
+    prompt = (
+        "<|im_start|>user\nRead these numbered passages. Select each passage needed for the "
+        "question once. For each selection write <think>one short reason</think><expand>k</expand> "
+        "using its 1-based number. Finish with <answer>short answer</answer>. Output only actions."
+        f"\n\n{passages}Question: {row['question']}<|im_end|>\n<|im_start|>assistant\n"
+    )
+    ids = torch.tensor([tokenizer.encode(prompt, add_special_tokens=False)], device=teacher.device)
+    teacher.eval()
+    generated = teacher.generate(
+        input_ids=ids,
+        attention_mask=torch.ones_like(ids),
+        do_sample=False,
+        max_new_tokens=max_new_tokens,
+    )
+    output_ids = generated[0, ids.size(1) :].tolist()
+    eos = teacher.generation_config.eos_token_id
+    if output_ids and output_ids[-1] in (eos if isinstance(eos, list) else [eos]):
+        output_ids.pop()
+    # 教师 tokenizer 可把 <think> 定义为特殊词元，保留它用于轨迹校验。
+    text = tokenizer.decode(output_ids, skip_special_tokens=False)
+    return verify_actions(
+        text, supports, [row["answer"], *row.get("answer_aliases", [])], max_rounds
+    )
+
+
+def bucket_file(
+    model,
+    tokenizer,
+    input_path,
+    output_path,
+    confidence=0.5,
+    max_new_tokens=32,
+    ecot=False,
+    min_tokens=4096,
+    max_tokens=16384,
+):
+    if Path(input_path).resolve() == Path(output_path).resolve():
+        raise ValueError("bucketing requires a separate output file")
+    with atomic_output(output_path) as stream:
+        for row in read_rows(input_path):
+            result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens)
+            if ecot:
+                packed = pack_qa(row, tokenizer, model.config, float("inf"))
+                if len(packed["evidence"]) + 1 > model.config.loop.max_rounds:
+                    continue
+                with model.backbone.disable_adapter():
+                    actions = synthesize_actions(
+                        model.backbone.get_base_model(),
+                        tokenizer,
+                        row,
+                        min_tokens,
+                        max_tokens,
+                        model.config.loop.max_rounds,
+                    )
+                if actions is None:
+                    continue
+                result["actions"] = actions
+            write_row(stream, result)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, help="准备好的 qa.jsonl")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--checkpoint", required=True, help="阶段 0 的 state.pt 或所在目录")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--confidence", type=float, default=0.5)
+    parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--ecot", action="store_true", help="仅输出经教师动作和答案校验的轨迹")
+    parser.add_argument("--min-tokens", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=16384)
+    args = parser.parse_args(argv)
+    if torch.device(args.device).type == "cuda" and not set(visible_devices()) <= {"0", "1"}:
+        raise ValueError("use physical GPU 0 and/or 1 for this project")
+    ckpt = Path(args.checkpoint).expanduser()
+    state = torch.load(
+        ckpt / "state.pt" if ckpt.is_dir() else ckpt, weights_only=False, map_location="cpu"
+    )
+    config = config_from_dict(state["config"])
+    if config.training.stage != "stage0":
+        raise ValueError("bucketing requires a stage0 checkpoint")
+    device = initialize_device(args.device)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        raise ValueError("bucketing uses one worker per output")
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.model.model_name_or_path, local_files_only=True
+    )
+    model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
+    model.load_trainable_state_dict(state["model"])
+    del state
+    return bucket_file(
+        model,
+        tokenizer,
+        args.input,
+        args.output,
+        args.confidence,
+        args.max_new_tokens,
+        args.ecot,
+        args.min_tokens,
+        args.max_tokens,
+    )
+
+
+if __name__ == "__main__":
+    main()

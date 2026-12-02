@@ -1,0 +1,115 @@
+"""按 optimizer step 提交本地标量并续接同一个 SwanLab run。"""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
+import fcntl
+import json
+import os
+
+import swanlab
+
+from latent_working_memory.runtime import capture_rng, restore_rng
+from latent_working_memory.tracking_credentials import swanlab_api_key
+from latent_working_memory.v3_1_1.io import write_json
+
+
+def _restore_metrics(path, checkpoint_step):
+    """核对 checkpoint 之前的记录，再原子截去其后的完整或部分行。"""
+    with path.open("r+b") as stream:
+        for step in range(1, checkpoint_step + 1):
+            line = stream.readline()
+            if not line.endswith(b"\n"):
+                raise ValueError(f"incomplete metrics at checkpoint step {step}")
+            row = json.loads(line)
+            if row["step"] != step or "train/loss" not in row:
+                raise ValueError(f"missing training metrics at step {step}")
+        stream.truncate(stream.tell())
+        os.fsync(stream.fileno())
+
+
+@contextmanager
+def tracking_run(config, output_dir, device, world_size, resume_step=None):
+    """仅由 rank 0 打开。每条 JSONL 用一次 O_APPEND 写入，在保存 checkpoint 前落盘。"""
+    training = config.training
+    metrics = output_dir / "metrics.jsonl"
+    if resume_step is not None:
+        _restore_metrics(metrics, resume_step)
+    with ExitStack() as stack:
+        run = None
+        if training.tracking == "swanlab":
+            lock = stack.enter_context((output_dir / ".swanlab-publish.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = output_dir / "swanlab.json"
+            identity = (
+                json.loads(path.read_text(encoding="utf-8")) if resume_step is not None else {}
+            )
+            workspace = None
+            if identity:
+                location, run_id = identity["url"].split("/@", 1)[1].split("/runs/", 1)
+                workspace, project = location.split("/")
+                if project != training.swanlab_project or run_id != identity["id"]:
+                    raise ValueError("saved SwanLab identity differs from the training project")
+            rng = capture_rng(device)
+            try:
+                run = stack.enter_context(
+                    swanlab.init(
+                        project=training.swanlab_project,
+                        workspace=workspace,
+                        name=None if identity else output_dir.parent.name,
+                        group=training.group,
+                        job_type="train",
+                        tags=sorted(
+                            {
+                                "scope:main",
+                                "method:memory-coupled-latent-loop",
+                                f"stage:{training.stage}",
+                                *training.tags,
+                            }
+                        ),
+                        config=None
+                        if identity
+                        else {
+                            **asdict(config),
+                            "world_size": world_size,
+                            "effective_batch_size": world_size
+                            * training.micro_batch_size
+                            * training.gradient_accumulation_steps,
+                        },
+                        mode="online",
+                        public=False,
+                        log_dir=str(output_dir / "swanlab"),
+                        id=identity.get("id"),
+                        resume="must" if identity else "never",
+                        settings=swanlab.Settings(
+                            api_key=swanlab_api_key(),
+                            interactive=False,
+                            terminal={"proxy_type": "none"},
+                            probe={"git": False, "monitor": False},
+                        ),
+                    )
+                )
+                for prefix in ("train", "dev", "resources", "write", "route", "read", "halt"):
+                    section = prefix if prefix in {"train", "resources"} else "dev"
+                    run.define_metric(f"{prefix}/*", x_axis="_step", section_name=section)
+                if not identity:
+                    write_json(path, {"id": run.id, "url": run.url})
+            finally:
+                restore_rng(rng, device)
+
+        stream = stack.enter_context(
+            metrics.open("xb" if resume_step is None else "ab", buffering=0)
+        )
+
+        def record(step, values):
+            row = json.dumps({"step": step, **values}, allow_nan=False).encode() + b"\n"
+            if stream.write(row) != len(row):
+                raise OSError("incomplete training metric write")
+            os.fsync(stream.fileno())
+            if run is not None:
+                rng = capture_rng(device)
+                try:
+                    run.log(values, step=step)
+                finally:
+                    restore_rng(rng, device)
+
+        yield record

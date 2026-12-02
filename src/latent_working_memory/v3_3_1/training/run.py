@@ -1,0 +1,118 @@
+"""保存 Route 2 运行计划，在独占锁内启动训练或恢复。"""
+
+import argparse
+from dataclasses import replace
+from datetime import datetime
+import os
+from pathlib import Path
+import subprocess
+import sys
+from zoneinfo import ZoneInfo
+
+from latent_working_memory.devices import visible_devices
+from latent_working_memory.v3_1_1.io import write_json
+from latent_working_memory.v3_1_1.training.run import _execute
+from latent_working_memory.v4_1.execution import run_lock
+from ..config import load_config, save_config
+from .train import checkpoint_file
+
+
+def _now():
+    return datetime.now(ZoneInfo("Asia/Shanghai"))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--run-id")
+    parser.add_argument("--init-checkpoint")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--checkpoint")
+    args = parser.parse_args(argv)
+    if args.resume != bool(args.checkpoint):
+        parser.error("--resume and --checkpoint must be used together")
+    if args.resume and (args.config or args.init_checkpoint or args.run_id):
+        parser.error("--resume uses the configuration from the existing plan")
+    devices = visible_devices()
+    if not set(devices) <= {"0", "1"}:
+        raise ValueError("Route 2 runs use physical GPUs 0 and 1")
+    if args.resume:
+        checkpoint = checkpoint_file(args.checkpoint)
+        if (
+            checkpoint.name != "state.pt"
+            or checkpoint.parent.parent.name != "checkpoints"
+            or checkpoint.parents[2].name != "train"
+        ):
+            raise ValueError("resume requires train/checkpoints/global_step_<step>/state.pt")
+        run_dir = checkpoint.parents[3]
+    else:
+        config = load_config(args.config or "configs/v3-3-1/stage0.json")
+        training = config.training
+        stamp = _now().strftime("%Y%m%d-%H%M")
+        run_id = args.run_id or training.run_id or (
+            f"latent-loop_m{config.model.num_coarse_tokens}_{training.stage}_{stamp}"
+        )
+        inherited = args.init_checkpoint or training.init_checkpoint
+        if training.stage != "stage0" and not inherited:
+            parser.error(f"{training.stage} requires --init-checkpoint")
+        training = replace(
+            training,
+            run_id=run_id,
+            init_checkpoint=str(checkpoint_file(inherited)) if inherited else None,
+        )
+        config = replace(config, training=training)
+        run_dir = Path(training.output_root).expanduser().resolve() / run_id
+    plan = run_dir / "plan"
+    output = run_dir / "train"
+    with run_lock(run_dir, exclusive=True):
+        if not args.resume:
+            if run_dir.exists() and any(run_dir.iterdir()):
+                raise FileExistsError(f"run directory already contains data: {run_dir}")
+            plan.mkdir(parents=True)
+            save_config(config, plan / "config.json")
+        output.mkdir(parents=True, exist_ok=True)
+        command = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nnodes=1",
+            f"--nproc-per-node={len(devices)}",
+            "-m",
+            "latent_working_memory.v3_3_1.training.train",
+            "--plan-dir",
+            str(plan),
+        ]
+        if args.resume:
+            command.extend(["--resume", "--checkpoint", str(checkpoint)])
+        status = {
+            "action": "resume" if args.resume else "train",
+            "command": command,
+            "started_at": _now().isoformat(timespec="seconds"),
+            "status": "running",
+        }
+        path = output / "status.json"
+        write_json(path, status)
+        try:
+            _execute(
+                command,
+                {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"},
+                output / "train.log",
+            )
+        except BaseException as error:
+            status["status"] = (
+                "stopped" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+            )
+            status["return_code"] = getattr(error, "returncode", getattr(error, "code", 1))
+            if isinstance(error, subprocess.CalledProcessError):
+                raise SystemExit(error.returncode) from error
+            raise
+        else:
+            status.update(status="finished", return_code=0)
+        finally:
+            status["finished_at"] = _now().isoformat(timespec="seconds")
+            write_json(path, status)
+
+
+if __name__ == "__main__":
+    main()

@@ -274,21 +274,21 @@ def test_c2_blocks_route_gradients():
 
 def test_engine_step_and_stage_checkpoints(tmp_path):
     sample = tiny_sample()
-    path = tmp_path / "loop.pt"
+    path = None
     previous = None
-    for stage in ("stage0_2", "stage_a", "stage_b", "stage_c"):
+    for stage in ("stage0", "stage_a", "stage_b", "stage_c"):
         model = tiny_model(stage)
         engine = TrainingEngine(model)
-        if previous is not None:
+        if path is not None:
             assert engine.load_checkpoint(path) == 0
             assert not engine.optimizer.state
             for name, weight in model.trainable_state_dict().items():
                 assert torch.equal(weight, previous[name])
-        row = {**sample, "kind": "ntp"} if stage == "stage0_2" else sample
+        row = {**sample, "kind": "ntp"} if stage == "stage0" else sample
         metrics = engine.step([row])
         assert metrics["grad_norm"] > 0 and torch.isfinite(torch.tensor(metrics["loss"]))
         previous = model.trainable_state_dict()
-        engine.save_checkpoint(path)
+        path = engine.save_checkpoint(tmp_path / stage)
         resumed = TrainingEngine(tiny_model(stage))
         assert resumed.load_checkpoint(path) == 1 and resumed.optimizer.state
         for name, weight in resumed.model.trainable_state_dict().items():
