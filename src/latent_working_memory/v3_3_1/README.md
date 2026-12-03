@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261203 17:31:00 Asia/Shanghai
+最后修订时间：20261204 01:18:00 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -16,34 +16,17 @@
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 池、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
-| `scripts/` | 按任务拆分的独立入口：`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh` 与 `train.sh`。 |
+| `scripts/` | 按任务拆分的独立入口包括 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh` 与 `train.sh`。 |
 
 ## 准备数据
 
-独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`（完整示例见[运行指南](scripts/README.md)）。以下命令从仓库根目录运行，默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`。准备 LM、QA 池后即可训练 Stage 0，再用它的 checkpoint 为后续阶段分桶。模板的示例预算为各阶段 1,000 步。
-
-```bash
-scripts=src/latent_working_memory/v3_3_1/scripts
-data=data/v3-3-1
-bash "$scripts/prepare_stage0.sh" --fineweb raw/fineweb-train.jsonl --wikipedia raw/wiki-train.jsonl \
-  --output-dir "$data/train"
-bash "$scripts/prepare_qa_pool.sh" --qa raw/musique-train.jsonl --source musique \
-  --qa raw/hotpot-train.json --source hotpotqa --qa raw/2wiki-train.json --source 2wiki \
-  --wikipedia raw/wiki-train.jsonl --output-dir "$data/gold"
-bash "$scripts/prepare_qa_pool.sh" --dev-ext --qa raw/musique-dev.jsonl --source musique \
-  --wikipedia raw/wiki-train.jsonl --train-pool "$data/gold/qa.jsonl" --output-dir "$data/dev-ext"
-```
+独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、分桶到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
 
 - **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia train，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。另取文档级隔离的数据供 `training.data.dev_lm_path` 使用。
 - **QA** 保存原生段落和维基干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
 - **原生保底** 使用独立的 `anchor.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要原生上下文的指令将正文放在 `question` 中。
 
-无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 的上下文内对至多 16 段全扫，段落更多时按问题位置和答案预测位置的注意力交替筛出 16 段。默认使用答案正文词元的平均对数概率差，证据阈值为 0.1。未达到单段阈值的候选中，最多取六段做成对屏蔽。输出含段落级 `loo_scores`、证据与按问题及已选证据推断的 `hop_order`。设置 `CUDA_VISIBLE_DEVICES=0,1` 时自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/prepare_loo.sh" \
-  --input "$data/gold/qa.jsonl" --output "$data/loo.jsonl"
-```
+无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
 
 ## 训练与恢复
 
@@ -75,20 +58,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/prepare_loo.sh" \
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`anchor_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
-```bash
-export CUDA_VISIBLE_DEVICES=0,1
-bash "$scripts/train.sh" --config configs/v3_3_1/stage0.json --run-id writer
-ckpt=artifacts/v3-3-1/writer/train/checkpoints/global_step_1000/state.pt
-CUDA_VISIBLE_DEVICES=0 bash "$scripts/prepare_bucket.sh" --input "$data/gold/qa.jsonl" \
-  --checkpoint "$ckpt" --output "$data/train/qa.jsonl"
-CUDA_VISIBLE_DEVICES=0 bash "$scripts/prepare_bucket.sh" --input "$data/gold-heldout/qa.jsonl" \
-  --checkpoint "$ckpt" --output "$data/dev/qa.jsonl"
-bash "$scripts/train.sh" --config configs/v3_3_1/stage_a.json --run-id reader --init-checkpoint "$ckpt"
-# 若 reader 在第 200 步保存后中断
-bash "$scripts/train.sh" --resume --checkpoint artifacts/v3-3-1/reader/train/checkpoints/global_step_200
-```
-
-`prepare_bucket.sh` 接受 Stage 0 或 Stage A checkpoint，须按不同压缩倍率独立分桶输出（推荐 Stage A 后用 Stage A checkpoint 重跑分桶再训 Stage B/C）。零展开贪心答案非空且精确命中、去重后至多一个支撑段、`coarse_confidence` 至少为 0.5、`coarse_margin` 至少为 0.3 时标为 Easy，其余标为 Hard。去掉末尾 EOS 后，前者取生成词元概率的几何平均值，后者取各位置最高与次高概率差的最小值。加 `--ecot` 时，在 4K–16K 上由冻结教师生成简短轨迹，仅保留展开段与证据一致、最终答案匹配的样本，另存并指定为显式分支的 `training.data.qa_path`。Pure-LOO 轨道可直接对归因后的 JSONL 分桶。
+`prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开分桶（推荐在 Stage A 完成后用 Stage A checkpoint 重跑分桶供 Stage B/C 使用；具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，另存为显式分支的 `training.data.qa_path`。`Pure-LOO` 轨道可直接对归因后的 JSONL 分桶。具体命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
