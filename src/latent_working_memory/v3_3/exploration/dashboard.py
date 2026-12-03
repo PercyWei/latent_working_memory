@@ -30,11 +30,16 @@ QUESTION_TYPE_LABELS = {
     "temporal-reasoning": "时间推理",
     "knowledge-update": "知识更新",
 }
+SDCC_CHECKPOINT = (
+    "ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-"
+    "enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
+)
 BASE_HUES = {
-    ("icae", "cr4"): 0.62,
-    ("sdcc", "dynamic"): 0.08,
-    ("sdcc", "ratio0.125"): 0.38,
-    ("sdcc", "ratio0.0625"): 0.50,
+    ("icae", "mistral_7b_ft_icae", "cr4"): 0.62,
+    ("icae", "qwen3-4b-instruct-2507_finetune-e2_mem128-cr4", "cr4"): 0.83,
+    ("sdcc", SDCC_CHECKPOINT, "dynamic"): 0.08,
+    ("sdcc", SDCC_CHECKPOINT, "ratio0.125"): 0.38,
+    ("sdcc", SDCC_CHECKPOINT, "ratio0.0625"): 0.50,
 }
 VARIANT_LABELS = {"full": "原软前缀", "slice": "证据切片剥离", "text": "等长普通文本对照"}
 POSITION_LABELS = {
@@ -50,13 +55,18 @@ def _hex(hue, lightness, saturation=0.68):
     return "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
 
 
-def series_color(method, compression, variant="full", demean=False, position="chronological"):
-    """同一模型与压缩设置使用同色系不同深浅，不同设置使用独立色系。"""
-    key = (method, compression)
+def _series_hue(method, checkpoint, compression):
+    key = (method, checkpoint, compression)
     if key in BASE_HUES:
-        hue = BASE_HUES[key]
-    else:
-        hue = (0.22 + sum(map(ord, f"{method}/{compression}")) * 0.6180339887) % 1.0
+        return BASE_HUES[key]
+    digest = hashlib.sha256("/".join(key).encode()).digest()
+    return int.from_bytes(digest[:2], "big") / 65536
+
+
+def series_color(
+    method, checkpoint, compression, variant="full", demean=False, position="chronological"
+):
+    """同一 checkpoint 与压缩设置使用同色系不同深浅。"""
     lightness = 0.40
     if variant == "slice":
         lightness = 0.62
@@ -66,12 +76,11 @@ def series_color(method, compression, variant="full", demean=False, position="ch
         lightness = 0.60
     elif position != "chronological":
         lightness = {"front": 0.36, "middle": 0.50, "back": 0.64}.get(position, 0.52)
-    return _hex(hue, lightness)
+    return _hex(_series_hue(method, checkpoint, compression), lightness)
 
 
 def series_label(c, include_position=False, include_demean=False):
-    method = "ICAE-ft (cr4)" if c["method"] == "icae" else f"SDCC ({c['compression']})"
-    parts = [method]
+    parts = [f"{c['method'].upper()} · {c['checkpoint']} ({c['compression']})"]
     if c["variant"] != "full":
         parts.append(VARIANT_LABELS[c["variant"]])
     if include_position and c["position"] != "chronological":
@@ -79,6 +88,18 @@ def series_label(c, include_position=False, include_demean=False):
     if include_demean:
         parts.append("去均值" if c["demean"] else "仅打分校准")
     return " · ".join(parts)
+
+
+def _select_checkpoint(entries, widget, label, **kwargs):
+    groups = defaultdict(list)
+    labels = {}
+    for entry in entries:
+        c = entry["condition"]
+        key = (c["method"], c["checkpoint"])
+        groups[key].append(entry)
+        labels[key] = f"{c['method'].upper()} · {c['checkpoint']} ({c['model']})"
+    selected = widget(label, sorted(groups), format_func=labels.__getitem__, **kwargs)
+    return groups[selected]
 
 
 def k_label(c):
@@ -169,7 +190,7 @@ def _load_entries_uncached(root_str, include_incomplete):
 
 
 @st.cache_data(show_spinner="正在加载实验记录...", max_entries=4)
-def _load_entries_cached(root_str, include_incomplete, _signature):
+def _load_entries_cached(root_str, include_incomplete, signature):
     return _load_entries_uncached(root_str, include_incomplete)
 
 
@@ -324,12 +345,13 @@ def _grouped_bar(
 
 
 def _palette_order(items):
-    """固定图例顺序：按方法、压缩设置、主条件优先排列，使同色系相邻。"""
+    """按方法、checkpoint、压缩设置和变体排列图例，使同色系相邻。"""
     seen = {}
     ordered = sorted(
         items,
         key=lambda e: (
             e["condition"]["method"],
+            e["condition"]["checkpoint"],
             e["condition"]["compression"],
             e["condition"]["variant"] != "full",
             e["condition"]["variant"],
@@ -343,7 +365,8 @@ def _palette_order(items):
         label = entry["_series"]
         if label not in seen:
             seen[label] = series_color(
-                c["method"], c["compression"], c["variant"], c["demean"], c["position"]
+                c["method"], c["checkpoint"], c["compression"],
+                c["variant"], c["demean"], c["position"],
             )
     return list(seen.keys()), list(seen.values())
 
@@ -511,6 +534,8 @@ def render_step1(entries):
                     {
                         "状态": status,
                         "方法": c["method"],
+                        "Checkpoint": c["checkpoint"],
+                        "基座模型": c["model"],
                         "压缩设置": c["compression"],
                         "位置": POSITION_LABELS[c["position"]],
                         "干扰档位": k_label(c),
@@ -542,26 +567,27 @@ def render_step2(entries):
         st.info("尚未检测到 Step 2 实验产物。")
         return
 
-    methods = sorted({e["condition"]["method"] for e in step2})
-    method = st.radio(
-        "选择模型查看微观探针",
-        methods,
-        format_func=lambda m: "ICAE-ft (Mistral-7B)" if m == "icae" else "SDCC (Qwen3-4B)",
-        horizontal=True,
-    )
-    sub = [e for e in step2 if e["condition"]["method"] == method]
+    sub = _select_checkpoint(step2, st.radio, "选择 checkpoint 查看微观探针", horizontal=True)
     start_layer = sub[0]["condition"]["start_layer"]
 
     st.subheader(f"1. 中深层（Layer ≥ {start_layer}）四区域注意力分配 vs. 等长普通文本对照")
     stack_rows, crash_rows = [], []
-    cond_order = []
+    label_map, layer_colors = {}, {}
     for e in sorted(
         sub,
-        key=lambda x: (K_ORDER.index(k_label(x["condition"])), x["condition"]["variant"] != "full"),
+        key=lambda x: (
+            x["condition"]["compression"],
+            K_ORDER.index(k_label(x["condition"])),
+            x["condition"]["variant"] != "full",
+        ),
     ):
         c, s = e["condition"], e["cohorts"]["answerable"]
-        tag = f"k={k_label(c)} · {'软前缀' if c['variant'] == 'full' else '普通文本对照'}"
-        cond_order.append(tag)
+        variant = VARIANT_LABELS[c["variant"]]
+        tag = f"{c['compression']} · k={k_label(c)} · {variant}"
+        label_map[tag] = e
+        hue = _series_hue(c["method"], c["checkpoint"], c["compression"])
+        shade = 0.27 + 0.05 * K_ORDER.index(k_label(c)) + (0.12 if c["variant"] == "text" else 0)
+        layer_colors[tag] = _hex(hue, shade)
         for reg in REGIONS:
             stack_rows.append(
                 {
@@ -570,7 +596,7 @@ def render_step2(entries):
                     "注意力占比": s[f"deep_{reg}"],
                 }
             )
-        e["_series"] = VARIANT_LABELS[c["variant"]]
+        e["_series"] = f"{c['compression']} · {variant}"
         crash_rows.append(
             {
                 "序列": e["_series"],
@@ -590,7 +616,7 @@ def render_step2(entries):
                     "x": {
                         "field": "条件",
                         "type": "nominal",
-                        "sort": cond_order,
+                        "sort": list(label_map),
                         "axis": {"labelAngle": -20, "title": None},
                     },
                     "y": {
@@ -630,19 +656,13 @@ def render_step2(entries):
         )
 
     st.subheader("2. 逐层（Layer 0 → 末层）微观动力学曲线")
-    label_map = {
-        f"k={k_label(e['condition'])} · {VARIANT_LABELS[e['condition']['variant']]}": e for e in sub
-    }
     defaults = [k for k in label_map if "k=0" in k or "k=32" in k or "k=all" in k][:3]
     chosen_keys = st.multiselect(
         "选择对比的条件曲线", list(label_map), default=defaults or list(label_map)[:2]
     )
     if chosen_keys:
         l_cols = st.columns(3)
-        palette = [
-            _hex(0.62 if method == "icae" else 0.08, 0.32 + 0.16 * i)
-            for i in range(len(chosen_keys))
-        ]
+        palette = [layer_colors[key] for key in chosen_keys]
         for col, (field, title, pct) in zip(
             l_cols,
             (
@@ -814,13 +834,15 @@ def render_step3(entries):
             loco,
             key=lambda x: (
                 x["condition"]["method"],
+                x["condition"]["checkpoint"],
+                x["condition"]["compression"],
                 x["condition"]["demean"],
                 x["condition"]["gamma"],
             ),
         ):
             c, s = e["condition"], e["cohorts"]["locomo"]
             label = f"{series_label(c, include_demean=True)} · γ={c['gamma']:g}"
-            hue = BASE_HUES.get((c["method"], c["compression"]), 0.6)
+            hue = _series_hue(c["method"], c["checkpoint"], c["compression"])
             shade = 0.34 + 0.10 * min(3.0, c["gamma"] * 2) + (0.06 if c["demean"] else 0.0)
             series_seen[label] = _hex(hue, min(0.76, shade))
             official = s.get("official_locomo", {})
@@ -845,26 +867,15 @@ def render_examples(entries):
     steps = sorted({e["condition"]["step"] for e in entries})
     c_top = st.columns(3)
     step = c_top[0].selectbox("选择实验步骤", steps, format_func=lambda s: f"Step {s}")
-    methods = sorted({e["condition"]["method"] for e in entries if e["condition"]["step"] == step})
-    method = c_top[1].selectbox(
-        "选择模型", methods, format_func=lambda m: "ICAE-ft" if m == "icae" else "SDCC"
+    matched = _select_checkpoint(
+        [e for e in entries if e["condition"]["step"] == step],
+        c_top[1].selectbox,
+        "选择 checkpoint",
     )
-    benchmarks = sorted(
-        {
-            e["condition"]["benchmark"]
-            for e in entries
-            if e["condition"]["step"] == step and e["condition"]["method"] == method
-        }
-    )
+    benchmarks = sorted({e["condition"]["benchmark"] for e in matched})
     benchmark = c_top[2].selectbox("数据集", benchmarks)
 
-    matched = [
-        e
-        for e in entries
-        if e["condition"]["step"] == step
-        and e["condition"]["method"] == method
-        and e["condition"]["benchmark"] == benchmark
-    ]
+    matched = [e for e in matched if e["condition"]["benchmark"] == benchmark]
     all_qids = sorted({qid for e in matched for qid in e["records"]})
     if not all_qids:
         st.info("暂无可浏览的逐题记录。")

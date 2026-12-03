@@ -29,10 +29,12 @@ def test_real_condition_output_with_official_concurrent_prompt_and_cli_resume(
     tmp_path, data_dir, monkeypatch,
 ):
     ids = ["c", "b_abs"]
-    run = RunOutput(tmp_path / "step1", {"question_ids": ids})
+    settings = {"benchmark": "longmemeval", "method": "icae", "checkpoint": "weights",
+                "model": "Mistral-7B", "clock": "s"}
+    run = RunOutput(tmp_path / "step1/longmemeval/icae/weights/cr4_chronological_s",
+                    {**settings, "question_ids": ids})
     for qid in ids:
-        run.record("s_kall", {"benchmark": "longmemeval", "clock": "s"},
-                   {"question_id": qid, "hypothesis": f"Prediction for {qid}"})
+        run.record("s_kall", settings, {"question_id": qid, "hypothesis": f"Prediction for {qid}"})
     run.finish()
     directory = run.directory / "s_kall"
     predictions = directory / "predictions.jsonl"

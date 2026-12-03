@@ -1,3 +1,4 @@
+from math import ceil
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +16,6 @@ from latent_working_memory.v3_3.exploration.soft_inputs import (
     session_slot_spans,
     session_tokenization,
 )
-from reproductions.icae.source.icae.code.icae_v2.modeling_icae_multi_span import segment_count
 from reproductions.sdcc.evaluation.model import SDCCForEvaluation
 
 
@@ -152,7 +152,7 @@ def test_icae_independently_segments_and_reuses_bit_identical_evidence():
     model = SimpleNamespace(
         tokenizer=Tokenizer(), vocab_size=129, mem_size=2,
         append_sequence=torch.tensor([[129, 130]]),
-        compute_num_segments=lambda n: segment_count(n, 2, 2), tokens_to_embeddings=embed,
+        compute_num_segments=lambda length: ceil(length / 4), tokens_to_embeddings=embed,
     )
     adapter = SimpleNamespace(
         model=model, decoder=SimpleNamespace(model=writer, get_input_embeddings=lambda: embed),

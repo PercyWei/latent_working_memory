@@ -1,15 +1,14 @@
 """ICAE-ft 的逐场记忆缓存与 SDCC 的整篇双向编码。"""
 
 from contextlib import nullcontext
+from importlib import import_module
 import json
 from pathlib import Path
 
 import torch
 from transformers import AutoTokenizer
 
-from reproductions.icae.evaluation.model import load_adapter as load_icae
 from reproductions.sdcc.evaluation.locomo_adapter import sdcc_input_format
-from reproductions.sdcc.evaluation.model import load_adapter as load_sdcc
 
 from .soft_inputs import SoftHistory, assemble_input, session_slot_spans, session_tokenization
 
@@ -144,14 +143,16 @@ class SDCCBackend:
 
 def load_backend(method, model_path, checkpoint):
     model_path, checkpoint = Path(model_path).expanduser(), Path(checkpoint).expanduser()
-    if method == "icae":
-        return ICAEBackend(load_icae(model_path, checkpoint, "finetuned", 4, 128))
-    if method != "sdcc":
+    if method not in {"icae", "sdcc"}:
         raise ValueError(f"unknown diagnostic method: {method}")
+    # ICAE 和 SDCC 使用独立的 GPU 复现环境，按所选方法加载原生模型。
+    load_adapter = import_module(f"reproductions.{method}.evaluation.model").load_adapter
+    if method == "icae":
+        return ICAEBackend(load_adapter(model_path, checkpoint, "finetuned", 4, 128))
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     settings = {
         "model_path": str(model_path), "checkpoint": str(checkpoint), "compress_ratio_scale": 0.0,
         "input_format": sdcc_input_format(tokenizer, config["placeholder_token_id"]),
     }
-    return SDCCBackend(load_sdcc(settings))
+    return SDCCBackend(load_adapter(settings))

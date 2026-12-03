@@ -2,15 +2,15 @@
 
 创建时间：20261128 21:36:05 Asia/Shanghai
 
-最后修订时间：20261128 21:42:39 Asia/Shanghai
+最后修订时间：20261203 03:50:37 Asia/Shanghai
 
 Step 1 测量随干扰增加的生成退化，并单独读出 SDCC 的证据切片。Step 2 在原位置以普通文本替换干扰槽，观测首步注意力和生成的变化。Step 3 校准中深层读出注意力，在 LongMemEval 核对可答题和拒答护栏，再用 LoCoMo 官方 F1 复核。全部评估使用本地产物。[三步验证方案](../../../../notes/v3-3/20261128_route1_collapse_mechanism_verification.md)
 
 ## 子集、时间轴与端点
 
-按模型分别从 Oracle 官方裁判判对的可答题中抽 80 题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。两模型共用 20 道随机抽取的 `_abs` 题。清单保存两个抽样结果、两个完整答对池的交集、各层名额、会话索引、确定性干扰排列与日期差异。同一道题的每个档位都取同一排列的前 `k` 场。
+每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。所有 checkpoint 共用 20 道随机抽取的 `_abs` 护栏题。清单的 `details`、`strata`、`answerable` 以 checkpoint 名为键，分别记录裁判文件、分层名额和实际抽取的题号。`intersection` 取所有 checkpoint **完整答对池**的交集。同一道题在各 checkpoint 共用会话索引、日期和干扰排列，每个档位取排列的前 `k` 场。
 
-项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。每次构造将全数据审计计数写入 `date_audit`。
+项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。首次构造时将全数据审计计数写入 `date_audit`，追加时沿用该审计结果。
 
 | 运行条件 | 核心日期和提问日期 | 端点与用途 |
 |---|---|---|
@@ -42,9 +42,26 @@ sdcc=(--method sdcc --model-path ~/models/Qwen3-4B-Instruct-2507
 
 uv run --frozen python -m "$pkg.build_subset" \
   --benchmark-data data/benchmarks/longmemeval --seed 42 \
-  --icae-details artifacts/reproductions/icae/eval/mistral_7b_ft_icae/mem128_cr4_longmemeval_oracle/details.jsonl \
-  --sdcc-details "artifacts/reproductions/sdcc/eval/$sdcc_name/scale0_longmemeval_oracle/details.jsonl" \
+  --oracle-details artifacts/reproductions/icae/eval/mistral_7b_ft_icae/mem128_cr4_longmemeval_oracle/details.jsonl \
+  --oracle-details "artifacts/reproductions/sdcc/eval/$sdcc_name/scale0_longmemeval_oracle/details.jsonl" \
   --output "$out/subset.json"
+```
+
+`--oracle-details` 可重复传入，至少一项。标准评估路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动取 checkpoint 目录名。其他布局用 `<checkpoint>=<path>` 显式命名。清单中的键须与实验入口从 `--checkpoint` 派生的名称一致。ICAE 取权重文件的 stem，SDCC 取目录名，各 checkpoint 在同一清单内使用不同名称。
+
+普通构造会重写指定的清单。向已有清单增加 checkpoint 时使用 `--append`，数据目录、seed 和护栏题池大小均须与清单一致。追加时只为新 checkpoint 抽题，保留先前的 80 题、共享护栏与会话配对。例如，已有 Mistral-ICAE 和 SDCC 时，可追加 Qwen3-ICAE。下例按标准评估路径设置裁判文件，显式传入键名以示范第二种写法，权重与裁判路径按实际位置填写。
+
+```bash
+qwen_name=qwen3-4b-instruct-2507_finetune-e2_mem128-cr4
+qwen_details="artifacts/reproductions/icae/eval/$qwen_name/mem128_cr4_longmemeval_oracle/details.jsonl"
+qwen_icae=(--method icae --model-path ~/models/Qwen3-4B-Instruct-2507
+           --checkpoint ~/models/reproductions/icae/"$qwen_name.safetensors")
+uv run --frozen python -m "$pkg.build_subset" \
+  --benchmark-data data/benchmarks/longmemeval --seed 42 --append \
+  --oracle-details "$qwen_name=$qwen_details" --output "$out/subset.json"
+"${icae_run[@]}" "$pkg.step1" "${qwen_icae[@]}"
+"${icae_run[@]}" "$pkg.step2" "${qwen_icae[@]}" --levels 0 8 32 all
+"${icae_run[@]}" "$pkg.step3" "${qwen_icae[@]}" --levels all --start-layer 8
 ```
 
 **Step 1** 默认运行七个干扰档位。SDCC 固定倍率的每个非零档另行生成证据切片答案。
@@ -117,7 +134,7 @@ bash src/latent_working_memory/v3_3/exploration/scripts/dashboard.sh --input-roo
 | 参数 | 含义 |
 |---|---|
 | `--manifest`、`--benchmark-data` | 默认清单 `artifacts/v3-3/exploration/subset.json`。数据目录默认 `data/benchmarks/longmemeval` 或 `data/benchmarks/locomo` |
-| `--output-root` | 默认 `artifacts/v3-3/exploration/`。生成使用新运行目录。在相同方法、倍率、位置、时间轴下改变预算、层或 γ 重跑时指定另一个根目录 |
+| `--output-root` | 默认 `artifacts/v3-3/exploration/`。同一方法的不同 checkpoint 共用此根目录。同一 checkpoint 的运行名已存在时，改变预算、层或 γ 重跑需指定另一个根目录 |
 | `--ratio` | SDCC 不传时使用原生动态倍率、scale=0。0.125 和 0.0625 分别使用 8×、16× 池化 |
 | `--levels`、`--position`、`--clock` | 分别选择干扰档位、证据位置和日期轨道。LoCoMo 使用完整对话 |
 | `--max-new-tokens` | LongMemEval 默认 128。LoCoMo 默认 50。生成 token 数包含实际生成的 EOS |
@@ -132,7 +149,9 @@ SDCC 一次分词 `format_history` 拼接的整篇正文，保留字符 offset�
 
 ## 产物与指标
 
-每次运行保存 `plan.json`。其下每个条件独立保存 `condition.json`、逐题 `records.jsonl` 和完成后的 `predictions.jsonl`。区间均为零起点、左闭右开。Step 2 保留末层归一化后的首步查询向量。裁判保存 `details.jsonl` 与 `judge_summary.json`。汇总入口写出 `report/summary.json` 和 `report/report.md`。
+运行目录为 `<output-root>/step<N>/<benchmark>/<method>/<checkpoint>/<run>/`。例如，两组 ICAE 的 Step 1 默认扫描分别写入 `step1/longmemeval/icae/mistral_7b_ft_icae/cr4_chronological_s/` 和 `step1/longmemeval/icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4/cr4_chronological_s/`。
+
+运行级 `plan.json` 和各条件的 `condition.json` 均记录 `method`、`checkpoint` 与 `model`，其中 `model` 取 `--model-path` 的末级目录名。每个条件保存逐题 `records.jsonl` 和完成后的 `predictions.jsonl`。区间均为零起点、左闭右开。Step 2 保留末层归一化后的首步查询向量。裁判保存 `details.jsonl` 与 `judge_summary.json`。汇总入口写出 `report/summary.json` 和 `report/report.md`。报告按 checkpoint 排序，配对差值限于同一运行。看板可叠加多个 checkpoint 的曲线，也可在微观探针和逐题对照中按方法与 checkpoint 选择。
 
 - **子断言 1**　按干扰档位读取可答题准确率、首步 EOS 率、预算耗尽复读率和 Δ_eos。首步 EOS 以生成 token 判断，Δ_eos 在允许的词表计算。复读要求耗尽预算且不同 token 三元组数占比小于 0.2。SDCC 同倍率比较整篇与剥离切片的生成表现，以及切片的向量保真度。
 - **子断言 2**　四区质量之和为 1。逐层记录各查询头在 `o_proj` 前的加权和平均 L2、投影后输出 L2、各 KV 头的 Value 均值偏置比，并按条件计算不同题目的末层隐状态两两余弦均值。对照同档位的 `full` 和 `text`。

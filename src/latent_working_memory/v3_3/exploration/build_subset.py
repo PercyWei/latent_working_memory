@@ -7,11 +7,11 @@ import json
 from pathlib import Path
 import random
 
-from benchmarks.io import write_json
+from benchmarks.io import run_lock, write_json
 from benchmarks.longmemeval.data import LONGMEMEVAL_FILES, QUESTION_TYPES
 
 
-from . import ARTIFACT_ROOT
+from . import ARTIFACT_ROOT, validate_name
 
 
 SINGLE_SESSION_TYPES = {
@@ -48,9 +48,9 @@ def _correct_pool(path, oracle):
     return correct
 
 
-def _sample_pool(oracle, pool, count, seed, model):
+def _sample_pool(oracle, pool, count, seed, checkpoint):
     if not 0 < count <= len(pool):
-        raise ValueError(f"{model}: cannot draw {count} answerable questions from {len(pool)}")
+        raise ValueError(f"{checkpoint}: cannot draw {count} answerable questions from {len(pool)}")
     strata = {kind: [] for kind in QUESTION_TYPES}
     for qid in sorted(pool):
         strata[oracle[qid]["question_type"]].append(qid)
@@ -63,7 +63,7 @@ def _sample_pool(oracle, pool, count, seed, model):
         quotas[kind] += 1
     selection = []
     for kind, questions in strata.items():
-        rng = random.Random(f"{seed}/{model}/{kind}")
+        rng = random.Random(f"{seed}/{checkpoint}/{kind}")
         selection.extend(rng.sample(questions, quotas[kind]))
     return sorted(selection), {"pool": {k: len(v) for k, v in strata.items()}, "selected": quotas}
 
@@ -117,24 +117,7 @@ def _pair_sessions(oracle, full, seed):
     }
 
 
-def build_subset(
-    data_dir, sdcc_details, icae_details, seed=42, answerable_count=80, guard_count=20,
-):
-    data_dir = Path(data_dir)
-    oracle = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_oracle"])
-    full = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_s_cleaned"])
-    if oracle.keys() != full.keys():
-        raise ValueError("Oracle and S question IDs differ")
-    details = {"sdcc": Path(sdcc_details), "icae": Path(icae_details)}
-    pools = {model: _correct_pool(path, oracle) for model, path in details.items()}
-    answerable, strata = {}, {}
-    for model, pool in pools.items():
-        answerable[model], strata[model] = _sample_pool(oracle, pool, answerable_count, seed, model)
-    abstentions = sorted(qid for qid in oracle if "_abs" in qid)
-    if not 0 < guard_count <= len(abstentions):
-        raise ValueError(f"cannot draw {guard_count} guards from {len(abstentions)}")
-    guards = sorted(random.Random(f"{seed}/guards").sample(abstentions, guard_count))
-    selected = set(guards).union(*answerable.values())
+def _audit_questions(oracle, full, selected, seed):
     questions = {}
     audit = Counter()
     for qid in sorted(oracle):
@@ -149,16 +132,63 @@ def build_subset(
         })
         if qid in selected:
             questions[qid] = entry
+    return questions, dict(audit)
+
+
+def build_subset(
+    data_dir, oracle_details: dict[str, Path], seed=42, answerable_count=80, guard_count=20,
+    existing: dict | None = None,
+):
+    if not oracle_details:
+        raise ValueError("at least one Oracle details file is required")
+    details = {validate_name(k): path.expanduser().resolve() for k, path in oracle_details.items()}
+    data_dir = Path(data_dir).expanduser().resolve()
+    oracle = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_oracle"])
+    full = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_s_cleaned"])
+    if oracle.keys() != full.keys():
+        raise ValueError("Oracle and S question IDs differ")
+    abstentions = sorted(qid for qid in oracle if "_abs" in qid)
+    metadata = {"benchmark_data": str(data_dir), "seed": seed, "guard_pool_size": len(abstentions)}
+    if existing is not None:
+        for key, value in metadata.items():
+            if existing[key] != value:
+                raise ValueError(f"{key} differs from existing subset: {value} != {existing[key]}")
+        duplicates = details.keys() & existing["details"].keys()
+        if duplicates:
+            raise ValueError(f"checkpoints already in subset: {sorted(duplicates)}")
+
+    pools = {checkpoint: _correct_pool(path, oracle) for checkpoint, path in details.items()}
+    intersection = set.intersection(*pools.values())
+    answerable, strata = {}, {}
+    for checkpoint, pool in pools.items():
+        answerable[checkpoint], strata[checkpoint] = _sample_pool(
+            oracle, pool, answerable_count, seed, checkpoint,
+        )
+    selected = set().union(*answerable.values())
+    paths = {checkpoint: str(path) for checkpoint, path in details.items()}
+    if existing is None:
+        if not 0 < guard_count <= len(abstentions):
+            raise ValueError(f"cannot draw {guard_count} guards from {len(abstentions)}")
+        guards = sorted(random.Random(f"{seed}/guards").sample(abstentions, guard_count))
+        questions, audit = _audit_questions(oracle, full, selected.union(guards), seed)
+    else:
+        guards, audit = existing["guards"], existing["date_audit"]
+        questions = existing["questions"] | {
+            qid: _pair_sessions(oracle[qid], full[qid], seed)
+            for qid in sorted(selected - existing["questions"].keys())
+        }
+        paths = existing["details"] | paths
+        strata = existing["strata"] | strata
+        answerable = existing["answerable"] | answerable
+        intersection.intersection_update(existing["intersection"])
     return {
-        "benchmark_data": str(data_dir.resolve()),
-        "details": {model: str(path.resolve()) for model, path in details.items()},
-        "seed": seed,
+        **metadata,
+        "details": paths,
         "strata": strata,
-        "guard_pool_size": len(abstentions),
         "answerable": answerable,
         "guards": guards,
-        "intersection": sorted(pools["icae"] & pools["sdcc"]),
-        "date_audit": dict(audit),
+        "intersection": sorted(intersection),
+        "date_audit": audit,
         "questions": questions,
     }
 
@@ -194,17 +224,42 @@ def assemble_sessions(oracle_sample, s_sample, entry, k, position="chronological
     return replace(source, sessions=tuple(sessions[i] for i in order)), tuple(order)
 
 
+def _oracle_detail(spec):
+    path = Path(spec).expanduser()
+    if path.is_file():
+        return path.resolve().parent.parent.name, path
+    # SDCC 的 checkpoint 名和路径都可含等号，使用实际存在的评分文件定位分隔符。
+    for i, char in enumerate(spec.partition("/")[0]):
+        if char == "=":
+            path = Path(spec[i + 1:]).expanduser()
+            if path.is_file():
+                return spec[:i], path
+    raise argparse.ArgumentTypeError(f"Oracle details file not found: {spec}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
-    parser.add_argument("--sdcc-details", type=Path, required=True)
-    parser.add_argument("--icae-details", type=Path, required=True)
+    parser.add_argument(
+        "--oracle-details", type=_oracle_detail, action="append", required=True,
+        metavar="[CHECKPOINT=]PATH",
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--append", action="store_true")
     args = parser.parse_args()
-    manifest = build_subset(args.benchmark_data, args.sdcc_details, args.icae_details, args.seed)
+    details = {}
+    for checkpoint, path in args.oracle_details:
+        if checkpoint in details:
+            parser.error(f"duplicate checkpoint in --oracle-details: {checkpoint}")
+        details[checkpoint] = path
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_json(args.output, manifest)
+    with run_lock(args.output.parent):
+        existing = None
+        if args.append and args.output.exists():
+            existing = json.loads(args.output.read_text(encoding="utf-8"))
+        manifest = build_subset(args.benchmark_data, details, args.seed, existing=existing)
+        write_json(args.output, manifest)
 
 
 if __name__ == "__main__":

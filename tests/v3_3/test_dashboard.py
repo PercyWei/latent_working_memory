@@ -2,7 +2,11 @@
 
 import json
 
+from streamlit.testing.v1 import AppTest
+
+from latent_working_memory.v3_3.exploration import dashboard
 from latent_working_memory.v3_3.exploration.dashboard import (
+    SDCC_CHECKPOINT,
     _palette_order,
     k_label,
     load_dashboard_data,
@@ -13,13 +17,35 @@ from latent_working_memory.v3_3.exploration.dashboard import (
 )
 
 
-def _make_condition(root, rel_dir, condition, rows, complete=True, judged=False):
-    directory = root / rel_dir
+MISTRAL = "mistral_7b_ft_icae"
+QWEN = "qwen3-4b-instruct-2507_finetune-e2_mem128-cr4"
+BASE_CONDITION = {
+    "benchmark": "longmemeval",
+    "method": "icae",
+    "checkpoint": MISTRAL,
+    "model": "Mistral-7B-Instruct-v0.2",
+    "compression": "cr4",
+    "step": 1,
+    "k": "all",
+    "clock": "s",
+    "position": "chronological",
+    "variant": "full",
+    "gamma": 0.0,
+    "demean": False,
+    "start_layer": 8,
+}
+
+
+def _make_condition(root, c, rows, complete=True, judged=False):
+    directory = (
+        root / f"step{c['step']}" / c["benchmark"] / c["method"] / c["checkpoint"]
+        / "run" / f"{c['clock']}_k{c['k']}_{c['variant']}_g{c['gamma']:g}"
+    )
     directory.mkdir(parents=True, exist_ok=True)
     (directory.parent / "plan.json").write_text(
         json.dumps({"question_ids": ["q1", "q2"]}), encoding="utf-8"
     )
-    (directory / "condition.json").write_text(json.dumps(condition), encoding="utf-8")
+    (directory / "condition.json").write_text(json.dumps(c), encoding="utf-8")
     content = "\n".join(json.dumps(r) for r in rows) + "\n"
     if not complete:
         content += '{"question_id": "partial_truncated_line"'
@@ -83,21 +109,15 @@ def _sample_record(qid="q1"):
 
 def test_loads_completed_and_live_in_progress_conditions(tmp_path):
     base_cond = {
-        "benchmark": "longmemeval",
+        **BASE_CONDITION,
         "method": "sdcc",
+        "checkpoint": SDCC_CHECKPOINT,
+        "model": "Qwen3-4B-Instruct-2507",
         "compression": "ratio0.125",
-        "step": 1,
         "k": 8,
-        "clock": "s",
-        "position": "chronological",
-        "variant": "full",
-        "gamma": 0.0,
-        "demean": False,
-        "start_layer": 8,
     }
     _make_condition(
         tmp_path,
-        "step1/sdcc/run/s_k8_full_g0",
         base_cond,
         [_sample_record("q1")],
         complete=True,
@@ -105,7 +125,6 @@ def test_loads_completed_and_live_in_progress_conditions(tmp_path):
     )
     _make_condition(
         tmp_path,
-        "step1/sdcc/run/s_k8_slice_g0",
         {**base_cond, "variant": "slice"},
         [_sample_record("q1")],
         complete=False,
@@ -122,17 +141,27 @@ def test_loads_completed_and_live_in_progress_conditions(tmp_path):
     for e in with_live:
         e["_series"] = series_label(e["condition"])
     domain, colors = _palette_order(with_live)
-    assert domain == ["SDCC (ratio0.125)", "SDCC (ratio0.125) · 证据切片剥离"]
+    label = f"SDCC · {SDCC_CHECKPOINT} (ratio0.125)"
+    assert domain == [label, f"{label} · 证据切片剥离"]
     assert len(set(colors)) == 2
+    _make_condition(tmp_path, {**base_cond, "checkpoint": "another-sdcc"}, [_sample_record()])
+    reloaded = load_dashboard_data(tmp_path, include_incomplete=True)
+    assert {e["condition"]["checkpoint"] for e in reloaded} == {SDCC_CHECKPOINT, "another-sdcc"}
 
 
 def test_k_label_and_color_family_separation():
     assert k_label({"clock": "oracle", "k": 0}) == "Oracle 0"
     assert k_label({"clock": "s", "k": "all"}) == "all"
-    c_icae = series_color("icae", "cr4", "full")
-    c_sdcc = series_color("sdcc", "dynamic", "full")
-    c_sdcc_text = series_color("sdcc", "dynamic", "text")
-    assert len({c_icae, c_sdcc, c_sdcc_text}) == 3
+    colors = {
+        series_color("icae", MISTRAL, "cr4"),
+        series_color("icae", QWEN, "cr4"),
+        series_color("sdcc", SDCC_CHECKPOINT, "dynamic"),
+        series_color("sdcc", SDCC_CHECKPOINT, "dynamic", "text"),
+        series_color("sdcc", SDCC_CHECKPOINT, "ratio0.125"),
+        series_color("icae", "step-1000", "cr4"),
+        series_color("icae", "step-2000", "cr4"),
+    }
+    assert len(colors) == 7
     assert str(parse_args([]).input_root) == "artifacts/v3-3/exploration"
 
 
@@ -144,3 +173,56 @@ def test_stamp_vega_spec_separates_same_shape_models():
     s_sdcc = stamp_vega_spec(sdcc_rows, spec)
     assert s_icae["data"]["name"] != s_sdcc["data"]["name"]
     assert s_icae["usermeta"]["data_hash"] != s_sdcc["usermeta"]["data_hash"]
+
+
+def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
+    models = {MISTRAL: BASE_CONDITION["model"], QWEN: "Qwen3-4B-Instruct-2507"}
+    labels = [f"ICAE · {checkpoint} ({model})" for checkpoint, model in models.items()]
+    for step in (1, 2, 3):
+        for checkpoint, model in models.items():
+            condition = {**BASE_CONDITION, "step": step, "checkpoint": checkpoint, "model": model}
+            record = {
+                **_sample_record(), "hypothesis": checkpoint, "token_f1": int(checkpoint == QWEN)
+            }
+            record["layers"][0]["r_bias"] = 0.25 if checkpoint == MISTRAL else 0.75
+            _make_condition(tmp_path, condition, [record])
+            if step == 3:
+                loco = {**condition, "benchmark": "locomo", "clock": "locomo"}
+                row = {**record, "metadata": {"category": 1}, "score": record["token_f1"]}
+                _make_condition(tmp_path, loco, [row])
+
+    charts = []
+    monkeypatch.setattr(dashboard, "_render_vega", lambda data, spec: charts.append(data))
+    app = AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.dashboard import main\n"
+        f"main(['--input-root', {str(tmp_path)!r}])"
+    ).run()
+    assert not app.exception
+    lines = {row["序列"]: row["得分"] for row in charts[0]}
+    assert lines == {f"ICAE · {MISTRAL} (cr4)": 0, f"ICAE · {QWEN} (cr4)": 1}
+    assert app.dataframe[0].value.set_index("Checkpoint")["基座模型"].to_dict() == models
+
+    views = app.sidebar.radio[0].options
+    app.sidebar.radio[0].set_value(views[1]).run()
+    assert not app.exception
+    probe = app.main.radio[0]
+    assert probe.options == labels
+    for checkpoint, r_bias in ((MISTRAL, 0.25), (QWEN, 0.75)):
+        app.main.radio[0].set_value(("icae", checkpoint)).run()
+        assert not app.exception
+        assert app.dataframe[0].value["中深层 R_bias"].tolist() == [r_bias]
+
+    charts.clear()
+    app.sidebar.radio[0].set_value(views[2]).run()
+    assert not app.exception
+    assert {row["序列"] for row in charts[0]} == {f"{label} · 仅打分校准" for label in lines}
+    bars = {row["序列"]: row["Token F1"] for row in charts[-1] if row["指标"] == "总体 F1"}
+    assert bars == {f"{label} · 仅打分校准 · γ=0": value for label, value in lines.items()}
+
+    app.sidebar.radio[0].set_value(views[3]).run()
+    app.selectbox[0].set_value(3).run()
+    assert app.selectbox[1].options == labels
+    for checkpoint in models:
+        app.selectbox[1].set_value(("icae", checkpoint)).run()
+        assert not app.exception
+        assert [card.value for card in app.code] == [checkpoint]

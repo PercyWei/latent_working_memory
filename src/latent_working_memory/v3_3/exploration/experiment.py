@@ -13,7 +13,7 @@ from benchmarks.locomo.engine import conversations
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 from benchmarks.scoring import score_sample
 
-from . import ARTIFACT_ROOT
+from . import ARTIFACT_ROOT, checkpoint_name, model_name
 from .backends import load_backend
 from .build_subset import DEFAULT_SUBSET, SINGLE_SESSION_TYPES, assemble_sessions
 from .probe import decode, prefill
@@ -78,6 +78,8 @@ def _run_settings(args):
     return {
         "benchmark": args.benchmark,
         "method": args.method,
+        "checkpoint": checkpoint_name(args.method, args.checkpoint),
+        "model": model_name(args.model_path),
         "step": args.step,
         "compression": compression,
         "ratio": args.ratio,
@@ -105,7 +107,7 @@ def _output(args, settings, data_dir, ids):
         "prefix_attention": "flash_attention_2",
         "autocast": False,
     }
-    return RunOutput(run / name, plan)
+    return RunOutput(run / settings["checkpoint"] / name, plan)
 
 
 def _generate(backend, prepared, cache, condition, m0, reference):
@@ -192,13 +194,20 @@ def run_longmemeval(args):
     settings = _run_settings(args)
     data = args.benchmark_data or Path("data/benchmarks/longmemeval")
     subset = json.loads(args.manifest.read_text(encoding="utf-8"))
+    checkpoint = settings["checkpoint"]
+    pools = subset["answerable"]
+    if checkpoint not in pools:
+        raise ValueError(
+            f"{args.manifest}: no answerable pool for checkpoint {checkpoint!r}. "
+            f"Available checkpoints: {sorted(pools)}"
+        )
+    ids = list(pools[checkpoint])
+    if args.step != 2:
+        ids += subset["guards"]
     oracle, full = (
         {s.id: s for s in load_longmemeval(split, data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
     )
-    ids = list(subset["answerable"][args.method])
-    if args.step != 2:
-        ids += subset["guards"]
     if args.position != "chronological":
         ids = [
             qid

@@ -183,7 +183,7 @@ def _table(lines, headers, rows):
 
 
 def _label(c):
-    method = f"{c['method']} {c['compression']}"
+    method = f"{c['method']} · {c['checkpoint']} ({c['compression']})"
     clock = "LoCoMo" if c["benchmark"] == "locomo" else c["clock"]
     label = f"{method} · {clock}/{c['position']} · k={c['k']} {c['variant']}"
     if c["step"] == 3:
@@ -209,14 +209,15 @@ def _report(summary):
         if not entries:
             lines.append("尚无已完成的条件。")
             continue
-        _table(lines, ["条件", "题群", "题数", "平均软槽", "空串率", "预算复读率", "Δ_eos",
+        _table(lines, ["条件", "基座模型", "题群", "题数", "平均软槽", "空串率", "预算复读率", "Δ_eos",
                        "模板拒答率", "裁判准确率（已裁数）", "参考 F1", "LoCoMo F1",
                        "超窗数（实际/预算）"],
-               [[label, group, s["samples"], _fmt(s["soft_tokens"]), _fmt(s["first_eos_rate"]),
+               [[label, runs[name]["condition"]["model"], group, s["samples"],
+                 _fmt(s["soft_tokens"]), _fmt(s["first_eos_rate"]),
                  _fmt(s["repetition_rate"]), _fmt(s["delta_eos"]), _fmt(s["refusal_rate"]),
                  f"{_fmt(s['judge_accuracy'])} ({s['judged_samples']})", _fmt(s["local_token_f1"]),
                  _fmt(s["locomo_f1"]), f"{s['actual_exceeds_window']}/{s['budget_exceeds_window']}"]
-                for _, label, group, s in entries])
+                for name, label, group, s in entries])
         slices = [(label, group, s["slice_fidelity"]) for _, label, group, s in entries
                   if s["slice_fidelity"]]
         if slices:
@@ -289,7 +290,8 @@ def summarize(input_root, output_dir=None):
     def sweep_order(item):
         name, run = item
         c = run["condition"]
-        return (Path(name).parent, c["clock"], c["k"] == "all", c["k"],
+        return (c["step"], c["benchmark"], c["method"], c["checkpoint"], Path(name).parent,
+                c["clock"], c["k"] == "all", c["k"],
                 c["variant"] != "full", c["variant"], c["gamma"])
 
     runs = dict(sorted(runs.items(), key=sweep_order))

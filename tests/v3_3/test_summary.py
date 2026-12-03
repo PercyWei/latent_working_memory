@@ -41,6 +41,7 @@ def publish(path, condition, rows, judgments=None):
 
 BASE = {
     "step": 2, "benchmark": "longmemeval", "method": "sdcc", "compression": "ratio0.125",
+    "checkpoint": "ctxcomp-semi-dynamic", "model": "Qwen3-4B",
     "k": 32, "clock": "oracle", "position": "chronological", "gamma": 0.0, "demean": False,
     "variant": "full", "start_layer": 1,
 }
@@ -114,6 +115,32 @@ def test_slice_length_and_official_locomo_calibration(tmp_path):
     gamma = next(p for p in result["paired"] if p["contrast"] == "calibration")
     assert gamma["delta"]["locomo_f1"] == pytest.approx(0.75)
     assert "证据切片" in (tmp_path / "report/report.md").read_text()
+
+
+def test_report_compares_checkpoints_and_pairs_each_length_scan(tmp_path):
+    scans = {"qwen-icae": ("Qwen3-4B", 4), "mistral-icae": ("Mistral-7B", 1)}
+    for checkpoint, (model, delta) in scans.items():
+        directory = tmp_path / "step1/longmemeval/icae" / checkpoint / "cr4_chronological_s"
+        condition = {**BASE, "step": 1, "method": "icae", "checkpoint": checkpoint,
+                     "model": model, "compression": "cr4", "clock": "s"}
+        row = record("same")
+        publish(directory / "s_k0_full_g0", {**condition, "k": 0}, [row])
+        target = {**row, "delta_eos": row["delta_eos"] + delta}
+        publish(directory / "s_k32_full_g0", condition, [target])
+
+    summary = summarize(tmp_path)
+    report = (tmp_path / "report/report.md").read_text()
+    assert [r["condition"]["checkpoint"] for r in summary["runs"].values()] == [
+        "mistral-icae", "mistral-icae", "qwen-icae", "qwen-icae",
+    ]
+    assert len(summary["paired"]) == len(scans)
+    for pair in summary["paired"]:
+        target, baseline = (summary["runs"][pair[k]]["condition"] for k in ("target", "baseline"))
+        checkpoint = target["checkpoint"]
+        assert baseline["checkpoint"] == checkpoint
+        model, delta = scans[checkpoint]
+        assert pair["delta"]["delta_eos"] == delta
+        assert f"icae · {checkpoint} (cr4) · s/chronological · k=32 full | {model} |" in report
 
 
 def test_summary_rejects_judgment_for_another_answer(tmp_path):

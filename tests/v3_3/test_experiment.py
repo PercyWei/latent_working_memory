@@ -7,7 +7,9 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from latent_working_memory.v3_3.exploration import experiment, step1, step2, step3
+from latent_working_memory.v3_3.exploration import (
+    checkpoint_name, experiment, model_name, step1, step2, step3, validate_name,
+)
 from latent_working_memory.v3_3.exploration.results import generation_metrics
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
 from latent_working_memory.v3_3.exploration.summarize_results import summarize
@@ -52,11 +54,11 @@ class TinyBackend:
 
 def write_fixture(tmp_path):
     manifest = {
-        "answerable": {"sdcc": ["q"]},
+        "answerable": {"tiny-sdcc": ["q"], "mistral_7b_ft_icae": ["q"], "qwen-step2": ["q2"]},
         "guards": ["q_abs"],
         "questions": {
             key: {"core": [0], "distractors": [1, 2], "question_type": "single-session-user"}
-            for key in ["q", "q_abs"]
+            for key in ["q", "q2", "q_abs"]
         },
     }
     (tmp_path / "subset.json").write_text(json.dumps(manifest))
@@ -81,18 +83,18 @@ def write_fixture(tmp_path):
     (tmp_path / "longmemeval_s_cleaned.json").write_text(json.dumps(rows))
 
 
-def run_cli(module, tmp_path, monkeypatch, options):
+def run_cli(module, tmp_path, monkeypatch, options, method="sdcc", model="tiny", ckpt="tiny-sdcc"):
     monkeypatch.setattr(
         sys,
         "argv",
         [
             module.__name__,
             "--method",
-            "sdcc",
+            method,
             "--model-path",
-            "tiny",
+            f"models/{model}",
             "--checkpoint",
-            "tiny",
+            f"checkpoints/{ckpt}",
             "--output-root",
             str(tmp_path / "output"),
             "--benchmark-data",
@@ -118,6 +120,9 @@ def test_longmemeval_cli_writes_scoreable_paired_conditions(tmp_path, monkeypatc
     conditions = {}
     for path in (tmp_path / "output").rglob("condition.json"):
         settings = json.loads(path.read_text())
+        assert (settings["method"], settings["checkpoint"], settings["model"]) == (
+            "sdcc", "tiny-sdcc", "tiny",
+        )
         rows = [
             json.loads(line) for line in path.with_name("records.jsonl").read_text().splitlines()
         ]
@@ -152,6 +157,52 @@ def test_longmemeval_cli_writes_scoreable_paired_conditions(tmp_path, monkeypatc
             return sum(row["layers"][1][k] for k in ("evidence_soft", "distractor_soft"))
 
         assert mass(conditions["s_kall_full_g1"]) < mass(base)
+
+
+def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, monkeypatch):
+    write_fixture(tmp_path)
+    monkeypatch.setattr(experiment, "load_backend", lambda *args: TinyBackend())
+    for checkpoint, model, qid in (
+        ("mistral_7b_ft_icae", "Mistral-7B-Instruct-v0.2", "q"),
+        ("qwen-step2", "Qwen3-4B-Instruct-2507", "q2"),
+    ):
+        run_cli(step1, tmp_path, monkeypatch, ["--levels", "2"], "icae", model,
+                f"{checkpoint}.safetensors")
+        run = (tmp_path / "output/step1/longmemeval/icae" / checkpoint / "cr4_chronological_s")
+        plan = json.loads((run / "plan.json").read_text())
+        condition_dir = run / "s_k2_full_g0"
+        condition = json.loads((condition_dir / "condition.json").read_text())
+        assert condition["checkpoint"] == plan["checkpoint"] == checkpoint
+        assert condition["model"] == plan["model"] == model
+        predictions = (condition_dir / "predictions.jsonl").read_text().splitlines()
+        assert [json.loads(r)["question_id"] for r in predictions] == plan["question_ids"]
+        assert plan["question_ids"] == [qid, "q_abs"]
+    assert len(summarize(tmp_path / "output")["runs"]) == 2
+
+
+def test_unknown_checkpoint_lists_available_pools(tmp_path, monkeypatch):
+    write_fixture(tmp_path)
+    with pytest.raises(ValueError, match="missing.*Available checkpoints:.*mistral_7b_ft_icae"):
+        run_cli(step1, tmp_path, monkeypatch, [], ckpt="missing")
+    assert not (tmp_path / "output").exists()
+
+
+def test_method_only_subset_cannot_supply_a_checkpoint_pool(tmp_path, monkeypatch):
+    (tmp_path / "subset.json").write_text(json.dumps({"answerable": {"sdcc": ["q"]}}))
+    with pytest.raises(ValueError, match=r"tiny-sdcc.*Available checkpoints: \['sdcc'\]"):
+        run_cli(step1, tmp_path, monkeypatch, [])
+
+
+def test_checkpoint_and_model_path_names():
+    assert checkpoint_name("icae", "~/weights/training.step2.safetensors") == "training.step2"
+    assert checkpoint_name("sdcc", "~/weights/ctxcomp-ratio=0.125") == "ctxcomp-ratio=0.125"
+    assert model_name("~/models/Mistral-7B-Instruct-v0.2") == "Mistral-7B-Instruct-v0.2"
+
+
+@pytest.mark.parametrize("name", ["", " ", ".", "..", "a/b", r"a\b"])
+def test_identifiers_must_be_single_directory_names(name):
+    with pytest.raises(ValueError, match="single nonempty"):
+        validate_name(name)
 
 
 def test_locomo_uses_one_history_and_native_category_scoring(tmp_path, monkeypatch):
