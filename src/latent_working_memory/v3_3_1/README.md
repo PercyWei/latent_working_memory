@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261203 17:04:56 Asia/Shanghai
+最后修订时间：20261203 17:31:00 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -63,7 +63,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/prepare_loo.sh" \
 
 `model.expansion.router_type` 默认使用 `inner_attention`，根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
 
-`model.expansion.num_latent_tokens` 默认为 2，范围为 1 至 16。`latent_readout` 默认为 `last_token`，路由和停机均读取最后一个 latent 位置。`all_mean` 和 `all_weighted` 均使用所有 latent 位置打分，`inner_attention` 用 `logsumexp` 聚合位置分数，`similarity` 先对各块内的粗 token 匹配分数做 `logsumexp`，再对 latent 位置取均值。停机分别对这些位置的隐藏状态取均值或学习加权汇聚。Stage C 的 `c3_single_step_q` 使用问题末位作单步决策。
+`model.expansion.num_latent_tokens` 默认为 2，范围为 1 至 16。`latent_readout` 默认为 `last_token`，路由和停机均读取最后一个 latent 位置。`all_mean` 和 `all_weighted` 均使用所有 latent 位置打分，`inner_attention` 用 `logsumexp` 聚合位置分数，`similarity` 先对各块内的粗 token 匹配分数做 `logsumexp`，再对 latent 位置取均值。停机分别对这些位置的隐藏状态取均值或学习加权汇聚。`latent_update` 控制多轮 `latent token` 的后缀更新形式，默认为 `overwrite`（第 2 轮起原位覆盖上一轮的 `K` 个 latent 位置，使读取后缀始终保持定长 `[<|mem_end|>, Q, E^(r)]` 或 `[Q, E^(r)]`），设为 `append` 时改为逐轮在末尾累积追加（`[..., Q, E^(1), ..., E^(r)]`）。Stage C 的 `c3_single_step_q` 使用问题末位作单步决策。
 
 | 阶段 | 数据与更新 |
 | --- | --- |

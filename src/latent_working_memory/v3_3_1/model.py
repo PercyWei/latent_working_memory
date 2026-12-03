@@ -427,7 +427,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             latent = self.m6.weight
             if previous is not None:
                 latent = latent + self.m7(previous[0])
-            prefix = torch.cat((prefix, latent))
+            base = (
+                prefix[:-k]
+                if previous is not None and expansion.latent_update == "overwrite"
+                else prefix
+            )
+            prefix = torch.cat((base, latent))
         view = self._view(memory, expanded)
         rows = k if use_latent and expansion.latent_readout != "last_token" else 1
         hidden, slices = suffix_forward(

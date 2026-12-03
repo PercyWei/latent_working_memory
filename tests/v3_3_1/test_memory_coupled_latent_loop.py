@@ -468,3 +468,49 @@ def test_chunk_boundaries_ecr_and_dispersion():
         }
         dispersed += len(evidence) == 3
     assert dispersed == 18
+
+
+@pytest.mark.parametrize("mode", ("overwrite", "append"))
+def test_latent_update_overwrite_and_append(mode):
+    assert ExpansionConfig().latent_update == "overwrite"
+    k = 2
+    model = tiny_model(
+        "stage_b",
+        expansion=ExpansionConfig(
+            num_latent_tokens=k,
+            latent_update=mode,
+            max_rounds=3,
+            cum_prob_threshold=1.0,
+            max_expand_per_round=1,
+            max_total_expanded=3,
+        ),
+    ).train()
+    with torch.no_grad():
+        torch.nn.init.normal_(model.m7.mlp[-1].weight, std=0.1)
+    sample = tiny_sample(4)
+    memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+    q = model._question(sample["question_ids"])
+    q_len = len(q)
+
+    prefix, z = q, None
+    history = []
+    for r in range(3):
+        prefix, z, _, _ = model._decision(memory, set(), prefix, z)
+        expected_lat = model.m6.weight if r == 0 else model.m6.weight + model.m7(history[-1][0])
+        history.append(z)
+        torch.testing.assert_close(prefix[:q_len], q)
+        expected_len = q_len + (k if mode == "overwrite" else (r + 1) * k)
+        assert len(prefix) == expected_len
+        torch.testing.assert_close(prefix[-k:], expected_lat)
+        if mode == "append" and r > 0:
+            torch.testing.assert_close(prefix[q_len : q_len + k], model.m6.weight)
+
+    model.m9.head.bias.data.fill_(-20.0)
+    with torch.no_grad():
+        res = model.eval().read_loop(memory, sample["question_ids"], max_new_tokens=1)
+    assert len(res["expansions"]) == 2
+
+    loss = model.train().forward_stage_b({**sample, "self_probability": 0.0})
+    loss.backward()
+    assert model.m6.weight.grad is not None and model.m6.weight.grad.norm() > 0
+    assert model.m7.mlp[-1].weight.grad is not None and model.m7.mlp[-1].weight.grad.norm() > 0

@@ -93,6 +93,7 @@ class ExpansionConfig:
     router_type: str = "inner_attention"
     router_layers: tuple[int, ...] | None = None
     latent_readout: str = "last_token"
+    latent_update: str = "overwrite"
     max_rounds: int = 3
     halt_threshold: float = 0.5
     cum_prob_threshold: float = 0.8
@@ -104,6 +105,7 @@ class ExpansionConfig:
         _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
         _choice("router_type", self.router_type, ("inner_attention", "similarity"))
         _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
+        _choice("latent_update", self.latent_update, ("overwrite", "append"))
         if self.router_type == "similarity" and self.router_layers is not None:
             raise ValueError("similarity router requires router_layers=None")
         if self.router_layers is not None:

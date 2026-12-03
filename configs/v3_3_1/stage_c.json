@@ -20,6 +20,7 @@
       "router_type": "inner_attention",
       "router_layers": null,
       "latent_readout": "last_token",
+      "latent_update": "overwrite",
       "max_rounds": 3,
       "halt_threshold": 0.5,
       "cum_prob_threshold": 0.8,

@@ -251,6 +251,7 @@ def test_stage_templates_round_trip():
     [
         ({"num_latent_tokens": 0}, "num_latent_tokens"),
         ({"num_latent_tokens": 17}, "num_latent_tokens"),
+        ({"latent_update": "replace"}, "latent_update"),
         ({"router_layers": []}, "router_layers must be None or a nonempty sequence"),
         ({"router_layers": [0, 0]}, "router_layers must have distinct indices"),
         ({"router_layers": [-1]}, "router layer index"),
