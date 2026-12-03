@@ -2,12 +2,14 @@
 
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from latent_working_memory.v3_3_1 import (
     STAGES,
@@ -37,10 +39,12 @@ from latent_working_memory.v3_3_1.preparation.bm25 import BM25
 from latent_working_memory.v3_3_1.preparation.bucketing import (
     bucket_sample, synthesize_actions, verify_actions,
 )
-from latent_working_memory.v3_3_1.preparation.loo import run_loo
+from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_loo
+from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
+from latent_working_memory.v3_3_1.training.samples import chat_prompt
 from latent_working_memory.v3_3_1.training.train import train
 
 
@@ -367,3 +371,138 @@ def test_preparation(tmp_path, local_model):
     assert len(verify_actions(actions, [0, 1], ["Nile"])) == 3
     assert verify_actions(actions.replace("Nile", "Thames"), [0, 1], ["Nile"]) is None
     assert verify_actions(actions.replace(">2<", ">1<"), [0, 1], ["Nile"]) is None
+
+
+@pytest.mark.parametrize(
+    ("stage", "probabilities", "bucket"),
+    [
+        ("stage0", [0.9, 0.8], "easy"),
+        ("stage_a", [0.9, 0.8], "easy"),
+        ("stage_a", [0.9, 0.51], "hard"),
+        ("stage_a", [], "hard"),
+    ],
+)
+def test_bucket_scores_content_and_requires_margin(
+    local_model, monkeypatch, stage, probabilities, bucket,
+):
+    config, tokenizer, _ = local_model
+    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
+    model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
+    row = {
+        "question": "Which code?",
+        "answer": "AB",
+        "paragraphs": [{"title": "Code", "text": "AB."}],
+        "supporting_indices": [0],
+    }
+    body = tokenizer.encode(row["answer"], add_special_tokens=False)[:len(probabilities)]
+    (model_eos,) = tokenizer.encode("!", add_special_tokens=False)
+    model.backbone.get_base_model().generation_config.eos_token_id = (
+        model_eos if stage == "stage0" else [model_eos]
+    )
+    generated = [*body, model_eos, tokenizer.eos_token_id]
+    logits = torch.full((len(generated), len(tokenizer)), -torch.inf)
+    logits[:, 0] = 0
+    for position, (token, probability) in enumerate(zip(body, probabilities, strict=True)):
+        logits[position, token] = math.log(probability)
+        logits[position, 0] = math.log1p(-probability)
+    monkeypatch.setattr(model, "_generate", lambda *_: generated)
+    monkeypatch.setattr(model, "_predict", lambda *_: logits)
+
+    result = bucket_sample(model, tokenizer, row)
+    assert result["bucket"] == bucket
+    confidence = math.sqrt(math.prod(probabilities)) if body else 0.0
+    assert result["coarse_confidence"] == pytest.approx(confidence)
+    assert result["coarse_margin"] == pytest.approx(
+        min((2 * p - 1 for p in probabilities), default=0.0)
+    )
+
+
+def test_bucket_rejects_stage_b():
+    model = SimpleNamespace(config=SimpleNamespace(stage="stage_b"))
+    with pytest.raises(ValueError, match="stage0.*stage_a"):
+        bucket_sample(model, None, {})
+
+
+@pytest.mark.parametrize(
+    ("top_m", "pair_top_k", "normalize", "expected_calls"),
+    [
+        (2, 6, True, [(), (1,), (3,)]),
+        (5, 2, True, [(), (0,), (1,), (2,), (3,), (4,), (0, 4)]),
+        (5, 0, False, [(), (0,), (1,), (2,), (3,), (4,)]),
+    ],
+)
+def test_loo_screening_pairs_and_hop_order(
+    local_model, monkeypatch, top_m, pair_top_k, normalize, expected_calls,
+):
+    _, tokenizer, teacher = local_model
+    row = {
+        "id": "controlled-loo",
+        "question": "Which river passes Launch?",
+        "answer": "AB",
+        "paragraphs": [
+            {"title": "Noise", "text": "A separate topic."},
+            {"title": "Launch", "text": "The relevant city is Bridge."},
+            {"title": "Related", "text": "A different city."},
+            {"title": "Bridge", "text": "Its river is AB."},
+            {"title": "Other", "text": "Another topic."},
+        ],
+        "native_paragraph_count": 5,
+    }
+    paragraph_strings = [paragraph_text(p) for p in row["paragraphs"]]
+    parts = [tokenizer.encode(p, add_special_tokens=False) for p in paragraph_strings]
+    prompt = chat_prompt(tokenizer, row["question"])
+    system, question = prompt["system_ids"], prompt["question_ids"]
+    answer = tokenizer.encode(row["answer"], add_special_tokens=False)
+    prefix = system + [token for part in parts for token in part]
+    qa = question + answer[:-1]
+    calls = []
+
+    def forward(input_ids, past_key_values=None, use_cache=False, output_attentions=False):
+        suffix = input_ids[0].tolist()
+        if past_key_values is None:
+            assert suffix == prefix
+            keys = input_ids[:, None, :, None]
+            return SimpleNamespace(past_key_values=DynamicCache([(keys, keys)]))
+        cached = past_key_values.layers[0].keys.flatten().tolist()
+        assert suffix[-len(qa):] == qa
+        if output_attentions:
+            assert cached == prefix and teacher.config._attn_implementation == "eager"
+            rows = torch.zeros(1, 2, len(qa), len(prefix) + len(qa))
+            start = len(system)
+            for part, q, a in zip(parts, [4, 5, 2, 1, 3], [4, 1, 2, 5, 3], strict=True):
+                stop = start + len(part)
+                rows[..., 0, start:stop] = q / len(prefix)
+                rows[..., -1, start:stop] = a / len(prefix)
+                start = stop
+            return SimpleNamespace(attentions=(rows.flip(-2), rows))
+
+        assert teacher.config._attn_implementation == "sdpa"
+        context = tokenizer.decode((cached + suffix[:-len(qa)])[len(system):])
+        removed = tuple(j for j, p in enumerate(paragraph_strings) if p not in context)
+        offset = len(system) + sum(len(p) for p in parts[:min(removed, default=len(parts))])
+        assert cached == prefix[:offset]
+        calls.append(removed)
+        drop = {(): 0, (1,): 1, (3,): 2, (0, 4): 3}.get(removed, 0)
+        probabilities = torch.tensor([0.8, 0.6]) * math.exp(-drop)
+        logits = torch.full((1, len(qa), len(tokenizer)), -torch.inf)
+        logits[0, -len(answer):, 0] = (-probabilities).log1p()
+        logits[0, torch.arange(-len(answer), 0), answer] = probabilities.log()
+        return SimpleNamespace(last_hidden_state=logits)
+
+    monkeypatch.setattr(teacher.model, "forward", forward)
+    monkeypatch.setattr(teacher.lm_head, "forward", lambda hidden: hidden)
+
+    result = attribute_sample(
+        teacher, tokenizer, row, min_tokens=1, top_m=top_m, pair_top_k=pair_top_k,
+        normalize_by_length=normalize,
+    )
+    assert calls == expected_calls
+    scale = 1 if normalize else len(answer)
+    assert result["loo_scores"] == pytest.approx([0.0, 1.0 * scale, 0.0, 2.0 * scale, 0.0])
+    assert result["hop_order"][:2] == [1, 3]
+    if (0, 4) in expected_calls:
+        assert result["supporting_indices"] == [0, 1, 3, 4]
+        assert result["loo_pairs"] == [{"indices": [0, 4], "score": pytest.approx(3.0)}]
+    else:
+        assert result["supporting_indices"] == [1, 3]
+        assert result["loo_pairs"] == []

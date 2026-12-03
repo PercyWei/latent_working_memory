@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261203 15:35:00 Asia/Shanghai
+最后修订时间：20261203 17:04:56 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -38,7 +38,7 @@ bash "$scripts/prepare_qa_pool.sh" --dev-ext --qa raw/musique-dev.jsonl --source
 - **QA** 保存原生段落和维基干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
 - **原生保底** 使用独立的 `anchor.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要原生上下文的指令将正文放在 `question` 中。
 
-无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 的上下文上缓存教师 KV，依真值答案的留一似然差及冗余双段屏蔽得到段落级 `loo_scores` 和证据；设置多卡 `CUDA_VISIBLE_DEVICES=0,1` 时自动通过 `torchrun` 分片并在末尾合并，中断后用相同命令恢复：
+无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 的上下文内对至多 16 段全扫，段落更多时按问题位置和答案预测位置的注意力交替筛出 16 段。默认使用答案正文词元的平均对数概率差，证据阈值为 0.1。未达到单段阈值的候选中，最多取六段做成对屏蔽。输出含段落级 `loo_scores`、证据与按问题及已选证据推断的 `hop_order`。设置 `CUDA_VISIBLE_DEVICES=0,1` 时自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/prepare_loo.sh" \
@@ -88,7 +88,7 @@ bash "$scripts/train.sh" --config configs/v3_3_1/stage_a.json --run-id reader --
 bash "$scripts/train.sh" --resume --checkpoint artifacts/v3-3-1/reader/train/checkpoints/global_step_200
 ```
 
-`bucket` 以零展开贪心答案的 EM、置信度与跳数标记 Easy／Hard。默认要求每个生成 token 的概率几何平均值至少为 0.5、命中答案且至多一跳，才标记 Easy。加 `--ecot` 时，在 4K–16K 上由冻结教师生成简短轨迹，仅保留展开段与证据一致、最终答案匹配的样本，另存并指定为显式分支的 `training.data.qa_path`。Pure-LOO 轨道可直接对归因后的 JSONL 分桶。
+`prepare_bucket.sh` 接受 Stage 0 或 Stage A checkpoint，须按不同压缩倍率独立分桶输出（推荐 Stage A 后用 Stage A checkpoint 重跑分桶再训 Stage B/C）。零展开贪心答案非空且精确命中、去重后至多一个支撑段、`coarse_confidence` 至少为 0.5、`coarse_margin` 至少为 0.3 时标为 Easy，其余标为 Hard。去掉末尾 EOS 后，前者取生成词元概率的几何平均值，后者取各位置最高与次高概率差的最小值。加 `--ecot` 时，在 4K–16K 上由冻结教师生成简短轨迹，仅保留展开段与证据一致、最终答案匹配的样本，另存并指定为显式分支的 `training.data.qa_path`。Pure-LOO 轨道可直接对归因后的 JSONL 分桶。
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 

@@ -1,8 +1,10 @@
 """冻结教师的原生段落 Pure-LOO，复用完整上下文中未受屏蔽影响的前缀 KV。"""
 
 import argparse
+from collections import Counter
 from itertools import accumulate, combinations, pairwise
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -19,7 +21,8 @@ from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import run_lock
 
 from ..config import DEFAULT_MODEL_PATH
-from ..training.samples import qa_ids
+from ..training.samples import chat_prompt
+from .bm25 import normalized
 from .records import atomic_output, paragraph_text
 
 
@@ -48,76 +51,137 @@ def _prefix(cache, length):
     )
 
 
-def _screen(teacher, last_query, cache, boundaries, top_m):
+def _screen(teacher, question, answer, cache, boundaries):
     backend = teacher.config._attn_implementation
     try:
         teacher.set_attn_implementation("eager")
         attentions = teacher.model(
-            input_ids=last_query,
-            past_key_values=_prefix(cache, cache.get_seq_length()),
+            input_ids=torch.tensor([question + answer[:-1]], device=teacher.device),
+            past_key_values=_prefix(cache, boundaries[-1]),
             use_cache=True,
             output_attentions=True,
         ).attentions
     finally:
         teacher.set_attn_implementation(backend)
-    # 仅最后一个查询位置产生注意力行。中深层各头按最大段落注意力密度选检索头。
-    rows = torch.cat([a[0, :, 0] for a in attentions[len(attentions) // 2 :]]).float()
-    masses = torch.stack([rows[:, a:b].sum(-1) for a, b in pairwise(boundaries)], -1)
-    lengths = masses.new_tensor(boundaries).diff()
-    density = masses / lengths
-    heads = density.amax(-1).topk(max(1, len(rows) // 4)).indices
-    return density[heads].mean(0).argsort(descending=True, stable=True)[:top_m].tolist()
+
+    masses = []
+    for attention in attentions[len(attentions) // 2 :]:
+        rows = attention[0, :, :, : boundaries[-1]]
+        paragraph_mass = [
+            rows[..., a:b].sum(-1, dtype=torch.float32) for a, b in pairwise(boundaries)
+        ]
+        masses.append(torch.stack(paragraph_mass, dim=-1))
+    masses = torch.cat(masses)
+    density = masses / masses.new_tensor(boundaries).diff()
+    num_heads = max(1, density.shape[0] // 4)
+
+    def position_scores(positions):
+        peaks = positions.amax(dim=1)
+        return peaks.topk(num_heads, dim=0).values.mean(dim=0)
+
+    q_scores = position_scores(density[:, : len(question), :])
+    a_scores = position_scores(density[:, len(question) - 1 :, :])
+    q_order = q_scores.argsort(descending=True, stable=True).tolist()
+    a_order = a_scores.argsort(descending=True, stable=True).tolist()
+    screened = dict.fromkeys(j for pair in zip(q_order, a_order, strict=True) for j in pair)
+    return list(screened), q_scores.tolist()
+
+
+def _order_hops(row, evidence, q_scores, num_parts):
+    paragraphs = row["paragraphs"][:num_parts]
+    titles = [normalized(p["title"]) for p in paragraphs]
+    texts = [f"{title} {normalized(p['text'])}".strip() for title, p in zip(titles, paragraphs)]
+    terms = [set(text.split()) for text in texts]
+    doc_freq = Counter(term for part in terms for term in part)
+    idf = {
+        term: math.log1p((num_parts - count + 0.5) / (count + 0.5))
+        for term, count in doc_freq.items()
+    }
+    acc_text = f" {normalized(row['question'])} "
+    acc_terms = set(acc_text.split())
+
+    def title_hit(j):
+        return bool(titles[j]) and f" {titles[j]} " in acc_text
+
+    def overlap(j):
+        return math.fsum(idf[term] for term in terms[j] & acc_terms)
+
+    first = max(evidence, key=lambda j: (q_scores[j], title_hit(j), overlap(j), -j))
+    order = [first]
+    remaining = evidence - {first}
+    while remaining:
+        previous = order[-1]
+        acc_text += f"{texts[previous]} "
+        acc_terms.update(terms[previous])
+        j = max(
+            remaining,
+            key=lambda j: (
+                title_hit(j), overlap(j) / math.sqrt(max(len(terms[j]), 1)), q_scores[j], -j,
+            ),
+        )
+        order.append(j)
+        remaining.remove(j)
+    return order
 
 
 @torch.inference_mode()
 def attribute_sample(
-    teacher, tokenizer, row, min_tokens=2048, max_tokens=16384, top_m=8, delta_ev=0.01
+    teacher,
+    tokenizer,
+    row,
+    min_tokens=2048,
+    max_tokens=16384,
+    top_m=16,
+    pair_top_k=6,
+    delta_ev=0.1,
+    normalize_by_length=True,
 ):
-    if not 6 <= top_m <= 8:
-        raise ValueError("top_m must be 6, 7 or 8")
+    if type(top_m) is not int or top_m < 1:
+        raise ValueError("top_m must be an integer >= 1")
+    if type(pair_top_k) is not int or pair_top_k < 0:
+        raise ValueError("pair_top_k must be an integer >= 0")
+    if not isinstance(normalize_by_length, bool):
+        raise ValueError("normalize_by_length must be a bool")
     teacher.eval()
     parts = short_context(tokenizer, row, min_tokens, max_tokens)
     if not parts:
         raise ValueError(f"{row['id']}: native QA and distractors cannot fit teacher window")
-    prompt = qa_ids(row, tokenizer)
-    system, question, answer = prompt["system_ids"], prompt["question_ids"], prompt["answer_ids"]
+    answer = tokenizer.encode(row["answer"], add_special_tokens=False)
     if not row["question"].strip() or not row["answer"].strip() or not answer:
         raise ValueError("LOO requires a nonempty question and answer")
-    # 使用训练目标中的答案及 EOS；系统、文档和查询都只作为条件。
+    prompt = chat_prompt(tokenizer, row["question"])
+    system, question = prompt["system_ids"], prompt["question_ids"]
     boundaries = list(accumulate(map(len, parts), initial=len(system)))
     device = teacher.device
     context = [token for part in parts for token in part]
-    prefix = torch.tensor([system + context + question[:-1]], device=device)
+    prefix = torch.tensor([system + context], device=device)
     cache = teacher.model(prefix, use_cache=True).past_key_values
     targets = torch.tensor(answer, device=device)
-    candidates = _screen(teacher, targets.new_tensor([[question[-1]]]), cache, boundaries, top_m)
+    screened_order, q_scores = _screen(teacher, question, answer, cache, boundaries)
+    candidates = list(range(len(parts))) if len(parts) <= top_m else screened_order[:top_m]
 
     def likelihood(removed):
-        if removed:
-            first = min(removed)
-            offset = boundaries[first]
-            tail = [
-                token for j in range(first, len(parts)) if j not in removed for token in parts[j]
-            ]
-            suffix = tail + question + answer[:-1]
-        else:
-            offset = cache.get_seq_length()
-            suffix = question[-1:] + answer[:-1]
+        first = min(removed, default=len(parts))
+        tail = [token for j in range(first, len(parts)) if j not in removed for token in parts[j]]
+        suffix = tail + question + answer[:-1]
         hidden = teacher.model(
             targets.new_tensor([suffix]),
-            past_key_values=_prefix(cache, offset),
+            past_key_values=_prefix(cache, boundaries[first]),
             use_cache=True,
         ).last_hidden_state[0, -len(answer) :]
         logp = teacher.lm_head(hidden).float().log_softmax(-1)
-        return logp.gather(1, targets[:, None]).sum().item()
+        token_logp = logp.gather(1, targets[:, None])
+        return (token_logp.mean() if normalize_by_length else token_logp.sum()).item()
 
     baseline = likelihood(())
     scores = [0.0] * len(row["paragraphs"])
     for j in candidates:
         scores[j] = baseline - likelihood((j,))
     evidence = {j for j in candidates if scores[j] > delta_ev}
+    unselected = set(candidates) - evidence
+    pair_candidates = [j for j in screened_order if j in unselected][:pair_top_k]
     pairs = []
-    for i, j in combinations([j for j in candidates if j not in evidence], 2):
+    for i, j in combinations(pair_candidates, 2):
         joint = baseline - likelihood((i, j))
         if joint > max(delta_ev, max(scores[i], 0) + max(scores[j], 0)):
             pairs.append({"indices": [i, j], "score": joint})
@@ -130,7 +194,7 @@ def attribute_sample(
         loo_scores=scores,
         loo_pairs=pairs,
         supporting_indices=sorted(evidence),
-        hop_order=[],
+        hop_order=_order_hops(row, evidence, q_scores, len(parts)),
     )
 
 
@@ -200,8 +264,12 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
-    parser.add_argument("--top-m", type=int, choices=(6, 7, 8), default=8)
-    parser.add_argument("--delta-ev", type=float, default=0.01)
+    parser.add_argument("--top-m", type=int, default=16)
+    parser.add_argument("--pair-top-k", type=int, default=6)
+    parser.add_argument("--delta-ev", type=float, default=0.1)
+    parser.add_argument(
+        "--no-normalize-by-length", action="store_false", dest="normalize_by_length", default=True
+    )
     parser.add_argument("--min-tokens", type=int, default=2048)
     parser.add_argument("--max-tokens", type=int, default=16384)
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
@@ -262,7 +330,9 @@ def main(argv=None):
         min_tokens=args.min_tokens,
         max_tokens=args.max_tokens,
         top_m=args.top_m,
+        pair_top_k=args.pair_top_k,
         delta_ev=args.delta_ev,
+        normalize_by_length=args.normalize_by_length,
     )
     if distributed:
         paths = [None] * count

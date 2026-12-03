@@ -1,4 +1,4 @@
-"""阶段 0 粗读分桶与带真实证据校验的 E-CoT 轨迹。"""
+"""Stage 0 或 Stage A 粗读分桶与带真实证据校验的 E-CoT 轨迹。"""
 
 import argparse
 from pathlib import Path
@@ -23,10 +23,14 @@ from .records import atomic_output, read_rows, write_row
 
 
 @torch.inference_mode()
-def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32):
+def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_margin=0.3):
     config = model.config
-    if config.stage != "stage0" or not 0 <= confidence <= 1 or max_new_tokens < 1:
-        raise ValueError("bucketing requires stage0, confidence in [0,1] and a generation budget")
+    if config.stage not in ("stage0", "stage_a"):
+        raise ValueError("bucketing requires a stage0 or stage_a checkpoint")
+    if not 0 <= confidence <= 1 or max_new_tokens < 1:
+        raise ValueError("bucketing requires confidence in [0,1] and a positive generation budget")
+    if not 0 <= min_margin <= 1:
+        raise ValueError("min_margin must be in [0,1]")
     model.eval()
     ratio = config.training.data.dispersion_ratio
     sample = pack_qa(
@@ -37,18 +41,33 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32):
     view = model._view(memory, set())
     query = model._question(sample["question_ids"])
     generated = model._generate(view, query, max_new_tokens)
-    prediction = tokenizer.decode(generated, skip_special_tokens=True).strip()
-    logits = model._predict(view, query, generated).float()
-    avg_logp = logits.log_softmax(-1).gather(-1, model._ids(generated)[:, None]).mean()
-    probability = avg_logp.exp().item()
+    eos = model.backbone.get_base_model().generation_config.eos_token_id
+    eos_ids = set(eos if isinstance(eos, list) else [eos])
+    eos_ids.add(tokenizer.eos_token_id)
+    content_len = len(generated)
+    while content_len and generated[content_len - 1] in eos_ids:
+        content_len -= 1
+    content = generated[:content_len]
+    prediction = tokenizer.decode(content, skip_special_tokens=True).strip()
+    probability = margin = 0.0
+    if content_len:
+        logits = model._predict(view, query, generated).float()
+        content_logits = logits[:content_len]
+        logp = content_logits.log_softmax(-1)
+        probability = logp.gather(-1, model._ids(content)[:, None]).mean().exp().item()
+        top_two = logp.topk(2, dim=-1).values.exp()
+        margin = (top_two[:, 0] - top_two[:, 1]).min().item()
     _, exact = score_answer(prediction, [row["answer"], *row.get("answer_aliases", [])])
     easy = (
         bool(prediction)
         and exact
         and probability >= confidence
+        and margin >= min_margin
         and len(set(row["supporting_indices"])) <= 1
     )
-    return dict(row, bucket="easy" if easy else "hard", coarse_confidence=probability)
+    return dict(
+        row, bucket="easy" if easy else "hard", coarse_confidence=probability, coarse_margin=margin
+    )
 
 
 _ACTION = re.compile(
@@ -131,15 +150,18 @@ def bucket_file(
     ecot=False,
     min_tokens=4096,
     max_tokens=16384,
+    min_margin=0.3,
 ):
     if Path(input_path).resolve() == Path(output_path).resolve():
         raise ValueError("bucketing requires a separate output file")
+    if not 0 <= min_margin <= 1:
+        raise ValueError("min_margin must be in [0,1]")
     config = model.config
     ratio = config.training.data.dispersion_ratio
     max_rounds = config.model.expansion.max_rounds
     with atomic_output(output_path) as stream:
         for row in read_rows(input_path):
-            result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens)
+            result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens, min_margin)
             if ecot:
                 packed = pack_qa(
                     row, tokenizer, config, max_tokens=float("inf"),
@@ -166,9 +188,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="准备好的 qa.jsonl")
     parser.add_argument("--output", required=True)
-    parser.add_argument("--checkpoint", required=True, help="阶段 0 的 state.pt 或所在目录")
+    parser.add_argument(
+        "--checkpoint", required=True, help="stage0 或 stage_a 的 state.pt 或所在目录"
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--confidence", type=float, default=0.5)
+    parser.add_argument("--min-margin", type=float, default=0.3)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--ecot", action="store_true", help="仅输出经教师动作和答案校验的轨迹")
     parser.add_argument("--min-tokens", type=int, default=4096)
@@ -181,8 +206,8 @@ def main(argv=None):
         ckpt / "state.pt" if ckpt.is_dir() else ckpt, weights_only=False, map_location="cpu"
     )
     config = config_from_dict(state["config"])
-    if config.stage != "stage0":
-        raise ValueError("bucketing requires a stage0 checkpoint")
+    if config.stage not in ("stage0", "stage_a"):
+        raise ValueError("bucketing requires a stage0 or stage_a checkpoint")
     device = initialize_device(args.device)
     if dist.is_initialized() and dist.get_world_size() > 1:
         raise ValueError("bucketing uses one worker per output")
@@ -200,6 +225,7 @@ def main(argv=None):
         args.ecot,
         args.min_tokens,
         args.max_tokens,
+        args.min_margin,
     )
 
 
