@@ -56,7 +56,7 @@ class _Pool:
 
 
 def load_pools(config, dev=False):
-    data = config.data
+    data = config.training.data
     limit = data.max_dev_samples if dev else data.max_train_samples
     pools = {}
     for name in ("lm", "qa", "anchor"):
@@ -67,17 +67,19 @@ def load_pools(config, dev=False):
 
 
 def context_cap(config, step):
-    t = config.training
-    if t.stage == "stage0":
+    training = config.training
+    total_steps = training.loop.total_steps
+    if config.stage == "stage0":
+        objective = training.objective
         return (
-            t.stage0_phase1_max_tokens
-            if step < t.stage0_warmup_steps
-            else t.stage0_phase2_max_tokens
+            objective.phase1_max_tokens
+            if step < objective.warmup_steps(total_steps)
+            else objective.phase2_max_tokens
         )
-    levels = config.data.length_curriculum or (4096, 16384, 32768)
-    if t.stage == "stage_a":
-        return levels[min(len(levels) - 1, step * len(levels) // t.total_steps)]
-    return levels[-1]
+    if config.stage == "stage_a":
+        levels = training.data.length_curriculum
+        return levels[min(len(levels) - 1, step * len(levels) // total_steps)]
+    return training.data.max_context_tokens
 
 
 class MixedSampleCursor:
@@ -100,18 +102,18 @@ class MixedSampleCursor:
                 self.order[name] = list(range(len(pool.offsets)))
         for order in self.order.values():
             self.rng.shuffle(order)
-        t, d = config.training, config.data
-        if t.stage == "stage0":
+        objective = config.training.objective
+        if config.stage == "stage0":
             if "lm" not in self.order:
                 raise ValueError("stage0 requires lm_path")
         else:
-            if d.qa_ratio and config.chunking.dispersion_ratio < 0.90:
+            if objective.qa_ratio and config.training.data.dispersion_ratio < 0.90:
                 raise ValueError("QA training requires at least 90% multihop dispersion")
-            if d.qa_ratio and "qa" not in self.train_pools:
+            if objective.qa_ratio and "qa" not in self.train_pools:
                 raise ValueError("QA sampling requires qa_path")
-            if d.zero_expand_ratio and "lm" not in self.order and "easy" not in self.order:
+            if objective.zero_expand_ratio and "lm" not in self.order and "easy" not in self.order:
                 raise ValueError("zero-expand sampling requires LM data or Easy QA")
-            if d.anchor_ratio and "anchor" not in self.order:
+            if objective.anchor_ratio and "anchor" not in self.order:
                 raise ValueError("native anchor sampling requires anchor_path")
         self.step = self.multihop_index = 0
         self.epoch = dict.fromkeys(self.order, 0)
@@ -154,11 +156,11 @@ class MixedSampleCursor:
         return pool[index]
 
     def _kind(self):
-        d = self.config.data
+        objective = self.config.training.objective
         ratios = {
-            "qa_collab": d.qa_ratio,
-            "zero_expand_reg": d.zero_expand_ratio,
-            "native_anchor": d.anchor_ratio,
+            "qa_collab": objective.qa_ratio,
+            "zero_expand_reg": objective.zero_expand_ratio,
+            "native_anchor": objective.anchor_ratio,
         }
         n = 1 + self.task_counts.total()
         kind = max(
@@ -169,13 +171,14 @@ class MixedSampleCursor:
 
     def _sample(self, kind, cap):
         cfg, tok, rng = self.config, self.tokenizer, self.rng
-        stage = cfg.training.stage
+        stage = cfg.stage
+        objective = cfg.training.objective
         if stage == "stage0":
             chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
             sample = reconstruction_sample(chunks, tok, rng)
             count = len(sample["answer_ids"])
             # 每次分配后保证 AE 占累计监督 token 的比例不超过设定值。
-            if (self.tokens["ae"] + count) > (1 - cfg.data.ntp_token_share) * (
+            if (self.tokens["ae"] + count) > (1 - objective.ntp_token_share) * (
                 self.tokens.total() + count
             ):
                 sample = {"kind": "ntp", "chunks": chunks}
@@ -191,13 +194,13 @@ class MixedSampleCursor:
                 chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
                 return continuation_sample(chunks, tok)
         b_stage = stage in {"stage_b", "stage_b_explicit"}
-        b2 = b_stage and (self.step + 1) / cfg.training.total_steps > 0.4
+        b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio
         if zero or "hard" not in self.order:
             bucket = "easy"
         elif "easy" not in self.order:
             bucket = "hard"
         elif b_stage:
-            bucket = "easy" if b2 and rng.random() < cfg.data.easy_ratio_b2 else "hard"
+            bucket = "easy" if b2 and rng.random() < objective.easy_ratio_b2 else "hard"
         else:
             bucket = rng.choices(("easy", "hard"), [len(self.order[k]) for k in ("easy", "hard")])[
                 0
@@ -210,7 +213,7 @@ class MixedSampleCursor:
                 sample = pack_qa(row, tok, cfg, cap, self.multihop_index, rng.getrandbits(63))
                 break
             except ContextBudgetError:
-                if stage != "stage_a" or cap >= context_cap(cfg, cfg.training.total_steps):
+                if stage != "stage_a" or cap >= cfg.training.data.length_curriculum[-1]:
                     raise
         else:
             raise ValueError(f"no eligible {bucket} QA sample fits the {cap}-token curriculum")
@@ -227,13 +230,13 @@ class MixedSampleCursor:
         return sample
 
     def next_step(self, world_size=1):
-        t = self.config.training
+        loop = self.config.training.loop
         cap = context_cap(self.config, self.step)
         batches = []
-        for _ in range(t.gradient_accumulation_steps):
-            kind = None if t.stage == "stage0" else self._kind()
+        for _ in range(loop.gradient_accumulation_steps):
+            kind = None if self.config.stage == "stage0" else self._kind()
             batches.append(
-                [self._sample(kind, cap) for _ in range(t.micro_batch_size * world_size)]
+                [self._sample(kind, cap) for _ in range(loop.micro_batch_size * world_size)]
             )
         self.step += 1
         return batches

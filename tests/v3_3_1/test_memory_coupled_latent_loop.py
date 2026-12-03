@@ -1,5 +1,6 @@
 """离线双层 Qwen3 上的 Route 2 核心不变量。"""
 
+from dataclasses import replace
 from itertools import product
 
 import pytest
@@ -8,31 +9,42 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 from latent_working_memory.v3_3_1 import (
+    AdapterLoraConfig,
     Chunk,
-    ChunkingConfig,
+    ComputeConfig,
+    EncodingConfig,
+    ExpansionConfig,
     ExperimentConfig,
-    LoopConfig,
     MemoryCoupledLatentLoopModel,
     ModelConfig,
+    ModelLoraConfig,
+    StageCObjectiveConfig,
     TrainingConfig,
     TrainingEngine,
+    WrappingConfig,
     chunk_document,
+    config_to_dict,
     honest_ecr,
     pack_multihop,
 )
-from latent_working_memory.v3_3_1.attention import (
-    prefill_units,
-    suffix_forward,
-)
+from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
 
 
+WRAPPING_PRESETS = (
+    WrappingConfig(wrap_coarse=False, wrap_fine=True, wrap_memory=True, num_sink_tokens=4),
+    WrappingConfig(wrap_coarse=True, wrap_fine=True, wrap_memory=False),
+    WrappingConfig(wrap_coarse=False, wrap_fine=False, wrap_memory=False, num_sink_tokens=2),
+)
+
+
 def tiny_model(
-    stage="stage_c", *, model_options=None, loop_options=None, training_options=None, tokenizer=None
+    stage="stage_c", *, encoding=None, wrapping=None, expansion=None, compute=None,
+    encoder_dropout=0.0, objective=None, num_hidden_layers=2,
 ):
     torch.manual_seed(21)
     cfg = Qwen3Config(
-        num_hidden_layers=2,
+        num_hidden_layers=num_hidden_layers,
         hidden_size=64,
         intermediate_size=128,
         num_attention_heads=4,
@@ -41,22 +53,21 @@ def tiny_model(
         vocab_size=256,
         attn_implementation="sdpa",
     )
-    options = {
-        "num_coarse_tokens": 3,
-        "backbone_dtype": "float32",
-        "m1_lora_rank": 4,
-        "m5_lora_rank": 4,
-        "m1_lora_alpha": 8,
-        "m5_lora_alpha": 8,
-        "m5_lora_dropout": 0.0,
-        **(model_options or {}),
-    }
     exp = ExperimentConfig(
-        model=ModelConfig(**options),
-        loop=LoopConfig(**(loop_options or {})),
-        training=TrainingConfig(stage=stage, **(training_options or {})),
+        stage=stage,
+        model=ModelConfig(
+            encoding=encoding or EncodingConfig(num_coarse_tokens=3),
+            wrapping=wrapping or WrappingConfig(),
+            expansion=expansion or ExpansionConfig(),
+            lora=ModelLoraConfig(
+                encoder=AdapterLoraConfig(rank=4, alpha=8, dropout=encoder_dropout),
+                decoder=AdapterLoraConfig(rank=4, alpha=8),
+            ),
+        ),
+        compute=compute or ComputeConfig(dtype="float32", attention_implementation="sdpa"),
+        training=TrainingConfig.for_stage(stage, **({"objective": objective} if objective else {})),
     )
-    return MemoryCoupledLatentLoopModel(exp, Qwen3ForCausalLM(cfg), tokenizer)
+    return MemoryCoupledLatentLoopModel(exp, Qwen3ForCausalLM(cfg))
 
 
 def tiny_sample(n=4):
@@ -72,38 +83,54 @@ def tiny_sample(n=4):
 
 
 @pytest.mark.parametrize(
-    "kind,drop", [("private_sink", False), ("symmetric_bounds", False), ("symmetric_bounds", True)]
+    ("wrapping", "coarse_drop", "fine_drop", "parameter_names"),
+    [
+        (WRAPPING_PRESETS[0], 4, 0, {"fine_start", "fine_end", "mem_start", "mem_end", "sink"}),
+        (WRAPPING_PRESETS[1], 0, 0, {"coarse_start", "coarse_end", "fine_start", "fine_end"}),
+        (WRAPPING_PRESETS[2], 2, 2, {"sink"}),
+    ],
 )
 @torch.no_grad()
-def test_compact_rope_against_full_sequence(kind, drop):
-    options = {"m4_type": kind, "drop_coarse_start_kv": drop, "num_sink_tokens": 4}
-    model = tiny_model(model_options=options).eval()
-    decoder, bounds = model.decoder, model.m4
-    d = decoder.config.hidden_size
-    units = [torch.randn(13, d)] + [bounds.coarse(torch.randn(3, d)) for _ in range(2)]
-    drops = [0, bounds.drop_prefix, bounds.drop_prefix]
-    original = prefill_units(decoder, units, drops)
-    units[1], drops[1] = bounds.fine(torch.randn(7, d)), 0
-    recomputed = prefill_units(decoder, units, drops)
-    for (old_k, old_v), (new_k, new_v) in zip(original[-1], recomputed[-1], strict=True):
-        assert torch.equal(old_k, new_k) and torch.equal(old_v, new_v)
+def test_compact_rope_against_full_sequence(wrapping, coarse_drop, fine_drop, parameter_names):
+    model = tiny_model(wrapping=wrapping).eval()
+    decoder, markers = model.decoder, model.m4
+    assert set(dict(markers.named_parameters())) == parameter_names
+    chunks = [Chunk(tuple(range(20, 27)), 7), Chunk(tuple(range(30, 38)), 8)]
+    system_ids, question_ids = tuple(range(1, 13)), (14, 15, 16, 17)
+    coarse = torch.randn(2, 3, decoder.config.hidden_size)
+    memory = model.prefill_memory(chunks, system_ids, coarse)
+    view = model._view(memory, {0})
+    # An expansion moves the remaining coarse unit without rebuilding its KV.
+    assert view.units[-1] is memory.coarse_kv[-1]
+    assert view.remaining == [1]
 
-    suffix = torch.randn(1, 4, d)
+    system, question = model._embed(system_ids), model._embed(question_ids)
+    if wrapping.wrap_memory:
+        system = torch.cat((system, markers.mem_start))
+        question = torch.cat((markers.mem_end, question))
+    suffix = model._question(question_ids)[None]
+    torch.testing.assert_close(suffix[0], question)
+    units = [system, markers.fine(model._embed(chunks[0].token_ids)), markers.coarse(coarse[1])]
+    drops = [0, fine_drop, coarse_drop]
     lengths = [len(u) for u in units]
-    columns = sum(lengths[:2]) + bounds.content_offset + torch.arange(3)
+    kept_lengths = [len(system), 7 + 2 * int(wrapping.wrap_fine), 3 + 2 * int(wrapping.wrap_coarse)]
+    assert [unit[0][0].size(2) for unit in view.units] == kept_lengths
+    assert model._ecr(memory, {0}) == 15 / (sum(kept_lengths) + int(wrapping.wrap_memory))
+    coarse_start = sum(kept_lengths[:2]) + int(wrapping.wrap_coarse)
+    assert view.columns == list(range(coarse_start, coarse_start + 3))
+    columns = torch.tensor(view.columns)
     rows = torch.tensor([1, 3])
-    # Reuse the unexpanded unit's original cache after moving it to a new compact position.
-    mixed = [original[0], recomputed[1], original[2]]
-    actual, slices = suffix_forward(decoder, mixed, suffix, (0,), rows, columns)
-    # HF native Qwen forward: the unit-local mask includes sinks; suffix rows cannot see them.
-    mask = torch.block_diag(*[torch.ones(n, n) for n in [*lengths, 4]]).tril().bool()
+    actual, slices = suffix_forward(decoder, view.units, suffix, (0,), rows, columns)
+    # HF native Qwen forward: the unit-local mask includes ephemeral sinks; suffix rows cannot see them.
+    suffix_length = suffix.size(1)
+    mask = torch.block_diag(*[torch.ones(n, n) for n in [*lengths, suffix_length]]).tril().bool()
     kept = torch.cat([torch.arange(n) >= cut for n, cut in zip(lengths, drops, strict=True)])
-    mask[-4:, :-4] = kept
+    mask[-suffix_length:, :-suffix_length] = kept
     pos, compact_start = [], 0
     for n, cut in zip(lengths, drops, strict=True):
         pos.append(torch.arange(n) + compact_start - cut)
         compact_start += n - cut
-    pos.append(torch.arange(4) + compact_start)
+    pos.append(torch.arange(suffix_length) + compact_start)
     decoder.set_attn_implementation("eager")
     mask4d = torch.zeros_like(mask, dtype=torch.float).masked_fill(~mask, -torch.inf)
     reference = decoder(
@@ -113,11 +140,25 @@ def test_compact_rope_against_full_sequence(kind, drop):
         use_cache=False,
         output_attentions=True,
     )
-    torch.testing.assert_close(actual, reference.last_hidden_state[:, -4:])
-    # Physical reference indices exclude the four private sinks or the symmetric start marker.
-    ref_cols = sum(lengths[:2]) + (4 if kind == "private_sink" else 1) + torch.arange(3)
-    ref_probs = reference.attentions[0][:, :, -4:][:, :, rows[:, None], ref_cols]
+    torch.testing.assert_close(actual, reference.last_hidden_state[:, -suffix_length:])
+    # Physical reference indices include the ephemeral sinks discarded from the compact KV.
+    ref_cols = columns + sum(drops)
+    ref_probs = reference.attentions[0][:, :, -suffix_length:][:, :, rows[:, None], ref_cols]
     torch.testing.assert_close(slices[0], ref_probs)
+
+
+def test_wrapping_disables_sink_when_both_chunk_types_are_wrapped():
+    wrapping = WrappingConfig(wrap_coarse=True, wrap_fine=True, num_sink_tokens=4)
+    assert wrapping.num_sink_tokens == 0
+    assert wrapping.enable_sink is False
+
+
+def test_inner_attention_router_layers():
+    assert tiny_model(num_hidden_layers=4).router_layers == (2, 3)
+    model = tiny_model(expansion=ExpansionConfig(router_layers=(0, 1)))
+    assert model.router_layers == (0, 1)
+    with pytest.raises(ValueError, match="router_layers"):
+        tiny_model(expansion=ExpansionConfig(router_layers=(2,)))
 
 
 @torch.no_grad()
@@ -132,23 +173,21 @@ def test_candidate_matrix():
         torch.testing.assert_close(pool(x), torch.stack(expected))
 
     chunks = [Chunk(tuple(range(n)), n) for n in (3, 7)]
-    for m2, m4, m8, scope in product(
+    for m2, wrapping, router, readout in product(
         ("mean_pool", "gist"),
-        ("private_sink", "symmetric_bounds"),
-        ("attention", "dual_tower"),
-        ("last_token", "all_tokens"),
+        WRAPPING_PRESETS[:2],
+        ("inner_attention", "similarity"),
+        ("last_token", "all_mean", "all_weighted"),
     ):
-        options = {
-            "m2_type": m2,
-            "m4_type": m4,
-            "m8_type": m8,
-            "readout_scope": scope,
-            "num_latent_tokens": 0 if m2 == "gist" and m8 == "dual_tower" else 2,
-            "halt_pool": "attention" if m8 == "attention" else "mean",
-        }
-        model = tiny_model(model_options=options).eval()
+        model = tiny_model(
+            encoding=EncodingConfig(num_coarse_tokens=3, pooling_type=m2),
+            wrapping=wrapping,
+            expansion=ExpansionConfig(router_type=router, latent_readout=readout),
+        ).eval()
+        assert model.router_layers == ((1,) if router == "inner_attention" else ())
+        assert (model.m9.weights is not None) == (readout == "all_weighted")
         memory = model.prefill_memory(chunks, system_ids=(1, 2))
-        if m4 == "symmetric_bounds" and m8 == "attention":
+        if wrapping.wrap_coarse and router == "inner_attention":
             # Two system tokens, then [start, three content positions, end] per chunk.
             assert model._view(memory, set()).columns == [3, 4, 5, 8, 9, 10]
         result = model.read_loop(memory, (11, 12), max_new_tokens=1)
@@ -167,15 +206,13 @@ class ActionCodec:
 def test_read_loops_and_ecr():
     chunks = [Chunk((10, 11, 12), 3), Chunk((90, 91, 20, 21, 22, 23), 4), Chunk((30, 31), 2)]
     model = tiny_model(
-        model_options={"m4_type": "private_sink", "num_coarse_tokens": 2},
-        loop_options={
-            "max_rounds": 3,
-            "cum_prob_threshold": 1.0,
-            "max_expand_per_round": 2,
-            "max_total_expanded": 3,
-            "max_cached_expanded": 1,
-            "halt_threshold": 0.5,
-        },
+        encoding=EncodingConfig(num_coarse_tokens=2),
+        expansion=ExpansionConfig(
+            cum_prob_threshold=1.0, max_expand_per_round=2, max_total_expanded=3,
+        ),
+        compute=ComputeConfig(
+            dtype="float32", attention_implementation="sdpa", max_cached_expanded=1,
+        ),
     ).eval()
     system, question = (1, 2), (5, 6)
     memory = model.prefill_memory(chunks, system)
@@ -220,19 +257,22 @@ def test_contextualized_mask_matches_4d_reference(m2_type):
     chunks = [Chunk((10, 11, 12), 3), Chunk((20, 21, 22, 23, 24), 5), Chunk((30, 31), 2)]
     m = 2
     model = tiny_model(
-        model_options={"encoding_mask_type": "contextualized", "m2_type": m2_type, "num_coarse_tokens": m}
+        encoding=EncodingConfig(
+            num_coarse_tokens=m, mask_type="chunk_contextualized", pooling_type=m2_type,
+        ),
     ).eval()
     decoder = model.decoder
     decoder.set_attn_implementation("eager")
     actual = model.encode_chunks(chunks)
     assert torch.allclose(model.encode_chunks(chunks, (0, 2)), actual[[0, 2]], atol=1e-6, rtol=1e-5)
 
-    model._activate("compressor")
+    model._activate("encoder")
     raw = [model._embed(c.token_ids) for c in chunks]
     if m2_type == "mean_pool":
         hidden = decoder(inputs_embeds=torch.cat(raw)[None], use_cache=False).last_hidden_state[0]
         offsets = [0, 3, 8, 10]
-        expected = model.m3(torch.stack([model.m2(hidden[a:b]) for a, b in zip(offsets, offsets[1:])]))
+        pooled = [model.m2(hidden[a:b]) for a, b in zip(offsets, offsets[1:])]
+        expected = model.m3(torch.stack(pooled))
         torch.testing.assert_close(actual, expected)
         return
 
@@ -252,7 +292,9 @@ def test_contextualized_mask_matches_4d_reference(m2_type):
         raw_pos += n
     mask = torch.zeros(cursor, cursor, dtype=torch.bool)
     for r_slice, g_slice in spans:
-        mask[r_slice, : r_slice.stop] = torch.tril(torch.ones(r_slice.stop, r_slice.stop, dtype=torch.bool))[r_slice]
+        mask[r_slice, : r_slice.stop] = torch.tril(
+            torch.ones(r_slice.stop, r_slice.stop, dtype=torch.bool)
+        )[r_slice]
         for row in range(r_slice.start, r_slice.stop):
             allowed = torch.tensor([c in raw_cols and c <= row for c in range(cursor)])
             mask[row] = allowed
@@ -275,18 +317,15 @@ def test_contextualized_mask_matches_4d_reference(m2_type):
         ("qa_collab", 0.2, 4, "chunk_independent", "mean_pool"),
         ("zero_expand_reg", 0.15, 9, "chunk_independent", "mean_pool"),
         ("qa_collab", 0.0, 9, "chunk_independent", "mean_pool"),
-        ("qa_collab", 0.2, 7, "contextualized", "gist"),
-        ("qa_collab", 0.0, 7, "contextualized", "mean_pool"),
+        ("qa_collab", 0.2, 7, "chunk_contextualized", "gist"),
+        ("qa_collab", 0.0, 7, "chunk_contextualized", "mean_pool"),
     ],
 )
 def test_gradcache_matches_autograd(kind, dropout, n, mask_type, m2_type):
     model = tiny_model(
-        model_options={
-            "m1_lora_dropout": dropout,
-            "encoding_mask_type": mask_type,
-            "m2_type": m2_type,
-            "m8_type": "dual_tower",
-        }
+        encoding=EncodingConfig(num_coarse_tokens=3, mask_type=mask_type, pooling_type=m2_type),
+        expansion=ExpansionConfig(router_type="similarity"),
+        encoder_dropout=dropout,
     )
     engine = TrainingEngine(model)
     sample = {**tiny_sample(n), "kind": kind}
@@ -320,12 +359,10 @@ def test_c2_blocks_route_gradients():
     # With raw KV for all candidates, answer CE reaches C only through the soft gate.
     for control in ("full", "c2_no_route_grad"):
         model = tiny_model(
-            loop_options={"max_rounds": 1},
-            training_options={
-                "attribution_control": control,
-                "halt_weight": 0.0,
-                "route_weight": 0.0,
-            },
+            expansion=ExpansionConfig(max_rounds=1),
+            objective=StageCObjectiveConfig(
+                attribution_control=control, halt_weight=0.0, route_weight=0.0,
+            ),
         )
         sample = tiny_sample(4)
         coarse = model.encode_chunks(sample["chunks"]).detach().requires_grad_()
@@ -334,6 +371,26 @@ def test_c2_blocks_route_gradients():
         assert (gradient is not None and bool(gradient.norm())) == (control == "full")
         direct = model.forward_stage_c({**sample, "kind": "zero_expand_reg"}, coarse)
         assert torch.autograd.grad(direct, coarse)[0].norm() > 0
+
+
+@pytest.mark.parametrize(
+    ("control", "expected_m7_rows", "expected_m9_rows"),
+    [("full", [3], [3, 3]), ("c3_single_step_q", [], [1])],
+)
+@torch.no_grad()
+def test_stage_c_decision_readout(control, expected_m7_rows, expected_m9_rows):
+    model = tiny_model(
+        expansion=ExpansionConfig(num_latent_tokens=3),
+        objective=StageCObjectiveConfig(attribution_control=control),
+    ).eval()
+    m7_rows, m9_rows = [], []
+    with (
+        model.m7.register_forward_pre_hook(lambda _, args: m7_rows.append(args[0].size(0))),
+        model.m9.register_forward_pre_hook(lambda _, args: m9_rows.append(args[0].size(1))),
+    ):
+        model.forward_stage_c(tiny_sample())
+    assert m7_rows == expected_m7_rows
+    assert m9_rows == expected_m9_rows
 
 
 def test_engine_step_and_stage_checkpoints(tmp_path):
@@ -353,43 +410,61 @@ def test_engine_step_and_stage_checkpoints(tmp_path):
         assert metrics["grad_norm"] > 0 and torch.isfinite(torch.tensor(metrics["loss"]))
         previous = model.trainable_state_dict()
         path = engine.save_checkpoint(tmp_path / stage)
+        assert torch.load(path, weights_only=False)["config"] == config_to_dict(model.config)
         resumed = TrainingEngine(tiny_model(stage))
         assert resumed.load_checkpoint(path) == 1 and resumed.optimizer.state
         for name, weight in resumed.model.trainable_state_dict().items():
             assert torch.equal(weight, previous[name])
 
 
+def test_checkpoint_compatibility(tmp_path):
+    source = TrainingEngine(tiny_model("stage0"))
+    path = source.save_checkpoint(tmp_path)
+    compute = replace(source.model.config.compute, attention_implementation="eager")
+    target = TrainingEngine(tiny_model("stage_a", compute=compute, encoder_dropout=0.2))
+    assert target.load_checkpoint(path, resume=False) == 0
+
+    with pytest.raises(ValueError, match="same experiment config and world size"):
+        TrainingEngine(tiny_model("stage0", compute=compute)).load_checkpoint(path, resume=True)
+    target = TrainingEngine(tiny_model("stage_a", expansion=ExpansionConfig(max_rounds=4)))
+    with pytest.raises(ValueError, match="configuration differs"):
+        target.load_checkpoint(path, resume=False)
+
+
 def test_chunk_boundaries_ecr_and_dispersion():
-    cfg = ChunkingConfig(max_chunk_tokens=16)
+    max_chunk_tokens = 16
     paragraphs = [list(range(9)), list(range(9, 21)), list(range(21, 41))]
     header = (90, 91, 92, 93)
-    chunks = chunk_document(paragraphs, cfg, continuation_header=header)
+    chunks = chunk_document(paragraphs, max_chunk_tokens, continuation_header=header)
     assert all(len(chunk.token_ids) <= 16 for chunk in chunks)
     assert chunks[0].token_ids == tuple(paragraphs[0])
     assert all(chunk.token_ids[:4] == header for chunk in chunks[1:])
     original = [token for chunk in chunks for token in chunk.token_ids[-chunk.raw_token_count :]]
     assert original == list(range(41))
-    assert chunk_document(paragraphs[:2], cfg)[1].token_ids == tuple(paragraphs[1])
+    assert chunk_document(paragraphs[:2], max_chunk_tokens)[1].token_ids == tuple(paragraphs[1])
 
-    for m4, drop, width in (
-        ("private_sink", False, 4),
-        ("symmetric_bounds", False, 6),
-        ("symmetric_bounds", True, 5),
-    ):
-        cfg_model = ModelConfig(num_coarse_tokens=4, m4_type=m4, drop_coarse_start_kv=drop)
-        mixed = (len(chunks) - 1) * width + len(chunks[1].token_ids) + 2
-        assert honest_ecr(chunks, {1}, cfg_model.coarse_unit_tokens, id_tokens=3) == 41 / (
-            mixed + 3
+    for wrapping, width, fine_extra in zip(WRAPPING_PRESETS, (4, 6, 4), (2, 2, 0), strict=True):
+        cfg_model = ModelConfig(
+            encoding=EncodingConfig(num_coarse_tokens=4),
+            wrapping=wrapping,
         )
+        mixed = (len(chunks) - 1) * width + len(chunks[1].token_ids) + fine_extra
+        assert honest_ecr(
+            chunks, {1}, cfg_model.coarse_unit_tokens, id_tokens=3, wrap_fine=wrapping.wrap_fine,
+        ) == 41 / (mixed + 3)
+    with pytest.raises(ValueError, match="wrap_fine"):
+        honest_ecr(chunks, {1}, 4, wrap_fine=0)
 
     paragraphs = [(i,) * 3 for i in range(10)]
     dispersed = 0
     for index in range(20):
-        packed, evidence = pack_multihop(paragraphs, [2, 6, 8], index, cfg)
+        packed, evidence = pack_multihop(paragraphs, [2, 6, 8], index, max_chunk_tokens)
         assert all(len(chunk.token_ids) <= 16 for chunk in packed)
         tokens = [token for chunk in packed for token in chunk.token_ids]
         assert sorted(tokens) == [i for i in range(10) for _ in range(3)]
         assert all(chunk.token_ids.count(i) in (0, 3) for chunk in packed for i in range(10))
-        assert evidence == {j for j, chunk in enumerate(packed) if {2, 6, 8} & set(chunk.token_ids)}
+        assert evidence == {
+            j for j, chunk in enumerate(packed) if {2, 6, 8} & set(chunk.token_ids)
+        }
         dispersed += len(evidence) == 3
     assert dispersed == 18

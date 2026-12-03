@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 import time
 
@@ -12,7 +12,7 @@ from transformers import AutoTokenizer, set_seed
 
 from latent_working_memory.runtime import initialize_device
 from latent_working_memory.v3_1_1.io import write_json
-from ..config import load_config
+from ..config import load_config, save_config
 from ..engine import TrainingEngine
 from ..model import MemoryCoupledLatentLoopModel
 from .data import MixedSampleCursor
@@ -50,15 +50,15 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
     """单进程可直接调用。多卡由 torchrun 设置 rank 并启动相同的函数。"""
     plan_dir = Path(plan_dir).expanduser().resolve()
     config = load_config(plan_dir / "config.json")
-    training = config.training
+    run, loop = config.training.run, config.training.loop
     output_dir = plan_dir.parent / "train"
-    if training.run_id is not None:
-        run_dir = Path(training.output_root).expanduser().resolve() / training.run_id
+    if run.run_id is not None:
+        run_dir = Path(run.output_root).expanduser().resolve() / run.run_id
         if plan_dir != run_dir / "plan":
             raise ValueError("training plan differs from its configured run directory")
     if resume != (checkpoint is not None) or (resume and init_checkpoint is not None):
         raise ValueError("use --resume with --checkpoint, or --init-checkpoint for a fresh stage")
-    inherited = init_checkpoint or training.init_checkpoint
+    inherited = init_checkpoint or run.init_checkpoint
     if resume:
         checkpoint = checkpoint_file(checkpoint)
         if checkpoint.parent.parent != output_dir / "checkpoints":
@@ -79,21 +79,21 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         )
     ):
         raise FileExistsError(f"training results exist at {output_dir}; use --resume")
-    elif training.stage != "stage0" and inherited is None:
-        raise ValueError(f"{training.stage} requires an --init-checkpoint from its preceding stage")
+    elif config.stage != "stage0" and inherited is None:
+        raise ValueError(f"{config.stage} requires an --init-checkpoint from its preceding stage")
 
     if init_checkpoint is not None:
-        training = replace(training, init_checkpoint=str(checkpoint_file(init_checkpoint)))
-        config = replace(config, training=training)
+        run = replace(run, init_checkpoint=str(checkpoint_file(init_checkpoint)))
+        config = replace(config, training=replace(config.training, run=run))
     device = initialize_device(device)
     set_seed(config.seed)
     tokenizer = AutoTokenizer.from_pretrained(
-        config.model.model_name_or_path, local_files_only=True
+        config.model_name_or_path, local_files_only=True
     )
     cursor = MixedSampleCursor(config, tokenizer)
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
     engine = TrainingEngine(model, device)
-    set_seed(config.seed + engine.rank)
+    set_seed((config.seed + engine.rank) % 2**32)
     if resume:
         engine.load_checkpoint(checkpoint, resume=True)
         saved_dir = output_dir / "checkpoints" / f"global_step_{engine.completed_steps}"
@@ -109,7 +109,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         with _primary_io(engine) as primary:
             if primary:
                 if init_checkpoint is not None:
-                    write_json(plan_dir / "config.json", asdict(config))
+                    save_config(config, plan_dir / "config.json")
                 output_dir.mkdir(parents=True, exist_ok=True)
                 record = stack.enter_context(
                     tracking_run(
@@ -120,7 +120,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                         engine.completed_steps if resume else None,
                     )
                 )
-        while engine.completed_steps < training.total_steps:
+        while engine.completed_steps < loop.total_steps:
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
@@ -145,16 +145,16 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
             values["resources/step_seconds"] = resources[0].item()
             if device.type == "cuda":
                 values["resources/peak_memory_gib"] = resources[1].item()
-            final = step == training.total_steps
-            if cursor.dev_pools and (step % training.dev_every == 0 or final):
+            final = step == loop.total_steps
+            if cursor.dev_pools and (step % loop.dev_every == 0 or final):
                 values.update(validate(model, step, cursor.dev_pools))
             with _primary_io(engine) as primary:
                 if primary:
                     record(step, values)
                     print(
-                        f"step {step}/{training.total_steps} loss={scalars['loss']:.5f}", flush=True
+                        f"step {step}/{loop.total_steps} loss={scalars['loss']:.5f}", flush=True
                     )
-            if final or step % training.save_every == 0:
+            if final or step % loop.save_every == 0:
                 checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict())
 
         summary = {

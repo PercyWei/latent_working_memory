@@ -46,22 +46,22 @@ def main(argv=None):
             raise ValueError("resume requires train/checkpoints/global_step_<step>/state.pt")
         run_dir = checkpoint.parents[3]
     else:
-        config = load_config(args.config or "configs/v3-3-1/stage0.json")
-        training = config.training
+        config = load_config(args.config or "configs/v3_3_1/stage0.json")
+        run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
-        run_id = args.run_id or training.run_id or (
-            f"latent-loop_m{config.model.num_coarse_tokens}_{training.stage}_{stamp}"
+        run_id = args.run_id or run.run_id or (
+            f"latent-loop_m{config.model.encoding.num_coarse_tokens}_{config.stage}_{stamp}"
         )
-        inherited = args.init_checkpoint or training.init_checkpoint
-        if training.stage != "stage0" and not inherited:
-            parser.error(f"{training.stage} requires --init-checkpoint")
-        training = replace(
-            training,
+        inherited = args.init_checkpoint or run.init_checkpoint
+        if config.stage != "stage0" and not inherited:
+            parser.error(f"{config.stage} requires --init-checkpoint")
+        run = replace(
+            run,
             run_id=run_id,
             init_checkpoint=str(checkpoint_file(inherited)) if inherited else None,
         )
-        config = replace(config, training=training)
-        run_dir = Path(training.output_root).expanduser().resolve() / run_id
+        config = replace(config, training=replace(config.training, run=run))
+        run_dir = Path(run.output_root).expanduser().resolve() / run_id
     plan = run_dir / "plan"
     output = run_dir / "train"
     with run_lock(run_dir, exclusive=True):

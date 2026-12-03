@@ -35,7 +35,7 @@ def _finish_layer(layer, hidden, attended):
 
 
 def prefill_units(decoder, units, drop_prefix=None) -> list[UnitKV]:
-    """独立因果批预填。右侧 padding 不可被真实位置读取，私有首部在局部前向后丢弃。"""
+    """独立因果批预填。右侧 padding 不可被真实位置读取，ephemeral sink 前缀在局部前向后丢弃。"""
     if not units:
         return []
     lengths = [len(unit) for unit in units]
@@ -56,7 +56,7 @@ def prefill_units(decoder, units, drop_prefix=None) -> list[UnitKV]:
     for index, layer in enumerate(decoder.layers):
         q, k_pre, v = _qkv(layer, hidden)
         for row, (start, end) in enumerate(spans):
-            # clone 让缓存实际释放私有 sink 与 padding 的底层存储。
+            # clone 让缓存实际释放 ephemeral sink 与 padding 的底层存储。
             caches[row].append(
                 (
                     k_pre[row : row + 1, :, start:end].clone(),
@@ -177,14 +177,19 @@ def contextualized_encode(
         m = gist_weight.size(0)
         gist_hidden = gist_weight.to(dtype).unsqueeze(0).expand(len(target_indices), -1, -1)
         gist_pos = torch.stack(
-            [torch.arange(offsets[j + 1], offsets[j + 1] + m, device=device) for j in target_indices]
+            [
+                torch.arange(offsets[j + 1], offsets[j + 1] + m, device=device)
+                for j in target_indices
+            ]
         )
         gist_cos, gist_sin = decoder.rotary_emb(gist_hidden, gist_pos)
         lengths = [offsets[j + 1] - offsets[j] for j in target_indices]
         max_len = max(lengths)
         gather_idx = torch.zeros((len(target_indices), max_len), device=device, dtype=torch.long)
         for row, (j, length) in enumerate(zip(target_indices, lengths, strict=True)):
-            gather_idx[row, max_len - length :] = torch.arange(offsets[j], offsets[j + 1], device=device)
+            gather_idx[row, max_len - length :] = torch.arange(
+                offsets[j], offsets[j + 1], device=device,
+            )
         cols = torch.arange(max_len + m, device=device)
         pad_mask = cols[None, :] < (max_len - torch.tensor(lengths, device=device)[:, None])
         future_mask = cols[None, :] > (max_len + torch.arange(m, device=device)[:, None])

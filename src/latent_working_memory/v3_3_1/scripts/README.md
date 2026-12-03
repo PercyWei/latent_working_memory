@@ -2,9 +2,11 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261202 21:25:00 Asia/Shanghai
+最后修订时间：20261203 00:21:24 Asia/Shanghai
 
-计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3-3-1/`](../../../../configs/v3-3-1/stage0.json)。所有脚本统一从项目根目录 `.venv` 执行（`uv run --frozen`），GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（仅限物理卡 `0` 与 `1`）。
+计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有脚本统一从项目根目录 `.venv` 执行（`uv run --frozen`），GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（仅限物理卡 `0` 与 `1`）。
+
+`train.sh` 依据配置顶层的 `stage` 启动，默认读取 `configs/v3_3_1/stage0.json`。运行前设置 `model_name_or_path` 与 `training.data` 中的样本路径。`--run-id` 和 `--init-checkpoint` 分别覆盖 `training.run.run_id` 与 `training.run.init_checkpoint`，Stage 0 从基座开始训练。续训从已有运行计划读取配置。
 
 ## 1. 脚本总览
 
@@ -44,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/prepare_loo.sh" \
 
 # 2) Stage 0 训练（单配置自动完成 0.1 投影预热 → 0.2 解冻 M1）
 CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/train.sh" \
-  --config configs/v3-3-1/stage0.json --run-id writer
+  --config configs/v3_3_1/stage0.json --run-id writer
 
 # 3) 基于 Stage 0 终态 checkpoint 做 0-展开 Hard/Easy 分桶（加 --ecot 生成 E-CoT 轨迹）
 ckpt=artifacts/v3-3-1/writer/train/checkpoints/global_step_1000/state.pt
@@ -55,7 +57,7 @@ CUDA_VISIBLE_DEVICES=0 bash "$scripts/prepare_bucket.sh" \
 
 # 4) 推进 Stage A → B / B-Explicit → C，支持中断续训
 CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/train.sh" \
-  --config configs/v3-3-1/stage_a.json --run-id reader --init-checkpoint "$ckpt"
+  --config configs/v3_3_1/stage_a.json --run-id reader --init-checkpoint "$ckpt"
 CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/train.sh" \
   --resume --checkpoint artifacts/v3-3-1/reader/train/checkpoints/global_step_200/state.pt
 ```

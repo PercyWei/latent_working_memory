@@ -35,14 +35,14 @@ class ContextBudgetError(ValueError):
     """完整 QA 证据放不进当前课程窗口。"""
 
 
-def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0):
+def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
     """优先保留所有支撑段，按完整段落填充剩余预算，映射段级监督至块。"""
-    width = config.chunking.max_chunk_tokens
+    width = config.model.encoding.max_chunk_tokens
     pieces = []
     for para in row["paragraphs"]:
         ids = _encode(tokenizer, paragraph_text(para))
         header = _encode(tokenizer, f"[{para['title']}]\n") if len(ids) > width else []
-        pieces.append(chunk_document([ids], config.chunking, _continuation_header(header, width)))
+        pieces.append(chunk_document([ids], width, _continuation_header(header, width)))
     sizes = [sum(len(c.token_ids) for c in parts) for parts in pieces]
     support = row["supporting_indices"]
     if any(not 0 <= j < len(pieces) for j in support):
@@ -62,13 +62,16 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0):
     selected = sorted(chosen)
     local = {j: i for i, j in enumerate(selected)}
     mapping = {}
+    if dispersion_ratio is None:
+        dispersion_ratio = config.training.data.dispersion_ratio
     packed, _ = pack_multihop(
         [pieces[j][0].token_ids for j in selected],
         [local[j] for j in support],
         multihop_index,
-        config.chunking,
-        seed,
-        mapping,
+        max_chunk_tokens=width,
+        dispersion_ratio=dispersion_ratio,
+        seed=seed,
+        paragraph_to_chunk=mapping,
     )
     # 长段首块已占满，独占一个打包位置。就地接回续块，保持段内顺序。
     long = {mapping[local[j]]: pieces[j] for j in selected if len(pieces[j]) > 1}
@@ -99,7 +102,7 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0):
             for i in mapped[j]:
                 block_scores[i] = max(block_scores[i], scores[j])
         sample["loo_scores"] = block_scores
-    if "actions" in row and config.training.stage == "stage_b_explicit":
+    if "actions" in row and config.stage == "stage_b_explicit":
         expanded, actions = set(), []
         for action in row["actions"]:
             tag = re.search(r"<expand>\s*(\d+)\s*</expand>\s*$", action)
@@ -112,7 +115,7 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0):
                         prefix = ""
             else:
                 actions.append(action)
-        if len(actions) > config.loop.max_rounds:
+        if len(actions) > config.model.expansion.max_rounds:
             raise ValueError("packed E-CoT actions exceed max_rounds")
         sample["actions"] = actions
     return sample
@@ -129,8 +132,9 @@ def lm_chunks(row, tokenizer, config, cap):
         remaining -= len(paragraphs[-1])
         if not remaining:
             break
-    header = _continuation_header(header, config.chunking.max_chunk_tokens)
-    chunks = chunk_document(paragraphs, config.chunking, header)
+    width = config.model.encoding.max_chunk_tokens
+    header = _continuation_header(header, width)
+    chunks = chunk_document(paragraphs, width, header)
     result, remaining = [], cap
     for chunk in chunks:
         size = min(len(chunk.token_ids), remaining)

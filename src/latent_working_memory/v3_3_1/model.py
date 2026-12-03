@@ -13,9 +13,9 @@ from torch import Tensor, nn
 from torch.nn.utils.rnn import pad_sequence
 from transformers import Qwen3ForCausalLM
 
-from .attention import UnitKV, contextualized_encode, prefill_units, suffix_forward
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
+from .attention import UnitKV, contextualized_encode, prefill_units, suffix_forward
 from .config import ExperimentConfig
 from .losses import (
     answer_loss,
@@ -28,14 +28,14 @@ from .losses import (
 )
 from .modules import (
     AdaptiveMeanPoolCompressor,
-    AttentionRouter,
-    BoundarySinkEmbeddings,
     CrossSpaceProjector,
-    DualTowerRouter,
     GistCompressor,
     HaltingGateHead,
+    InnerAttentionRouter,
     InterRoundResidual,
     LatentTokenEmbeddings,
+    SimilarityRouter,
+    TokenWrapping,
 )
 
 
@@ -70,8 +70,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         super().__init__()
         self.config = config
         self.tokenizer = tokenizer
-        m = config.model
-        dtype = getattr(torch, m.backbone_dtype)
+        encoding = config.model.encoding
+        expansion, lora = config.model.expansion, config.model.lora
+        dtype = getattr(torch, config.compute.dtype)
         if device is None:
             device = (
                 backbone.device
@@ -81,16 +82,15 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 else "cpu"
             )
         device = torch.device(device)
+        backend = self._attention_implementation(device)
         if device.type == "cuda":
             device = initialize_device(device)
-            if dtype != torch.bfloat16:
-                raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
         if backbone is None:
             backbone = Qwen3ForCausalLM.from_pretrained(
-                m.model_name_or_path,
+                config.model_name_or_path,
                 local_files_only=True,
                 dtype=dtype,
-                attn_implementation="flash_attention_2" if device.type == "cuda" else "sdpa",
+                attn_implementation=backend,
                 device_map={"": device},
             )
         base = backbone.config
@@ -100,66 +100,83 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("compact prefill requires fixed default RoPE")
         if base.attention_dropout:
             raise ValueError("chunk replay requires zero backbone attention dropout")
-        self.router_layers = m.router_layers or (base.num_hidden_layers - 1,)
-        if max(self.router_layers) >= base.num_hidden_layers:
-            raise ValueError("router_layers exceeds Qwen3 layer count")
+        if expansion.router_type == "inner_attention":
+            self.router_layers = (
+                expansion.router_layers
+                if expansion.router_layers is not None
+                else tuple(range(base.num_hidden_layers // 2, base.num_hidden_layers))
+            )
+            if max(self.router_layers) >= base.num_hidden_layers:
+                raise ValueError("router_layers exceeds Qwen3 layer count")
+        else:
+            self.router_layers = ()
 
         # 只转换权重；RoPE 的 FP32 inv_freq 在长上下文上需要保留原有精度。
         backbone.requires_grad_(False)
         for p in backbone.parameters():
             if p.dtype != dtype:
                 p.data = p.data.to(dtype)
-        projections = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        projections = list(lora.target_modules)
         self.backbone = get_peft_model(
             backbone,
             LoraConfig(
-                r=m.m1_lora_rank,
-                lora_alpha=m.m1_lora_alpha,
-                lora_dropout=m.m1_lora_dropout,
+                r=lora.encoder.rank,
+                lora_alpha=lora.encoder.alpha,
+                lora_dropout=lora.encoder.dropout,
                 target_modules=projections,
             ),
-            adapter_name="compressor",
+            adapter_name="encoder",
         )
         self.backbone.add_adapter(
             "decoder",
             LoraConfig(
-                r=m.m5_lora_rank,
-                lora_alpha=m.m5_lora_alpha,
-                lora_dropout=m.m5_lora_dropout,
+                r=lora.decoder.rank,
+                lora_alpha=lora.decoder.alpha,
+                lora_dropout=lora.decoder.dropout,
                 target_modules=projections,
             ),
         )
         d = base.hidden_size
         self.m2 = (
-            AdaptiveMeanPoolCompressor(m.num_coarse_tokens)
-            if m.m2_type == "mean_pool"
-            else GistCompressor(m.num_coarse_tokens, d)
+            AdaptiveMeanPoolCompressor(encoding.num_coarse_tokens)
+            if encoding.pooling_type == "mean_pool"
+            else GistCompressor(encoding.num_coarse_tokens, d)
         )
         self.m3 = CrossSpaceProjector(d)
-        self.m4 = BoundarySinkEmbeddings(d, m.m4_type, m.num_sink_tokens, m.drop_coarse_start_kv)
-        self.m6 = LatentTokenEmbeddings(m.num_latent_tokens, d)
+        self.m4 = TokenWrapping(d, config.model.wrapping)
+        self.m6 = LatentTokenEmbeddings(expansion.num_latent_tokens, d)
         self.m7 = InterRoundResidual(d)
         self.m8 = (
-            AttentionRouter(self.router_layers, base.num_attention_heads, m.readout_scope)
-            if m.m8_type == "attention"
-            else DualTowerRouter(d, m.readout_scope)
+            InnerAttentionRouter(
+                self.router_layers, base.num_attention_heads, expansion.latent_readout
+            )
+            if expansion.router_type == "inner_attention"
+            else SimilarityRouter(d, expansion.latent_readout)
         )
-        self.m9 = HaltingGateHead(d, m.readout_scope, m.halt_pool)
+        self.m9 = HaltingGateHead(d, expansion.latent_readout)
         self._lora_layers = [
             layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
         ]
-        self.gate_temperature = config.training.gate_temperature
+        if config.stage == "stage_c":
+            self.gate_temperature = config.training.objective.gate_temperature
         self.place_on_device(device)
         self.configure_stage()
 
+    def _attention_implementation(self, device):
+        compute = self.config.compute
+        if device.type == "cuda" and compute.dtype != "bfloat16":
+            raise ValueError("CUDA execution requires compute.dtype=bfloat16")
+        if device.type != "cuda" and compute.attention_implementation == "flash_attention_2":
+            return "sdpa"
+        return compute.attention_implementation
+
     def place_on_device(self, device):
+        backend = self._attention_implementation(device)
         self.to(device)
-        if device.type == "cuda":
-            if self.decoder.embed_tokens.weight.dtype != torch.bfloat16:
-                raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
-            self.backbone.get_base_model().set_attn_implementation("flash_attention_2")
-        elif self.decoder.config._attn_implementation == "flash_attention_2":
-            self.backbone.get_base_model().set_attn_implementation("sdpa")
+        if device.type == "cuda" and self.decoder.embed_tokens.weight.dtype != torch.bfloat16:
+            raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
+        if self.decoder.config._attn_implementation != backend:
+            self.backbone.get_base_model().set_attn_implementation(backend)
 
     @property
     def decoder(self):
@@ -175,7 +192,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     def module_parameters(self):
         return {
-            "m1": self._adapter_parameters("compressor"),
+            "m1": self._adapter_parameters("encoder"),
             "m5": self._adapter_parameters("decoder"),
             **{
                 name: list(getattr(self, name).parameters())
@@ -184,10 +201,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         }
 
     def configure_stage(self, stage0_phase=None):
-        t = self.config.training
-        if t.stage == "stage0":
+        stage = self.config.stage
+        training = self.config.training
+        if stage == "stage0":
             if stage0_phase is None:
-                stage0_phase = 1 if t.stage0_warmup_steps else 2
+                warmup_steps = training.objective.warmup_steps(training.loop.total_steps)
+                stage0_phase = 1 if warmup_steps else 2
             if stage0_phase not in (1, 2):
                 raise ValueError("stage0_phase must be 1 or 2")
         elif stage0_phase is not None:
@@ -200,21 +219,22 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             "stage_b_explicit": {5},
             "stage_c": set(range(1, 10)),
         }
-        active = stages[t.stage]
-        if t.attribution_control == "c1_frozen_comp":
-            active -= {1, 2, 3}
-        elif t.attribution_control == "c3_single_step_q":
-            active = {1, 2, 3}
-        if self.config.model.num_latent_tokens == 0:
-            active -= {6, 7}
-        self._adapter_grad = {"compressor": 1 in active, "decoder": 5 in active}
+        active = stages[stage]
+        if stage == "stage_c":
+            control = training.objective.attribution_control
+            if control == "c1_frozen_comp":
+                active -= {1, 2, 3}
+            elif control == "c3_single_step_q":
+                active = {1, 2, 3}
+        self._adapter_grad = {"encoder": 1 in active, "decoder": 5 in active}
         for name, params in self.module_parameters().items():
             for p in params:
                 p.requires_grad_(int(name[1:]) in active)
-        if t.stage == "stage0":
-            self.m4.fine_start.requires_grad_(False)
-            self.m4.fine_end.requires_grad_(False)
-            if self.m4.private:
+        if stage == "stage0":
+            if self.m4.wrap_fine:
+                self.m4.fine_start.requires_grad_(False)
+                self.m4.fine_end.requires_grad_(False)
+            if self.m4.num_sink_tokens:
                 self.m4.sink.requires_grad_(False)
         self.train(self.training)
 
@@ -245,11 +265,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self._restore_adapter_grads()
 
     @contextmanager
-    def _compressor_scope(self):
-        # 检查点重算可能在切换到 decoder 后触发，须临时恢复 compressor 路由且不改 requires_grad。
+    def _encoder_scope(self):
+        # 检查点重算可能在切换到 decoder 后触发，须临时恢复 encoder 路由且不改 requires_grad。
         saved = [(layer._active_adapter, layer._disable_adapters) for layer in self._lora_layers]
         for layer in self._lora_layers:
-            layer._active_adapter = ["compressor"]
+            layer._active_adapter = ["encoder"]
             layer._disable_adapters = False
         try:
             yield
@@ -282,9 +302,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return self.decoder.embed_tokens(self._ids(ids))
 
     def encode_chunks(self, chunks, chunk_indices=None):
-        if not chunks or any(
-            len(c.token_ids) > self.config.chunking.max_chunk_tokens for c in chunks
-        ):
+        encoding, compute = self.config.model.encoding, self.config.compute
+        if not chunks or any(len(c.token_ids) > encoding.max_chunk_tokens for c in chunks):
             raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
         indices = tuple(range(len(chunks)) if chunk_indices is None else chunk_indices)
         if (
@@ -293,21 +312,22 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             or any(a >= b for a, b in zip(indices, indices[1:]))
         ):
             raise ValueError("chunk_indices must be nonempty, strictly increasing, and in range")
-        self._activate("compressor")
-        if self.config.model.encoding_mask_type == "contextualized":
+        self._activate("encoder")
+        if encoding.mask_type == "chunk_contextualized":
             gist = self.m2.weight if isinstance(self.m2, GistCompressor) else None
-            use_ckpt = torch.is_grad_enabled() and (
-                self._adapter_grad["compressor"] or (gist is not None and gist.requires_grad)
+            use_ckpt = compute.gradient_checkpointing and torch.is_grad_enabled() and (
+                self._adapter_grad["encoder"] or (gist is not None and gist.requires_grad)
             )
             raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
-            ctx = self._compressor_scope if use_ckpt else nullcontext
+            ctx = self._encoder_scope if use_ckpt else nullcontext
             encoded = contextualized_encode(self.decoder, raw, indices, gist, use_ckpt, ctx)
             if gist is not None:
                 return self.m3(encoded)
             return self.m3(torch.stack([self.m2(h) for h in encoded]))
         selected = [chunks[j] for j in indices]
-        width = self.config.training.recompute_batch_size
-        if self.training and self._adapter_grad["compressor"] and self.config.model.m1_lora_dropout:
+        width = compute.encode_batch_size
+        dropout = self.config.model.lora.encoder.dropout
+        if self.training and self._adapter_grad["encoder"] and dropout:
             width = 1
         result = []
         for start in range(0, len(selected), width):
@@ -325,11 +345,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False):
         if coarse is None:
             coarse = self.encode_chunks(chunks)
-        if (
-            coarse.shape
-            != (len(chunks), self.config.model.num_coarse_tokens, self.decoder.config.hidden_size)
-            or not chunks
-        ):
+        expected_shape = (
+            len(chunks),
+            self.config.model.encoding.num_coarse_tokens,
+            self.decoder.config.hidden_size,
+        )
+        if not chunks or coarse.shape != expected_shape:
             raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
         self._activate("decoder")
         labels = [()] * len(chunks)
@@ -345,16 +366,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if label:
                 c = torch.cat((self._embed(label), c))
             units.append(self.m4.coarse(c))
-        coarse_kv = prefill_units(self.decoder, units, [self.m4.drop_prefix] * len(chunks))
+        coarse_kv = prefill_units(self.decoder, units, [self.m4.coarse_drop_prefix] * len(chunks))
         system = self._embed(system_ids)
-        if self.m4.private:
+        if self.m4.wrap_memory:
             system = torch.cat((system, self.m4.mem_start))
         return ContextMemory(
             tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in chunks),
             sum(c.raw_token_count for c in chunks),
             prefill_units(self.decoder, [system] if len(system) else []),
             coarse_kv,
-            coarse if isinstance(self.m8, DualTowerRouter) else None,
+            coarse if isinstance(self.m8, SimilarityRouter) else None,
             tuple(map(len, labels)),
             explicit,
         )
@@ -367,7 +388,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("expanded chunk index out of range")
         missing = [j for j in wanted if j not in memory.expanded_kv]
         raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
-        memory.expanded_kv.update(zip(missing, prefill_units(self.decoder, raw), strict=True))
+        fine_kv = prefill_units(self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing))
+        memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
         columns, remaining = [], []
@@ -382,13 +404,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             else:
                 remaining.append(j)
                 first = offset + self.m4.content_offset + memory.id_lengths[j]
-                columns.extend(range(first, first + self.config.model.num_coarse_tokens))
+                columns.extend(range(first, first + self.config.model.encoding.num_coarse_tokens))
             length = kv[0][0].size(2)
             if gates:
                 biases.append(gates.get(j, zero).expand(length))
             units.append(kv)
             offset += length
-        while len(memory.expanded_kv) > self.config.loop.max_cached_expanded:
+        while len(memory.expanded_kv) > self.config.compute.max_cached_expanded:
             memory.expanded_kv.popitem(last=False)
         return _View(units, remaining, columns, torch.cat(biases) if gates else None)
 
@@ -396,28 +418,28 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if not len(ids):
             raise ValueError("the question must contain a readout token")
         q = self._embed(ids)
-        return torch.cat((self.m4.mem_end, q)) if self.m4.private else q
+        return torch.cat((self.m4.mem_end, q)) if self.m4.wrap_memory else q
 
     def _decision(self, memory, expanded, prefix, previous, use_latent=True):
-        k = self.config.model.num_latent_tokens if use_latent else 0
-        if k:
+        expansion = self.config.model.expansion
+        k = expansion.num_latent_tokens
+        if use_latent:
             latent = self.m6.weight
             if previous is not None:
                 latent = latent + self.m7(previous[0])
             prefix = torch.cat((prefix, latent))
         view = self._view(memory, expanded)
-        rows = k if k and self.config.model.readout_scope == "all_tokens" else 1
-        attention = isinstance(self.m8, AttentionRouter)
+        rows = k if use_latent and expansion.latent_readout != "last_token" else 1
         hidden, slices = suffix_forward(
             self.decoder,
             view.units,
             prefix[None],
-            self.router_layers if attention else (),
+            self.router_layers,
             torch.arange(len(prefix) - rows, len(prefix), device=self.device),
             self._ids(view.columns),
         )
-        z = hidden[:, -max(k, 1) :]
-        if attention:
+        z = hidden[:, -k:] if use_latent else hidden[:, -1:]
+        if isinstance(self.m8, InnerAttentionRouter):
             scores = self.m8(slices, len(view.remaining))[0]
         else:
             scores = self.m8(z, memory.coarse[view.remaining])[0]
@@ -426,24 +448,26 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return prefix, z, full, self.m9(z)[0]
 
     def _ecr(self, memory, expanded):
-        overhead = sum(u[0][0].size(2) for u in memory.system_kv) + int(self.m4.private)
+        overhead = sum(u[0][0].size(2) for u in memory.system_kv) + int(self.m4.wrap_memory)
+        fine_extra = 2 * int(self.m4.wrap_fine)
         # 从实际 KV 宽度计数，已自然包含保留的粗块边界与编号。
         mixed = sum(
-            len(memory.token_ids[j]) + 2 if j in expanded else kv[0][0].size(2)
+            len(memory.token_ids[j]) + fine_extra if j in expanded else kv[0][0].size(2)
             for j, kv in enumerate(memory.coarse_kv)
         )
         return memory.raw_token_count / (mixed + overhead)
 
     def _permitted(self, memory, expanded, j):
-        loop = self.config.loop
+        expansion = self.config.model.expansion
         return (
             0 <= j < len(memory.token_ids)
             and j not in expanded
-            and len(expanded) < loop.max_total_expanded
-            and (not loop.min_ecr or self._ecr(memory, expanded | {j}) >= loop.min_ecr)
+            and len(expanded) < expansion.max_total_expanded
+            and (not expansion.min_ecr or self._ecr(memory, expanded | {j}) >= expansion.min_ecr)
         )
 
     def _select(self, memory, expanded, scores):
+        expansion = self.config.model.expansion
         probs = scores.detach().softmax(0)
         selected, mass = set(), 0.0
         for j in probs.argsort(descending=True, stable=True).tolist():
@@ -452,8 +476,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             selected.add(j)
             mass += float(probs[j])
             if (
-                mass >= self.config.loop.cum_prob_threshold
-                or len(selected) >= self.config.loop.max_expand_per_round
+                mass >= expansion.cum_prob_threshold
+                or len(selected) >= expansion.max_expand_per_round
             ):
                 break
         return tuple(sorted(selected))
@@ -482,11 +506,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             )
         prefix, z = self._question(question_ids), None
         expanded, trace = set(), []
-        for r in range(self.config.loop.max_rounds):
+        expansion = self.config.model.expansion
+        for r in range(expansion.max_rounds):
             prefix, z, scores, halt = self._decision(memory, expanded, prefix, z)
             if (
-                halt.sigmoid() >= self.config.loop.halt_threshold
-                or r + 1 == self.config.loop.max_rounds
+                halt.sigmoid() >= expansion.halt_threshold
+                or r + 1 == expansion.max_rounds
                 or len(expanded) == len(memory.token_ids)
             ):
                 break
@@ -507,7 +532,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         expanded, trace = set(), []
         prefix = self._question(question_ids)
         answer, status = None, "round_limit"
-        for r in range(self.config.loop.max_rounds):
+        max_rounds = self.config.model.expansion.max_rounds
+        for r in range(max_rounds):
             ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
             action = _ACTION.fullmatch(self.tokenizer.decode(ids, skip_special_tokens=False))
             if action is None:
@@ -516,7 +542,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if action[2] is not None:
                 answer, status = action[2].strip(), "answer"
                 break
-            if r + 1 == self.config.loop.max_rounds:
+            if r + 1 == max_rounds:
                 break
             j = int(action[1]) - 1
             if not self._permitted(memory, expanded, j):
@@ -581,14 +607,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
         append(self._embed(sample.get("system_ids", ())))
         for j, c in enumerate(coarse):
-            if self.m4.private:
-                if ntp or j == 0:
-                    append(self.m4.mem_start)
-                append(c)
-                if ntp or j == len(coarse) - 1:
-                    append(self.m4.mem_end)
-            else:
-                append(self.m4.coarse(c))
+            if self.m4.wrap_memory and (ntp or j == 0):
+                append(self.m4.mem_start)
+            if self.m4.wrap_coarse:
+                c = torch.cat((self.m4.coarse_start, c, self.m4.coarse_end))
+            append(c)
+            if self.m4.wrap_memory and (ntp or j == len(coarse) - 1):
+                append(self.m4.mem_end)
             if ntp and 2 * j + 1 < len(chunks):
                 raw = chunks[2 * j + 1].token_ids
                 append(self._embed(raw), raw)
@@ -617,7 +642,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         )
 
     def _candidate_pool(self, scores, available, remaining, label_free):
-        limit = self.config.training.candidate_pool_size
+        limit = self.config.training.objective.candidate_pool_size
         ranked = [
             j
             for j in scores.detach().argsort(descending=True, stable=True).tolist()
@@ -630,8 +655,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return (positives + negatives)[:limit]
 
     def _collaborate(self, sample, coarse, stage_c, metrics):
-        cfg = self.config.training
-        control = cfg.attribution_control
+        objective = self.config.training.objective
+        expansion = self.config.model.expansion
+        control = objective.attribution_control if stage_c else None
         label_free_gate = control == "c4_soft_gate_only"
         supervised_halt = "evidence" in sample or not label_free_gate
         evidence = list(sample["evidence"]) if supervised_halt else []
@@ -643,7 +669,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         stop_route = (
             control == "c2_no_route_grad" and coarse.requires_grad and torch.is_grad_enabled()
         )
-        replay = stop_route and self.training and self.config.model.m5_lora_dropout > 0
+        replay = stop_route and self.training and self.config.model.lora.decoder.dropout > 0
         before_prefill = capture_rng(self.device) if replay else None
         decision = self.prefill_memory(
             sample["chunks"], system, coarse.detach() if stop_route else coarse
@@ -654,25 +680,29 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         prefix, z = self._question(sample["question_ids"]), None
         expanded, routes, halts, targets = set(), [], [], []
         gates = None
-        for r in range(self.config.loop.max_rounds):
-            prefix, z, scores, halt = self._decision(decision, expanded, prefix, z, not single)
+        for r in range(expansion.max_rounds):
+            prefix, z, scores, halt = self._decision(
+                decision, expanded, prefix, z, use_latent=not single
+            )
             remaining = [j for j in evidence if j not in expanded]
             if remaining and not label_free_gate:
                 routes.append(
-                    routing_kl(scores, remaining, sample.get("loo_scores"), cfg.loo_temperature)
+                    routing_kl(
+                        scores, remaining, sample.get("loo_scores"), objective.loo_temperature
+                    )
                 )
             if single:
                 route = routes[0] if routes else coarse.new_zeros(())
                 if metrics is not None:
                     metrics["route_loss"] = route.detach()
-                return cfg.route_weight * route
+                return objective.route_weight * route
             halts.append(halt)
             targets.append(not remaining)
-            last = r + 1 == self.config.loop.max_rounds
+            last = r + 1 == expansion.max_rounds
             terminal = (
                 (not remaining)
                 if not label_free_gate
-                else bool(halt.detach().sigmoid() >= self.config.loop.halt_threshold)
+                else bool(halt.detach().sigmoid() >= expansion.halt_threshold)
             )
             if use_pool and (last or terminal or (len(remaining) == 1 and not label_free_gate)):
                 if remaining or label_free_gate:
@@ -709,7 +739,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         answer = self._answer(answer_memory, expanded, prefix, sample["answer_ids"], gates)
         route = torch.stack(routes).mean() if routes else answer.new_zeros(())
         halt = (
-            halting_loss(torch.stack(halts), targets, cfg.halt_pos_weight)
+            halting_loss(torch.stack(halts), targets, objective.halt_pos_weight)
             if supervised_halt
             else answer.new_zeros(())
         )
@@ -720,13 +750,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if supervised_halt:
                 metrics["halt_loss"] = halt.detach()
         if not stage_c:
-            return stage_b_loss(answer, route, halt, cfg)
-        loss = stage_c_loss("qa_collab", answer, route, halt, cfg)
+            return stage_b_loss(answer, route, halt, objective)
+        loss = stage_c_loss("qa_collab", answer, route, halt, objective)
         if (route_only or (label_free_gate and supervised_halt)) and (
             torch.is_grad_enabled() and coarse.requires_grad
         ):
             # C-4 保留读端的完整监督，仅消除指定损失项在 C 边界处的梯度。
-            excluded = cfg.halt_weight * halt + (answer if route_only else 0)
+            excluded = objective.halt_weight * halt + (answer if route_only else 0)
             (grad,) = torch.autograd.grad(excluded, coarse, retain_graph=True, allow_unused=True)
             if grad is not None:
                 loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()
@@ -740,9 +770,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return self._collaborate(sample, self.encode_chunks(sample["chunks"]), False, metrics)
 
     def forward_stage_c(self, sample, coarse=None, metrics=None):
-        cfg = self.config.training
+        objective = self.config.training.objective
         kind = sample["kind"]
-        if cfg.attribution_control == "c3_single_step_q" and (
+        if objective.attribution_control == "c3_single_step_q" and (
             kind != "qa_collab" or not sample["evidence"]
         ):
             return self.m6.weight.new_zeros(())
@@ -750,10 +780,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             answer = self._native(sample)
             if metrics is not None:
                 metrics["reg_loss"] = answer.detach()
-            return stage_c_loss(kind, answer, None, None, cfg)
+            return stage_c_loss(kind, answer, None, None, objective)
         if coarse is None:
             coarse = self.encode_chunks(sample["chunks"])
-        if cfg.attribution_control == "c1_frozen_comp":
+        if objective.attribution_control == "c1_frozen_comp":
             coarse = coarse.detach()
         if kind == "qa_collab":
             return self._collaborate(sample, coarse, True, metrics)
@@ -765,7 +795,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         )
         if metrics is not None:
             metrics["reg_loss"] = answer.detach()
-        return stage_c_loss(kind, answer, None, None, cfg)
+        return stage_c_loss(kind, answer, None, None, objective)
 
     def forward_stage_b_explicit(self, sample):
         if sample["kind"] == "native_anchor":
@@ -776,15 +806,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         prefix = self._question(sample["question_ids"])
         expanded, logits, labels = set(), [], []
         scripted = sample.get("actions")
-        if scripted is not None and (not scripted or len(scripted) > self.config.loop.max_rounds):
+        max_rounds = self.config.model.expansion.max_rounds
+        if scripted is not None and (not scripted or len(scripted) > max_rounds):
             raise ValueError("explicit trajectory must fit the round budget")
-        for r in range(self.config.loop.max_rounds):
+        for r in range(max_rounds):
             remaining = [
                 j for j in sample.get("evidence", ()) if self._permitted(memory, expanded, j)
             ]
             if scripted is not None:
                 text = scripted[r]
-            elif remaining and r + 1 < self.config.loop.max_rounds:
+            elif remaining and r + 1 < max_rounds:
                 text = f"<expand>{remaining[0] + 1}</expand>"
             else:
                 answer = self.tokenizer.decode(sample["answer_ids"], skip_special_tokens=True)
@@ -817,7 +848,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return explicit_action_loss(torch.cat(logits), torch.cat(labels))
 
     def forward(self, sample, metrics=None):
-        stage = self.config.training.stage
+        stage = self.config.stage
         if stage == "stage_c":
             return self.forward_stage_c(sample, metrics=metrics)
         if stage == "stage_b":

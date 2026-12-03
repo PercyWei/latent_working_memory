@@ -40,15 +40,15 @@ def halting_loss(halt_logits, halt_targets, pos_weight=1.0):
     )
 
 
-def stage_b_loss(answer, route, halt, config):
-    return answer + config.route_weight * route + config.halt_weight * halt
+def stage_b_loss(answer, route, halt, objective):
+    return answer + objective.route_weight * route + objective.halt_weight * halt
 
 
-def stage_c_loss(kind, answer, route, halt, config):
+def stage_c_loss(kind, answer, route, halt, objective):
     if kind == "qa_collab":
-        return stage_b_loss(answer, route, halt, config)
+        return stage_b_loss(answer, route, halt, objective)
     if kind in {"zero_expand_reg", "native_anchor"}:
-        return config.reg_weight * answer
+        return objective.reg_weight * answer
     raise ValueError(f"unknown Stage C microbatch kind {kind!r}")
 
 

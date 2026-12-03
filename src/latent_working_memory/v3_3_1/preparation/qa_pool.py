@@ -10,7 +10,7 @@ from transformers import AutoTokenizer
 
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..config import ModelConfig
+from ..config import DEFAULT_MODEL_PATH
 
 from .bm25 import BM25, normalized
 from .records import (
@@ -229,7 +229,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev-ext", action="store_true", help="单独构造 MuSiQue-dev-ext")
     parser.add_argument("--train-pool", help="dev-ext 附加去重所用的已构造训练 qa.jsonl")
-    parser.add_argument("--model-path", default=ModelConfig().model_name_or_path)
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     args = parser.parse_args(argv)
     tokenizer = AutoTokenizer.from_pretrained(
         str(Path(args.model_path).expanduser()), local_files_only=True

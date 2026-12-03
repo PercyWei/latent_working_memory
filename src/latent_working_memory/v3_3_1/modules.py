@@ -1,4 +1,4 @@
-"""写入端汇聚、粗细边界与答前循环的可学习模块（M2–M9）。"""
+"""写入端汇聚、token 包裹与 ephemeral sink，以及答前循环的可学习模块（M2–M9）。"""
 
 import torch
 from torch import nn
@@ -48,32 +48,41 @@ class CrossSpaceProjector(nn.Module):
         return self.projection(hidden.float())
 
 
-class BoundarySinkEmbeddings(nn.Module):
-    def __init__(self, hidden_size, m4_type, num_sink_tokens, drop_coarse_start_kv):
+class TokenWrapping(nn.Module):
+    def __init__(self, hidden_size, wrapping):
         super().__init__()
-        self.private = m4_type == "private_sink"
-        self.fine_start = _embeddings(1, hidden_size)
-        self.fine_end = _embeddings(1, hidden_size)
-        if self.private:
-            self.mem_start = _embeddings(1, hidden_size)
-            self.mem_end = _embeddings(1, hidden_size)
-            self.sink = _embeddings(num_sink_tokens, hidden_size)
-            self.drop_prefix = num_sink_tokens
-            self.content_offset = 0
-        else:
+        self.wrap_coarse = wrapping.wrap_coarse
+        self.wrap_fine = wrapping.wrap_fine
+        self.wrap_memory = wrapping.wrap_memory
+        self.num_sink_tokens = wrapping.num_sink_tokens
+        if self.wrap_coarse:
             self.coarse_start = _embeddings(1, hidden_size)
             self.coarse_end = _embeddings(1, hidden_size)
-            self.drop_prefix = int(drop_coarse_start_kv)
-            # M8-A 的列范围只含内容，永远跳过进入视图的 coarse_start。
-            self.content_offset = 1 - self.drop_prefix
+        if self.wrap_fine:
+            self.fine_start = _embeddings(1, hidden_size)
+            self.fine_end = _embeddings(1, hidden_size)
+        if self.wrap_memory:
+            self.mem_start = _embeddings(1, hidden_size)
+            self.mem_end = _embeddings(1, hidden_size)
+        if self.num_sink_tokens:
+            self.sink = _embeddings(self.num_sink_tokens, hidden_size)
+        self.coarse_drop_prefix = 0 if self.wrap_coarse else self.num_sink_tokens
+        self.fine_drop_prefix = 0 if self.wrap_fine else self.num_sink_tokens
+        self.content_offset = int(self.wrap_coarse)
 
     def coarse(self, embeddings):
-        if self.private:
+        if self.wrap_coarse:
+            return torch.cat((self.coarse_start, embeddings, self.coarse_end))
+        if self.num_sink_tokens:
             return torch.cat((self.sink, embeddings))
-        return torch.cat((self.coarse_start, embeddings, self.coarse_end))
+        return embeddings
 
     def fine(self, embeddings):
-        return torch.cat((self.fine_start, embeddings, self.fine_end))
+        if self.wrap_fine:
+            return torch.cat((self.fine_start, embeddings, self.fine_end))
+        if self.num_sink_tokens:
+            return torch.cat((self.sink, embeddings))
+        return embeddings
 
 
 class LatentTokenEmbeddings(nn.Module):
@@ -99,16 +108,16 @@ class InterRoundResidual(nn.Module):
         return self.mlp(previous.float())
 
 
-class AttentionRouter(nn.Module):
+class InnerAttentionRouter(nn.Module):
     """输入为对全体可见 key 归一化后，按未展开块顺序抽取的 m 个内容列。"""
 
-    def __init__(self, router_layers, num_heads, readout_scope, gamma=8.0):
+    def __init__(self, router_layers, num_heads, latent_readout, gamma=8.0):
         super().__init__()
         self.router_layers = tuple(router_layers)
         self.head_weight = nn.Parameter(torch.zeros(len(router_layers), num_heads))
         self.log_temperature = nn.Parameter(torch.zeros(()))
         self.bias = nn.Parameter(torch.zeros(()))
-        self.readout_scope = readout_scope
+        self.latent_readout = latent_readout
         self.gamma = gamma
 
     def forward(self, slices, num_chunks):
@@ -118,24 +127,24 @@ class AttentionRouter(nn.Module):
             return masses.new_empty((masses.size(1), 0))
         masses = masses.unflatten(-1, (num_chunks, -1)).sum(-1)
         scores = torch.einsum("lbhqn,lh->bqn", masses.float(), F.softplus(self.head_weight))
-        if self.readout_scope == "last_token":
+        if self.latent_readout == "last_token":
             scores = scores[:, -1]
         else:
             scores = (scores * self.gamma).logsumexp(dim=1) / self.gamma
         return scores / self.log_temperature.exp() + self.bias
 
 
-class DualTowerRouter(nn.Module):
-    def __init__(self, hidden_size, readout_scope, gamma=8.0):
+class SimilarityRouter(nn.Module):
+    def __init__(self, hidden_size, latent_readout, gamma=8.0):
         super().__init__()
         width = max(1, hidden_size // 4)
         self.proj_q = nn.Linear(hidden_size, width, bias=False)
         self.proj_k = nn.Linear(hidden_size, width, bias=False)
-        self.readout_scope = readout_scope
+        self.latent_readout = latent_readout
         self.gamma = gamma
 
     def forward(self, hidden, coarse):
-        if self.readout_scope == "last_token":
+        if self.latent_readout == "last_token":
             hidden = hidden[:, -1:]
         q = self.proj_q(hidden.float())
         k = self.proj_k(coarse.float())
@@ -146,20 +155,20 @@ class DualTowerRouter(nn.Module):
 class HaltingGateHead(nn.Module):
     """返回 logit，供 BCEWithLogits 监督或 sigmoid 阈值判定。"""
 
-    def __init__(self, hidden_size, readout_scope, halt_pool):
+    def __init__(self, hidden_size, latent_readout):
         super().__init__()
-        self.readout_scope = readout_scope
-        self.pool = None
-        if readout_scope == "all_tokens" and halt_pool == "attention":
-            self.pool = nn.Linear(hidden_size, 1, bias=False)
+        self.latent_readout = latent_readout
+        self.weights = (
+            nn.Linear(hidden_size, 1, bias=False) if latent_readout == "all_weighted" else None
+        )
         self.head = nn.Linear(hidden_size, 1)
 
     def forward(self, hidden):
         hidden = hidden.float()
-        if self.readout_scope == "last_token":
-            pooled = hidden[:, -1]
-        elif self.pool is None:
-            pooled = hidden.mean(dim=1)
+        if self.latent_readout == "last_token":
+            summary = hidden[:, -1]
+        elif self.latent_readout == "all_mean":
+            summary = hidden.mean(dim=1)
         else:
-            pooled = (hidden * self.pool(hidden).softmax(dim=1)).sum(dim=1)
-        return self.head(pooled).squeeze(-1)
+            summary = (hidden * self.weights(hidden).softmax(dim=1)).sum(dim=1)
+        return self.head(summary).squeeze(-1)

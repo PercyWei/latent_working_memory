@@ -18,7 +18,7 @@ from latent_working_memory.runtime import initialize_device
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import run_lock
 
-from ..config import ModelConfig
+from ..config import DEFAULT_MODEL_PATH
 from ..training.samples import qa_ids
 from .records import atomic_output, paragraph_text
 
@@ -204,7 +204,7 @@ def main(argv=None):
     parser.add_argument("--delta-ev", type=float, default=0.01)
     parser.add_argument("--min-tokens", type=int, default=2048)
     parser.add_argument("--max-tokens", type=int, default=16384)
-    parser.add_argument("--model-path", default=ModelConfig().model_name_or_path)
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     args = parser.parse_args(argv)
     if torch.device(args.device).type == "cuda":
         devices = visible_devices()

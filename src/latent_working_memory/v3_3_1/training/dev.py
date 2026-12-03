@@ -26,7 +26,7 @@ def _route_metrics(model, memory, sample, ordered, add):
     prefix, z = model._question(sample["question_ids"]), None
     expanded = set()
     hops = sample["evidence_hops"]
-    for hop, target in enumerate(hops[: model.config.loop.max_rounds]):
+    for hop, target in enumerate(hops[: model.config.model.expansion.max_rounds]):
         remaining = set(target) - expanded
         if not remaining:
             continue
@@ -42,7 +42,8 @@ def _route_metrics(model, memory, sample, ordered, add):
 
 
 def _qa_metrics(model, row, sample, add):
-    stage, tok = model.config.training.stage, model.tokenizer
+    stage, tok = model.config.stage, model.tokenizer
+    max_new_tokens = model.config.training.dev.max_new_tokens
     explicit = stage == "stage_b_explicit"
     chunks = sample["chunks"]
     coarse = model.encode_chunks(chunks)
@@ -53,27 +54,27 @@ def _qa_metrics(model, row, sample, add):
     references = [row["answer"], *row.get("answer_aliases", [])]
     view = model._view(memory, set())
     if explicit:
-        direct = model._generate(view, prefix, 64, action=True)
+        direct = model._generate(view, prefix, max_new_tokens, action=True)
         action = _ACTION.fullmatch(tok.decode(direct, skip_special_tokens=False))
         coarse_text = action[2] if action else None
     else:
-        direct = model._generate(view, prefix, 32)
+        direct = model._generate(view, prefix, max_new_tokens)
         coarse_text = tok.decode(direct, skip_special_tokens=True)
     coarse_em = score_answer(coarse_text, references)[1] if coarse_text is not None else 0
     add("read/zero_expand_coarse_acc", coarse_em)
 
     if stage in {"stage_b", "stage_c"}:
         _route_metrics(model, memory, sample, bool(row.get("hop_order")), add)
-        result = model.read_loop(memory, question)
+        result = model.read_loop(memory, question, max_new_tokens=max_new_tokens)
         prediction = tok.decode(result["token_ids"], skip_special_tokens=True)
     elif explicit:
-        result = model.explicit_read_loop(memory, question)
+        result = model.explicit_read_loop(memory, question, max_new_tokens=max_new_tokens)
         prediction = result["answer"]
     else:
         expanded = set(sample["evidence"]) if stage == "stage_a" else set()
         prediction = coarse_text
         if expanded:
-            ids = model._generate(model._view(memory, expanded), prefix, 32)
+            ids = model._generate(model._view(memory, expanded), prefix, max_new_tokens)
             prediction = tok.decode(ids, skip_special_tokens=True)
         result = {"ecr": model._ecr(memory, expanded)}
     if "expansions" in result:
@@ -98,12 +99,14 @@ def validate(model, completed_steps, pools=None):
     totals = defaultdict(lambda: [0.0, 0])
     state = capture_rng(model.device)
     training = model.training
-    stage = cfg.training.stage
-    # QA 始终使用最终档长度，以便跨训练步比较同一组题与同一组干扰段。
-    qa_cap = (cfg.data.length_curriculum or (32768,))[-1]
-    lm_cap = (
-        context_cap(cfg, max(0, completed_steps - 1)) if stage == "stage0" else min(qa_cap, 8192)
-    )
+    stage = cfg.stage
+    if stage == "stage0":
+        lm_cap = context_cap(cfg, max(0, completed_steps - 1))
+    else:
+        # QA 始终使用最终档长度，以便跨训练步比较同一组题与同一组干扰段。
+        data = cfg.training.data
+        qa_cap = data.length_curriculum[-1] if stage == "stage_a" else data.max_context_tokens
+        lm_cap = min(qa_cap, 8192)
 
     def add(key, value, weight=1):
         totals[key][0] += float(value) * weight
@@ -120,7 +123,8 @@ def validate(model, completed_steps, pools=None):
                     _qa_metrics(model, row, sample, add)
                     b2 = (
                         stage in {"stage_b", "stage_b_explicit"}
-                        and completed_steps / cfg.training.total_steps > 0.4
+                        and completed_steps / cfg.training.loop.total_steps
+                        > cfg.training.objective.b1_ratio
                     )
                     if row.get("bucket") == "easy" and (b2 or stage == "stage_c"):
                         sample["evidence"] = []
@@ -134,7 +138,7 @@ def validate(model, completed_steps, pools=None):
                         input_ids=prompt,
                         attention_mask=torch.ones_like(prompt),
                         do_sample=False,
-                        max_new_tokens=32,
+                        max_new_tokens=cfg.training.dev.max_new_tokens,
                         pad_token_id=tok.eos_token_id,
                     )
                     text = tok.decode(
@@ -178,6 +182,6 @@ def validate(model, completed_steps, pools=None):
 
     result = {name: total / count for name, (total, count) in totals.items()}
     if "ntp" in result:
-        ntp_share = cfg.data.ntp_token_share
+        ntp_share = cfg.training.objective.ntp_token_share
         result["dev/loss"] = ntp_share * result.pop("ntp") + (1 - ntp_share) * result.pop("ae")
     return result

@@ -24,10 +24,15 @@ from .records import atomic_output, read_rows, write_row
 
 @torch.inference_mode()
 def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32):
-    if model.config.training.stage != "stage0" or not 0 <= confidence <= 1 or max_new_tokens < 1:
+    config = model.config
+    if config.stage != "stage0" or not 0 <= confidence <= 1 or max_new_tokens < 1:
         raise ValueError("bucketing requires stage0, confidence in [0,1] and a generation budget")
     model.eval()
-    sample = pack_qa(row, tokenizer, model.config, max_tokens=float("inf"))
+    ratio = config.training.data.dispersion_ratio
+    sample = pack_qa(
+        row, tokenizer, config, max_tokens=float("inf"),
+        dispersion_ratio=ratio if ratio is not None else 0.9,
+    )
     memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
     view = model._view(memory, set())
     query = model._question(sample["question_ids"])
@@ -129,12 +134,18 @@ def bucket_file(
 ):
     if Path(input_path).resolve() == Path(output_path).resolve():
         raise ValueError("bucketing requires a separate output file")
+    config = model.config
+    ratio = config.training.data.dispersion_ratio
+    max_rounds = config.model.expansion.max_rounds
     with atomic_output(output_path) as stream:
         for row in read_rows(input_path):
             result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens)
             if ecot:
-                packed = pack_qa(row, tokenizer, model.config, float("inf"))
-                if len(packed["evidence"]) + 1 > model.config.loop.max_rounds:
+                packed = pack_qa(
+                    row, tokenizer, config, max_tokens=float("inf"),
+                    dispersion_ratio=ratio if ratio is not None else 0.9,
+                )
+                if len(packed["evidence"]) + 1 > max_rounds:
                     continue
                 with model.backbone.disable_adapter():
                     actions = synthesize_actions(
@@ -143,7 +154,7 @@ def bucket_file(
                         row,
                         min_tokens,
                         max_tokens,
-                        model.config.loop.max_rounds,
+                        max_rounds,
                     )
                 if actions is None:
                     continue
@@ -170,14 +181,12 @@ def main(argv=None):
         ckpt / "state.pt" if ckpt.is_dir() else ckpt, weights_only=False, map_location="cpu"
     )
     config = config_from_dict(state["config"])
-    if config.training.stage != "stage0":
+    if config.stage != "stage0":
         raise ValueError("bucketing requires a stage0 checkpoint")
     device = initialize_device(args.device)
     if dist.is_initialized() and dist.get_world_size() > 1:
         raise ValueError("bucketing uses one worker per output")
-    tokenizer = AutoTokenizer.from_pretrained(
-        config.model.model_name_or_path, local_files_only=True
-    )
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, local_files_only=True)
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
     model.load_trainable_state_dict(state["model"])
     del state

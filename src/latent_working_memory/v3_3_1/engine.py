@@ -1,7 +1,7 @@
 """verl 训练引擎；阶段 C 的读取反传和写入重算分开保活。"""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import replace
 from math import ceil
 from pathlib import Path
 import shutil
@@ -17,24 +17,7 @@ from verl.workers.engine import BaseEngine
 
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
-
-# §7.2 的默认学习率。每个集合只含当前阶段可训练的模块。
-_LEARNING_RATES = {
-    "stage_a": {"m4": 5e-5, "m5": 5e-5},
-    "stage_b": {"m5": 1e-5, "m6": 1e-4, "m7": 1e-4, "m8": 2e-4, "m9": 2e-4},
-    "stage_b_explicit": {"m5": 1e-5},
-    "stage_c": {
-        "m1": 5e-5,
-        "m2": 1e-4,
-        "m3": 1e-4,
-        "m4": 1e-4,
-        "m5": 5e-6,
-        "m6": 5e-5,
-        "m7": 5e-5,
-        "m8": 5e-5,
-        "m9": 5e-5,
-    },
-}
+from .config import config_from_dict, config_to_dict
 
 
 class TrainingEngine(BaseEngine):
@@ -42,7 +25,7 @@ class TrainingEngine(BaseEngine):
         self.device = initialize_device(device or next(model.parameters()).device)
         self.model = model
         model.place_on_device(self.device)
-        self.config = model.config.training
+        self.config = model.config
         self.completed_steps = 0
         self.cursor_state = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0
@@ -56,17 +39,27 @@ class TrainingEngine(BaseEngine):
 
     def _configure_optimizer(self, stage0_phase=None):
         self.model.configure_stage(stage0_phase)
-        steps = self.config.total_steps
+        training = self.config.training
+        opt = training.optimizer
+        steps = training.loop.total_steps
+        rates = {
+            "m1": opt.encoder_lora_lr,
+            "m2": opt.encoder_module_lr,
+            "m3": opt.encoder_module_lr,
+            "m4": opt.wrapping_lr,
+            "m5": opt.decoder_lora_lr,
+            "m6": opt.latent_lr,
+            "m7": opt.latent_lr,
+            "m8": opt.router_halt_lr,
+            "m9": opt.router_halt_lr,
+        }
         if self.config.stage == "stage0":
-            warmup_steps = self.config.stage0_warmup_steps
+            warmup_steps = training.objective.warmup_steps(steps)
             if self.model.stage0_phase == 1:
-                rates = {"m2": 5e-4, "m3": 5e-4, "m4": 5e-4}
+                rates = dict.fromkeys(("m2", "m3", "m4"), opt.warmup_module_lr)
                 steps = warmup_steps
             else:
-                rates = {"m1": 1e-4, "m2": 2e-4, "m3": 2e-4, "m4": 2e-4}
                 steps -= warmup_steps
-        else:
-            rates = _LEARNING_RATES[self.config.stage]
         groups = []
         for name, parameters in self.model.module_parameters().items():
             params = [p for p in parameters if p.requires_grad and p.numel()]
@@ -79,17 +72,19 @@ class TrainingEngine(BaseEngine):
             groups,
             FSDPOptimizerConfig(
                 lr=groups[0]["lr"],
-                betas=(0.9, 0.95),
-                weight_decay=self.config.weight_decay,
+                betas=(opt.beta1, opt.beta2),
+                weight_decay=opt.weight_decay,
+                override_optimizer_config={"eps": opt.adam_epsilon},
             ),
         )
-        warmup = self.config.warmup_steps
-        warmup = min(ceil(0.05 * steps) if warmup is None else warmup, steps - 1)
+        schedule = training.scheduler
+        warmup = schedule.warmup_steps
+        warmup = min(ceil(schedule.warmup_ratio * steps) if warmup is None else warmup, steps - 1)
         self.scheduler = get_cosine_schedule_with_warmup(
             self.optimizer,
             warmup,
             steps,
-            min_lr_ratio=self.config.min_lr_ratio,
+            min_lr_ratio=schedule.min_lr_ratio,
             zero_indexed_step=warmup == 0,
         )
 
@@ -133,7 +128,8 @@ class TrainingEngine(BaseEngine):
         """累积单个样本的原始梯度；步间归一化统一在 optimizer_step 中进行。"""
         self.model.train()
         kind = sample["kind"]
-        if self.config.attribution_control == "c3_single_step_q" and (
+        objective = self.config.training.objective
+        if objective.attribution_control == "c3_single_step_q" and (
             kind != "qa_collab" or not sample["evidence"]
         ):
             return torch.zeros((), device=self.device)
@@ -143,16 +139,17 @@ class TrainingEngine(BaseEngine):
             return loss.detach()
 
         chunks = sample["chunks"]
-        replay = self.model.config.model.m1_lora_dropout > 0
-        contextualized = self.model.config.model.encoding_mask_type == "contextualized"
-        label_free = self.config.attribution_control == "c4_soft_gate_only"
+        replay = self.config.model.lora.encoder.dropout > 0
+        contextualized = self.config.model.encoding.mask_type == "chunk_contextualized"
+        label_free = objective.attribution_control == "c4_soft_gate_only"
         positives = set(sample["evidence"]) if kind == "qa_collab" and not label_free else set()
-        top_count = self.config.num_hard_negatives
+        top_count = objective.num_hard_negatives
         if label_free:
-            top_count += self.config.candidate_pool_size
+            top_count += objective.candidate_pool_size
         sparse = kind == "qa_collab" and len(positives) + top_count < len(chunks)
         # 稀疏截断后批成员会改变；两次均逐块编码，保证每块 padding 和内核形状相同。
-        width = 1 if replay or sparse else self.config.recompute_batch_size
+        batch_size = self.config.compute.encode_batch_size
+        width = 1 if replay or sparse else batch_size
         states, writes = [], []
         with torch.no_grad():
             if contextualized:
@@ -166,7 +163,7 @@ class TrainingEngine(BaseEngine):
                     writes.append(self.model.encode_chunks(chunks[start : start + width]))
                 coarse = torch.cat(writes)
                 del writes
-        train_writer = self.config.attribution_control != "c1_frozen_comp"
+        train_writer = objective.attribution_control != "c1_frozen_comp"
         coarse.requires_grad_(train_writer)
         loss = self.model.forward_stage_c(sample, coarse, metrics)
         loss.backward()
@@ -199,7 +196,6 @@ class TrainingEngine(BaseEngine):
                     outputs = self.model.encode_chunks(chunks, selected)
                     torch.autograd.backward(outputs, gradients[selected])
             else:
-                batch_size = self.config.recompute_batch_size
                 for start in range(0, len(selected), batch_size):
                     batch = selected[start : start + batch_size]
                     outputs, upstream = [], []
@@ -218,12 +214,15 @@ class TrainingEngine(BaseEngine):
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         batches = data.get_non_tensor("microbatches")
         stage = self.config.stage
+        training = self.config.training
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         for sample in (s for batch in batches for s in batch[self.rank::self.world_size]):
             if stage in {"stage_b", "stage_b_explicit"} and "self_probability" not in sample:
-                progress = (self.completed_steps + 1) / self.config.total_steps
-                probability = 0.8 * min(1.0, max(0.0, (progress - 0.4) / 0.6))
+                progress = (self.completed_steps + 1) / training.loop.total_steps
+                objective = training.objective
+                fraction = (progress - objective.b1_ratio) / (1 - objective.b1_ratio)
+                probability = objective.max_self_prob * min(1.0, max(0.0, fraction))
                 sample = {**sample, "self_probability": probability}
             weight = self.model.stage0_token_count(sample) if stage == "stage0" else 1
             components = {}
@@ -255,20 +254,24 @@ class TrainingEngine(BaseEngine):
         return {"metrics": metrics}
 
     def _gate_temperature(self, completed):
-        progress = completed / max(self.config.total_steps - 1, 1)
-        return (1 - progress) * self.config.gate_temperature + progress * self.config.gate_temp_end
+        training = self.config.training
+        objective = training.objective
+        progress = completed / max(training.loop.total_steps - 1, 1)
+        return (1 - progress) * objective.gate_temperature + progress * objective.gate_temp_end
 
     def step(self, samples):
         """所有 rank 传入同一组全局微批（也可直接传一个样本列表），合并为一次更新。"""
         if not samples:
             raise ValueError("a training step needs at least one sample")
-        if self.completed_steps >= self.config.total_steps:
+        training = self.config.training
+        total_steps = training.loop.total_steps
+        if self.completed_steps >= total_steps:
             raise ValueError("training has reached total_steps")
         batches = [samples] if isinstance(samples[0], dict) else samples
         if not all(batches):
             raise ValueError("a microbatch cannot be empty")
         if self.config.stage == "stage0" and self.model.stage0_phase == 1:
-            if self.completed_steps == self.config.stage0_warmup_steps:
+            if self.completed_steps == training.objective.warmup_steps(total_steps):
                 self._configure_optimizer(2)
         if self.config.stage == "stage_c":
             self.model.gate_temperature = self._gate_temperature(self.completed_steps)
@@ -305,7 +308,7 @@ class TrainingEngine(BaseEngine):
     def optimizer_step(self):
         self._synchronize_gradients()
         norm = torch.nn.utils.clip_grad_norm_(
-            self.parameters, self.config.max_grad_norm, error_if_nonfinite=True
+            self.parameters, self.config.training.optimizer.gradient_clip, error_if_nonfinite=True
         )
         self.optimizer.step()
         self.scheduler.step()
@@ -326,7 +329,7 @@ class TrainingEngine(BaseEngine):
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 state = {
-                    "config": asdict(self.model.config),
+                    "config": config_to_dict(self.model.config),
                     "step": self.completed_steps,
                     "cursor_state": cursor_state,
                     "model": self.model.trainable_state_dict(),
@@ -345,7 +348,7 @@ class TrainingEngine(BaseEngine):
                     directory.glob("global_step_*/state.pt"),
                     key=lambda p: int(p.parent.name.removeprefix("global_step_")),
                 )
-                for old in completed[:-self.config.save_total_limit]:
+                for old in completed[:-self.config.training.loop.save_total_limit]:
                     shutil.rmtree(old.parent)
             except Exception as exc:
                 error = exc
@@ -362,21 +365,23 @@ class TrainingEngine(BaseEngine):
         fields = {"config", "step", "cursor_state", "model", "optimizer", "scheduler", "rng"}
         if set(state) != fields:
             raise ValueError("invalid memory-coupled loop checkpoint fields")
-        saved_model = state["config"]["model"]
-        changed = {
-            name
-            for name, value in asdict(self.model.config.model).items()
-            if saved_model[name] != value
-        }
-        if changed - {"m1_lora_dropout", "m5_lora_dropout"}:
-            raise ValueError(
-                f"checkpoint backbone or method configuration differs: {sorted(changed)}"
-            )
-        source = state["config"]["training"]["stage"]
+        saved = config_from_dict(state["config"])
+        saved_lora, target_lora = saved.model.lora, self.config.model.lora
+        lora = replace(
+            saved_lora,
+            encoder=replace(saved_lora.encoder, dropout=target_lora.encoder.dropout),
+            decoder=replace(saved_lora.decoder, dropout=target_lora.decoder.dropout),
+        )
+        if (
+            saved.model_name_or_path != self.config.model_name_or_path
+            or replace(saved.model, lora=lora) != self.config.model
+        ):
+            raise ValueError("checkpoint backbone or method configuration differs")
+        source = saved.stage
         if resume is None:
             resume = self.config.stage == source
         if resume and (
-            asdict(self.model.config) != state["config"] or len(state["rng"]) != self.world_size
+            saved != self.config or len(state["rng"]) != self.world_size
         ):
             raise ValueError("resuming requires the same experiment config and world size")
         if not resume:
@@ -391,7 +396,8 @@ class TrainingEngine(BaseEngine):
             self.completed_steps = state["step"]
             self.cursor_state = state["cursor_state"]
             if self.config.stage == "stage0":
-                warmup = self.config.stage0_warmup_steps
+                training = self.config.training
+                warmup = training.objective.warmup_steps(training.loop.total_steps)
                 phase = 1 if warmup and self.completed_steps <= warmup else 2
                 if self.model.stage0_phase != phase:
                     self._configure_optimizer(phase)

@@ -9,7 +9,7 @@ from transformers import AutoTokenizer
 
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..config import ModelConfig
+from ..config import DEFAULT_MODEL_PATH
 
 from .records import (
     atomic_output,
@@ -123,7 +123,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--min-tokens", type=int, default=2048)
     parser.add_argument("--max-tokens", type=int, default=8192)
-    parser.add_argument("--model-path", default=ModelConfig().model_name_or_path)
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     args = parser.parse_args(argv)
     tokenizer = AutoTokenizer.from_pretrained(
         str(Path(args.model_path).expanduser()), local_files_only=True
