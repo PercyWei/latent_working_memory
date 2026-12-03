@@ -2,7 +2,7 @@
 
 创建时间：20261126 16:09:15 Asia/Shanghai
 
-最后修订时间：20261128 15:11:56 Asia/Shanghai
+最后修订时间：20261204 00:05:00 Asia/Shanghai
 
 QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3 测试集的读取、按论文生成回答、本地 Answer F1 评分及结果展示。[原论文](https://aclanthology.org/2021.naacl-main.365/) · [官方数据（CC BY 4.0）](https://huggingface.co/datasets/allenai/qasper)
 
@@ -33,7 +33,7 @@ QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3
 | 参数 | 含义与默认值 |
 |---|---|
 | `--resume` | 沿用原运行进度，默认关闭 |
-| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/qasper` |
+| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/qasper`（通过软链接指向 `data/raw/qasper/qasper-test-v0.3.json`，也可直接传 `data/raw/qasper`） |
 | `--split` | `test`（默认） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
 | `--output-id` | 结果目录名；Full-context 默认 `qasper_test`，ICAE、AutoCompressors 和 SDCC 默认 `<压缩设置>_qasper_test` |

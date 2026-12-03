@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261128 15:11:56 Asia/Shanghai
+最后修订时间：20261204 00:05:00 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER 和 MuSiQue 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -131,22 +131,21 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark all
 
 **原始数据下载：[download_benchmarks.sh](scripts/download_benchmarks.sh)**
 
-下载入口覆盖所选 benchmark 的同路径文件。RULER 下载素材后还需生成样本；其余 benchmark 可直接读取原始 JSON 或 JSONL 评估。
+下载入口统一将上游原始文件保存到 `--raw-root`（默认 `data/raw/`）并覆盖同名文件：RULER 将源码与 NLTK 分别写入 `ruler-v1-source/` 和 `nltk_data/tokenizers/` 后仍需生成评估样本；LoCoMo、LongMemEval、QASPER 和 MuSiQue 的真实文件均保存在 `data/raw/<数据集>/`，并在 `--data-root/<benchmark>/`（默认 `data/benchmarks/<benchmark>/`）下建立相对软链接供公共评估入口直接读取。
 
 - **RULER v1**：采用固定提交的 [NVIDIA/RULER v1 源码](https://github.com/NVIDIA/RULER/tree/c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a)。
-  - 下载源码及 essay、SQuAD、HotpotQA、CWE 词表，保存到 `--ruler-source-dir`。
+  - 下载源码及 essay、SQuAD、HotpotQA、CWE 词表，保存到 `data/raw/ruler-v1-source/`。
   - 下载 NLTK 的 `punkt`、`punkt_tab`，保存到 `data/raw/nltk_data/tokenizers/`。
-- **LoCoMo**：下载[官方 `locomo10.json`](https://github.com/snap-research/locomo/tree/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376)。
-- **LongMemEval-S / Oracle**：下载作者[清洗版](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned)的 S 与 Oracle JSON。
-- **QASPER v0.3**：从[测试集压缩包](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-test-and-evaluator-v0.3.tgz)提取 `qasper-test-v0.3.json`。
-- **MuSiQue-Ans v1.0**：从固定提交的 [`voidful/MuSiQue` 第三方镜像](https://huggingface.co/datasets/voidful/MuSiQue/tree/a7d9f9adf6191604fc67cde318ee1a86fcf7babc)下载原始 `musique_ans_v1.0_dev.jsonl`；[官方来源](https://github.com/StonyBrookNLP/musique#data)。
-  - test 未公开答案标签，因此使用完整 dev 的 2,417 道题作为当前评估划分。
+- **LoCoMo**：下载[官方 `locomo10.json`](https://github.com/snap-research/locomo/tree/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376) 至 `data/raw/locomo/`，并链接至 `data/benchmarks/locomo/`。
+- **LongMemEval-S / Oracle**：下载作者[清洗版](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned)的 S 与 Oracle JSON 至 `data/raw/longmemeval/`，并链接至 `data/benchmarks/longmemeval/`。
+- **QASPER v0.3**：从[测试集压缩包](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-test-and-evaluator-v0.3.tgz)提取 `qasper-test-v0.3.json` 至 `data/raw/qasper/`，并链接至 `data/benchmarks/qasper/`。
+- **MuSiQue-Ans v1.0**：由于 test 未公开答案标签，因此使用完整 dev 的 2,417 道题作为当前评估划分。从固定提交的 [`voidful/MuSiQue` 第三方镜像](https://huggingface.co/datasets/voidful/MuSiQue/tree/a7d9f9adf6191604fc67cde318ee1a86fcf7babc)下载原始 `musique_ans_v1.0_dev.jsonl` 至 `data/raw/musique/`，并链接至 `data/benchmarks/musique/`。[官方来源](https://github.com/StonyBrookNLP/musique#data)
 
 | 参数 | 填法与默认值 |
 |---|---|
 | `--benchmark` | 支持 `all`（默认）、`ruler`、`locomo`、`longmemeval`、`qasper` 或 `musique` |
-| `--data-root` | LoCoMo、LongMemEval、QASPER 和 MuSiQue 的数据父目录，默认 `data/benchmarks` |
-| `--ruler-source-dir` | RULER 官方源码及下载素材目录，默认 `data/raw/ruler-v1-source` |
+| `--raw-root` | 所有上游原始下载与素材的存放根目录，默认 `data/raw` |
+| `--data-root` | LoCoMo、LongMemEval、QASPER 和 MuSiQue 评估入口的父目录，默认 `data/benchmarks` |
 
 HotpotQA、LongMemEval 和 MuSiQue 默认从 `https://hf-mirror.com` 下载，可通过 `HF_ENDPOINT` 统一覆盖。
 
@@ -155,18 +154,27 @@ HotpotQA、LongMemEval 和 MuSiQue 默认从 `https://hf-mirror.com` 下载，�
 ```text
 data/
 ├── raw/
+│   ├── locomo/
+│   │   └── locomo10.json
+│   ├── longmemeval/
+│   │   ├── longmemeval_s_cleaned.json
+│   │   └── longmemeval_oracle.json
+│   ├── qasper/
+│   │   └── qasper-test-v0.3.json
+│   ├── musique/
+│   │   └── musique_ans_v1.0_dev.jsonl
 │   ├── ruler-v1-source/          # RULER 源码与已下载素材
 │   └── nltk_data/                # punkt、punkt_tab 及其目录结构
 └── benchmarks/
     ├── locomo/
-    │   └── locomo10.json
+    │   └── locomo10.json -> ../../raw/locomo/locomo10.json
     ├── longmemeval/
-    │   ├── longmemeval_s_cleaned.json
-    │   └── longmemeval_oracle.json
+    │   ├── longmemeval_s_cleaned.json -> ../../raw/longmemeval/longmemeval_s_cleaned.json
+    │   └── longmemeval_oracle.json -> ../../raw/longmemeval/longmemeval_oracle.json
     ├── qasper/
-    │   └── qasper-test-v0.3.json
+    │   └── qasper-test-v0.3.json -> ../../raw/qasper/qasper-test-v0.3.json
     └── musique/
-        └── musique_ans_v1.0_dev.jsonl
+        └── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
 ```
 
 **RULER 样本生成：[generate_ruler.sh](scripts/generate_ruler.sh)**

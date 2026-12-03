@@ -2,7 +2,7 @@
 
 创建时间：20261124 15:43:38 Asia/Shanghai
 
-最后修订时间：20261128 15:11:56 Asia/Shanghai
+最后修订时间：20261204 00:05:00 Asia/Shanghai
 
 本目录提供 LoCoMo 的公共评估与看板接口。公共层维护数据、调度、评分和结果格式；各方法维护模型加载、正文处理、答案生成及自己的启动脚本。数据准备见[公共 benchmark 说明](../README.md)。
 
@@ -102,7 +102,7 @@ if __name__ == "__main__":
 | 参数 | 含义与默认值 |
 |---|---|
 | `--resume` | 沿用原结果目录和评估配置续评 |
-| `--benchmark-data` | 默认 `data/benchmarks/locomo` |
+| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/locomo`（通过软链接指向 `data/raw/locomo/locomo10.json`，也可直接传 `data/raw/locomo`） |
 | `--output-root` | 评估产物根目录，默认值由方法入口提供 |
 | `--output-id` | 结果目录名；Full-context 默认 `locomo`，ICAE、AutoCompressors 和 SDCC 默认 `<压缩设置>_locomo`，其他方法默认由方法名称与时间戳组成 |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 1 |

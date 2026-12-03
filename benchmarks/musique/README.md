@@ -2,7 +2,7 @@
 
 创建时间：20261127 15:58:00 Asia/Shanghai
 
-最后修订时间：20261128 15:11:56 Asia/Shanghai
+最后修订时间：20261204 00:05:00 Asia/Shanghai
 
 MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。本目录维护 MuSiQue-Ans v1.0 的读取、答案生成调度、本地 Answer F1／EM 评分及结果展示。[原论文](https://aclanthology.org/2022.tacl-1.31/) · [官方仓库](https://github.com/StonyBrookNLP/musique)
 
@@ -12,7 +12,7 @@ MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。�
 |---|---|---:|
 | `dev` | `musique_ans_v1.0_dev.jsonl` | 2,417 |
 
-- **数据范围**：使用 MuSiQue-Ans 开发集的全部可回答问题。划分选择见[公共 benchmark 指南](../README.md)。通过 `bash benchmarks/scripts/download_benchmarks.sh --benchmark musique` 下载原始数据。
+- **数据范围**：使用 MuSiQue-Ans 开发集的全部可回答问题。划分选择见[公共 benchmark 指南](../README.md)。通过 `bash benchmarks/scripts/download_benchmarks.sh --benchmark musique` 下载原始数据至 `data/raw/musique/`，并自动在 `data/benchmarks/musique/` 下建立相对软链接。
 - **上下文**：按原始顺序拼接每题全部候选段落的标题和正文，以空行分隔，保留支持段落和干扰段落。dev 每题含 17–20 个段落。问题分解用于统计跳数，参考答案及别名用于评分。
 - **答案生成**：每题独立准备正文状态并贪心作答，默认最多生成 128 个新 token，提示要求仅输出简洁答案。各题上下文准备和回答可按批并行执行。
 - **续评方式**：沿用原数据、模型和生成设置，复用已完成并评分的逐题结果，补齐剩余问题。
@@ -32,7 +32,7 @@ MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。�
 | 参数 | 含义与默认值 |
 |---|---|
 | `--resume` | 沿用原运行进度，默认关闭 |
-| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/musique` |
+| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/musique`（通过软链接指向 `data/raw/musique/musique_ans_v1.0_dev.jsonl`，也可直接传 `data/raw/musique`） |
 | `--split` | 仅支持 `dev`（默认） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
 | `--output-id` | 结果目录名，默认值见[产物与指标](#产物与指标) |

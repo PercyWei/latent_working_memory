@@ -2,13 +2,13 @@
 
 创建时间：20261126 10:49:01 Asia/Shanghai
 
-最后修订时间：20261127 20:33:44 Asia/Shanghai
+最后修订时间：20261204 00:05:00 Asia/Shanghai
 
 本目录维护 LongMemEval 的数据读取、按题生成、问答评分和结果格式。[官方仓库](https://github.com/xiaowu0162/LongMemEval) · [清洗版数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f)
 
 ## 评估约定
 
-S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过原始 `question_id` 对齐。数据默认位于 `data/benchmarks/longmemeval/`。[数据下载](../README.md#2-数据准备)
+S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过原始 `question_id` 对齐。原始文件保存于 `data/raw/longmemeval/`，默认读取入口 `data/benchmarks/longmemeval/` 通过相对软链接指向同一份文件。[数据下载](../README.md#2-数据准备)
 
 | 设置（`--split`） | 官方文件 | 每题的历史 |
 |---|---|---|
@@ -48,7 +48,7 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 | 参数 | 含义与默认值 |
 |---|---|
 | `--split` | 选择 S 或 Oracle，默认 `longmemeval_s_cleaned` |
-| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/longmemeval` |
+| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/longmemeval`（通过软链接指向 `data/raw/longmemeval/`，也可直接传 `data/raw/longmemeval`） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
 | `--output-id` | 结果目录名；Full-context 默认 `<split>`，ICAE、AutoCompressors 和 SDCC 默认 `<压缩设置>_<split>`，其他方法默认 `<output_name>_<YYYYMMDD-HHMM>` |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
