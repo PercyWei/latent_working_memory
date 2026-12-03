@@ -147,22 +147,20 @@ class TrainingEngine(BaseEngine):
         if label_free:
             top_count += objective.candidate_pool_size
         sparse = kind == "qa_collab" and len(positives) + top_count < len(chunks)
-        # 稀疏截断后批成员会改变；两次均逐块编码，保证每块 padding 和内核形状相同。
         batch_size = self.config.compute.encode_batch_size
-        width = 1 if replay or sparse else batch_size
-        states, writes = [], []
+        states = []
         with torch.no_grad():
-            if contextualized:
+            if replay and not contextualized:
+                writes = []
+                for chunk in chunks:
+                    states.append(capture_rng(self.device))
+                    writes.append(self.model.encode_chunks([chunk]))
+                coarse = torch.cat(writes)
+                del writes
+            else:
                 if replay:
                     states.append(capture_rng(self.device))
                 coarse = self.model.encode_chunks(chunks)
-            else:
-                for start in range(0, len(chunks), width):
-                    if replay:
-                        states.append(capture_rng(self.device))
-                    writes.append(self.model.encode_chunks(chunks[start : start + width]))
-                coarse = torch.cat(writes)
-                del writes
         train_writer = objective.attribution_control != "c1_frozen_comp"
         coarse.requires_grad_(train_writer)
         loss = self.model.forward_stage_c(sample, coarse, metrics)
@@ -195,17 +193,16 @@ class TrainingEngine(BaseEngine):
                 else:
                     outputs = self.model.encode_chunks(chunks, selected)
                     torch.autograd.backward(outputs, gradients[selected])
+            elif replay:
+                for idx in selected:
+                    restore_rng(states[idx], self.device)
+                    out = self.model.encode_chunks([chunks[idx]])
+                    torch.autograd.backward(out, gradients[idx : idx + 1])
             else:
                 for start in range(0, len(selected), batch_size):
                     batch = selected[start : start + batch_size]
-                    outputs, upstream = [], []
-                    for offset in range(0, len(batch), width):
-                        indices = batch[offset : offset + width]
-                        if replay:
-                            restore_rng(states[indices[0]], self.device)
-                        outputs.append(self.model.encode_chunks([chunks[j] for j in indices]))
-                        upstream.append(gradients[indices])
-                    torch.autograd.backward(outputs, upstream)
+                    out = self.model.encode_chunks([chunks[j] for j in batch])
+                    torch.autograd.backward(out, gradients[batch])
         finally:
             if replay:
                 restore_rng(after_reader, self.device)
@@ -218,6 +215,7 @@ class TrainingEngine(BaseEngine):
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         for sample in (s for batch in batches for s in batch[self.rank::self.world_size]):
+            assert sample is not None
             if stage in {"stage_b", "stage_b_explicit"} and "self_probability" not in sample:
                 progress = (self.completed_steps + 1) / training.loop.total_steps
                 objective = training.objective

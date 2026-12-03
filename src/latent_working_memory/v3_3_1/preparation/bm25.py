@@ -1,9 +1,18 @@
 """仅依赖标准库的 Okapi BM25 和维基段落假阴性过滤。"""
 
 from collections import Counter, defaultdict
+import heapq
 import math
 import re
 from unicodedata import normalize
+
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "did", "do", "does", "for",
+    "from", "had", "has", "have", "how", "in", "is", "it", "of", "on", "or", "that", "the",
+    "their", "they", "this", "to", "was", "were", "what", "when", "where", "which", "who",
+    "whom", "whose", "will", "with", "would",
+}
 
 
 def normalized(text):
@@ -35,13 +44,24 @@ class BM25:
         self.norms = [k1 * (1 - b + b * length / max(1, mean)) for length in lengths]
         self.k1 = k1
 
-    def rank(self, query):
+    def rank(self, query, limit: int | None = None):
+        postings = {
+            word: self.postings[word]
+            for word in sorted(set(normalized(query).split()))
+            if word in self.postings
+        }
+        n = len(self.passages)
+        filtered = [
+            posting for word, posting in postings.items()
+            if word not in _STOPWORDS and (n < 1000 or len(posting) <= 0.5 * n)
+        ]
         scores = defaultdict(float)
-        for word in sorted(set(normalized(query).split())):
-            posting = self.postings.get(word, ())
-            idf = math.log1p((len(self.passages) - len(posting) + 0.5) / (len(posting) + 0.5))
+        for posting in filtered or postings.values():
+            idf = math.log1p((n - len(posting) + 0.5) / (len(posting) + 0.5))
             for i, frequency in posting:
                 scores[i] += idf * frequency * (1 + self.k1) / (frequency + self.norms[i])
+        if limit is not None and limit < len(scores):
+            return heapq.nsmallest(limit, scores, key=lambda i: (-scores[i], i))
         return sorted(scores, key=lambda i: (-scores[i], i))
 
     def negative_filter(self, excluded_titles, answers, supporting_entities=()):

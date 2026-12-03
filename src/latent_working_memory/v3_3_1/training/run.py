@@ -34,8 +34,12 @@ def main(argv=None):
     if args.resume and (args.config or args.init_checkpoint or args.run_id):
         parser.error("--resume uses the configuration from the existing plan")
     devices = visible_devices()
-    if not set(devices) <= {"0", "1"}:
-        raise ValueError("Route 2 runs use physical GPUs 0 and 1")
+    allowed = {
+        v.strip() for v in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")
+        if v.strip()
+    }
+    if not set(devices) <= allowed:
+        raise ValueError(f"Route 2 runs use physical GPUs from {sorted(allowed)}")
     if args.resume:
         checkpoint = checkpoint_file(args.checkpoint)
         if (

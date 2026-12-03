@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from itertools import islice
 import json
 from pathlib import Path
 import random
@@ -14,8 +15,8 @@ from ..config import DEFAULT_MODEL_PATH
 
 from .bm25 import BM25, normalized
 from .records import (
-    paragraph_text,
     atomic_output,
+    paragraph_text,
     read_rows,
     reserved_wiki_title,
     separate_output,
@@ -28,20 +29,27 @@ def _wiki_passages(path, dev_ext, tokenizer, limit, train_titles):
     path = Path(path)
     if "fineweb" in path.stem.casefold() or path.parent.name.casefold() == "fineweb":
         raise ValueError("FineWeb is ineligible for the Wikipedia negative pool")
-    for raw in read_rows(path, split="train"):
-        p = wikipedia_row(raw)
-        # 先按标题永久划分干扰池，同一文章的其他段落也不能跨 train / dev-ext。
-        if reserved_wiki_title(p["title"]) != dev_ext or normalized(p["title"]) in train_titles:
-            continue
-        for text in p["text"].splitlines():
-            paragraph = {"title": p["title"], "text": text.strip()}
-            if (
-                paragraph["text"]
-                and len(tokenizer.encode(paragraph_text(paragraph), add_special_tokens=False))
-                <= limit
-            ):
-                yield paragraph
-                break
+    last_accepted = None
+
+    def candidates():
+        for index, raw in enumerate(read_rows(path, split="train")):
+            p = wikipedia_row(raw)
+            # 同一文章的其他段落也不能跨 train / dev-ext。
+            if reserved_wiki_title(p["title"]) != dev_ext or normalized(p["title"]) in train_titles:
+                continue
+            for line in p["text"].splitlines():
+                if index == last_accepted:
+                    break
+                if text := line.strip():
+                    yield index, {"title": p["title"], "text": text}
+
+    rows = candidates()
+    while batch := list(islice(rows, 256)):
+        ids = tokenizer([paragraph_text(p) for _, p in batch], add_special_tokens=False)["input_ids"]
+        for (index, paragraph), tokens in zip(batch, ids, strict=True):
+            if index != last_accepted and len(tokens) <= limit:
+                last_accepted = index
+                yield paragraph, len(tokens)
 
 
 def _native(raw, source):
@@ -100,7 +108,18 @@ def _expand(qa, wiki, lengths, entities, total, minimum, maximum, rng):
     )
     used = set()
     counts = Counter()
-    ranked = iter(wiki.rank(" ".join([qa["question"], *entities]))) if total < target else iter(())
+
+    def ranked_candidates():
+        query = " ".join([qa["question"], *entities])
+        offset = 0
+        for limit in (256, 2048, None):
+            ranked = wiki.rank(query, limit=limit)
+            yield from islice(ranked, offset, None)
+            if limit is None or len(ranked) < limit:
+                return
+            offset = len(ranked)
+
+    ranked = ranked_candidates()
     uniform = _random_indices(len(wiki.passages), rng)
     while total < target:
         kind = "hard" if counts["hard"] < round((len(used) + 1) / 4) else "random"
@@ -151,12 +170,18 @@ def build_qa_pool(
         for item in read_rows(train_pool, split="train"):
             train_ids.add(str(item["id"]))
             train_titles.update(normalized(p["title"]) for p in item["paragraphs"])
-    wiki = BM25(
-        _wiki_passages(wikipedia_path, dev_ext, tokenizer, max_paragraph_tokens, train_titles)
-    )
-    lengths = [
-        len(tokenizer.encode(paragraph_text(p), add_special_tokens=False)) for p in wiki.passages
-    ]
+    lengths_by_title = {}
+
+    def passages():
+        for paragraph, length in _wiki_passages(
+            wikipedia_path, dev_ext, tokenizer, max_paragraph_tokens, train_titles
+        ):
+            lengths_by_title.setdefault(paragraph["title"], length)
+            yield paragraph
+
+    wiki = BM25(passages())
+    lengths = [lengths_by_title[p["title"]] for p in wiki.passages]
+    lengths_by_title.clear()
     folder = Path(output_dir)
     # 防止同一输出目录内以 dev-ext 覆盖训练集，反向亦然。
     metadata = folder / "preparation-qa.json"

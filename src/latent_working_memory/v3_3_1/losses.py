@@ -2,6 +2,32 @@
 
 import torch
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+def chunked_cross_entropy(hidden, labels, lm_head, reduction="mean", chunk_size=512):
+    """分块投影到词表，反传时重算每块 logits。"""
+    count = len(hidden)
+    if not count:
+        return hidden.new_zeros(())
+    if count <= chunk_size:
+        return F.cross_entropy(lm_head(hidden).float(), labels, reduction=reduction)
+
+    def loss(h_chunk, l_chunk):
+        return F.cross_entropy(lm_head(h_chunk).float(), l_chunk, reduction="sum")
+
+    total = hidden.new_zeros((), dtype=torch.float32)
+    use_checkpoint = torch.is_grad_enabled()
+    for start in range(0, count, chunk_size):
+        h_chunk = hidden[start : start + chunk_size]
+        l_chunk = labels[start : start + chunk_size]
+        part = (
+            checkpoint(loss, h_chunk, l_chunk, use_reentrant=False)
+            if use_checkpoint
+            else loss(h_chunk, l_chunk)
+        )
+        total = total + part
+    return total / count if reduction == "mean" else total
 
 
 def stage0_loss(logits, labels):

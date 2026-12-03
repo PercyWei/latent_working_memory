@@ -87,12 +87,14 @@ def _qa_metrics(model, row, sample, add):
     f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
     add("dev/em", em)
     add("dev/f1", f1)
+    return coarse, memory
 
 
 @torch.no_grad()
 def validate(model, completed_steps, pools=None):
     cfg, tok = model.config, model.tokenizer
-    if pools is None:
+    owns_pools = pools is None
+    if owns_pools:
         pools = load_pools(cfg, dev=True)
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -118,9 +120,10 @@ def validate(model, completed_steps, pools=None):
         for name, pool in pools.items():
             for i in range(rank, len(pool.offsets), world):
                 row = pool[i]
+                coarse, memory = None, None
                 if name == "qa":
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
-                    _qa_metrics(model, row, sample, add)
+                    _, memory = _qa_metrics(model, row, sample, add)
                     b2 = (
                         stage in {"stage_b", "stage_b_explicit"}
                         and completed_steps / cfg.training.loop.total_steps
@@ -148,7 +151,8 @@ def validate(model, completed_steps, pools=None):
                     add("read/uncompressed_anchor_acc", score_answer(text, refs)[1])
                 else:
                     chunks = lm_chunks(row, tok, cfg, lm_cap)
-                    _write_metrics(model.encode_chunks(chunks), add)
+                    coarse = model.encode_chunks(chunks)
+                    _write_metrics(coarse, add)
                     if stage == "stage0":
                         ae = reconstruction_sample(chunks, tok, random.Random(cfg.seed + i))
                         ntp = {"kind": "ntp", "chunks": chunks}
@@ -156,11 +160,15 @@ def validate(model, completed_steps, pools=None):
                             add(sample["kind"], model(sample), model.stage0_token_count(sample))
                         continue
                     sample = continuation_sample(chunks, tok)
+                    coarse = coarse[:-1]
                 if stage != "stage0":
-                    add("dev/loss", model(sample))
+                    add("dev/loss", model(sample, coarse=coarse, memory=memory))
     except Exception as exc:
         error = exc
     finally:
+        if owns_pools:
+            for pool in pools.values():
+                pool.close()
         model.train(training)
         restore_rng(state, model.device)
 

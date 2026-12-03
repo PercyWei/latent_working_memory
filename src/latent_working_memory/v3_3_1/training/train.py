@@ -106,6 +106,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
 
     with ExitStack() as stack:
+        stack.callback(cursor.close)
         with _primary_io(engine) as primary:
             if primary:
                 if init_checkpoint is not None:
@@ -125,7 +126,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
             started = time.perf_counter()
-            scalars = engine.step(cursor.next_step(engine.world_size))
+            scalars = engine.step(cursor.next_step(engine.world_size, engine.rank))
             step = engine.completed_steps
             values = {f"train/{name}": value for name, value in scalars.items()}
             if device.type == "cuda":

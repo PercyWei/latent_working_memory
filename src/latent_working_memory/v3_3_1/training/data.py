@@ -8,7 +8,8 @@ from pathlib import Path
 import random
 
 from .samples import (
-    ContextBudgetError, continuation_sample, lm_chunks, pack_qa, qa_ids, reconstruction_sample,
+    ContextBudgetError, _select_qa_paragraphs, _supporting_pieces, continuation_sample,
+    lm_chunks, pack_qa, qa_ids, reconstruction_sample,
 )
 
 
@@ -48,11 +49,18 @@ class _Pool:
         self.identity = digest.hexdigest()
         if not self.offsets:
             raise ValueError(f"empty sample pool: {self.path}")
+        self._stream = None
 
     def __getitem__(self, index):
-        with self.path.open("rb") as stream:
-            stream.seek(self.offsets[index])
-            return json.loads(stream.readline())
+        if self._stream is None:
+            self._stream = self.path.open("rb")
+        self._stream.seek(self.offsets[index])
+        return json.loads(self._stream.readline())
+
+    def close(self):
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
 
 
 def load_pools(config, dev=False):
@@ -121,6 +129,10 @@ class MixedSampleCursor:
         self.task_counts = Counter()
         self.tokens = Counter()
 
+    def close(self):
+        for pool in (*self.train_pools.values(), *self.dev_pools.values()):
+            pool.close()
+
     def state_dict(self):
         return {
             "identity": self.identity.copy(),
@@ -169,7 +181,7 @@ class MixedSampleCursor:
         self.task_counts[kind] += 1
         return kind
 
-    def _sample(self, kind, cap):
+    def _sample(self, kind, cap, materialize=True):
         cfg, tok, rng = self.config, self.tokenizer, self.rng
         stage = cfg.stage
         objective = cfg.training.objective
@@ -186,13 +198,16 @@ class MixedSampleCursor:
             self.tokens[sample["kind"]] += count
             return sample
         if kind == "native_anchor":
-            return {"kind": kind, **qa_ids(self._take("anchor"), tok)}
+            row = self._take("anchor")
+            return {"kind": kind, **qa_ids(row, tok)} if materialize else None
         zero = kind == "zero_expand_reg"
         if zero:
             cap = min(cap, 8192)
             if "lm" in self.order and ("easy" not in self.order or rng.random() < 0.5):
-                chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
-                return continuation_sample(chunks, tok)
+                row = self._take("lm")
+                if materialize:
+                    return continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
+                return None
         b_stage = stage in {"stage_b", "stage_b_explicit"}
         b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio
         if zero or "hard" not in self.order:
@@ -207,17 +222,29 @@ class MixedSampleCursor:
             ]
         # 当前轮剩余部分和一次完整重排覆盖桶中每个样本，允许超窗证据递延到下一档课程。
         size = len(self.order[bucket])
+        defer = stage == "stage_a" and cap < cfg.training.data.length_curriculum[-1]
         for _ in range(2 * size - self.offsets[bucket]):
             row = self._take(bucket)
+            sample_seed = rng.getrandbits(63)
             try:
-                sample = pack_qa(row, tok, cfg, cap, self.multihop_index, rng.getrandbits(63))
+                if materialize:
+                    sample = pack_qa(row, tok, cfg, cap, self.multihop_index, sample_seed)
+                elif defer:
+                    width = cfg.model.encoding.max_chunk_tokens
+                    if row["supporting_indices"]:
+                        _supporting_pieces(row, tok, width, cap)
+                    else:
+                        # 无支撑标注时，至少一个完整段落能否放入决定是否递延。
+                        _select_qa_paragraphs(row, tok, width, cap, sample_seed + self.multihop_index)
                 break
             except ContextBudgetError:
-                if stage != "stage_a" or cap >= cfg.training.data.length_curriculum[-1]:
+                if not defer:
                     raise
         else:
             raise ValueError(f"no eligible {bucket} QA sample fits the {cap}-token curriculum")
         self.multihop_index += len(set(row["supporting_indices"])) > 1
+        if not materialize:
+            return None
         sample["kind"] = kind
         if zero or (bucket == "easy" and (b2 or stage == "stage_c")):
             sample["evidence"] = []
@@ -225,18 +252,24 @@ class MixedSampleCursor:
                 sample["actions"] = sample["actions"][-1:]
         elif stage == "stage_a":
             other = sorted(set(range(len(sample["chunks"]))) - set(sample["evidence"]))
-            extra = rng.sample(other, rng.randint(0, min(len(other), 2)))
+            extra_rng = random.Random(sample_seed + 1)
+            extra = extra_rng.sample(other, extra_rng.randint(0, min(len(other), 2)))
             sample["expanded"] = [*sample["evidence"], *extra]
         return sample
 
-    def next_step(self, world_size=1):
+    def next_step(self, world_size=1, rank: int | None = None):
         loop = self.config.training.loop
         cap = context_cap(self.config, self.step)
+        if self.config.stage == "stage0":
+            rank = None
         batches = []
         for _ in range(loop.gradient_accumulation_steps):
             kind = None if self.config.stage == "stage0" else self._kind()
             batches.append(
-                [self._sample(kind, cap) for _ in range(loop.micro_batch_size * world_size)]
+                [
+                    self._sample(kind, cap, materialize=rank is None or slot % world_size == rank)
+                    for slot in range(loop.micro_batch_size * world_size)
+                ]
             )
         self.step += 1
         return batches

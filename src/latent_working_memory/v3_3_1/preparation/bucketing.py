@@ -1,9 +1,15 @@
 """Stage 0 或 Stage A 粗读分桶与带真实证据校验的 E-CoT 轨迹。"""
 
 import argparse
+from contextlib import ExitStack
+import heapq
+import json
+import os
 from pathlib import Path
 import random
 import re
+import subprocess
+import sys
 
 import torch
 import torch.distributed as dist
@@ -18,8 +24,7 @@ from ..scoring import score_answer
 from ..training.samples import pack_qa
 
 from .loo import short_context
-from .records import paragraph_text
-from .records import atomic_output, read_rows, write_row
+from .records import atomic_output, paragraph_text, read_rows, write_row
 
 
 @torch.inference_mode()
@@ -151,16 +156,29 @@ def bucket_file(
     min_tokens=4096,
     max_tokens=16384,
     min_margin=0.3,
+    shard_index=0,
+    num_shards=1,
 ):
-    if Path(input_path).resolve() == Path(output_path).resolve():
+    if not 0 <= shard_index < num_shards:
+        raise ValueError("shard_index must be in [0,num_shards)")
+    source, output = Path(input_path).resolve(), Path(output_path)
+    if source == output.resolve():
         raise ValueError("bucketing requires a separate output file")
+    if num_shards > 1:
+        output = output.with_name(
+            f"{output.stem}.{shard_index:05d}-of-{num_shards:05d}{output.suffix}"
+        )
+        if source == output.resolve():
+            raise ValueError("bucketing requires a separate output file")
     if not 0 <= min_margin <= 1:
         raise ValueError("min_margin must be in [0,1]")
     config = model.config
     ratio = config.training.data.dispersion_ratio
     max_rounds = config.model.expansion.max_rounds
-    with atomic_output(output_path) as stream:
-        for row in read_rows(input_path):
+    with atomic_output(output) as stream:
+        for index, row in enumerate(read_rows(input_path)):
+            if index % num_shards != shard_index:
+                continue
             result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens, min_margin)
             if ecot:
                 packed = pack_qa(
@@ -181,7 +199,16 @@ def bucket_file(
                 if actions is None:
                     continue
                 result["actions"] = actions
-            write_row(stream, result)
+            write_row(stream, (index, result) if num_shards > 1 else result)
+    if num_shards > 1:
+        return output.resolve()
+
+
+def _merge_shards(paths, output):
+    with ExitStack() as stack, atomic_output(output) as stream:
+        shards = [stack.enter_context(Path(path).open(encoding="utf-8")) for path in paths]
+        for _, row in heapq.merge(*(map(json.loads, shard) for shard in shards), key=lambda x: x[0]):
+            write_row(stream, row)
 
 
 def main(argv=None):
@@ -192,6 +219,8 @@ def main(argv=None):
         "--checkpoint", required=True, help="stage0 或 stage_a 的 state.pt 或所在目录"
     )
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--confidence", type=float, default=0.5)
     parser.add_argument("--min-margin", type=float, default=0.3)
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -199,8 +228,35 @@ def main(argv=None):
     parser.add_argument("--min-tokens", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=16384)
     args = parser.parse_args(argv)
-    if torch.device(args.device).type == "cuda" and not set(visible_devices()) <= {"0", "1"}:
-        raise ValueError("use physical GPU 0 and/or 1 for this project")
+    index, count = args.shard_index, args.num_shards
+    if not 0 <= index < count:
+        parser.error("--shard-index must be in [0, --num-shards)")
+    if torch.device(args.device).type == "cuda":
+        devices = visible_devices()
+        allowed = {
+            v.strip() for v in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")
+            if v.strip()
+        }
+        if not set(devices) <= allowed:
+            raise ValueError(f"use physical GPUs from {sorted(allowed)} for this project")
+        if os.environ.get("WORLD_SIZE") is None and (index, count) == (0, 1) and len(devices) > 1:
+            forwarded = sys.argv[1:] if argv is None else list(argv)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "torch.distributed.run",
+                    "--standalone",
+                    "--nnodes=1",
+                    f"--nproc-per-node={len(devices)}",
+                    "-m",
+                    "latent_working_memory.v3_3_1.preparation.bucketing",
+                    *forwarded,
+                ],
+                check=True,
+            )
+            return Path(args.output).resolve()
+
     ckpt = Path(args.checkpoint).expanduser()
     state = torch.load(
         ckpt / "state.pt" if ckpt.is_dir() else ckpt, weights_only=False, map_location="cpu"
@@ -209,13 +265,16 @@ def main(argv=None):
     if config.stage not in ("stage0", "stage_a"):
         raise ValueError("bucketing requires a stage0 or stage_a checkpoint")
     device = initialize_device(args.device)
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        raise ValueError("bucketing uses one worker per output")
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    if distributed:
+        if (index, count) != (0, 1):
+            raise ValueError("torchrun sets the bucketing rank and world size")
+        index, count = dist.get_rank(), dist.get_world_size()
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, local_files_only=True)
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
     model.load_trainable_state_dict(state["model"])
     del state
-    return bucket_file(
+    path = bucket_file(
         model,
         tokenizer,
         args.input,
@@ -226,7 +285,19 @@ def main(argv=None):
         args.min_tokens,
         args.max_tokens,
         args.min_margin,
+        index,
+        count,
     )
+    if distributed:
+        paths = [None] * count
+        dist.all_gather_object(paths, str(path))
+        try:
+            if index == 0:
+                _merge_shards(paths, args.output)
+        finally:
+            dist.destroy_process_group()
+        return Path(args.output).resolve()
+    return path
 
 
 if __name__ == "__main__":

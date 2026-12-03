@@ -1,8 +1,8 @@
 """共享 Qwen3 上的独立写入、紧凑读取、显式动作和各阶段监督前向。"""
 
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 import random
 import re
 
@@ -11,18 +11,25 @@ from peft import LoraConfig, get_peft_model
 from peft.tuners.lora import LoraLayer
 from torch import Tensor, nn
 from torch.nn.utils.rnn import pad_sequence
-from transformers import Qwen3ForCausalLM
+from transformers import DynamicCache, Qwen3ForCausalLM
 
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
-from .attention import UnitKV, contextualized_encode, prefill_units, suffix_forward
+from .attention import (
+    UnitKV,
+    contextualized_encode,
+    forward_decoder_layers,
+    prefill_units,
+    prepare_context_kv,
+    suffix_forward,
+)
 from .config import ExperimentConfig
 from .losses import (
     answer_loss,
+    chunked_cross_entropy,
     explicit_action_loss,
     halting_loss,
     routing_kl,
-    stage0_loss,
     stage_b_loss,
     stage_c_loss,
 )
@@ -57,6 +64,7 @@ class _View:
     remaining: list[int]
     columns: list[int]
     bias: Tensor | None
+    rotated_kv: tuple[tuple[Tensor, Tensor], ...] | None = None
 
 
 _ACTION = re.compile(
@@ -265,12 +273,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self._restore_adapter_grads()
 
     @contextmanager
-    def _encoder_scope(self):
-        # 检查点重算可能在切换到 decoder 后触发，须临时恢复 encoder 路由且不改 requires_grad。
+    def _adapter_scope(self, name: str | None):
+        # 检查点重算时恢复该计算图的 LoRA 路由，保留叶子的 requires_grad。
         saved = [(layer._active_adapter, layer._disable_adapters) for layer in self._lora_layers]
         for layer in self._lora_layers:
-            layer._active_adapter = ["encoder"]
-            layer._disable_adapters = False
+            if name is not None:
+                layer._active_adapter = [name]
+            layer._disable_adapters = name is None
         try:
             yield
         finally:
@@ -313,14 +322,15 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         ):
             raise ValueError("chunk_indices must be nonempty, strictly increasing, and in range")
         self._activate("encoder")
+        gist = self.m2.weight if isinstance(self.m2, GistCompressor) else None
+        use_ckpt = compute.gradient_checkpointing and torch.is_grad_enabled() and (
+            self._adapter_grad["encoder"] or (gist is not None and gist.requires_grad)
+        )
         if encoding.mask_type == "chunk_contextualized":
-            gist = self.m2.weight if isinstance(self.m2, GistCompressor) else None
-            use_ckpt = compute.gradient_checkpointing and torch.is_grad_enabled() and (
-                self._adapter_grad["encoder"] or (gist is not None and gist.requires_grad)
-            )
             raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
-            ctx = self._encoder_scope if use_ckpt else nullcontext
-            encoded = contextualized_encode(self.decoder, raw, indices, gist, use_ckpt, ctx)
+            encoded = contextualized_encode(
+                self.decoder, raw, indices, gist, use_ckpt, lambda: self._adapter_scope("encoder")
+            )
             if gist is not None:
                 return self.m3(encoded)
             return self.m3(torch.stack([self.m2(h) for h in encoded]))
@@ -329,13 +339,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         dropout = self.config.model.lora.encoder.dropout
         if self.training and self._adapter_grad["encoder"] and dropout:
             width = 1
+        elif not torch.is_grad_enabled():
+            width = max(width, 16)
         result = []
         for start in range(0, len(selected), width):
             inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
-            if isinstance(self.m2, GistCompressor):
-                inputs = [torch.cat((x, self.m2.weight.to(x.dtype))) for x in inputs]
+            if gist is not None:
+                inputs = [torch.cat((x, gist.to(x.dtype))) for x in inputs]
             padded = pad_sequence(inputs, batch_first=True)
-            hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
+            if use_ckpt:
+                hidden = forward_decoder_layers(
+                    self.decoder, padded, use_checkpoint=True,
+                    step_context=lambda: self._adapter_scope("encoder"),
+                )
+            else:
+                hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
             pooled = torch.stack(
                 [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
             )
@@ -366,14 +384,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if label:
                 c = torch.cat((self._embed(label), c))
             units.append(self.m4.coarse(c))
-        coarse_kv = prefill_units(self.decoder, units, [self.m4.coarse_drop_prefix] * len(chunks))
+        use_ckpt = self.config.compute.gradient_checkpointing and torch.is_grad_enabled()
+        coarse_kv = prefill_units(
+            self.decoder, units, [self.m4.coarse_drop_prefix] * len(chunks),
+            use_checkpoint=use_ckpt, step_context=lambda: self._adapter_scope("decoder"),
+        )
         system = self._embed(system_ids)
         if self.m4.wrap_memory:
             system = torch.cat((system, self.m4.mem_start))
         return ContextMemory(
             tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in chunks),
             sum(c.raw_token_count for c in chunks),
-            prefill_units(self.decoder, [system] if len(system) else []),
+            prefill_units(
+                self.decoder, [system] if len(system) else [], use_checkpoint=use_ckpt,
+                step_context=lambda: self._adapter_scope("decoder"),
+            ),
             coarse_kv,
             coarse if isinstance(self.m8, SimilarityRouter) else None,
             tuple(map(len, labels)),
@@ -388,7 +413,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("expanded chunk index out of range")
         missing = [j for j in wanted if j not in memory.expanded_kv]
         raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
-        fine_kv = prefill_units(self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing))
+        use_ckpt = self.config.compute.gradient_checkpointing and torch.is_grad_enabled()
+        fine_kv = prefill_units(
+            self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
+            use_checkpoint=use_ckpt, step_context=lambda: self._adapter_scope("decoder"),
+        )
         memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
@@ -434,6 +463,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             )
             prefix = torch.cat((base, latent))
         view = self._view(memory, expanded)
+        if not torch.is_grad_enabled() and view.rotated_kv is None:
+            view.rotated_kv = prepare_context_kv(self.decoder, view.units)
         rows = k if use_latent and expansion.latent_readout != "last_token" else 1
         hidden, slices = suffix_forward(
             self.decoder,
@@ -442,6 +473,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self.router_layers,
             torch.arange(len(prefix) - rows, len(prefix), device=self.device),
             self._ids(view.columns),
+            rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
+            use_checkpoint=self.config.compute.gradient_checkpointing and torch.is_grad_enabled(),
+            step_context=lambda: self._adapter_scope("decoder"),
         )
         z = hidden[:, -k:] if use_latent else hidden[:, -1:]
         if isinstance(self.m8, InnerAttentionRouter):
@@ -488,19 +522,37 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return tuple(sorted(selected))
 
     def _generate(self, view, prefix, max_new_tokens, action=False):
+        self._activate("decoder")
+        if torch.is_grad_enabled():
+            rotated_kv = prepare_context_kv(self.decoder, view.units)
+        else:
+            if view.rotated_kv is None:
+                view.rotated_kv = prepare_context_kv(self.decoder, view.units)
+            rotated_kv = view.rotated_kv
+        cache = DynamicCache(rotated_kv) if rotated_kv else DynamicCache()
+        ctx_len = rotated_kv[0][0].size(2) if rotated_kv else 0
+        dtype = self.decoder.embed_tokens.weight.dtype
+        next_input = prefix
+        pos = torch.arange(ctx_len, ctx_len + len(prefix), device=self.device)[None]
         tokens = []
         eos = self.backbone.get_base_model().generation_config.eos_token_id
-        for _ in range(max_new_tokens):
-            h, _ = suffix_forward(self.decoder, view.units, prefix[None])
+        eos = eos if isinstance(eos, list) else [eos]
+        for step in range(max_new_tokens):
+            if step:
+                next_input = self._embed(tokens[-1:])
+                pos = torch.tensor([[ctx_len + len(prefix) + step - 1]], device=self.device)
+            h = self.decoder(
+                inputs_embeds=next_input[None].to(dtype), past_key_values=cache,
+                position_ids=pos, use_cache=True,
+            ).last_hidden_state
             token = int(self.lm_head(h[0, -1]).argmax())
             tokens.append(token)
-            if token in (eos if isinstance(eos, list) else [eos]):
+            if token in eos:
                 break
             if action and _ACTION.fullmatch(
                 self.tokenizer.decode(tokens, skip_special_tokens=False)
             ):
                 break
-            prefix = torch.cat((prefix, self._embed([token])))
         return tokens
 
     @torch.no_grad()
@@ -568,7 +620,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if not len(targets):
             raise ValueError("a supervised answer/action must contain at least one token")
         suffix = torch.cat((prefix, self._embed(targets[:-1])))
-        h, _ = suffix_forward(self.decoder, view.units, suffix[None], context_bias=view.bias)
+        if not torch.is_grad_enabled() and view.rotated_kv is None:
+            view.rotated_kv = prepare_context_kv(self.decoder, view.units)
+        h, _ = suffix_forward(
+            self.decoder, view.units, suffix[None], context_bias=view.bias,
+            rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
+            use_checkpoint=self.config.compute.gradient_checkpointing and torch.is_grad_enabled(),
+            step_context=lambda: self._adapter_scope("decoder"),
+        )
         return self.lm_head(h[0, -len(targets) :])
 
     def _answer(self, memory, expanded, prefix, targets, gates=None):
@@ -582,8 +641,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if not prompt or not len(targets):
             raise ValueError("native supervision requires nonempty prompt and answer")
         ids = self._ids((*prompt, *targets[:-1]))
-        h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
-        return answer_loss(self.lm_head(h[0, -len(targets) :]), self._ids(targets))
+        use_ckpt = self.config.compute.gradient_checkpointing and torch.is_grad_enabled()
+        if use_ckpt and len(ids) > 512:
+            h = forward_decoder_layers(
+                self.decoder, self._embed(ids)[None], use_checkpoint=True,
+                step_context=lambda: self._adapter_scope("decoder"),
+            )
+        else:
+            h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
+        hidden, labels = h[0, -len(targets) :], self._ids(targets)
+        if use_ckpt and len(targets) > 512:
+            return chunked_cross_entropy(hidden, labels, self.lm_head, reduction="sum")
+        return answer_loss(self.lm_head(hidden), labels)
 
     @staticmethod
     def stage0_token_count(sample):
@@ -629,16 +698,25 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         target = torch.cat(labels)[1:]
         try:
             with self.backbone.disable_adapter():
-                h = self.decoder(inputs_embeds=x[None, :-1], use_cache=False).last_hidden_state
+                h = forward_decoder_layers(
+                    self.decoder, x[None, :-1],
+                    use_checkpoint=(
+                        self.config.compute.gradient_checkpointing and torch.is_grad_enabled()
+                    ),
+                    step_context=lambda: self._adapter_scope(None),
+                )
         finally:
             self._restore_adapter_grads()
         valid = target != -100
-        return stage0_loss(self.lm_head(h[0, valid]), target[valid])
+        return chunked_cross_entropy(h[0, valid], target[valid], self.lm_head)
 
-    def forward_stage_a(self, sample):
+    def forward_stage_a(self, sample, coarse=None, memory=None):
         if sample["kind"] == "native_anchor":
             return self._native(sample)
-        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
+        if memory is None:
+            memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+        else:
+            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         expanded = set(sample.get("expanded", sample.get("evidence", ())))
         if sample["kind"] == "zero_expand_reg":
             expanded.clear()
@@ -659,7 +737,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         negatives = [j for j in ranked if j not in remaining]
         return (positives + negatives)[:limit]
 
-    def _collaborate(self, sample, coarse, stage_c, metrics):
+    def _collaborate(self, sample, coarse=None, stage_c=False, metrics=None, memory=None):
         objective = self.config.training.objective
         expansion = self.config.model.expansion
         control = objective.attribution_control if stage_c else None
@@ -670,15 +748,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if len(set(evidence)) != len(evidence) or any(j < 0 or j >= n for j in evidence):
             raise ValueError("evidence must contain distinct zero-based chunk indices")
         system = sample.get("system_ids", ())
+        if coarse is None:
+            coarse = self.encode_chunks(sample["chunks"]) if memory is None else memory.coarse
         # C-2 只在决策图的写入边界停止梯度，M5/M8 仍可由路由和软门控训练。
         stop_route = (
-            control == "c2_no_route_grad" and coarse.requires_grad and torch.is_grad_enabled()
+            control == "c2_no_route_grad" and coarse is not None
+            and coarse.requires_grad and torch.is_grad_enabled()
         )
         replay = stop_route and self.training and self.config.model.lora.decoder.dropout > 0
         before_prefill = capture_rng(self.device) if replay else None
-        decision = self.prefill_memory(
-            sample["chunks"], system, coarse.detach() if stop_route else coarse
-        )
+        if memory is None or stop_route:
+            decision = self.prefill_memory(
+                sample["chunks"], system, coarse.detach() if stop_route else coarse
+            )
+        else:
+            decision = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         single = control == "c3_single_step_q"
         route_only = control == "c4_route_only"
         use_pool = stage_c and not route_only and not single
@@ -697,7 +781,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     )
                 )
             if single:
-                route = routes[0] if routes else coarse.new_zeros(())
+                route = routes[0] if routes else scores.new_zeros(())
                 if metrics is not None:
                     metrics["route_loss"] = route.detach()
                 return objective.route_weight * route
@@ -758,7 +842,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return stage_b_loss(answer, route, halt, objective)
         loss = stage_c_loss("qa_collab", answer, route, halt, objective)
         if (route_only or (label_free_gate and supervised_halt)) and (
-            torch.is_grad_enabled() and coarse.requires_grad
+            coarse is not None and torch.is_grad_enabled() and coarse.requires_grad
         ):
             # C-4 保留读端的完整监督，仅消除指定损失项在 C 边界处的梯度。
             excluded = objective.halt_weight * halt + (answer if route_only else 0)
@@ -767,14 +851,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()
         return loss
 
-    def forward_stage_b(self, sample, metrics=None):
+    def forward_stage_b(self, sample, metrics=None, coarse=None, memory=None):
         if sample["kind"] == "native_anchor":
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
             sample = {**sample, "evidence": ()}
-        return self._collaborate(sample, self.encode_chunks(sample["chunks"]), False, metrics)
+        return self._collaborate(sample, coarse, metrics=metrics, memory=memory)
 
-    def forward_stage_c(self, sample, coarse=None, metrics=None):
+    def forward_stage_c(self, sample, coarse=None, metrics=None, memory=None):
         objective = self.config.training.objective
         kind = sample["kind"]
         if objective.attribution_control == "c3_single_step_q" and (
@@ -786,15 +870,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if metrics is not None:
                 metrics["reg_loss"] = answer.detach()
             return stage_c_loss(kind, answer, None, None, objective)
-        if coarse is None:
+        if coarse is None and memory is None:
             coarse = self.encode_chunks(sample["chunks"])
-        if objective.attribution_control == "c1_frozen_comp":
+        if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
             coarse = coarse.detach()
         if kind == "qa_collab":
-            return self._collaborate(sample, coarse, True, metrics)
+            return self._collaborate(sample, coarse, True, metrics, memory)
         if kind != "zero_expand_reg":
             raise ValueError(f"unexpected Stage C microbatch {kind!r}")
-        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+        if memory is None:
+            memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+        else:
+            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         answer = self._answer(
             memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
         )
@@ -802,12 +889,17 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             metrics["reg_loss"] = answer.detach()
         return stage_c_loss(kind, answer, None, None, objective)
 
-    def forward_stage_b_explicit(self, sample):
+    def forward_stage_b_explicit(self, sample, coarse=None, memory=None):
         if sample["kind"] == "native_anchor":
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
             sample = {**sample, "evidence": (), "actions": None}
-        memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), explicit=True)
+        if memory is None:
+            memory = self.prefill_memory(
+                sample["chunks"], sample.get("system_ids", ()), coarse, explicit=True
+            )
+        else:
+            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         prefix = self._question(sample["question_ids"])
         expanded, logits, labels = set(), [], []
         scripted = sample.get("actions")
@@ -852,14 +944,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             prefix = torch.cat((prefix, self._embed(ids)))
         return explicit_action_loss(torch.cat(logits), torch.cat(labels))
 
-    def forward(self, sample, metrics=None):
+    def forward(self, sample, metrics=None, *, coarse=None, memory=None):
         stage = self.config.stage
         if stage == "stage_c":
-            return self.forward_stage_c(sample, metrics=metrics)
+            return self.forward_stage_c(sample, coarse=coarse, metrics=metrics, memory=memory)
         if stage == "stage_b":
-            loss = self.forward_stage_b(sample, metrics)
+            loss = self.forward_stage_b(sample, metrics, coarse=coarse, memory=memory)
+        elif stage == "stage0":
+            loss = self.forward_stage0(sample)
         else:
-            loss = getattr(self, f"forward_{stage}")(sample)
+            loss = getattr(self, f"forward_{stage}")(sample, coarse=coarse, memory=memory)
         if metrics is not None and not metrics:
             metrics["ans_loss"] = loss.detach()
         return loss

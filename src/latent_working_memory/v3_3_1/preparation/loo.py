@@ -276,8 +276,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if torch.device(args.device).type == "cuda":
         devices = visible_devices()
-        if not set(devices) <= {"0", "1"}:
-            raise ValueError("use physical GPU 0 and/or 1 for this project")
+        allowed = {
+            v.strip() for v in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")
+            if v.strip()
+        }
+        if not set(devices) <= allowed:
+            raise ValueError(f"use physical GPUs from {sorted(allowed)} for this project")
         if (
             os.environ.get("WORLD_SIZE") is None
             and (args.shard_index, args.num_shards) == (0, 1)

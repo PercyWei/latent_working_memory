@@ -11,6 +11,10 @@ def _encode(tokenizer, text):
     return tokenizer.encode(text, add_special_tokens=False)
 
 
+def _encode_batch(tokenizer, texts):
+    return tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+
 def chat_prompt(tokenizer, question):
     # 原文或粗块插在用户消息头与问题之间，位置 0 的系统头同时充当全局 sink。
     system = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
@@ -35,31 +39,62 @@ class ContextBudgetError(ValueError):
     """完整 QA 证据放不进当前课程窗口。"""
 
 
+def _paragraph_pieces(paragraphs, indices, tokenizer, width):
+    ids_batch = _encode_batch(tokenizer, [paragraph_text(paragraphs[j]) for j in indices])
+    for j, ids in zip(indices, ids_batch, strict=True):
+        para = paragraphs[j]
+        header = _encode(tokenizer, f"[{para['title']}]\n") if len(ids) > width else []
+        parts = chunk_document([ids], width, _continuation_header(header, width))
+        yield j, parts, sum(len(c.token_ids) for c in parts)
+
+
+def _supporting_pieces(row, tokenizer, width, max_tokens):
+    paragraphs = row["paragraphs"]
+    support = row["supporting_indices"]
+    if any(type(j) is not int or not 0 <= j < len(paragraphs) for j in support):
+        raise ValueError("supporting paragraph index out of range")
+    pieces, used = {}, 0
+    if support:
+        for j, parts, size in _paragraph_pieces(paragraphs, sorted(set(support)), tokenizer, width):
+            pieces[j] = parts
+            used += size
+    if used > max_tokens:
+        raise ContextBudgetError("supporting paragraphs exceed the context curriculum budget")
+    return pieces, used
+
+
+def _select_qa_paragraphs(row, tokenizer, width, max_tokens, seed):
+    pieces, used = _supporting_pieces(row, tokenizer, width, max_tokens)
+    paragraphs = row["paragraphs"]
+    distractors = [j for j in range(len(paragraphs)) if j not in pieces]
+    random.Random(seed).shuffle(distractors)
+    if used < max_tokens and distractors:
+        batch_size = len(distractors) if max_tokens == float("inf") else 32
+        misses = 0
+        for start in range(0, len(distractors), batch_size):
+            batch = distractors[start : start + batch_size]
+            for j, parts, size in _paragraph_pieces(paragraphs, batch, tokenizer, width):
+                if used + size <= max_tokens:
+                    pieces[j] = parts
+                    used += size
+                    misses = 0
+                else:
+                    misses += 1
+                if used >= max_tokens or misses >= 16:
+                    break
+            if used >= max_tokens or misses >= 16:
+                break
+    if not pieces:
+        raise ContextBudgetError("no complete QA paragraph fits the context budget")
+    return pieces
+
+
 def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
     """优先保留所有支撑段，按完整段落填充剩余预算，映射段级监督至块。"""
     width = config.model.encoding.max_chunk_tokens
-    pieces = []
-    for para in row["paragraphs"]:
-        ids = _encode(tokenizer, paragraph_text(para))
-        header = _encode(tokenizer, f"[{para['title']}]\n") if len(ids) > width else []
-        pieces.append(chunk_document([ids], width, _continuation_header(header, width)))
-    sizes = [sum(len(c.token_ids) for c in parts) for parts in pieces]
+    pieces = _select_qa_paragraphs(row, tokenizer, width, max_tokens, seed + multihop_index)
     support = row["supporting_indices"]
-    if any(not 0 <= j < len(pieces) for j in support):
-        raise ValueError("supporting paragraph index out of range")
-    chosen = set(support)
-    used = sum(sizes[j] for j in chosen)
-    if used > max_tokens:
-        raise ContextBudgetError("supporting paragraphs exceed the context curriculum budget")
-    distractors = [j for j in range(len(pieces)) if j not in chosen]
-    random.Random(seed + multihop_index).shuffle(distractors)
-    for j in distractors:
-        if used + sizes[j] <= max_tokens:
-            chosen.add(j)
-            used += sizes[j]
-    if not chosen:
-        raise ContextBudgetError("no complete QA paragraph fits the context budget")
-    selected = sorted(chosen)
+    selected = sorted(pieces)
     local = {j: i for i, j in enumerate(selected)}
     mapping = {}
     if dispersion_ratio is None:
@@ -80,9 +115,9 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
         start = len(chunks)
         chunks.extend(long.get(i, [chunk]))
         spans.append(tuple(range(start, len(chunks))))
-    mapped = {j: spans[mapping[local[j]]] for j in chosen}
+    mapped = {j: spans[mapping[local[j]]] for j in pieces}
     scores = row.get("loo_scores")
-    if scores is not None and len(scores) != len(pieces):
+    if scores is not None and len(scores) != len(row["paragraphs"]):
         raise ValueError("loo_scores must align with paragraphs")
     order = row.get("hop_order") or (
         sorted(support, key=scores.__getitem__, reverse=True) if scores else support
@@ -98,7 +133,7 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
     if scores is not None:
         # 同块有多个贡献时，保留该块最强支撑段的信号。
         block_scores = [float("-inf")] * len(chunks)
-        for j in chosen:
+        for j in pieces:
             for i in mapped[j]:
                 block_scores[i] = max(block_scores[i], scores[j])
         sample["loo_scores"] = block_scores
