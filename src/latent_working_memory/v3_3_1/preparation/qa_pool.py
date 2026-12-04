@@ -6,6 +6,7 @@ from itertools import islice
 import json
 from pathlib import Path
 import random
+import time
 
 from transformers import AutoTokenizer
 
@@ -268,10 +269,16 @@ def main(argv=None):
     parser.add_argument("--train-pool", help="dev-ext 附加去重所用的已构造训练 qa.jsonl")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     args = parser.parse_args(argv)
+    output = Path(args.output_dir) / "qa.jsonl"
+    mode = "dev-ext" if args.dev_ext else "train"
+    sources = dict.fromkeys(args.source)
+    limit = f" max_per_source={args.max_per_source:,}" if args.max_per_source is not None else ""
+    start = time.perf_counter()
+    print(f"[qa_pool] mode={mode} sources={','.join(sources)}{limit} -> {output}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(
         str(Path(args.model_path).expanduser()), local_files_only=True
     )
-    return build_qa_pool(
+    stats = build_qa_pool(
         args.qa,
         args.wikipedia,
         args.output_dir,
@@ -284,6 +291,15 @@ def main(argv=None):
         train_pool=args.train_pool,
         max_per_source=args.max_per_source,
     )
+    elapsed = time.perf_counter() - start
+    samples = " ".join(f"{source}={stats['samples'].get(source, 0):,}" for source in sources)
+    negatives = stats["added_negatives"]
+    print(
+        f"[qa_pool] done: samples({samples}) negatives(hard={negatives.get('hard', 0):,} "
+        f"random={negatives.get('random', 0):,}) saved={output} ({elapsed:.1f}s)",
+        flush=True,
+    )
+    return stats
 
 
 if __name__ == "__main__":

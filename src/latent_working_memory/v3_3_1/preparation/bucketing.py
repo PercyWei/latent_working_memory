@@ -10,6 +10,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 
 import torch
 import torch.distributed as dist
@@ -257,6 +258,7 @@ def main(argv=None):
             )
             return Path(args.output).resolve()
 
+    started = time.perf_counter()
     ckpt = Path(args.checkpoint).expanduser()
     state = torch.load(
         ckpt / "state.pt" if ckpt.is_dir() else ckpt, weights_only=False, map_location="cpu"
@@ -270,6 +272,9 @@ def main(argv=None):
         if (index, count) != (0, 1):
             raise ValueError("torchrun sets the bucketing rank and world size")
         index, count = dist.get_rank(), dist.get_world_size()
+    ecot = " --ecot" if args.ecot else ""
+    if index == 0:
+        print(f"[bucket] start: {args.input} -> {args.output} shards={count}{ecot}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, local_files_only=True)
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
     model.load_trainable_state_dict(state["model"])
@@ -296,7 +301,13 @@ def main(argv=None):
                 _merge_shards(paths, args.output)
         finally:
             dist.destroy_process_group()
-        return Path(args.output).resolve()
+        path = Path(args.output).resolve()
+    if index == 0:
+        elapsed = time.perf_counter() - started
+        print(
+            f"[bucket] done: saved={path or args.output} shards={count}{ecot} ({elapsed:.1f}s)",
+            flush=True,
+        )
     return path
 
 

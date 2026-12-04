@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+import time
 from unicodedata import normalize
 
 
@@ -53,3 +54,15 @@ def write_clean_rows(rows, output_path):
             else:
                 dropped += 1
     return {"kept": kept, "dropped": dropped}
+
+
+def run_clean(name, fn, input_path, output_path):
+    start = time.perf_counter()
+    print(f"[cleaning] {name}: {input_path} -> {output_path}", flush=True)
+    stats = fn(input_path, output_path)
+    elapsed = time.perf_counter() - start
+    print(
+        f"[cleaning] {name} done: kept={stats['kept']:,} dropped={stats['dropped']:,} ({elapsed:.1f}s)",
+        flush=True,
+    )
+    return stats

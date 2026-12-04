@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from . import hotpotqa, two_wiki
-from .common import separate_output
+from .common import run_clean, separate_output
 
 
 def main(argv=None):
@@ -20,9 +20,9 @@ def main(argv=None):
         separate_output(args.two_wiki_output, inputs)
         separate_output(args.hotpot_output, [*inputs, args.two_wiki_output])
     if args.dataset in ("all", "2wiki"):
-        two_wiki.clean_two_wiki(args.two_wiki_input, args.two_wiki_output)
+        run_clean("2wiki", two_wiki.clean_two_wiki, args.two_wiki_input, args.two_wiki_output)
     if args.dataset in ("all", "hotpotqa"):
-        hotpotqa.clean_hotpotqa(args.hotpot_input, args.hotpot_output)
+        run_clean("hotpotqa", hotpotqa.clean_hotpotqa, args.hotpot_input, args.hotpot_output)
 
 
 if __name__ == "__main__":

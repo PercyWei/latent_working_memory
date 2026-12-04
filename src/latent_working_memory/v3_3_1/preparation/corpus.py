@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import random
+import time
 
 import pyarrow.parquet as pq
 
@@ -12,10 +13,22 @@ from .records import atomic_output, read_rows, sample_rows, separate_output, wri
 _OUTPUT_ROOT = Path("data/v3-3-1")
 
 
-def _write_rows(path, rows):
-    with atomic_output(path) as stream:
+def _write_sample(output_path, rows, limit, seed):
+    eligible = 0
+
+    def counted_rows():
+        nonlocal eligible
         for row in rows:
+            eligible += 1
+            yield row
+
+    sample = sample_rows(counted_rows(), limit, seed)
+    if limit == 0:
+        eligible = sum(1 for _ in rows)
+    with atomic_output(output_path) as stream:
+        for row in sample:
             write_row(stream, row)
+    return {"kept": len(sample), "eligible": eligible}
 
 
 def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=42):
@@ -40,7 +53,7 @@ def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=
                     if doc_id and len(content) >= min_chars:
                         yield {"id": doc_id, "source": "fineweb", "split": "train", "text": content}
 
-    _write_rows(output_path, sample_rows(rows(), limit, seed))
+    return _write_sample(output_path, rows(), limit, seed)
 
 
 def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
@@ -67,7 +80,7 @@ def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
                             "text": content,
                         }
 
-    _write_rows(output_path, sample_rows(rows(), limit, seed))
+    return _write_sample(output_path, rows(), limit, seed)
 
 
 def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=6000, seed=42):
@@ -100,17 +113,22 @@ def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=
                 write_row(dev, dict(row, split="dev"))
             else:
                 write_row(train, dict(row, split="train"))
+    return {"train": len(rows) - len(dev_indices), "dev": len(dev_indices)}
 
 
 def _split_rows(input_path, train_output, dev_output, key, dev_keys):
     separate_output(train_output, [input_path])
     separate_output(dev_output, [input_path, train_output])
+    train_rows = dev_rows = 0
     with atomic_output(train_output) as train, atomic_output(dev_output) as dev:
         for row in read_rows(input_path, split="train"):
             if key(row) in dev_keys:
                 write_row(dev, dict(row, split="dev"))
+                dev_rows += 1
             else:
                 write_row(train, dict(row, split="train"))
+                train_rows += 1
+    return train_rows, dev_rows
 
 
 def _keys(input_path, key):
@@ -128,7 +146,13 @@ def split_lm(input_path, train_output, dev_output, dev_ratio=0.05, seed=42):
     keys = _keys(input_path, _lm_key)
     count = min(max(1, round(len(keys) * dev_ratio)), len(keys) - 1) if len(keys) >= 2 else 0
     dev_keys = set(random.Random(seed).sample(keys, count))
-    _split_rows(input_path, train_output, dev_output, _lm_key, dev_keys)
+    train_rows, dev_rows = _split_rows(input_path, train_output, dev_output, _lm_key, dev_keys)
+    return {
+        "train": train_rows,
+        "dev": dev_rows,
+        "train_docs": len(keys) - len(dev_keys),
+        "dev_docs": len(dev_keys),
+    }
 
 
 def _qa_key(row):
@@ -141,7 +165,13 @@ def split_qa(input_path, train_output, dev_output, dev_size=300, seed=42):
     if not 0 <= dev_size <= len(keys):
         raise ValueError("dev_size must be between 0 and the number of distinct QA IDs")
     dev_keys = set(random.Random(seed).sample(keys, dev_size))
-    _split_rows(input_path, train_output, dev_output, _qa_key, dev_keys)
+    train_rows, dev_rows = _split_rows(input_path, train_output, dev_output, _qa_key, dev_keys)
+    return {
+        "train": train_rows,
+        "dev": dev_rows,
+        "train_ids": len(keys) - len(dev_keys),
+        "dev_ids": len(dev_keys),
+    }
 
 
 def _output_path(value):
@@ -150,6 +180,15 @@ def _output_path(value):
     if root not in path.parents or path.is_relative_to(Path("data/raw").resolve()):
         raise argparse.ArgumentTypeError(f"output must be under {_OUTPUT_ROOT}/")
     return path
+
+
+def _run_step(label, details, fn, *args):
+    start = time.perf_counter()
+    print(f"[corpus] {label}: {details}", flush=True)
+    stats = fn(*args)
+    elapsed = time.perf_counter() - start
+    counts = " ".join(f"{key}={count:,}" for key, count in stats.items())
+    print(f"[corpus] {label} done: {counts} ({elapsed:.1f}s)", flush=True)
 
 
 def main(argv=None):
@@ -190,15 +229,31 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        extract_fineweb(
+        _run_step(
+            "prepare fineweb",
+            f"{args.fineweb_dir} -> {args.fineweb_output} "
+            f"limit={args.fineweb_limit:,} min_chars={args.fineweb_min_chars:,}",
+            extract_fineweb,
             args.fineweb_dir,
             args.fineweb_output,
             args.fineweb_limit,
             args.fineweb_min_chars,
             args.seed,
         )
-        extract_wikipedia(args.wiki_dir, args.wiki_output, args.wiki_limit, args.seed)
-        prepare_anchors(
+        _run_step(
+            "prepare wikipedia",
+            f"{args.wiki_dir} -> {args.wiki_output} limit={args.wiki_limit:,}",
+            extract_wikipedia,
+            args.wiki_dir,
+            args.wiki_output,
+            args.wiki_limit,
+            args.seed,
+        )
+        _run_step(
+            "prepare anchors",
+            f"{args.pwc_input} -> train={args.anchor_train_output} dev={args.anchor_dev_output} "
+            f"dev_size={args.anchor_dev_size:,} max_chars={args.anchor_max_chars:,}",
+            prepare_anchors,
             args.pwc_input,
             args.anchor_train_output,
             args.anchor_dev_output,
@@ -206,10 +261,30 @@ def main(argv=None):
             args.anchor_max_chars,
             args.seed,
         )
-    elif args.command == "split-lm":
-        split_lm(args.input, args.train_output, args.dev_output, args.dev_ratio, args.seed)
     else:
-        split_qa(args.input, args.train_output, args.dev_output, args.dev_size, args.seed)
+        paths = f"{args.input} -> train={args.train_output} dev={args.dev_output}"
+        if args.command == "split-lm":
+            _run_step(
+                "split-lm",
+                f"{paths} dev_ratio={args.dev_ratio:g}",
+                split_lm,
+                args.input,
+                args.train_output,
+                args.dev_output,
+                args.dev_ratio,
+                args.seed,
+            )
+        else:
+            _run_step(
+                "split-qa",
+                f"{paths} dev_size={args.dev_size:,}",
+                split_qa,
+                args.input,
+                args.train_output,
+                args.dev_output,
+                args.dev_size,
+                args.seed,
+            )
 
 
 if __name__ == "__main__":

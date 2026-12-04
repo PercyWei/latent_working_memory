@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from .common import separate_output, write_clean_rows
+from .common import run_clean, separate_output, write_clean_rows
 
 
 DEFAULT_INPUT = Path("data/raw/2wikimultihopqa/train.parquet")
@@ -32,7 +32,7 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
-    return clean_two_wiki(args.input, args.output)
+    return run_clean("2wiki", clean_two_wiki, args.input, args.output)
 
 
 if __name__ == "__main__":

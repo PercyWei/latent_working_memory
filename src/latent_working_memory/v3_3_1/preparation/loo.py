@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 import torch
 import torch.distributed as dist
@@ -304,6 +305,7 @@ def main(argv=None):
             )
             return Path(args.output).resolve()
 
+    started = time.perf_counter()
     device = initialize_device(args.device)
     distributed = dist.is_initialized() and dist.get_world_size() > 1
     index, count = args.shard_index, args.num_shards
@@ -311,6 +313,8 @@ def main(argv=None):
         if (index, count) != (0, 1):
             raise ValueError("torchrun sets the LOO rank and world size")
         index, count = dist.get_rank(), dist.get_world_size()
+    if index == 0:
+        print(f"[loo] start: {args.input} -> {args.output} shards={count}", flush=True)
     model_path = str(Path(args.model_path).expanduser())
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     teacher = (
@@ -348,7 +352,10 @@ def main(argv=None):
                         shutil.copyfileobj(part, stream)
         dist.barrier()
         dist.destroy_process_group()
-        return Path(args.output).resolve()
+        path = Path(args.output).resolve()
+    if index == 0:
+        elapsed = time.perf_counter() - started
+        print(f"[loo] done: saved={path} shards={count} ({elapsed:.1f}s)", flush=True)
     return path
 
 

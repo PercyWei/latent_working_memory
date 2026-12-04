@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from hashlib import blake2b
 from pathlib import Path
+import time
 
 from transformers import AutoTokenizer
 
@@ -125,12 +126,23 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     args = parser.parse_args(argv)
+    output = Path(args.output_dir) / "lm.jsonl"
+    start = time.perf_counter()
+    print(f"[stage0] fineweb={args.fineweb} wikipedia={args.wikipedia} -> {output}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(
         str(Path(args.model_path).expanduser()), local_files_only=True
     )
-    return build_stage0(
+    stats = build_stage0(
         args.fineweb, args.wikipedia, args.output_dir, tokenizer, args.min_tokens, args.max_tokens
     )
+    elapsed = time.perf_counter() - start
+    samples = stats["samples"]
+    print(
+        f"[stage0] done: samples(fineweb={samples.get('fineweb', 0):,} "
+        f"wikipedia={samples.get('wikipedia', 0):,}) saved={output} ({elapsed:.1f}s)",
+        flush=True,
+    )
+    return stats
 
 
 if __name__ == "__main__":
