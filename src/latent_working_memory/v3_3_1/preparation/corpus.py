@@ -1,67 +1,21 @@
-"""解包本地语料，并为 Stage 0 LM 和 QA 划分训练与在线验证池。"""
+"""准备 v3.3.1 源池，并划分训练与在线验证数据。"""
 
 import argparse
-import json
 from pathlib import Path
 import random
 
 import pyarrow.parquet as pq
 
-from .bm25 import normalized
-from .records import atomic_output, read_rows, separate_output, write_row
+from .records import atomic_output, read_rows, sample_rows, separate_output, write_row
 
 
-def _valid_native_qa(row):
-    context, facts = row.get("context"), row.get("supporting_facts")
-    if not (row.get("answer") or "").strip() or not context or facts is None:
-        return False
-    context_titles = {normalized(title) for title, _ in context}
-    return all(normalized(title) in context_titles for title, _ in facts)
+_OUTPUT_ROOT = Path("data/v3-3-1")
 
 
 def _write_rows(path, rows):
     with atomic_output(path) as stream:
         for row in rows:
             write_row(stream, row)
-
-
-def _sample_rows(rows, limit, seed):
-    if limit < 0:
-        raise ValueError("limit must be nonnegative")
-    if not limit:
-        return []
-    rng = random.Random(seed)
-    sample = []
-    # 水库抽样限制长文占用的内存，并按原始次序写出。
-    for i, row in enumerate(rows):
-        if i < limit:
-            sample.append((i, row))
-        elif (pick := rng.randrange(i + 1)) < limit:
-            sample[pick] = (i, row)
-    return [row for _, row in sorted(sample)]
-
-
-def unpack_two_wiki(parquet_path, output_path):
-    """解码 2Wiki 的 JSON 列，保留答案与支撑标题有效的训练题。"""
-    separate_output(output_path, [parquet_path])
-
-    def rows():
-        for batch in pq.ParquetFile(parquet_path).iter_batches():
-            for row in batch.to_pylist():
-                for column in ("context", "supporting_facts", "evidences"):
-                    if isinstance(row.get(column), str):
-                        row[column] = json.loads(row[column])
-                if _valid_native_qa(row):
-                    yield dict(row, split="train")
-
-    _write_rows(output_path, rows())
-
-
-def sample_hotpot(input_path, output_path, limit=30000, seed=42):
-    """从答案与支撑标题有效的 HotpotQA 训练题中无放回抽样。"""
-    separate_output(output_path, [input_path])
-    rows = (dict(row, split="train") for row in read_rows(input_path) if _valid_native_qa(row))
-    _write_rows(output_path, _sample_rows(rows, limit, seed))
 
 
 def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=42):
@@ -86,7 +40,7 @@ def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=
                     if doc_id and len(content) >= min_chars:
                         yield {"id": doc_id, "source": "fineweb", "split": "train", "text": content}
 
-    _write_rows(output_path, _sample_rows(rows(), limit, seed))
+    _write_rows(output_path, sample_rows(rows(), limit, seed))
 
 
 def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
@@ -113,35 +67,39 @@ def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
                             "text": content,
                         }
 
-    _write_rows(output_path, _sample_rows(rows(), limit, seed))
+    _write_rows(output_path, sample_rows(rows(), limit, seed))
 
 
-def build_anchors(pwc_path, output_path):
-    """将 PwC 正文与指令合并为原生阅读问题，并去除重复样本。"""
-    separate_output(output_path, [pwc_path])
+def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=6000, seed=42):
+    """从 PwC 构造去重后的原生阅读问题，直接写入训练与在线验证池。"""
+    separate_output(train_output, [pwc_path])
+    separate_output(dev_output, [pwc_path, train_output])
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
 
-    def rows():
-        seen = set()
-        for i, row in enumerate(read_rows(pwc_path)):
-            context = (row.get("input") or "").strip()
-            prompt = (row.get("prompt") or "").strip()
-            answer = (row.get("answer") or "").strip()
-            if not context or not prompt or not answer:
-                continue
-            question = f"{context}\n\n{prompt}"
-            key = (question, answer)
-            if len(question) > 6000 or key in seen:
-                continue
-            seen.add(key)
-            yield {
-                "id": f"pwc:{i}",
-                "source": "pwc",
-                "split": "train",
-                "question": question,
-                "answer": answer,
-            }
+    rows, seen = [], set()
+    for i, row in enumerate(read_rows(pwc_path)):
+        context = (row.get("input") or "").strip()
+        prompt = (row.get("prompt") or "").strip()
+        answer = (row.get("answer") or "").strip()
+        if not context or not prompt or not answer:
+            continue
+        question = f"{context}\n\n{prompt}"
+        key = (question, answer)
+        if len(question) > max_chars or key in seen:
+            continue
+        seen.add(key)
+        rows.append({"id": f"pwc:{i}", "source": "pwc", "question": question, "answer": answer})
 
-    _write_rows(output_path, rows())
+    if not 0 <= dev_size <= len(rows):
+        raise ValueError("dev_size must be between 0 and the number of valid distinct anchors")
+    dev_indices = set(random.Random(seed).sample(range(len(rows)), dev_size))
+    with atomic_output(train_output) as train, atomic_output(dev_output) as dev:
+        for i, row in enumerate(rows):
+            if i in dev_indices:
+                write_row(dev, dict(row, split="dev"))
+            else:
+                write_row(train, dict(row, split="train"))
 
 
 def _split_rows(input_path, train_output, dev_output, key, dev_keys):
@@ -186,40 +144,52 @@ def split_qa(input_path, train_output, dev_output, dev_size=300, seed=42):
     _split_rows(input_path, train_output, dev_output, _qa_key, dev_keys)
 
 
+def _output_path(value):
+    path = Path(value).resolve()
+    root = _OUTPUT_ROOT.resolve()
+    if root not in path.parents or path.is_relative_to(Path("data/raw").resolve()):
+        raise argparse.ArgumentTypeError(f"output must be under {_OUTPUT_ROOT}/")
+    return path
+
+
 def main(argv=None):
-    """运行本地语料解包或训练／验证切分。"""
+    """准备 v3.3.1 源池或切分训练与验证数据。"""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    unpack = commands.add_parser("unpack", help="解包原始语料")
-    unpack.add_argument("--two-wiki-parquet", default="data/raw/2wikimultihopqa/train.parquet")
-    unpack.add_argument("--two-wiki-output", default="data/raw/2wikimultihopqa/train.jsonl")
-    unpack.add_argument("--hotpot-json", default="data/raw/hotpotqa/hotpot_train_v1.json")
-    unpack.add_argument("--hotpot-output", default="data/raw/hotpotqa/hotpot_train_30k.jsonl")
-    unpack.add_argument("--hotpot-limit", type=int, default=30000)
-    unpack.add_argument("--fineweb-dir", default="data/raw/fineweb")
-    unpack.add_argument("--fineweb-output", default="data/raw/fineweb/fineweb_30k.jsonl")
-    unpack.add_argument("--fineweb-limit", type=int, default=30000)
-    unpack.add_argument("--fineweb-min-chars", type=int, default=8000)
-    unpack.add_argument("--wiki-dir", default="data/raw/wikipedia-en-20231101")
-    unpack.add_argument("--wiki-output", default="data/raw/wikipedia-en-20231101/wiki_15k.jsonl")
-    unpack.add_argument("--wiki-limit", type=int, default=15000)
-    unpack.add_argument("--pwc-input", default="data/raw/pwc/PwC_train.jsonl")
-    unpack.add_argument("--anchors-output", default="data/raw/pwc/anchors.jsonl")
-    unpack.add_argument("--seed", type=int, default=42)
+    prepare = commands.add_parser("prepare", help="抽样源文档并切分 PwC 保底样本")
+    prepare.add_argument("--fineweb-dir", default="data/raw/fineweb")
+    prepare.add_argument(
+        "--fineweb-output", type=_output_path, default=str(_OUTPUT_ROOT / "sources/fineweb.jsonl")
+    )
+    prepare.add_argument("--fineweb-limit", type=int, default=30000)
+    prepare.add_argument("--fineweb-min-chars", type=int, default=8000)
+    prepare.add_argument("--wiki-dir", default="data/raw/wikipedia-en-20231101")
+    prepare.add_argument(
+        "--wiki-output", type=_output_path, default=str(_OUTPUT_ROOT / "sources/wikipedia.jsonl")
+    )
+    prepare.add_argument("--wiki-limit", type=int, default=15000)
+    prepare.add_argument("--pwc-input", default="data/raw/pwc/PwC_train.jsonl")
+    prepare.add_argument(
+        "--anchor-train-output", type=_output_path, default=str(_OUTPUT_ROOT / "train/anchor.jsonl")
+    )
+    prepare.add_argument(
+        "--anchor-dev-output", type=_output_path, default=str(_OUTPUT_ROOT / "dev/anchor.jsonl")
+    )
+    prepare.add_argument("--anchor-dev-size", type=int, default=200)
+    prepare.add_argument("--anchor-max-chars", type=int, default=6000)
+    prepare.add_argument("--seed", type=int, default=42)
     lm = commands.add_parser("split-lm", help="按原文档切分 Stage 0 LM")
     lm.add_argument("--dev-ratio", type=float, default=0.05)
     qa = commands.add_parser("split-qa", help="按来源和题目 ID 切分 QA")
     qa.add_argument("--dev-size", type=int, default=300)
     for command in (lm, qa):
         command.add_argument("--input", required=True)
-        command.add_argument("--train-output", required=True)
-        command.add_argument("--dev-output", required=True)
+        command.add_argument("--train-output", type=_output_path, required=True)
+        command.add_argument("--dev-output", type=_output_path, required=True)
         command.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args(argv)
-    if args.command == "unpack":
-        unpack_two_wiki(args.two_wiki_parquet, args.two_wiki_output)
-        sample_hotpot(args.hotpot_json, args.hotpot_output, args.hotpot_limit, args.seed)
+    if args.command == "prepare":
         extract_fineweb(
             args.fineweb_dir,
             args.fineweb_output,
@@ -228,7 +198,14 @@ def main(argv=None):
             args.seed,
         )
         extract_wikipedia(args.wiki_dir, args.wiki_output, args.wiki_limit, args.seed)
-        build_anchors(args.pwc_input, args.anchors_output)
+        prepare_anchors(
+            args.pwc_input,
+            args.anchor_train_output,
+            args.anchor_dev_output,
+            args.anchor_dev_size,
+            args.anchor_max_chars,
+            args.seed,
+        )
     elif args.command == "split-lm":
         split_lm(args.input, args.train_output, args.dev_output, args.dev_ratio, args.seed)
     else:

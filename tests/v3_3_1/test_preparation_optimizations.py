@@ -8,7 +8,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from latent_working_memory.v3_3_1 import ExperimentConfig, TrainingDataConfig
+from latent_working_memory.v3_3_1 import (
+    ExperimentConfig, StageAObjectiveConfig, TrainingConfig, TrainingDataConfig,
+)
 from latent_working_memory.v3_3_1.preparation import bucketing, corpus, qa_pool, stage0
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25
 from latent_working_memory.v3_3_1.preparation.records import (
@@ -23,68 +25,11 @@ def _write_rows(path, rows):
             write_row(stream, row)
 
 
-@pytest.mark.parametrize("serialize_evidence", [False, True])
-def test_unpack_two_wiki_decodes_columns_and_filters_rows(tmp_path, serialize_evidence):
-    input_path = tmp_path / "train.parquet"
-    output_path = tmp_path / "train.jsonl"
-    row = {
-        "_id": "valid", "question": "Which river?", "answer": "Nile",
-        "context": [["River–Nile", ["A sentence."]]],
-        "supporting_facts": [["ＲＩＶＥＲ Nile", 0]],
-        "evidences": [["River", "name", "Nile"]],
-    }
-    records = [
-        row,
-        {**row, "_id": "blank", "answer": " "},
-        {**row, "_id": "missing", "supporting_facts": [["Another title", 0]]},
-        {**row, "_id": "no-facts", "supporting_facts": None},
-    ]
-    columns = ["context", "supporting_facts"]
-    if serialize_evidence:
-        columns.append("evidences")
-    serialized = [
-        {**record, **{key: json.dumps(record[key]) for key in columns}}
-        for record in records
-    ]
-    pq.write_table(pa.Table.from_pylist(serialized), input_path)
-
-    corpus.unpack_two_wiki(input_path, output_path)
-
-    assert list(read_rows(output_path, split="train")) == [{**row, "split": "train"}]
-
-
-def test_sample_hotpot_limits_valid_rows_deterministically(tmp_path):
-    input_path = tmp_path / "hotpot_train_v1.json"
-    output_path = tmp_path / "hotpot_train_30k.jsonl"
-    raw = {
-        "question": "Who?", "answer": "A", "context": [[" Ｆｏｏ–Bar ", ["Sentence."]]],
-        "supporting_facts": [["foo bar", 0]],
-    }
-    valid = [{**raw, "_id": f"valid-{i}"} for i in range(6)]
-    expected = {r["_id"]: dict(r, split="train") for r in valid}
-    invalid = [
-        {**raw, "_id": "empty", "answer": None},
-        {**raw, "_id": "missing", "supporting_facts": [["Absent title", 0]]},
-    ]
-    input_path.write_text(json.dumps([*invalid, *valid]), encoding="utf-8")
-
-    corpus.sample_hotpot(input_path, output_path, limit=3, seed=7)
-    sample = output_path.read_bytes()
-    sampled = list(read_rows(output_path, split="train"))
-    assert len({r["_id"] for r in sampled}) == len(sampled) == 3
-    assert all(expected[r["_id"]] == r for r in sampled)
-    corpus.sample_hotpot(input_path, output_path, limit=3, seed=7)
-    assert output_path.read_bytes() == sample
-
-    corpus.sample_hotpot(input_path, output_path, limit=20)
-    assert {r["_id"]: r for r in read_rows(output_path, split="train")} == expected
-
-
 def test_extract_fineweb_samples_nested_shards_and_preserves_urns(tmp_path):
     fineweb_dir = tmp_path / "fineweb"
     shards = fineweb_dir / "sample" / "10BT"
     shards.mkdir(parents=True)
-    output_path = fineweb_dir / "fineweb_30k.jsonl"
+    output_path = tmp_path / "sources" / "fineweb.jsonl"
     expected = [
         {
             "id": f"<urn:uuid:{i:04d}>",
@@ -163,7 +108,7 @@ def test_extract_wikipedia_samples_nested_parquet(tmp_path):
     wiki_dir = tmp_path / "wikipedia-en-20231101"
     shards = wiki_dir / "20231101.en"
     shards.mkdir(parents=True)
-    output_path = tmp_path / "wiki_15k.jsonl"
+    output_path = tmp_path / "sources" / "wikipedia.jsonl"
     valid = [
         {"id": i, "title": f" Title {i} ", "text": f" Text {i}\nSecond paragraph. "}
         for i in range(6)
@@ -194,23 +139,71 @@ def test_extract_wikipedia_samples_nested_parquet(tmp_path):
     assert {row["id"]: row for row in rows} == expected
 
 
-def test_build_anchors_matches_native_training_pool(tmp_path):
+def test_prepare_anchors_deduplicates_and_splits_disjoint_pools(tmp_path):
     input_path = tmp_path / "PwC_train.jsonl"
-    output_path = tmp_path / "anchors.jsonl"
+    train_path = tmp_path / "train" / "anchor.jsonl"
+    dev_path = tmp_path / "dev" / "anchor.jsonl"
     raw = {"input": "  Context. ", "prompt": " Who? ", "answer": " A "}
-    _write_rows(input_path, [raw, {**raw, "input": "Context."}, {**raw, "answer": " "}])
+    _write_rows(input_path, [
+        raw,
+        dict(raw, input="Context."),
+        {"prompt": "Who?", "answer": "A"},
+        dict(raw, prompt=" "),
+        dict(raw, answer=None),
+        dict(raw, input="Longer context."),
+        dict(raw, answer="B"),
+        dict(raw, input="Else."),
+        dict(raw, input="Here."),
+    ])
+    original = input_path.read_bytes()
+    expected = [
+        {"id": f"pwc:{i}", "source": "pwc", "question": f"{context}\n\nWho?", "answer": answer}
+        for i, context, answer in (
+            (0, "Context.", "A"), (6, "Context.", "B"), (7, "Else.", "A"), (8, "Here.", "A"),
+        )
+    ]
+    max_chars = len(expected[0]["question"])
 
-    corpus.build_anchors(input_path, output_path)
+    for train, dev in ((input_path, dev_path), (train_path, input_path), (train_path, train_path)):
+        with pytest.raises(ValueError, match="separate output file"):
+            corpus.prepare_anchors(input_path, train, dev, dev_size=2)
+    with pytest.raises(ValueError, match="max_chars"):
+        corpus.prepare_anchors(input_path, train_path, dev_path, dev_size=0, max_chars=0)
+    for dev_size in (-1, len(expected) + 1):
+        with pytest.raises(ValueError, match="dev_size"):
+            corpus.prepare_anchors(input_path, train_path, dev_path, dev_size, max_chars)
+    assert input_path.read_bytes() == original
+    assert not train_path.exists() and not dev_path.exists()
 
-    pool = _Pool(output_path, "anchor", limit=None, dev=False)
+    corpus.prepare_anchors(input_path, train_path, dev_path, 2, max_chars, seed=7)
+    saved = train_path.read_bytes(), dev_path.read_bytes()
+    corpus.prepare_anchors(input_path, train_path, dev_path, 2, max_chars, seed=7)
+    assert (train_path.read_bytes(), dev_path.read_bytes()) == saved
+
+    config = ExperimentConfig(
+        stage="stage_a",
+        training=TrainingConfig.for_stage(
+            "stage_a",
+            data=TrainingDataConfig.for_stage(
+                "stage_a", anchor_path=str(train_path), dev_anchor_path=str(dev_path),
+            ),
+            objective=StageAObjectiveConfig(qa_ratio=0, zero_expand_ratio=0, anchor_ratio=1),
+        ),
+    )
+    cursor = MixedSampleCursor(config, None)
     try:
-        assert len(pool.offsets) == 1
-        assert pool[0] == {
-            "id": "pwc:0", "source": "pwc", "split": "train", "question": "Context.\n\nWho?",
-            "answer": "A",
-        }
+        train, dev = cursor.train_pools["anchor"], cursor.dev_pools["anchor"]
+        assert not train.ids & dev.ids
+        assert train.ids | dev.ids == {("pwc", row["id"]) for row in expected}
+        assert dev.ids == {("pwc", row["id"]) for row in random.Random(7).sample(expected, 2)}
+        assert len(train.offsets) == len(dev.offsets) == 2
+        for split, pool in (("train", train), ("dev", dev)):
+            assert isinstance(pool, _Pool)
+            assert [pool[i] for i in range(len(pool.offsets))] == [
+                dict(row, split=split) for row in expected if ("pwc", row["id"]) in pool.ids
+            ]
     finally:
-        pool.close()
+        cursor.close()
 
 
 @pytest.mark.parametrize(("dev_ratio", "dev_documents"), [(0.05, 1), (0.95, 2)])
@@ -343,6 +336,84 @@ def test_qa_expansion_falls_back_when_hard_candidates_exhausted(monkeypatch, har
     assert calls == limits
     assert total == 3 and counts == {"random": 2, "hard": 1}
     assert qa["paragraphs"] == [0, 1, hard_index]
+
+
+def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
+    paths = [tmp_path / f"{stem}.jsonl" for stem in ("hotpot", "2wiki", "hotpot-extra")]
+    sources = ["hotpotqa", "2wiki", "hotpotqa"]
+    native = {
+        "question": "Who?", "answer": "A",
+        "context": [["Title", ["A sentence."]]], "supporting_facts": [["Title", 0]],
+    }
+    source_ids = [
+        [f"{path.stem}:{i}" for i in range(size)]
+        for path, size in zip(paths, (10, 8, 2), strict=True)
+    ]
+    for path, ids in zip(paths, source_ids, strict=True):
+        _write_rows(path, [dict(native, id=identifier) for identifier in ids])
+    wiki = tmp_path / "wikipedia.jsonl"
+    _write_rows(wiki, [])
+    tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: text.split())
+    output = tmp_path / "gold-all"
+    qa_path = output / "qa.jsonl"
+    metadata = output / "preparation-qa.json"
+
+    seen = []
+    expand_draws = 0
+    original_native = qa_pool._native
+
+    def track_native(raw, source):
+        seen.append(raw["id"])
+        return original_native(raw, source)
+
+    def expand(qa, _wiki, _lengths, _entities, total, _minimum, _maximum, rng):
+        if qa["id"] == seen[0]:
+            assert rng.getstate() == random.Random(7).getstate()
+        for _ in range(expand_draws):
+            rng.random()
+        return total, {}
+
+    monkeypatch.setattr(qa_pool, "_native", track_native)
+    monkeypatch.setattr(qa_pool, "_expand", expand)
+    monkeypatch.setattr(qa_pool.AutoTokenizer, "from_pretrained", lambda *_, **__: tokenizer)
+
+    args = (paths, wiki, output, tokenizer, sources)
+    for cap in (0, -1):
+        with pytest.raises(ValueError, match="max_per_source"):
+            qa_pool.build_qa_pool(*args, max_per_source=cap)
+    with pytest.raises(ValueError, match="max_per_source"):
+        qa_pool.build_qa_pool(
+            paths[0], wiki, output, tokenizer, "musique", dev_ext=True, max_per_source=3,
+        )
+
+    stats = qa_pool.build_qa_pool(*args, seed=7, max_per_source=3)
+    assert stats["samples"] == {"hotpotqa": 5, "2wiki": 3}
+    assert json.loads(metadata.read_text(encoding="utf-8"))["max_per_source"] == 3
+    selected_ids = [row["id"] for row in read_rows(qa_path, split="train")]
+    assert selected_ids == seen
+    assert selected_ids != [*source_ids[0][:3], *source_ids[1][:3], *source_ids[2]]
+    for candidates, selected in zip(
+        source_ids, (selected_ids[:3], selected_ids[3:6], selected_ids[6:]), strict=True,
+    ):
+        assert selected == [identifier for identifier in candidates if identifier in selected]
+    assert selected_ids[6:] == source_ids[2]
+
+    saved = qa_path.read_bytes()
+    seen.clear()
+    expand_draws = 13
+    cli = [
+        "--wikipedia", str(wiki), "--output-dir", str(output), "--seed", "7", "--max-per-source", "3",
+    ]
+    for path, source in zip(paths, sources, strict=True):
+        cli.extend(["--qa", str(path), "--source", source])
+    assert qa_pool.main(cli) == stats
+    assert qa_path.read_bytes() == saved
+    assert seen == selected_ids
+
+    seen.clear()
+    stats = qa_pool.build_qa_pool(*args, seed=7)
+    assert stats["max_per_source"] is None
+    assert seen == [identifier for ids in source_ids for identifier in ids]
 
 
 @pytest.mark.parametrize("ecot", [False, True])

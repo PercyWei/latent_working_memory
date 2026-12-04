@@ -1,11 +1,16 @@
 """本地语料读写与数据来源边界。"""
 
-from contextlib import contextmanager
 from hashlib import blake2b
 import json
 from pathlib import Path
+import random
 import re
-from tempfile import NamedTemporaryFile
+
+from latent_working_memory.data_preparation.cleaning.common import (
+    atomic_output as atomic_output,
+    separate_output as separate_output,
+    write_row as write_row,
+)
 
 from .bm25 import normalized
 
@@ -35,15 +40,26 @@ def read_rows(path, split=None):
             yield row
 
 
+def sample_rows(rows, limit, seed):
+    """水库抽样，返回原始顺序的样本。"""
+    if limit < 0:
+        raise ValueError("limit must be nonnegative")
+    if not limit:
+        return []
+    rng = random.Random(seed)
+    sample = []
+    for i, row in enumerate(rows):
+        if i < limit:
+            sample.append((i, row))
+        elif (pick := rng.randrange(i + 1)) < limit:
+            sample[pick] = (i, row)
+    return [row for _, row in sorted(sample)]
+
+
 def reserved_wiki_title(title):
     # 按标题永久预留 10% 的 Wikipedia train 文章，仅供 dev-ext 扩长。
     digest = blake2b(normalized(title).encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big") % 10 == 0
-
-
-def separate_output(output, inputs):
-    if Path(output).resolve() in {Path(p).resolve() for p in inputs}:
-        raise ValueError("preparation requires a separate output file")
 
 
 def wikipedia_row(row):
@@ -51,21 +67,3 @@ def wikipedia_row(row):
     if "wiki" not in source or "fineweb" in source or not row["title"].strip():
         raise ValueError("expected a titled Wikipedia source passage")
     return {"title": row["title"].strip(), "text": row["text"].strip()}
-
-
-@contextmanager
-def atomic_output(path):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            yield stream
-            stream.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-def write_row(stream, row):
-    stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")

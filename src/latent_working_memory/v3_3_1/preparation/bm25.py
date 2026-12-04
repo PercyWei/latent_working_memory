@@ -3,8 +3,8 @@
 from collections import Counter, defaultdict
 import heapq
 import math
-import re
-from unicodedata import normalize
+
+from latent_working_memory.data_preparation.cleaning.common import normalized_title as normalized
 
 
 _STOPWORDS = {
@@ -13,10 +13,6 @@ _STOPWORDS = {
     "their", "they", "this", "to", "was", "were", "what", "when", "where", "which", "who",
     "whom", "whose", "will", "with", "would",
 }
-
-
-def normalized(text):
-    return " ".join(re.findall(r"[^\W_]+", normalize("NFKC", text).casefold()))
 
 
 class BM25:

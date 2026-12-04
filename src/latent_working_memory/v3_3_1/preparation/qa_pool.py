@@ -19,6 +19,7 @@ from .records import (
     paragraph_text,
     read_rows,
     reserved_wiki_title,
+    sample_rows,
     separate_output,
     wikipedia_row,
     write_row,
@@ -155,9 +156,15 @@ def build_qa_pool(
     dev_ext=False,
     max_paragraph_tokens=512,
     train_pool=None,
+    max_per_source=None,
 ):
     if not 1 <= min_tokens <= max_tokens or not 1 <= max_paragraph_tokens <= 512:
         raise ValueError("invalid QA token budget")
+    if max_per_source is not None:
+        if max_per_source < 1:
+            raise ValueError("max_per_source must be positive")
+        if dev_ext:
+            raise ValueError("max_per_source is only used for training QA")
     paths = [qa_path] if isinstance(qa_path, (str, Path)) else qa_path
     sources = [source] if isinstance(source, str) else source
     if dev_ext and list(sources) != ["musique"]:
@@ -193,8 +200,11 @@ def build_qa_pool(
     rng = random.Random(seed)
     counts, negatives = Counter(), Counter()
     with atomic_output(folder / "qa.jsonl") as stream:
-        for path, name in zip(paths, sources, strict=True):
-            for raw in read_rows(path, split=split):
+        for source_index, (path, name) in enumerate(zip(paths, sources, strict=True)):
+            rows = read_rows(path, split=split)
+            if max_per_source is not None:
+                rows = sample_rows(rows, max_per_source, f"{seed}:{source_index}:{name}")
+            for raw in rows:
                 paragraphs, supports, hops, entities = _native(raw, name)
                 native_lengths = [
                     len(tokenizer.encode(paragraph_text(p), add_special_tokens=False))
@@ -230,6 +240,7 @@ def build_qa_pool(
         "wikipedia": str(wikipedia_path),
         "min_tokens": min_tokens,
         "max_tokens": max_tokens,
+        "max_per_source": max_per_source,
         "seed": seed,
         "samples": dict(counts),
         "added_negatives": dict(negatives),
@@ -251,6 +262,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--min-tokens", type=int, default=16384)
     parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument("--max-per-source", type=int, default=None, help="每个 QA 输入的抽样上限")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev-ext", action="store_true", help="单独构造 MuSiQue-dev-ext")
     parser.add_argument("--train-pool", help="dev-ext 附加去重所用的已构造训练 qa.jsonl")
@@ -270,6 +282,7 @@ def main(argv=None):
         args.seed,
         args.dev_ext,
         train_pool=args.train_pool,
+        max_per_source=args.max_per_source,
     )
 
 
