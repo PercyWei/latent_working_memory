@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261204 14:42:00 Asia/Shanghai
+最后修订时间：20261204 15:35:35 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -20,6 +20,7 @@
 | `prepare_loo.sh` | `preparation.loo` | 冻结教师短上下文 `Pure-LOO` 离线归因（多卡自动 `torchrun` 分片并合并） |
 | `prepare_bucket.sh` | `preparation.bucketing` | 使用 Stage 0 或 Stage A checkpoint 做零展开 Hard/Easy 分桶（多卡自动 `torchrun` 分片并合并），可选生成 `E-CoT` 轨迹 |
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
+| `eval_stage0.sh` | `evaluation.stage0` | 独立评估 Stage 0 checkpoint，记录 LM 指标和生成样例，可选执行零展开 QA 探针 |
 
 ---
 
@@ -56,6 +57,7 @@ data/
     ├── dev/
     │   ├── lm.jsonl                          # Stage 0 在线验证池（按源文档隔离）
     │   └── anchor.jsonl                      # 原生保底在线验证（dev）
+    ├── test/lm.jsonl                         # Stage 0 独立评估池（排除源池文档）
     ├── gold-all/qa.jsonl                     # 划分前的扩长 Gold QA 池
     ├── gold/qa.jsonl                         # 训练用扩长 Gold QA 池（扣除 held-out）
     ├── gold-heldout/qa.jsonl                 # 在线验证用扩长 Gold QA 池
@@ -119,6 +121,8 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh prepare
 
 Gold QA 扩长前通过 `--max-per-source 20000` 限制各来源的样本数，缩小来源之间的规模差异并控制后续分桶预算。省略该参数时使用全量输入。
 
+`prepare_stage0.sh --test` 从原始 Parquet 分片各抽取 500 篇 FineWeb 与 Wikipedia 文档，每篇保留一个样本。默认按 FineWeb 文档 ID 和 Wikipedia 归一化标题排除 `sources/` 中的文档，并从按标题预留的 Wikipedia 文档中抽样。若使用其他源池，可通过 `--exclude-fineweb` 与 `--exclude-wikipedia` 指定对应文件，每项可重复传入。
+
 ```bash
 scripts=src/latent_working_memory/v3_3_1/scripts
 data=data/v3-3-1
@@ -130,6 +134,9 @@ bash "$scripts/prepare_stage0.sh" \
   --wikipedia "$wiki" --output-dir "$data/stage0-all"
 bash "$scripts/prepare_corpus.sh" split-lm --input "$data/stage0-all/lm.jsonl" \
   --train-output "$data/train/lm.jsonl" --dev-output "$data/dev/lm.jsonl"
+
+# 从原始分片构造独立的 Stage 0 测试池。
+bash "$scripts/prepare_stage0.sh" --test --output-dir "$data/test"
 
 # 扩长 Gold QA，留出 300 题用于在线验证。
 bash "$scripts/prepare_qa_pool.sh" \
@@ -166,7 +173,12 @@ export CUDA_VISIBLE_DEVICES=0,1
 
 # 1) Stage 0：写入端通用热启
 bash "$scripts/train.sh" --config <stage0.json> --run-id <run_stage0>
-s0_ckpt=artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt
+s0_run="artifacts/v3-3-1/<run_stage0>"
+s0_ckpt="$s0_run/train/checkpoints/global_step_1000/state.pt"
+
+# Stage 0 结束后，以最新 checkpoint 在独立 LM 测试池上评估。
+bash "$scripts/eval_stage0.sh" \
+  --checkpoint "$s0_run" --lm-path "$data/test/lm.jsonl" --output-dir "$s0_run/eval"
 
 # 2) 使用 Stage 0 checkpoint 首次分桶，并推进 Stage A
 bash "$scripts/prepare_bucket.sh" \
@@ -191,6 +203,8 @@ bash "$scripts/train.sh" --config <stage_c.json> --run-id <run_stagec> --init-ch
 # 5) 中断续训示例（沿用原 run 的配置与设备分配）
 bash "$scripts/train.sh" --resume --checkpoint artifacts/v3-3-1/<run_id>/train/checkpoints/global_step_200/state.pt
 ```
+
+Stage 0 结束评估将 `summary.json`、`lm_samples.jsonl` 和 `qualitative.md` 写入本地 `artifacts/v3-3-1/<run>/eval/`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。增加 `--qa-path "$data/dev-ext/qa.jsonl"` 可同时评估因果视图和预填充视图的零展开问答，并生成 `qa_samples.jsonl`。
 
 ### 常用参数说明
 

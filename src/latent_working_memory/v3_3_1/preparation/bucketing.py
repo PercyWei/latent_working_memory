@@ -47,6 +47,16 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_
     view = model._view(memory, set())
     query = model._question(sample["question_ids"])
     generated = model._generate(view, query, max_new_tokens)
+    result = score_coarse_answer(model, tokenizer, row, view, query, generated, confidence, min_margin)
+    return dict(
+        row,
+        bucket="easy" if result["easy"] else "hard",
+        coarse_confidence=result["confidence"],
+        coarse_margin=result["margin"],
+    )
+
+
+def score_coarse_answer(model, tokenizer, row, view, query, generated, confidence=0.5, min_margin=0.3):
     eos = model.backbone.get_base_model().generation_config.eos_token_id
     eos_ids = set(eos if isinstance(eos, list) else [eos])
     eos_ids.add(tokenizer.eos_token_id)
@@ -63,7 +73,7 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_
         probability = logp.gather(-1, model._ids(content)[:, None]).mean().exp().item()
         top_two = logp.topk(2, dim=-1).values.exp()
         margin = (top_two[:, 0] - top_two[:, 1]).min().item()
-    _, exact = score_answer(prediction, [row["answer"], *row.get("answer_aliases", [])])
+    f1, exact = score_answer(prediction, [row["answer"], *row.get("answer_aliases", [])])
     easy = (
         bool(prediction)
         and exact
@@ -71,9 +81,14 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_
         and margin >= min_margin
         and len(set(row["supporting_indices"])) <= 1
     )
-    return dict(
-        row, bucket="easy" if easy else "hard", coarse_confidence=probability, coarse_margin=margin
-    )
+    return {
+        "prediction": prediction,
+        "f1": f1,
+        "em": exact,
+        "confidence": probability,
+        "margin": margin,
+        "easy": bool(easy),
+    }
 
 
 _ACTION = re.compile(

@@ -662,12 +662,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return sum(len(c.token_ids) for c in sample["chunks"][1::2])
         raise ValueError("stage 0 requires ntp or ae")
 
-    def forward_stage0(self, sample):
+    def _stage0_inputs(self, sample, coarse):
         chunks = sample["chunks"]
-        if self.stage0_token_count(sample) < 1:
-            raise ValueError("stage 0 requires supervised tokens")
         ntp = sample["kind"] == "ntp"
-        coarse = self.encode_chunks(chunks, range(0, len(chunks), 2) if ntp else None)
         segments = []
         labels = []
 
@@ -694,8 +691,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if not ntp:
             append(self._embed(sample["question_ids"]))
             append(self._embed(sample["answer_ids"]), sample["answer_ids"])
-        x = torch.cat(segments).to(self.decoder.embed_tokens.weight.dtype)
-        target = torch.cat(labels)[1:]
+        return torch.cat(segments).to(self.decoder.embed_tokens.weight.dtype), torch.cat(labels)
+
+    def forward_stage0(self, sample):
+        chunks = sample["chunks"]
+        if self.stage0_token_count(sample) < 1:
+            raise ValueError("stage 0 requires supervised tokens")
+        indices = range(0, len(chunks), 2) if sample["kind"] == "ntp" else None
+        coarse = self.encode_chunks(chunks, indices)
+        x, labels = self._stage0_inputs(sample, coarse)
+        target = labels[1:]
         try:
             with self.backbone.disable_adapter():
                 h = forward_decoder_layers(

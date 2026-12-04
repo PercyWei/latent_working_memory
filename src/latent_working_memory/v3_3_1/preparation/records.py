@@ -22,11 +22,17 @@ def paragraph_text(p):
 def read_rows(path, split=None):
     path = Path(path)
     markers = set(re.split(r"[^a-z0-9]+", path.stem.casefold()))
-    if split:
+    if split is not None:
+        forbidden = {
+            "train": {"test", "validation", "dev"},
+            "dev": {"test", "train"},
+            "test": {"train", "validation", "dev"},
+        }
+        if split not in forbidden:
+            raise ValueError(f"unknown split: {split!r}")
         if not markers & {"train", "test", "validation", "dev"}:
             markers.add(path.parent.name.casefold())
-        forbidden = {"test", "validation", "dev"} if split == "train" else {"test", "train"}
-        if markers & forbidden:
+        if markers & forbidden[split]:
             raise ValueError(f"{path} conflicts with requested {split} split")
     with path.open(encoding="utf-8") as stream:
         # MuSiQue / Wikipedia / FineWeb 使用 JSONL，HotpotQA 与 2Wiki 官方发布 JSON 数组。
@@ -57,7 +63,7 @@ def sample_rows(rows, limit, seed):
 
 
 def reserved_wiki_title(title):
-    # 按标题永久预留 10% 的 Wikipedia train 文章，仅供 dev-ext 扩长。
+    # 按标题永久预留 10% 的 Wikipedia 文章，用于独立评测。
     digest = blake2b(normalized(title).encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big") % 10 == 0
 

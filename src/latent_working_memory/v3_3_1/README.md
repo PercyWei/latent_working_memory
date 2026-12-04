@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261204 01:18:00 Asia/Shanghai
+最后修订时间：20261204 15:30:25 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -16,13 +16,14 @@
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 池、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
-| `scripts/` | 按任务拆分的独立入口包括 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh` 与 `train.sh`。 |
+| `evaluation/` | 在独立的 LM 测试集上评估 Stage 0 checkpoint，记录写入几何、交错续写和重构指标，可选执行零展开 QA 探针。 |
+| `scripts/` | 按任务拆分的独立入口包括 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh`、`train.sh` 与 `eval_stage0.sh`。 |
 
 ## 准备数据
 
 独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、分桶到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
 
-- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia train，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。另取文档级隔离的数据供 `training.data.dev_lm_path` 使用。
+- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。训练源池按文档划分训练与在线验证集。独立评估使用 `test/lm.jsonl`，从原始分片重新抽取源池外的文档。
 - **QA** 保存原生段落和维基干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
 - **原生保底** 使用独立的 `anchor.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要原生上下文的指令将正文放在 `question` 中。
 

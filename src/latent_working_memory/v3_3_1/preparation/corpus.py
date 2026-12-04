@@ -31,56 +31,57 @@ def _write_sample(output_path, rows, limit, seed):
     return {"kept": len(sample), "eligible": eligible}
 
 
-def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=42):
-    """从嵌套 Parquet 分片抽样，保留符合最小字符数的 FineWeb 文档。"""
-    shards = sorted(Path(fineweb_dir).rglob("*.parquet"))
+def _source_shards(directory, source, min_chars):
+    shards = sorted(Path(directory).rglob("*.parquet"))
     if not shards:
-        raise FileNotFoundError(f"no FineWeb Parquet files found in {fineweb_dir}")
+        raise FileNotFoundError(f"no {source} Parquet files found in {directory}")
     if min_chars < 0:
         raise ValueError("min_chars must be nonnegative")
-    separate_output(output_path, shards)
+    return shards
 
-    def rows():
-        for shard in shards:
-            for batch in pq.ParquetFile(shard).iter_batches(
-                batch_size=4096, columns=["id", "text"]
-            ):
-                for row in batch.to_pylist():
-                    if row["id"] is None:
-                        continue
-                    doc_id = str(row["id"]).strip()
-                    content = (row["text"] or "").strip()
-                    if doc_id and len(content) >= min_chars:
-                        yield {"id": doc_id, "source": "fineweb", "split": "train", "text": content}
 
-    return _write_sample(output_path, rows(), limit, seed)
+def _parquet_rows(shards, columns):
+    for shard in shards:
+        for batch in pq.ParquetFile(shard).iter_batches(batch_size=4096, columns=columns):
+            yield from batch.to_pylist()
+
+
+def iter_fineweb_docs(fineweb_dir, min_chars=8000, split="train"):
+    shards = _source_shards(fineweb_dir, "FineWeb", min_chars)
+    for row in _parquet_rows(shards, ["id", "text"]):
+        if row["id"] is None:
+            continue
+        doc_id = str(row["id"]).strip()
+        content = (row["text"] or "").strip()
+        if doc_id and len(content) >= min_chars:
+            yield {"id": doc_id, "source": "fineweb", "split": split, "text": content}
+
+
+def iter_wikipedia_docs(wiki_dir, min_chars=0, split="train"):
+    shards = _source_shards(wiki_dir, "Wikipedia", min_chars)
+    for row in _parquet_rows(shards, ["id", "title", "text"]):
+        title = (row["title"] or "").strip()
+        content = (row["text"] or "").strip()
+        if title and content and len(content) >= min_chars:
+            yield {
+                "id": str(row["id"]),
+                "source": "wikipedia",
+                "split": split,
+                "title": title,
+                "text": content,
+            }
+
+
+def extract_fineweb(fineweb_dir, output_path, limit=30000, min_chars=8000, seed=42):
+    """从嵌套 Parquet 分片抽样，保留符合最小字符数的 FineWeb 文档。"""
+    separate_output(output_path, _source_shards(fineweb_dir, "FineWeb", min_chars))
+    return _write_sample(output_path, iter_fineweb_docs(fineweb_dir, min_chars), limit, seed)
 
 
 def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
     """从嵌套 Parquet 分片抽样，保留 Stage 0 和 QA 共用的维基文章字段。"""
-    shards = sorted(Path(wiki_dir).rglob("*.parquet"))
-    if not shards:
-        raise FileNotFoundError(f"no Wikipedia Parquet files found in {wiki_dir}")
-    separate_output(output_path, shards)
-
-    def rows():
-        for shard in shards:
-            for batch in pq.ParquetFile(shard).iter_batches(
-                batch_size=4096, columns=["id", "title", "text"]
-            ):
-                for row in batch.to_pylist():
-                    title = (row["title"] or "").strip()
-                    content = (row["text"] or "").strip()
-                    if title and content:
-                        yield {
-                            "id": str(row["id"]),
-                            "source": "wikipedia",
-                            "split": "train",
-                            "title": title,
-                            "text": content,
-                        }
-
-    return _write_sample(output_path, rows(), limit, seed)
+    separate_output(output_path, _source_shards(wiki_dir, "Wikipedia", 0))
+    return _write_sample(output_path, iter_wikipedia_docs(wiki_dir), limit, seed)
 
 
 def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=6000, seed=42):
