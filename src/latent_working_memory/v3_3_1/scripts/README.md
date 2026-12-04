@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261204 17:55:00 Asia/Shanghai
+最后修订时间：20261205 00:05:00 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -16,11 +16,12 @@
 | :--- | :--- | :--- |
 | `prepare_corpus.sh` | `preparation.corpus` | 以 `prepare-sources` 抽样 FineWeb 与 Wikipedia 源数据，以 `prepare-instruct` 生成并切分通用指令数据（`instruct`），以 `split-lm` 和 `split-qa` 切分长文与问答数据 |
 | `prepare_stage0.sh` | `preparation.stage0` | 构造 Stage 0 通用交错续写与重构语料（`lm.jsonl`） |
-| `prepare_qa_pool.sh` | `preparation.qa_pool` | 组装多跳 QA 段落级证据与同源维基硬/随机干扰段（`qa.jsonl` / `dev-ext`） |
+| `prepare_qa_pool.sh` | `preparation.qa_pool` | 组装多跳 QA 段落级证据与同源维基硬/随机干扰段，支持构造 MuSiQue 扩长评测集 |
 | `prepare_loo.sh` | `preparation.loo` | 冻结教师短上下文 `Pure-LOO` 离线归因（多卡自动 `torchrun` 分片并合并） |
 | `prepare_bucket.sh` | `preparation.bucketing` | 使用 Stage 0 或 Stage A checkpoint 做零展开 Hard/Easy 分桶（多卡自动 `torchrun` 分片并合并），可选生成 `E-CoT` 轨迹 |
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
-| `eval_stage0.sh` | `evaluation.stage0` | 独立评估 Stage 0 checkpoint，记录 LM 指标和生成样例，可选执行零展开 QA 探针 |
+| `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
+| `eval_qa.sh` | `evaluation.qa` | 对 Stage 0 checkpoint 独立评估因果视图与预填充视图的零展开 QA 并保存生成样例 |
 
 ---
 
@@ -68,8 +69,8 @@ data/
     ├── test/lm.jsonl                         # Stage 0 独立 LM 测试集
     ├── gold-all/qa.jsonl                     # 划分前的扩长 Gold QA 数据
     ├── gold/qa.jsonl                         # 扩长 Gold QA 训练集（扣除 held-out）
-    ├── gold-heldout/qa.jsonl                 # 扩长 Gold QA 验证集
-    ├── dev-ext/qa.jsonl                      # 正式评测用 MuSiQue-dev-ext（16K–32K）
+    ├── multihop-gold-heldout/qa.jsonl         # 扩长 Gold QA 验证集
+    ├── musique-dev-ext/qa.jsonl               # 正式评测用 MuSiQue-dev-ext（16K–32K）
     └── <variant>/
         ├── {train,dev}/qa.jsonl              # 按模型变体与压缩倍率独立分桶
         └── ecot/{train,dev}/qa.jsonl         # 可选：含 E-CoT 轨迹的分桶结果
@@ -84,11 +85,12 @@ data/
 | 阶段与任务 | 所需数据产物 | 对应步骤 |
 | :--- | :--- | :--- |
 | Stage 0（训练与在线验证） | `data/v3-3-1/{train,dev}/lm.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.2（源数据）→ 3.3（Stage 0）` |
-| Stage 0（独立评估） | `data/v3-3-1/test/lm.jsonl`（可选附带 `gold-heldout/qa.jsonl` 或 `dev-ext/qa.jsonl` 做 QA 探针） | `3.4（Stage 0）` |
+| Stage 0（独立 LM 评估） | `data/v3-3-1/test/lm.jsonl` | `3.4（独立 LM 测试集）` |
+| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/multihop-gold-heldout/qa.jsonl` 或 `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.3（扩长多跳 QA 数据）` 或 `3.4（MuSiQue-dev-ext 扩长评测集）` |
 | Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl` 与 `<variant>/{train,dev}/qa.jsonl` | `3.1（Stage A–C 语料）→ 3.2（通用指令 + QA 清洗）→ 3.3（Stage A–C）→ 4.2（首次分桶）` |
 | Stage B / B-Explicit / Stage C | 同 Stage A，建议用 Stage A checkpoint 重跑分桶（E-CoT 分支另存 `ecot/{train,dev}/qa.jsonl`） | `4.3（重跑分桶）` |
 | 无标注 / 去标签消融（可选） | `data/v3-3-1/loo.jsonl`（替代 `gold/qa.jsonl` 作为分桶输入） | `3.3（可选：Pure-LOO）` |
-| Stage A–C 正式评测 | `data/benchmarks/{musique,longmemeval,locomo}/`、`data/v3-3-1/dev-ext/qa.jsonl` | `3.4（Stage A–C）` |
+| Stage A–C 正式评测 | `data/benchmarks/{musique,longmemeval,locomo}/`、`data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.4（公共 Benchmark 与 MuSiQue-dev-ext）` |
 
 ### 3.1 下载基座模型与训练原始语料
 
@@ -169,7 +171,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-lm \
 
 #### Stage A–C：扩长多跳 QA 数据（分桶前基础数据）
 
-输出 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/gold-heldout/qa.jsonl`。扩长前通过 `--max-per-source 20000` 限制各来源的样本数，缩小来源之间的规模差异并控制分桶预算（省略时使用全量输入）；`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。按模型变体与压缩倍率执行分桶需先有 Stage 0 或 Stage A checkpoint，命令见[第 4 节](#4-分阶段训练与恢复)。
+输出 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`。扩长前通过 `--max-per-source 20000` 限制各来源的样本数，缩小来源之间的规模差异并控制分桶预算（省略时使用全量输入）；`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。按模型变体与压缩倍率执行分桶需先有 Stage 0 或 Stage A checkpoint，命令见[第 4 节](#4-分阶段训练与恢复)。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh \
@@ -182,7 +184,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh \
 bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-qa \
   --input data/v3-3-1/gold-all/qa.jsonl \
   --train-output data/v3-3-1/gold/qa.jsonl \
-  --dev-output data/v3-3-1/gold-heldout/qa.jsonl
+  --dev-output data/v3-3-1/multihop-gold-heldout/qa.jsonl
 ```
 
 #### 可选（无标注 QA / 去标签消融轨道）：Pure-LOO 离线归因
@@ -218,16 +220,16 @@ for name in musique longmemeval locomo; do
 done
 ```
 
-#### Stage A–C：MuSiQue-dev-ext 扩长评测集
+#### MuSiQue-dev-ext 扩长评测集
 
-输出 `data/v3-3-1/dev-ext/qa.jsonl`。使用下载的 `musique_ans_v1.0_dev.jsonl` 与预留 10% Wikipedia 语料扩长至 16K–32K，并通过 `--train-pool` 从新增干扰段排除 `gold-all/qa.jsonl` 中出现过的原生标题：
+输出 `data/v3-3-1/musique-dev-ext/qa.jsonl`。使用下载的 `musique_ans_v1.0_dev.jsonl` 与预留 10% Wikipedia 语料扩长至 16K–32K。用 `--train-pool` 从新增干扰段排除 `gold-all/qa.jsonl` 中出现过的原生标题。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
   --qa data/raw/musique/musique_ans_v1.0_dev.jsonl --source musique \
   --wikipedia data/v3-3-1/sources/wikipedia.jsonl \
   --train-pool data/v3-3-1/gold-all/qa.jsonl \
-  --output-dir data/v3-3-1/dev-ext
+  --output-dir data/v3-3-1/musique-dev-ext
 ```
 
 ---
@@ -249,13 +251,20 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
   --swanlab-group pooling_cr8_stage0_20261204 \
   --swanlab-tag study:pooling
 
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_stage0.sh \
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_lm.sh \
   --checkpoint artifacts/v3-3-1/gist_cr8_stage0_20261204 \
-  --lm-path data/v3-3-1/test/lm.jsonl \
-  --output-dir artifacts/v3-3-1/gist_cr8_stage0_20261204/eval
+  --data data/v3-3-1/test/lm.jsonl
+
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
+  --checkpoint artifacts/v3-3-1/gist_cr8_stage0_20261204 \
+  --data data/v3-3-1/multihop-gold-heldout/qa.jsonl
 ```
 
-`eval_stage0.sh` 自动解析运行目录下最新的 `global_step_<step>/state.pt`，将 `summary.json`、`lm_samples.jsonl` 和 `qualitative.md` 写入本地 `artifacts/v3-3-1/<run>/eval/`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。增加 `--qa-path data/v3-3-1/dev-ext/qa.jsonl`（或 `data/v3-3-1/gold-heldout/qa.jsonl`）可同时评估因果视图和预填充视图的零展开问答，并生成 `qa_samples.jsonl`。
+两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
+
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 输入为 `qa.jsonl` 时默认使用所在目录名，比如 `multihop-gold-heldout` 或 `musique-dev-ext`，其他文件使用不含扩展名的文件名。将 `--data` 改为 `data/v3-3-1/musique-dev-ext/qa.jsonl` 即可运行 MuSiQue 扩长评测。
+
+已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
 ### 4.2 Stage A：首次分桶与混合视图适配
 
@@ -268,7 +277,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_b
   --output data/v3-3-1/<variant>/train/qa.jsonl
 
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/gold-heldout/qa.jsonl \
+  --input data/v3-3-1/multihop-gold-heldout/qa.jsonl \
   --checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt \
   --output data/v3-3-1/<variant>/dev/qa.jsonl
 
@@ -288,7 +297,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_b
   --output data/v3-3-1/<variant>/train/qa.jsonl
 
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/gold-heldout/qa.jsonl \
+  --input data/v3-3-1/multihop-gold-heldout/qa.jsonl \
   --checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt \
   --output data/v3-3-1/<variant>/dev/qa.jsonl
 
@@ -330,3 +339,6 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 - `prepare_qa_pool.sh` 的 `--max-per-source` 在扩长前为每个 `--qa` 训练输入设置抽样上限，省略时使用全量输入。
 - `prepare_loo.sh`：`--top-m 16`（最大扫描段数）、`--pair-top-k 6`（成对屏蔽候选数，设为 `0` 关闭）、`--delta-ev 0.1`（证据阈值）、`--no-normalize-by-length`（由答案长度均值改为求和）。
 - `prepare_bucket.sh`：`--checkpoint`（接受 `state.pt` 或所在目录）、`--confidence 0.5`、`--min-margin 0.3`，加 `--ecot` 时生成显式动作轨迹。
+- `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/test/lm.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
+- `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每个视图生成的答案长度。
+- 两个评估脚本都必填 `--checkpoint`，可用 `--max-samples` 限制样本数，默认使用 `--device cuda`。输出控制使用 `--output-id`、`--output-root` 和 `--overwrite`。

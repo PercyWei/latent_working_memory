@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261204 20:12:31 Asia/Shanghai
+最后修订时间：20261205 00:06:37 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -16,8 +16,8 @@
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 数据、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
-| `evaluation/` | 在独立的 LM 测试集上评估 Stage 0 checkpoint，记录写入几何、交错续写和重构指标，可选执行零展开 QA 探针。 |
-| `scripts/` | 按任务拆分的独立入口包括 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh`、`train.sh` 与 `eval_stage0.sh`。 |
+| `evaluation/` | 独立评估 Stage 0 checkpoint。`lm` 记录写入几何、交错续写和 AE 重构指标，`qa` 评估因果视图与预填充视图的零展开问答。 |
+| `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh` 和 `prepare_bucket.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`。 |
 
 ## 准备数据
 
