@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261204 10:10:00 Asia/Shanghai
+最后修订时间：20261204 10:39:00 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -102,7 +102,7 @@ hf download --repo-type dataset sggetao/PwC PwC_train.jsonl --local-dir data/raw
 通用清洗处理 HotpotQA 和 2WikiMultihopQA 的全部训练题，将有效记录写入 `data/processed/`。用法见[数据清洗模块](../../data_preparation/cleaning/README.md)。
 
 ```bash
-uv run --frozen python -m latent_working_memory.data_preparation.cleaning
+uv run -m latent_working_memory.data_preparation.cleaning
 ```
 
 抽样得到的 FineWeb 与 Wikipedia 文档分别写入 `data/v3-3-1/sources/{fineweb,wikipedia}.jsonl`。PwC 样本合并正文与指令，按问题与答案去重，并直接写入 `data/v3-3-1/{train,dev}/anchor.jsonl`。

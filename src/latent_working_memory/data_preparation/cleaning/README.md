@@ -2,7 +2,7 @@
 
 创建时间：20261204 10:11:14 Asia/Shanghai
 
-最后修订时间：20261204 10:15:04 Asia/Shanghai
+最后修订时间：20261204 10:39:00 Asia/Shanghai
 
 ## 数据契约
 
@@ -19,8 +19,8 @@
 在项目根目录运行。
 
 ```bash
-uv run --frozen python -m latent_working_memory.data_preparation.cleaning
-uv run --frozen python -m latent_working_memory.data_preparation.cleaning --dataset 2wiki
+uv run -m latent_working_memory.data_preparation.cleaning
+uv run -m latent_working_memory.data_preparation.cleaning --dataset 2wiki
 ```
 
 `--dataset` 可选 `all`（默认）、`2wiki` 或 `hotpotqa`。统一入口接受 `--two-wiki-input`、`--two-wiki-output`、`--hotpot-input` 和 `--hotpot-output`。单独运行 `cleaning.two_wiki` 或 `cleaning.hotpotqa` 时用 `--input` 和 `--output` 覆盖路径。

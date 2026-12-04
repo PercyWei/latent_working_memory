@@ -5,4 +5,4 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:Tr
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 cd -- "$project_root"
-exec uv run --frozen python -m latent_working_memory.v3_3_1.training.run "$@"
+exec uv run -m latent_working_memory.v3_3_1.training.run "$@"
