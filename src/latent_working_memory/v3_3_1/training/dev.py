@@ -155,9 +155,20 @@ def validate(model, completed_steps, pools=None):
                     _write_metrics(coarse, add)
                     if stage == "stage0":
                         ae = reconstruction_sample(chunks, tok, random.Random(cfg.seed + i))
+                        start = next(j for j, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
                         ntp = {"kind": "ntp", "chunks": chunks}
-                        for sample in (ntp, ae):
-                            add(sample["kind"], model(sample), model.stage0_token_count(sample))
+                        # 独立重构的首块在 contextualized 模式下没有文档前缀。
+                        ae_coarse = (
+                            None
+                            if start and cfg.model.encoding.mask_type == "chunk_contextualized"
+                            else coarse[start : start + len(ae["chunks"])]
+                        )
+                        for sample, encoded in ((ntp, coarse[0::2]), (ae, ae_coarse)):
+                            add(
+                                sample["kind"],
+                                model(sample, coarse=encoded),
+                                model.stage0_token_count(sample),
+                            )
                         continue
                     sample = continuation_sample(chunks, tok)
                     coarse = coarse[:-1]

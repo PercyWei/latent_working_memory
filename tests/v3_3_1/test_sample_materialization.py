@@ -9,9 +9,10 @@ from latent_working_memory.v3_3_1 import (
     STAGES, EncodingConfig, ExperimentConfig, ModelConfig, TrainingConfig,
     TrainingDataConfig, TrainingLoopConfig,
 )
+from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
-from latent_working_memory.v3_3_1.training.samples import ContextBudgetError, pack_qa
+from latent_working_memory.v3_3_1.training.samples import ContextBudgetError, lm_chunks, pack_qa
 
 
 class ByteTokenizer:
@@ -63,6 +64,28 @@ def test_pack_batches_distractors(budget, batch_sizes):
     actual_length = sum(len(chunk.token_ids) for chunk in sample["chunks"])
     selected = [evidence] if budget == 14 else [evidence, *noise]
     assert actual_length == sum(len(paragraph_text(p)) for p in selected)
+
+
+@pytest.mark.parametrize(("cap", "batch_sizes"), [(521, [32, 32]), (1120, [32, 32, 6])])
+def test_lm_chunks_batches_paragraphs_and_preserves_tokens(cap, batch_sizes):
+    cfg = ExperimentConfig(stage="stage0", model=ModelConfig(
+        encoding=EncodingConfig(max_chunk_tokens=16),
+    ))
+    tokenizer = ByteTokenizer()
+    texts = [f"p{i:03d} text " for i in range(70)]
+    chunks = lm_chunks({"title": "T", "paragraphs": texts}, tokenizer, cfg, cap)
+
+    paragraphs = [text + "\n\n" for text in texts]
+    assert tokenizer.batches == [
+        paragraphs[start : start + 32] for start in range(0, sum(batch_sizes), 32)
+    ]
+    assert [len(batch) for batch in tokenizer.batches] == batch_sizes
+    header = tokenizer.encode("[T]\n")
+    expected = []
+    for i, text in enumerate(paragraphs[: (cap + 15) // 16]):
+        ids = tuple((header + tokenizer.encode(text))[: min(16, cap - i * 16)])
+        expected.append(Chunk(ids, len(ids) if i == 0 else len(ids) - len(header)))
+    assert chunks == expected
 
 
 @pytest.mark.parametrize("stage", STAGES)

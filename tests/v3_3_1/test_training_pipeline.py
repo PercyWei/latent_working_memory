@@ -1,6 +1,8 @@
 """本地微型 Qwen3 跑通数据准备、阶段切换和断点恢复。"""
 
+from collections import Counter
 from dataclasses import replace
+from hashlib import blake2b
 import json
 import math
 from pathlib import Path
@@ -43,7 +45,7 @@ from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_l
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
-from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
+from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
 from latent_working_memory.v3_3_1.training.samples import chat_prompt
 from latent_working_memory.v3_3_1.training.train import train
 
@@ -244,6 +246,105 @@ def test_stage_templates_round_trip():
         assert config.model.expansion == ExpansionConfig()
         assert config.model.lora == ModelLoraConfig()
         assert config.training.optimizer.wrapping_lr == wrapping_lrs.get(path.stem)
+        assert config.compute.gradient_checkpointing == ("encoder" if path.stem == "stage0" else True)
+        assert config.training.data.max_dev_samples == (200 if path.stem == "stage0" else None)
+
+
+def test_stage0_variant_templates_round_trip():
+    paths = sorted(Path("configs/v3_3_1/stage0").glob("*.json"))
+    assert {path.stem for path in paths} == {"cr8_gist", "cr8_mean-pool"}
+    for path in paths:
+        config = load_config(path)
+        payload = config_to_dict(config)
+        assert payload == json.loads(path.read_text())
+        assert config_from_dict(payload) == config
+        assert config.stage == "stage0"
+        assert config.compute.gradient_checkpointing == "encoder"
+        assert config.training.data.max_dev_samples == 200
+
+
+@pytest.mark.parametrize(
+    "value,encoder,decoder",
+    [(False, False, False), (True, True, True), ("encoder", True, False), ("decoder", False, True)],
+)
+def test_gradient_checkpointing_config_round_trip(value, encoder, decoder):
+    compute = ComputeConfig(gradient_checkpointing=value)
+    assert compute.checkpoint_encoder is encoder
+    assert compute.checkpoint_decoder is decoder
+    config = ExperimentConfig(compute=compute)
+    payload = json.loads(json.dumps(config_to_dict(config)))
+    assert type(payload["compute"]["gradient_checkpointing"]) is type(value)
+    assert config_from_dict(payload) == config
+
+
+@pytest.mark.parametrize("value", [0, 1, "both", None])
+def test_gradient_checkpointing_config_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="gradient_checkpointing"):
+        ComputeConfig(gradient_checkpointing=value)
+
+
+def test_dev_pool_stratifies_and_checks_full_document_ids(tmp_path):
+    rows = [
+        {"id": f"{source}:{i}:0", "source": source, "split": "dev"}
+        for source, count in (("fineweb", 90), ("wikipedia", 10))
+        for i in range(count)
+    ]
+    dev_path = write_rows(tmp_path / "dev.jsonl", rows)
+    pool = _Pool(dev_path, "lm", limit=20, dev=True)
+    try:
+        selected = [pool[i] for i in range(len(pool.offsets))]
+        assert Counter(row["source"] for row in selected) == {"fineweb": 17, "wikipedia": 3}
+        assert selected == [row for row in rows if row in selected]
+        assert pool.buckets == {"easy": [], "hard": list(range(20))}
+        selected_lines = "".join(json.dumps(row) + "\n" for row in selected).encode()
+        assert pool.identity == blake2b(selected_lines, digest_size=16).hexdigest()
+        assert len(pool.ids) == 100
+        assert rows[0] not in selected
+    finally:
+        pool.close()
+
+    train_path = write_rows(
+        tmp_path / "train.jsonl", [dict(rows[0], id="fineweb:0:1", split="train")],
+    )
+    config = ExperimentConfig(training=TrainingConfig.for_stage(
+        "stage0", data=TrainingDataConfig(
+            lm_path=train_path, dev_lm_path=dev_path, max_dev_samples=20,
+        ),
+    ))
+    with pytest.raises(ValueError, match="must be disjoint"):
+        MixedSampleCursor(config, None)
+
+
+@pytest.mark.parametrize(
+    "limit,selected",
+    [(2, [3, 5]), (4, [1, 3, 4, 5]), (6, list(range(6))), (7, list(range(6)))],
+)
+def test_dev_pool_quota_ties_and_full_coverage(tmp_path, limit, selected):
+    rows = [
+        {"id": i, "split": "dev", "source": source, "bucket": bucket}
+        for i, (source, bucket) in enumerate(
+            [("wikipedia", "hard")] * 2 + [("fineweb", "hard")] * 2 + [("fineweb", "easy")] * 2
+        )
+    ]
+    path = write_rows(tmp_path / "dev.jsonl", rows)
+    pool = _Pool(path, "qa", limit=limit, dev=True)
+    try:
+        assert [pool[i]["id"] for i in range(len(pool.offsets))] == selected
+        if limit >= len(rows):
+            uncapped = _Pool(path, "qa", limit=None, dev=True)
+            assert pool.offsets == uncapped.offsets
+            assert pool.buckets == uncapped.buckets
+            assert pool.identity == uncapped.identity
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("invalid", [{"split": "test"}, {"source": []}])
+def test_capped_dev_pool_validates_rows_beyond_limit(tmp_path, invalid):
+    row = {"source": "fineweb", "split": "dev", "id": "fineweb:0:0"}
+    path = write_rows(tmp_path / "dev.jsonl", [row, row | invalid])
+    with pytest.raises(ValueError, match=next(iter(invalid))):
+        _Pool(path, "lm", limit=1, dev=True)
 
 
 @pytest.mark.parametrize(

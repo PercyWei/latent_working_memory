@@ -13,6 +13,32 @@ from .samples import (
 )
 
 
+def _select_stratified(records, limit):
+    by_group = {}
+    for index, (_, _, source, bucket) in enumerate(records):
+        by_group.setdefault((source, bucket), []).append(index)
+    groups = sorted(by_group)
+    if limit < len(groups):
+        largest = sorted(groups, key=lambda key: (-len(by_group[key]), key))
+        quotas = dict.fromkeys(largest[:limit], 1)
+    else:
+        extra = limit - len(groups)
+        capacity = len(records) - len(groups)
+        shares = {
+            key: divmod(extra * (len(by_group[key]) - 1), capacity) for key in groups
+        }
+        quotas = {key: 1 + shares[key][0] for key in groups}
+        order = sorted(groups, key=lambda key: (-shares[key][1], key))
+        for key in order[:limit - sum(quotas.values())]:
+            quotas[key] += 1
+
+    selected = []
+    for key, quota in quotas.items():
+        group = by_group[key]
+        selected.extend(group[int((i + 0.5) * len(group) / quota)] for i in range(quota))
+    return sorted(selected)
+
+
 class _Pool:
     """仅常驻行偏移和分桶索引。恢复时按已选行的内容识别相同数据。"""
 
@@ -22,8 +48,10 @@ class _Pool:
         self.ids = set()
         self.buckets = {"easy": [], "hard": []}
         digest = blake2b(digest_size=16)
+        stratify = dev and limit is not None
+        records = []
         with self.path.open("rb") as stream:
-            while limit is None or len(self.offsets) < limit:
+            while stratify or limit is None or len(self.offsets) < limit:
                 offset = stream.tell()
                 line = stream.readline()
                 if not line:
@@ -32,6 +60,8 @@ class _Pool:
                 if row["split"] not in ({"train", "dev"} if dev else {"train"}):
                     raise ValueError(f"ineligible split in {self.path}: {row['split']!r}")
                 source = row.get("source", "")
+                if stratify and not isinstance(source, str):
+                    raise ValueError(f"invalid source in {self.path}: {source!r}")
                 if not dev and source == "musique-dev-ext":
                     raise ValueError("MuSiQue-dev-ext belongs exclusively to validation")
                 if "id" in row:
@@ -43,7 +73,20 @@ class _Pool:
                 elif name == "instruct":
                     self.ids.add(("instruct", (row["question"], row["answer"])))
                 bucket = row.get("bucket", "hard")
-                self.buckets[bucket].append(len(self.offsets))
+                bucket_indices = self.buckets[bucket]
+                if stratify:
+                    records.append((offset, line, source, bucket))
+                else:
+                    bucket_indices.append(len(self.offsets))
+                    self.offsets.append(offset)
+                    digest.update(line)
+        if stratify:
+            selected = (
+                _select_stratified(records, limit) if len(records) > limit else range(len(records))
+            )
+            for index, original in enumerate(selected):
+                offset, line, _, bucket = records[original]
+                self.buckets[bucket].append(index)
                 self.offsets.append(offset)
                 digest.update(line)
         self.identity = digest.hexdigest()

@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261204 17:50:00 Asia/Shanghai
+最后修订时间：20261204 20:12:31 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -37,7 +37,7 @@
 | --- | --- |
 | `stage`、`seed`、`model_name_or_path` | 阶段、随机种子与本地基座路径。模板用 `~/` 表示当前用户的主目录，加载时展开。 |
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
-| `compute` | 权重精度、attention 实现、上下文编码器的逐层梯度检查点、编码批大小和展开 KV 缓存容量。 |
+| `compute` | 权重精度、attention 实现、逐层梯度检查点、编码批大小和展开 KV 缓存容量。`compute.gradient_checkpointing` 设为 `true` 时两端均启用，设为 `false` 时两端均关闭，设为 `"encoder"` 或 `"decoder"` 时只启用对应端。Stage 0 模板使用 `"encoder"`。 |
 | `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证数据路径与阶段的上下文预算。启动前填写本地数据路径。 |
 | `training.objective`、`training.loop` | 阶段目标、混合比例、训练步数、梯度累积与保存频率。 |
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |
@@ -63,7 +63,7 @@
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
-`training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各数据集的样本数。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
+`training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各训练和验证数据池的样本数。验证数据超过上限时，按 `(source, bucket)` 确定性分层抽样。Stage 0 模板的验证上限为 `200`。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
 
 ## 推理与计量
 

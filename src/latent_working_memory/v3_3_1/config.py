@@ -182,7 +182,7 @@ _MODEL_GROUPS = {
 class ComputeConfig:
     dtype: str = "bfloat16"
     attention_implementation: str = "flash_attention_2"
-    gradient_checkpointing: bool = True
+    gradient_checkpointing: bool | str = True
     encode_batch_size: int = 4
     max_cached_expanded: int = 8
 
@@ -195,10 +195,21 @@ class ComputeConfig:
         )
         if self.attention_implementation == "flash_attention_2" and self.dtype != "bfloat16":
             raise ValueError("flash_attention_2 requires compute.dtype=bfloat16")
-        if type(self.gradient_checkpointing) is not bool:
-            raise ValueError("gradient_checkpointing must be a boolean")
+        if type(self.gradient_checkpointing) is not bool and self.gradient_checkpointing not in (
+            "encoder",
+            "decoder",
+        ):
+            raise ValueError("gradient_checkpointing must be a boolean, 'encoder', or 'decoder'")
         _integer("encode_batch_size", self.encode_batch_size)
         _integer("max_cached_expanded", self.max_cached_expanded, 0)
+
+    @property
+    def checkpoint_encoder(self) -> bool:
+        return self.gradient_checkpointing is True or self.gradient_checkpointing == "encoder"
+
+    @property
+    def checkpoint_decoder(self) -> bool:
+        return self.gradient_checkpointing is True or self.gradient_checkpointing == "decoder"
 
 
 @dataclass(frozen=True)

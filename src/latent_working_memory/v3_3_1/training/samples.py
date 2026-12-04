@@ -161,12 +161,18 @@ def lm_chunks(row, tokenizer, config, cap):
     header = _encode(tokenizer, f"[{title}]\n") if title else []
     paragraphs = []
     remaining = cap
-    for i, text in enumerate(row["paragraphs"]):
-        ids = (header if i == 0 else []) + _encode(tokenizer, text + "\n\n")
-        paragraphs.append(ids[:remaining])
-        remaining -= len(paragraphs[-1])
+    texts = row["paragraphs"]
+    for start in range(0, len(texts), 32):
         if not remaining:
             break
+        batch = _encode_batch(tokenizer, [text + "\n\n" for text in texts[start : start + 32]])
+        if start == 0:
+            batch[0] = header + batch[0]
+        for ids in batch:
+            paragraphs.append(ids[:remaining])
+            remaining -= len(paragraphs[-1])
+            if not remaining:
+                break
     width = config.model.encoding.max_chunk_tokens
     header = _continuation_header(header, width)
     chunks = chunk_document(paragraphs, width, header)

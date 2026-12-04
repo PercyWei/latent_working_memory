@@ -23,6 +23,9 @@ from .config import config_from_dict, config_to_dict
 class TrainingEngine(BaseEngine):
     def __init__(self, model, device=None):
         self.device = initialize_device(device or next(model.parameters()).device)
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.model = model
         model.place_on_device(self.device)
         self.config = model.config
@@ -208,13 +211,56 @@ class TrainingEngine(BaseEngine):
                 restore_rng(after_reader, self.device)
         return value
 
+    def _sample_work(self, sample) -> int:
+        if self.config.stage != "stage0":
+            return (
+                sum(len(c.token_ids) for c in sample.get("chunks", ()))
+                + len(sample.get("question_ids", ()))
+                + len(sample.get("answer_ids", ()))
+            )
+        chunks = sample["chunks"]
+        enc = self.config.model.encoding
+        compute = self.config.compute
+        gist = enc.num_coarse_tokens if enc.pooling_type == "gist" else 0
+        is_ntp = sample["kind"] == "ntp"
+        enc_chunks = chunks[0::2] if is_ntp else chunks
+        enc_tokens = len(enc_chunks) * (max((len(c.token_ids) for c in enc_chunks), default=0) + gist)
+        wrap_mem = 2 * int(self.config.model.wrapping.wrap_memory)
+        coarse_tokens = len(enc_chunks) * self.config.model.coarse_unit_tokens
+        if is_ntp:
+            dec_tokens = (
+                coarse_tokens + len(enc_chunks) * wrap_mem
+                + sum(len(c.token_ids) for c in chunks[1::2])
+            )
+        else:
+            dec_tokens = coarse_tokens + wrap_mem + len(sample["question_ids"]) + len(sample["answer_ids"])
+        enc_mult = (3 if compute.checkpoint_encoder else 2) if (self.model.stage0_phase == 2 or gist) else 1
+        dec_mult = 3 if compute.checkpoint_decoder else 2
+        return enc_mult * enc_tokens + dec_mult * dec_tokens
+
+    def _local_samples(self, batches):
+        if self.world_size == 1:
+            return [s for batch in batches for s in batch]
+        if any(s is None for batch in batches for s in batch):
+            return [s for batch in batches for s in batch[self.rank::self.world_size]]
+        samples = [s for batch in batches for s in batch]
+        costs = [self._sample_work(s) for s in samples]
+        order = sorted(range(len(samples)), key=lambda i: (-costs[i], i))
+        loads = [0] * self.world_size
+        assigned = [[] for _ in range(self.world_size)]
+        for idx in order:
+            target = min(range(self.world_size), key=lambda r: (loads[r], r))
+            assigned[target].append(idx)
+            loads[target] += costs[idx]
+        return [samples[i] for i in sorted(assigned[self.rank])]
+
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         batches = data.get_non_tensor("microbatches")
         stage = self.config.stage
         training = self.config.training
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
-        for sample in (s for batch in batches for s in batch[self.rank::self.world_size]):
+        for sample in self._local_samples(batches):
             assert sample is not None
             if stage in {"stage_b", "stage_b_explicit"} and "self_probability" not in sample:
                 progress = (self.completed_steps + 1) / training.loop.total_steps

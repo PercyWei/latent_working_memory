@@ -53,7 +53,7 @@
   "compute": {
     "dtype": "bfloat16",
     "attention_implementation": "flash_attention_2",
-    "gradient_checkpointing": true,
+    "gradient_checkpointing": "encoder",
     "encode_batch_size": 4,
     "max_cached_expanded": 8
   },
@@ -66,7 +66,7 @@
       "lm_path": "data/v3-3-1/train/lm.jsonl",
       "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
       "max_train_samples": null,
-      "max_dev_samples": null
+      "max_dev_samples": 200
     },
     "objective": {
       "ntp_token_share": 0.82,

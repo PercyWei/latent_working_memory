@@ -1,10 +1,14 @@
 """离线双层 Qwen3 上的 Route 2 核心不变量。"""
 
+from collections import Counter
 from dataclasses import replace
 from itertools import product
+import json
+import random
 
 import pytest
 import torch
+from tensordict import TensorDict
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from latent_working_memory.runtime import capture_rng, restore_rng
@@ -27,9 +31,13 @@ from latent_working_memory.v3_3_1 import (
     honest_ecr,
     pack_multihop,
 )
+from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
+from latent_working_memory.v3_3_1.training.data import context_cap
+from latent_working_memory.v3_3_1.training.dev import validate
+from latent_working_memory.v3_3_1.training.samples import lm_chunks, reconstruction_sample
 
 
 WRAPPING_PRESETS = (
@@ -199,6 +207,9 @@ class ActionCodec:
     def encode(self, text, add_special_tokens=False):
         return list(text.encode("ascii"))
 
+    def __call__(self, texts, add_special_tokens=False):
+        return {"input_ids": [self.encode(text, add_special_tokens) for text in texts]}
+
     def decode(self, ids, skip_special_tokens=True):
         return bytes(ids).decode("ascii")
 
@@ -359,7 +370,7 @@ def test_gradcache_matches_autograd(kind, dropout, n, mask_type, m2_type):
 @pytest.mark.parametrize("stage", ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c"))
 @pytest.mark.parametrize("mask_type", ("chunk_independent", "chunk_contextualized"))
 @pytest.mark.parametrize("router_type", ("inner_attention", "similarity"))
-def test_gradient_checkpointing_parity(stage, mask_type, router_type):
+def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_type):
     model = tiny_model(
         stage,
         encoding=EncodingConfig(num_coarse_tokens=3, mask_type=mask_type, pooling_type="gist"),
@@ -384,20 +395,47 @@ def test_gradient_checkpointing_parity(stage, mask_type, router_type):
         sample["actions"] = ("<expand>1</expand>", "<answer>OK</answer>")
     initial = capture_rng(model.device)
     config = model.config
-    results = []
-    for enabled in (False, True):
+    calls = Counter()
+    checkpoint, encode = attention.checkpoint, model.encode_chunks
+    encoding = False
+
+    def counted_encode(*args, **kwargs):
+        nonlocal encoding
+        encoding = True
+        try:
+            return encode(*args, **kwargs)
+        finally:
+            encoding = False
+
+    def counted_checkpoint(*args, **kwargs):
+        calls["encoder" if encoding else "decoder"] += 1
+        return checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(model, "encode_chunks", counted_encode)
+    monkeypatch.setattr(attention, "checkpoint", counted_checkpoint)
+    modes = (False, True, "encoder", "decoder") if stage in {"stage0", "stage_c"} else (False, True)
+    results = {}
+    for enabled in modes:
         model.config = replace(config, compute=replace(config.compute, gradient_checkpointing=enabled))
         model.zero_grad(set_to_none=True)
         restore_rng(initial, model.device)
+        calls.clear()
         loss = model(sample)
         loss.backward()
         grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
         assert grads
-        results.append((loss.detach(), grads, torch.get_rng_state()))
-    (direct_loss, direct_grads, direct_rng), (ckpt_loss, ckpt_grads, ckpt_rng) = results
-    torch.testing.assert_close(ckpt_loss, direct_loss)
-    torch.testing.assert_close(ckpt_grads, direct_grads, rtol=3e-4, atol=3e-6)
-    assert torch.equal(ckpt_rng, direct_rng)
+        results[enabled] = loss.detach(), grads, torch.get_rng_state(), dict(calls)
+    direct_loss, direct_grads, direct_rng, direct_calls = results.pop(False)
+    assert not direct_calls
+    for loss, grads, rng, _ in results.values():
+        torch.testing.assert_close(loss, direct_loss)
+        torch.testing.assert_close(grads, direct_grads, rtol=3e-4, atol=3e-6)
+        assert torch.equal(rng, direct_rng)
+    if stage in {"stage0", "stage_c"}:
+        both = results[True][3]
+        for side in ("encoder", "decoder"):
+            assert both[side] > 0
+            assert results[side][3] == {side: both[side]}
 
 
 def test_long_general_instruct_checkpointing_parity():
@@ -416,6 +454,83 @@ def test_long_general_instruct_checkpointing_parity():
     expected = model(sample)
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(grads, torch.autograd.grad(expected, params), rtol=3e-4, atol=3e-6)
+
+
+@pytest.mark.parametrize("mask_type", ("chunk_independent", "chunk_contextualized"))
+@torch.no_grad()
+def test_stage0_validation_reuses_coarse(tmp_path, monkeypatch, mask_type):
+    model = tiny_model(
+        "stage0", encoding=EncodingConfig(max_chunk_tokens=16, num_coarse_tokens=3, mask_type=mask_type),
+    ).eval()
+    model.tokenizer = ActionCodec()
+    path = tmp_path / "dev.jsonl"
+    row = {"split": "dev", "source": "fineweb", "paragraphs": [chr(65 + i) * 14 for i in range(6)]}
+    path.write_text(json.dumps(row) + "\n")
+    training = model.config.training
+    model.config = cfg = replace(
+        model.config, seed=0, training=replace(training, data=replace(training.data, dev_lm_path=str(path))),
+    )
+    chunks = lm_chunks(row, model.tokenizer, cfg, context_cap(cfg, 0))
+    ntp = {"kind": "ntp", "chunks": chunks}
+    ae = reconstruction_sample(chunks, model.tokenizer, random.Random(cfg.seed))
+    assert ae["chunks"][0] is chunks[3]
+    ntp_loss, ae_loss = model(ntp), model(ae)
+    encode = model.encode_chunks
+    coarse = encode(chunks)
+    contextualized = mask_type == "chunk_contextualized"
+    ae_coarse = encode(ae["chunks"]) if contextualized else coarse[3:5]
+
+    inputs = []
+
+    def counted_encode(chunks, indices=None):
+        inputs.append((chunks, indices))
+        return encode(chunks, indices)
+
+    monkeypatch.setattr(model, "encode_chunks", counted_encode)
+    torch.testing.assert_close(model.forward_stage0(ntp, coarse=coarse[0::2]), ntp_loss)
+    torch.testing.assert_close(model(ae, coarse=ae_coarse), ae_loss)
+    with pytest.raises(ValueError, match="coarse tensor must have shape"):
+        model(ntp, coarse=coarse)
+    with pytest.raises(ValueError, match="coarse tensor must have shape"):
+        model(ae, coarse=ae_coarse[..., :-1])
+    assert not inputs
+
+    share = cfg.training.objective.ntp_token_share
+    metrics = validate(model, completed_steps=0)
+    assert metrics["dev/loss"] == pytest.approx(float(share * ntp_loss + (1 - share) * ae_loss))
+    expected_inputs = [(chunks, None)]
+    if contextualized:
+        expected_inputs.append((ae["chunks"], None))
+    assert inputs == expected_inputs
+
+
+@pytest.mark.parametrize("name", ("decoder", None))
+def test_layer_local_adapter_scope(monkeypatch, name):
+    model = tiny_model()
+    model._activate("encoder")
+    first, second = model._decoder_layer_loras
+    initial = [layer._active_adapter for layer in second]
+    writes = []
+    cls = type(second[0])
+    set_attr = cls.__setattr__
+
+    def track(layer, key, value):
+        if key in {"_active_adapter", "_disable_adapters"}:
+            writes.append(layer)
+        set_attr(layer, key, value)
+
+    monkeypatch.setattr(cls, "__setattr__", track)
+    with model._adapter_scope(name, layer_index=1):
+        assert set(writes) == set(second)
+        assert all(layer._active_adapter == ["encoder"] and not layer._disable_adapters for layer in first)
+        assert all(layer._active_adapter == [name or "encoder"] for layer in second)
+        assert all(layer._disable_adapters == (name is None) for layer in second)
+        writes.clear()
+        with model._adapter_scope(name, layer_index=1):
+            assert not writes
+    assert set(writes) == set(second)
+    for layer, active in zip(second, initial, strict=True):
+        assert layer._active_adapter is active and not layer._disable_adapters
 
 
 @pytest.mark.parametrize("stage", ("stage_a", "stage_b", "stage_b_explicit", "stage_c"))
@@ -530,6 +645,70 @@ def test_stage_c_decision_readout(control, expected_m7_rows, expected_m9_rows):
         model.forward_stage_c(tiny_sample())
     assert m7_rows == expected_m7_rows
     assert m9_rows == expected_m9_rows
+
+
+def test_stage0_rank_load_balancing(monkeypatch):
+    model = tiny_model(
+        "stage0",
+        encoding=EncodingConfig(num_coarse_tokens=3, pooling_type="gist"),
+        compute=ComputeConfig(
+            dtype="float32", attention_implementation="sdpa", gradient_checkpointing="encoder",
+        ),
+    )
+    engine = TrainingEngine(model)
+    engine._configure_optimizer(2)
+    samples = [
+        {
+            "kind": "ae" if i % 2 else "ntp",
+            "chunks": [Chunk((7 + i,) * size, size) for size in (length, length + 1, 5)],
+            "question_ids": (4, 5),
+            "answer_ids": (6, 3),
+        }
+        for i, length in enumerate((35, 5, 6, 7, 35, 8, 9, 10))
+    ]
+    batches = [samples[:4], samples[4:]]
+    costs = {id(sample): engine._sample_work(sample) for sample in samples}
+    assert (costs[id(samples[0])], costs[id(samples[1])]) == (320, 111)
+    order = {id(sample): i for i, sample in enumerate(samples)}
+    assert [id(s) for s in engine._local_samples(batches)] == list(order)
+
+    # Integer-valued gradients allow exact comparison across different reduction orders.
+    parameter = engine.parameters[0]
+    monkeypatch.setattr(
+        model, "forward", lambda sample, _: parameter.flatten()[0] * sample["chunks"][0].token_ids[0],
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda _: None)
+    data = TensorDict({}, batch_size=[])
+    data.set_non_tensor("microbatches", batches)
+    engine.forward_backward_batch(data)
+    single_grad, single_count = parameter.grad.clone(), engine._normalizer
+
+    for world_size in (2, 4):
+        engine.world_size = world_size
+        assigned, loads, baseline_loads, partial_grads = [], [], [], []
+        count = 0
+        for rank in range(world_size):
+            engine.rank = rank
+            local = engine._local_samples(batches)
+            indices = [order[id(sample)] for sample in local]
+            assert indices == sorted(indices)
+            assigned.extend(indices)
+            loads.append(sum(costs[id(sample)] for sample in local))
+            strided = [sample for batch in batches for sample in batch[rank::world_size]]
+            baseline_loads.append(sum(costs[id(sample)] for sample in strided))
+            partial = [
+                [sample if i % world_size == rank else None for i, sample in enumerate(batch)]
+                for batch in batches
+            ]
+            assert engine._local_samples(partial) == strided
+            engine.optimizer_zero_grad()
+            engine.forward_backward_batch(data)
+            partial_grads.append(parameter.grad.clone())
+            count += engine._normalizer
+        assert sorted(assigned) == list(range(len(samples)))
+        assert max(loads) < max(baseline_loads)
+        assert count == single_count
+        assert torch.equal(sum(partial_grads), single_grad)
 
 
 def test_engine_step_and_stage_checkpoints(tmp_path):

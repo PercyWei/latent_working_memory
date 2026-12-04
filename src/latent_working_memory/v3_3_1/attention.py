@@ -19,6 +19,10 @@ from transformers.models.qwen3.modeling_qwen3 import (
 UnitKV = tuple[tuple[Tensor, Tensor], ...]
 
 
+def _null_step_context(_layer_index=None):
+    return nullcontext()
+
+
 def _qkv(layer, hidden):
     attention = layer.self_attn
     normalized = layer.input_layernorm(hidden)
@@ -34,7 +38,9 @@ def _finish_layer(layer, hidden, attended):
     return hidden + layer.mlp(layer.post_attention_layernorm(hidden))
 
 
-def forward_decoder_layers(decoder, inputs_embeds, use_checkpoint=False, step_context=nullcontext):
+def forward_decoder_layers(
+    decoder, inputs_embeds, use_checkpoint=False, step_context=_null_step_context
+):
     """无缓存因果前向，逐层重算时恢复对应 adapter。"""
     hidden = inputs_embeds
     length = hidden.size(1)
@@ -44,10 +50,10 @@ def forward_decoder_layers(decoder, inputs_embeds, use_checkpoint=False, step_co
     mask = None
     if decoder.config._attn_implementation == "eager":
         mask = hidden.new_full((length, length), -torch.inf).triu(1)[None, None]
-    for layer in decoder.layers:
+    for index, layer in enumerate(decoder.layers):
 
-        def step(h, layer=layer):
-            with step_context():
+        def step(h, layer=layer, index=index):
+            with step_context(index):
                 return layer(
                     h,
                     attention_mask=mask,
@@ -61,7 +67,7 @@ def forward_decoder_layers(decoder, inputs_embeds, use_checkpoint=False, step_co
 
 
 def prefill_units(
-    decoder, units, drop_prefix=None, use_checkpoint=False, step_context=nullcontext
+    decoder, units, drop_prefix=None, use_checkpoint=False, step_context=_null_step_context
 ) -> list[UnitKV]:
     """独立因果批预填。右侧 padding 不可被真实位置读取，ephemeral sink 前缀在局部前向后丢弃。"""
     if not units:
@@ -85,8 +91,8 @@ def prefill_units(
     for index, layer in enumerate(decoder.layers):
         last = index + 1 == len(decoder.layers)
 
-        def layer_step(h, layer=layer, last=last):
-            with step_context():
+        def layer_step(h, layer=layer, last=last, index=index):
+            with step_context(index):
                 q, k_pre, v = _qkv(layer, h)
                 if last:
                     return h, k_pre, v
@@ -141,7 +147,7 @@ def suffix_forward(
     context_bias=None,
     rotated_kv=None,
     use_checkpoint=False,
-    step_context=nullcontext,
+    step_context=_null_step_context,
 ):
     """短后缀读取共享上下文。列偏置只作用于 context，路由概率保留完整分母。"""
     hidden = suffix.to(decoder.embed_tokens.weight.dtype)
@@ -177,7 +183,7 @@ def suffix_forward(
         route = index in router_layers
 
         def step(h, layer=layer, index=index, route=route):
-            with step_context():
+            with step_context(index):
                 attention = layer.self_attn
                 q, k, v = _qkv(layer, h)
                 q, k = apply_rotary_pos_emb(q, k, suffix_cos, suffix_sin)
@@ -249,14 +255,14 @@ def contextualized_encode(
     target_indices,
     gist_weight=None,
     use_checkpoint=False,
-    step_context=nullcontext,
+    step_context=_null_step_context,
 ):
     """原文走全局因果，各块汇聚仅读取本块原文隐态。"""
     offsets = [0, *accumulate(len(c) for c in raw_chunks)]
     dtype = decoder.embed_tokens.weight.dtype
     raw_hidden = torch.cat(raw_chunks, dim=0)[None].to(dtype)
     if gist_weight is None and not use_checkpoint:
-        with step_context():
+        with step_context(None):
             hidden = decoder(inputs_embeds=raw_hidden, use_cache=False).last_hidden_state
         return [hidden[0, offsets[j] : offsets[j + 1]] for j in target_indices]
 
@@ -299,8 +305,8 @@ def contextualized_encode(
     for index, layer in enumerate(decoder.layers):
         advance_raw = gist_hidden is None or index < last
 
-        def step(raw_h, gist_h=None, _layer=layer, _advance=advance_raw):
-            with step_context():
+        def step(raw_h, gist_h=None, _layer=layer, _advance=advance_raw, index=index):
+            with step_context(index):
                 q_raw, k_raw, v_raw = _qkv(_layer, raw_h)
                 q_raw, k_raw = apply_rotary_pos_emb(q_raw, k_raw, raw_cos, raw_sin)
                 attention = _layer.self_attn
