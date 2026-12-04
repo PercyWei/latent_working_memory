@@ -222,9 +222,9 @@ class RunConfig:
 
 _QA_DATA_DEFAULTS = {
     "qa_path": None,
-    "anchor_path": None,
+    "instruct_path": None,
     "dev_qa_path": None,
-    "dev_anchor_path": None,
+    "dev_instruct_path": None,
     "dispersion_ratio": 0.9,
 }
 _DATA_DEFAULTS = {
@@ -251,10 +251,10 @@ def _validate_scoped_fields(config, stage, stage_defaults, scoped_fields):
 class TrainingDataConfig:
     lm_path: str | None = None
     qa_path: str | None = None
-    anchor_path: str | None = None
+    instruct_path: str | None = None
     dev_lm_path: str | None = None
     dev_qa_path: str | None = None
-    dev_anchor_path: str | None = None
+    dev_instruct_path: str | None = None
     dispersion_ratio: float | None = None
     length_curriculum: tuple[int, ...] | None = None
     max_context_tokens: int | None = None
@@ -263,7 +263,7 @@ class TrainingDataConfig:
 
     def __post_init__(self):
         for name in (
-            "lm_path", "qa_path", "anchor_path", "dev_lm_path", "dev_qa_path", "dev_anchor_path",
+            "lm_path", "qa_path", "instruct_path", "dev_lm_path", "dev_qa_path", "dev_instruct_path",
         ):
             _text(name, getattr(self, name), optional=True)
         if self.dispersion_ratio is not None:
@@ -292,11 +292,11 @@ class TrainingDataConfig:
 
 
 def _validate_mix(objective):
-    for name in ("qa_ratio", "zero_expand_ratio", "anchor_ratio"):
+    for name in ("qa_ratio", "zero_expand_ratio", "instruct_ratio"):
         _number(name, getattr(objective, name), maximum=1)
-    total = objective.qa_ratio + objective.zero_expand_ratio + objective.anchor_ratio
+    total = objective.qa_ratio + objective.zero_expand_ratio + objective.instruct_ratio
     if not math.isclose(total, 1):
-        raise ValueError("qa_ratio, zero_expand_ratio and anchor_ratio must sum to one")
+        raise ValueError("qa_ratio, zero_expand_ratio and instruct_ratio must sum to one")
 
 
 def _validate_sampling(objective):
@@ -338,7 +338,7 @@ class Stage0ObjectiveConfig:
 class StageAObjectiveConfig:
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
-    anchor_ratio: float = 0.15
+    instruct_ratio: float = 0.15
 
     def __post_init__(self):
         _validate_mix(self)
@@ -348,7 +348,7 @@ class StageAObjectiveConfig:
 class StageBObjectiveConfig:
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
-    anchor_ratio: float = 0.15
+    instruct_ratio: float = 0.15
     b1_ratio: float = 0.40
     max_self_prob: float = 0.80
     easy_ratio_b2: float = 0.30
@@ -367,7 +367,7 @@ class StageBObjectiveConfig:
 class StageBExplicitObjectiveConfig:
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
-    anchor_ratio: float = 0.15
+    instruct_ratio: float = 0.15
     b1_ratio: float = 0.40
     max_self_prob: float = 0.80
     easy_ratio_b2: float = 0.30
@@ -382,7 +382,7 @@ class StageCObjectiveConfig:
     attribution_control: str = "full"
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
-    anchor_ratio: float = 0.15
+    instruct_ratio: float = 0.15
     route_weight: float = 1.0
     halt_weight: float = 0.5
     reg_weight: float = 0.25

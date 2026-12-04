@@ -1,4 +1,4 @@
-"""准备 v3.3.1 源池，并划分训练与在线验证数据。"""
+"""准备 v3.3.1 源数据，并划分训练集与在线验证集。"""
 
 import argparse
 from pathlib import Path
@@ -84,8 +84,8 @@ def extract_wikipedia(wiki_dir, output_path, limit=15000, seed=42):
     return _write_sample(output_path, iter_wikipedia_docs(wiki_dir), limit, seed)
 
 
-def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=6000, seed=42):
-    """从 PwC 构造去重后的原生阅读问题，直接写入训练与在线验证池。"""
+def prepare_instruct(pwc_path, train_output, dev_output, dev_size=200, max_chars=6000, seed=42):
+    """从 PwC 构造去重后的通用指令数据，直接写入训练集与在线验证集。"""
     separate_output(train_output, [pwc_path])
     separate_output(dev_output, [pwc_path, train_output])
     if max_chars < 1:
@@ -106,7 +106,7 @@ def prepare_anchors(pwc_path, train_output, dev_output, dev_size=200, max_chars=
         rows.append({"id": f"pwc:{i}", "source": "pwc", "question": question, "answer": answer})
 
     if not 0 <= dev_size <= len(rows):
-        raise ValueError("dev_size must be between 0 and the number of valid distinct anchors")
+        raise ValueError("dev_size must be between 0 and the number of valid distinct instruct samples")
     dev_indices = set(random.Random(seed).sample(range(len(rows)), dev_size))
     with atomic_output(train_output) as train, atomic_output(dev_output) as dev:
         for i, row in enumerate(rows):
@@ -193,31 +193,33 @@ def _run_step(label, details, fn, *args):
 
 
 def main(argv=None):
-    """准备 v3.3.1 源池或切分训练与验证数据。"""
+    """准备 v3.3.1 源数据或切分训练与验证集。"""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    prepare = commands.add_parser("prepare", help="抽样源文档并切分 PwC 保底样本")
-    prepare.add_argument("--fineweb-dir", default="data/raw/fineweb")
-    prepare.add_argument(
+    sources = commands.add_parser("prepare-sources", help="抽样 FineWeb 与 Wikipedia 源文档")
+    sources.add_argument("--fineweb-dir", default="data/raw/fineweb")
+    sources.add_argument(
         "--fineweb-output", type=_output_path, default=str(_OUTPUT_ROOT / "sources/fineweb.jsonl")
     )
-    prepare.add_argument("--fineweb-limit", type=int, default=30000)
-    prepare.add_argument("--fineweb-min-chars", type=int, default=8000)
-    prepare.add_argument("--wiki-dir", default="data/raw/wikipedia-en-20231101")
-    prepare.add_argument(
+    sources.add_argument("--fineweb-limit", type=int, default=30000)
+    sources.add_argument("--fineweb-min-chars", type=int, default=8000)
+    sources.add_argument("--wiki-dir", default="data/raw/wikipedia-en-20231101")
+    sources.add_argument(
         "--wiki-output", type=_output_path, default=str(_OUTPUT_ROOT / "sources/wikipedia.jsonl")
     )
-    prepare.add_argument("--wiki-limit", type=int, default=15000)
-    prepare.add_argument("--pwc-input", default="data/raw/pwc/PwC_train.jsonl")
-    prepare.add_argument(
-        "--anchor-train-output", type=_output_path, default=str(_OUTPUT_ROOT / "train/anchor.jsonl")
+    sources.add_argument("--wiki-limit", type=int, default=15000)
+    sources.add_argument("--seed", type=int, default=42)
+    instruct = commands.add_parser("prepare-instruct", help="处理并切分 PwC 通用指令数据")
+    instruct.add_argument("--input", default="data/raw/pwc/PwC_train.jsonl")
+    instruct.add_argument(
+        "--train-output", type=_output_path, default=str(_OUTPUT_ROOT / "train/instruct.jsonl")
     )
-    prepare.add_argument(
-        "--anchor-dev-output", type=_output_path, default=str(_OUTPUT_ROOT / "dev/anchor.jsonl")
+    instruct.add_argument(
+        "--dev-output", type=_output_path, default=str(_OUTPUT_ROOT / "dev/instruct.jsonl")
     )
-    prepare.add_argument("--anchor-dev-size", type=int, default=200)
-    prepare.add_argument("--anchor-max-chars", type=int, default=6000)
-    prepare.add_argument("--seed", type=int, default=42)
+    instruct.add_argument("--dev-size", type=int, default=200)
+    instruct.add_argument("--max-chars", type=int, default=6000)
+    instruct.add_argument("--seed", type=int, default=42)
     lm = commands.add_parser("split-lm", help="按原文档切分 Stage 0 LM")
     lm.add_argument("--dev-ratio", type=float, default=0.05)
     qa = commands.add_parser("split-qa", help="按来源和题目 ID 切分 QA")
@@ -229,7 +231,7 @@ def main(argv=None):
         command.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args(argv)
-    if args.command == "prepare":
+    if args.command == "prepare-sources":
         _run_step(
             "prepare fineweb",
             f"{args.fineweb_dir} -> {args.fineweb_output} "
@@ -250,16 +252,17 @@ def main(argv=None):
             args.wiki_limit,
             args.seed,
         )
+    elif args.command == "prepare-instruct":
         _run_step(
-            "prepare anchors",
-            f"{args.pwc_input} -> train={args.anchor_train_output} dev={args.anchor_dev_output} "
-            f"dev_size={args.anchor_dev_size:,} max_chars={args.anchor_max_chars:,}",
-            prepare_anchors,
-            args.pwc_input,
-            args.anchor_train_output,
-            args.anchor_dev_output,
-            args.anchor_dev_size,
-            args.anchor_max_chars,
+            "prepare instruct",
+            f"{args.input} -> train={args.train_output} dev={args.dev_output} "
+            f"dev_size={args.dev_size:,} max_chars={args.max_chars:,}",
+            prepare_instruct,
+            args.input,
+            args.train_output,
+            args.dev_output,
+            args.dev_size,
+            args.max_chars,
             args.seed,
         )
     else:

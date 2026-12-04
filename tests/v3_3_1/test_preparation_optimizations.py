@@ -139,10 +139,10 @@ def test_extract_wikipedia_samples_nested_parquet(tmp_path):
     assert {row["id"]: row for row in rows} == expected
 
 
-def test_prepare_anchors_deduplicates_and_splits_disjoint_pools(tmp_path):
+def test_prepare_instruct_deduplicates_and_splits_disjoint_pools(tmp_path):
     input_path = tmp_path / "PwC_train.jsonl"
-    train_path = tmp_path / "train" / "anchor.jsonl"
-    dev_path = tmp_path / "dev" / "anchor.jsonl"
+    train_path = tmp_path / "train" / "instruct.jsonl"
+    dev_path = tmp_path / "dev" / "instruct.jsonl"
     raw = {"input": "  Context. ", "prompt": " Who? ", "answer": " A "}
     _write_rows(input_path, [
         raw,
@@ -166,18 +166,20 @@ def test_prepare_anchors_deduplicates_and_splits_disjoint_pools(tmp_path):
 
     for train, dev in ((input_path, dev_path), (train_path, input_path), (train_path, train_path)):
         with pytest.raises(ValueError, match="separate output file"):
-            corpus.prepare_anchors(input_path, train, dev, dev_size=2)
+            corpus.prepare_instruct(input_path, train, dev, dev_size=2)
     with pytest.raises(ValueError, match="max_chars"):
-        corpus.prepare_anchors(input_path, train_path, dev_path, dev_size=0, max_chars=0)
+        corpus.prepare_instruct(input_path, train_path, dev_path, dev_size=0, max_chars=0)
     for dev_size in (-1, len(expected) + 1):
-        with pytest.raises(ValueError, match="dev_size"):
-            corpus.prepare_anchors(input_path, train_path, dev_path, dev_size, max_chars)
+        with pytest.raises(
+            ValueError, match="dev_size must be between 0 and the number of valid distinct instruct samples",
+        ):
+            corpus.prepare_instruct(input_path, train_path, dev_path, dev_size, max_chars)
     assert input_path.read_bytes() == original
     assert not train_path.exists() and not dev_path.exists()
 
-    corpus.prepare_anchors(input_path, train_path, dev_path, 2, max_chars, seed=7)
+    corpus.prepare_instruct(input_path, train_path, dev_path, 2, max_chars, seed=7)
     saved = train_path.read_bytes(), dev_path.read_bytes()
-    corpus.prepare_anchors(input_path, train_path, dev_path, 2, max_chars, seed=7)
+    corpus.prepare_instruct(input_path, train_path, dev_path, 2, max_chars, seed=7)
     assert (train_path.read_bytes(), dev_path.read_bytes()) == saved
 
     config = ExperimentConfig(
@@ -185,14 +187,14 @@ def test_prepare_anchors_deduplicates_and_splits_disjoint_pools(tmp_path):
         training=TrainingConfig.for_stage(
             "stage_a",
             data=TrainingDataConfig.for_stage(
-                "stage_a", anchor_path=str(train_path), dev_anchor_path=str(dev_path),
+                "stage_a", instruct_path=str(train_path), dev_instruct_path=str(dev_path),
             ),
-            objective=StageAObjectiveConfig(qa_ratio=0, zero_expand_ratio=0, anchor_ratio=1),
+            objective=StageAObjectiveConfig(qa_ratio=0, zero_expand_ratio=0, instruct_ratio=1),
         ),
     )
     cursor = MixedSampleCursor(config, None)
     try:
-        train, dev = cursor.train_pools["anchor"], cursor.dev_pools["anchor"]
+        train, dev = cursor.train_pools["instruct"], cursor.dev_pools["instruct"]
         assert not train.ids & dev.ids
         assert train.ids | dev.ids == {("pwc", row["id"]) for row in expected}
         assert dev.ids == {("pwc", row["id"]) for row in random.Random(7).sample(expected, 2)}
@@ -204,6 +206,44 @@ def test_prepare_anchors_deduplicates_and_splits_disjoint_pools(tmp_path):
             ]
     finally:
         cursor.close()
+
+
+def test_corpus_prepare_subcommands_run_independently(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(corpus, "_OUTPUT_ROOT", tmp_path)
+    input_path = tmp_path / "PwC_train.jsonl"
+    _write_rows(input_path, [
+        {"input": "Context.", "prompt": "Who?", "answer": answer} for answer in ("A", "B")
+    ])
+    corpus.main(["prepare-instruct", "--input", str(input_path), "--dev-size", "1"])
+    train = list(read_rows(tmp_path / "train/instruct.jsonl", split="train"))
+    dev = list(read_rows(tmp_path / "dev/instruct.jsonl", split="dev"))
+    assert len(train) == len(dev) == 1
+    assert {train[0]["answer"], dev[0]["answer"]} == {"A", "B"}
+    assert not (tmp_path / "sources").exists()
+    input_path.unlink()
+
+    fineweb_dir, wiki_dir = tmp_path / "fineweb", tmp_path / "wikipedia"
+    fineweb_dir.mkdir()
+    wiki_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist([{"id": "fw", "text": "FineWeb text."}]), fineweb_dir / "data.parquet",
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"id": "wk", "title": "Title", "text": "Wiki text."}]),
+        wiki_dir / "data.parquet",
+    )
+    corpus.main([
+        "prepare-sources", "--fineweb-dir", str(fineweb_dir), "--fineweb-min-chars", "1",
+        "--wiki-dir", str(wiki_dir),
+    ])
+    for source, doc_id in (("fineweb", "fw"), ("wikipedia", "wk")):
+        assert [row["id"] for row in read_rows(tmp_path / f"sources/{source}.jsonl")] == [doc_id]
+
+    with pytest.raises(SystemExit) as error:
+        corpus.main(["prepare"])
+    assert error.value.code == 2
+    assert "invalid choice: 'prepare'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("dev_ratio", "dev_documents"), [(0.05, 1), (0.95, 2)])

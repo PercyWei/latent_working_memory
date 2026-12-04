@@ -133,8 +133,8 @@ def validate(model, completed_steps, pools=None):
                         sample["evidence"] = []
                         if "actions" in sample:
                             sample["actions"] = sample["actions"][-1:]
-                elif name == "anchor":
-                    sample = {"kind": "native_anchor", **qa_ids(row, tok)}
+                elif name == "instruct":
+                    sample = {"kind": "general_instruct", **qa_ids(row, tok)}
                     model._activate("decoder")
                     prompt = model._ids(sample["system_ids"] + sample["question_ids"])[None]
                     generated = model.backbone.generate(
@@ -148,7 +148,7 @@ def validate(model, completed_steps, pools=None):
                         generated[0, prompt.size(1) :].tolist(), skip_special_tokens=True
                     )
                     refs = [row["answer"], *row.get("answer_aliases", [])]
-                    add("read/uncompressed_anchor_acc", score_answer(text, refs)[1])
+                    add("read/uncompressed_instruct_acc", score_answer(text, refs)[1])
                 else:
                     chunks = lm_chunks(row, tok, cfg, lm_cap)
                     coarse = model.encode_chunks(chunks)

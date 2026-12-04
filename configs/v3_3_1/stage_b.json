@@ -66,10 +66,10 @@
     "data": {
       "lm_path": "data/v3-3-1/train/lm.jsonl",
       "qa_path": "data/v3-3-1/train/qa.jsonl",
-      "anchor_path": "data/v3-3-1/train/anchor.jsonl",
+      "instruct_path": "data/v3-3-1/train/instruct.jsonl",
       "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
       "dev_qa_path": "data/v3-3-1/dev/qa.jsonl",
-      "dev_anchor_path": "data/v3-3-1/dev/anchor.jsonl",
+      "dev_instruct_path": "data/v3-3-1/dev/instruct.jsonl",
       "dispersion_ratio": 0.9,
       "max_context_tokens": 32768,
       "max_train_samples": null,
@@ -78,7 +78,7 @@
     "objective": {
       "qa_ratio": 0.6,
       "zero_expand_ratio": 0.25,
-      "anchor_ratio": 0.15,
+      "instruct_ratio": 0.15,
       "b1_ratio": 0.4,
       "max_self_prob": 0.8,
       "easy_ratio_b2": 0.3,

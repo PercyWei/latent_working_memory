@@ -108,7 +108,7 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
                 {**qa, "supporting_indices": [0, 1], "hop_order": [1, 0], "bucket": "hard"},
                 {**qa, "supporting_indices": [0], "hop_order": [0], "bucket": "easy"},
             ],
-            "anchor": [{"question": "Say A.", "answer": "A"}],
+            "instruct": [{"question": "Say A.", "answer": "A"}],
         }.items():
             records = [
                 {**row, "split": split, "id": f"{split}-{pool}-{i}"} for i, row in enumerate(rows)
@@ -211,7 +211,7 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         directory = plan(stage, cfg)
         cursor = MixedSampleCursor(cfg, tokenizer)
         kinds = {s["kind"] for batch in cursor.next_step() for s in batch}
-        assert kinds == {"qa_collab", "zero_expand_reg", "native_anchor"}
+        assert kinds == {"qa_collab", "zero_expand_reg", "general_instruct"}
         result = train(directory, "cpu", init_checkpoint=checkpoints[previous])
         checkpoints[stage] = result["checkpoint"]
     metrics = read_rows(tmp_path / "stage_c/train/metrics.jsonl")
@@ -222,7 +222,7 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         "write/coarse_effective_rank", "write/inter_chunk_cos", "route/recall_at_1",
         "route/recall_at_k", "route/hop1_recall_at_k", "route/bridge_recall_at_k",
         "halt/easy_r0_rate", "halt/avg_rounds", "read/ecr", "read/zero_expand_coarse_acc",
-        "read/uncompressed_anchor_acc", "dev/loss", "dev/em", "dev/f1",
+        "read/uncompressed_instruct_acc", "dev/loss", "dev/em", "dev/f1",
     }
     assert expected <= metrics[-1].keys()
 

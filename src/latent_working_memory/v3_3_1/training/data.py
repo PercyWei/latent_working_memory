@@ -40,8 +40,8 @@ class _Pool:
                         # 一个原始文档的不同 part 必须属于同一划分。
                         identifier = identifier.rsplit(":", 1)[0]
                     self.ids.add((source.removesuffix("-dev-ext"), identifier))
-                elif name == "anchor":
-                    self.ids.add(("anchor", (row["question"], row["answer"])))
+                elif name == "instruct":
+                    self.ids.add(("instruct", (row["question"], row["answer"])))
                 bucket = row.get("bucket", "hard")
                 self.buckets[bucket].append(len(self.offsets))
                 self.offsets.append(offset)
@@ -67,7 +67,7 @@ def load_pools(config, dev=False):
     data = config.training.data
     limit = data.max_dev_samples if dev else data.max_train_samples
     pools = {}
-    for name in ("lm", "qa", "anchor"):
+    for name in ("lm", "qa", "instruct"):
         path = getattr(data, f"{'dev_' if dev else ''}{name}_path")
         if path:
             pools[name] = _Pool(path, name, limit, dev)
@@ -121,8 +121,8 @@ class MixedSampleCursor:
                 raise ValueError("QA sampling requires qa_path")
             if objective.zero_expand_ratio and "lm" not in self.order and "easy" not in self.order:
                 raise ValueError("zero-expand sampling requires LM data or Easy QA")
-            if objective.anchor_ratio and "anchor" not in self.order:
-                raise ValueError("native anchor sampling requires anchor_path")
+            if objective.instruct_ratio and "instruct" not in self.order:
+                raise ValueError("general instruct sampling requires instruct_path")
         self.step = self.multihop_index = 0
         self.epoch = dict.fromkeys(self.order, 0)
         self.offsets = dict.fromkeys(self.order, 0)
@@ -172,7 +172,7 @@ class MixedSampleCursor:
         ratios = {
             "qa_collab": objective.qa_ratio,
             "zero_expand_reg": objective.zero_expand_ratio,
-            "native_anchor": objective.anchor_ratio,
+            "general_instruct": objective.instruct_ratio,
         }
         n = 1 + self.task_counts.total()
         kind = max(
@@ -197,8 +197,8 @@ class MixedSampleCursor:
                 count = sum(len(c.token_ids) for c in chunks[1::2])
             self.tokens[sample["kind"]] += count
             return sample
-        if kind == "native_anchor":
-            row = self._take("anchor")
+        if kind == "general_instruct":
+            row = self._take("instruct")
             return {"kind": kind, **qa_ids(row, tok)} if materialize else None
         zero = kind == "zero_expand_reg"
         if zero:

@@ -73,7 +73,7 @@ def stage_b_loss(answer, route, halt, objective):
 def stage_c_loss(kind, answer, route, halt, objective):
     if kind == "qa_collab":
         return stage_b_loss(answer, route, halt, objective)
-    if kind in {"zero_expand_reg", "native_anchor"}:
+    if kind in {"zero_expand_reg", "general_instruct"}:
         return objective.reg_weight * answer
     raise ValueError(f"unknown Stage C microbatch kind {kind!r}")
 

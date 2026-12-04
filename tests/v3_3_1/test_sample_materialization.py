@@ -88,7 +88,7 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage):
                 qa_row([large], [], id="deferred-no-support"),
                 qa_row([*evidence, *noise], [1], id="easy", bucket="easy"),
             ]),
-            anchor_path=pool("anchor", [{"split": "train", "question": "Say A.", "answer": "A"}]),
+            instruct_path=pool("instruct", [{"split": "train", "question": "Say A.", "answer": "A"}]),
         )
     if stage == "stage_a":
         data = replace(data, length_curriculum=(42, 1024))

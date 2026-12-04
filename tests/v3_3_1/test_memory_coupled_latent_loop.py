@@ -400,12 +400,12 @@ def test_gradient_checkpointing_parity(stage, mask_type, router_type):
     assert torch.equal(ckpt_rng, direct_rng)
 
 
-def test_long_native_anchor_checkpointing_parity():
+def test_long_general_instruct_checkpointing_parity():
     model = tiny_model(
         "stage_a", compute=ComputeConfig(dtype="float32", attention_implementation="eager")
     )
     sample = {
-        "kind": "native_anchor",
+        "kind": "general_instruct",
         "question_ids": (3, 4),
         "answer_ids": tuple(range(5, 55)) * 11,
     }

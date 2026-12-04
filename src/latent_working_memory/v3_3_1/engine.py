@@ -133,7 +133,7 @@ class TrainingEngine(BaseEngine):
             kind != "qa_collab" or not sample["evidence"]
         ):
             return torch.zeros((), device=self.device)
-        if kind == "native_anchor":
+        if kind == "general_instruct":
             loss = self.model.forward_stage_c(sample, metrics=metrics)
             loss.backward()
             return loss.detach()

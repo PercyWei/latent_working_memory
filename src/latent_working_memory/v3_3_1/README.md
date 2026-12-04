@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261204 15:30:25 Asia/Shanghai
+最后修订时间：20261204 17:50:00 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -14,7 +14,7 @@
 | `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。ephemeral sink 在局部因果预填后移除。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |
 | `model.py` | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
-| `preparation/` | 构造 LM 与 QA 池、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
+| `preparation/` | 构造 LM 与 QA 数据、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
 | `evaluation/` | 在独立的 LM 测试集上评估 Stage 0 checkpoint，记录写入几何、交错续写和重构指标，可选执行零展开 QA 探针。 |
 | `scripts/` | 按任务拆分的独立入口包括 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_bucket.sh`、`train.sh` 与 `eval_stage0.sh`。 |
@@ -23,9 +23,9 @@
 
 独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、分桶到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
 
-- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。训练源池按文档划分训练与在线验证集。独立评估使用 `test/lm.jsonl`，从原始分片重新抽取源池外的文档。
+- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。训练源数据按文档划分训练集与在线验证集。独立评估使用 `test/lm.jsonl`，从原始分片重新抽取源数据外的文档。
 - **QA** 保存原生段落和维基干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
-- **原生保底** 使用独立的 `anchor.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要原生上下文的指令将正文放在 `question` 中。
+- **通用指令数据** 使用独立的 `instruct.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要上下文的指令将正文放在 `question` 中。
 
 无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
 
@@ -38,7 +38,7 @@
 | `stage`、`seed`、`model_name_or_path` | 阶段、随机种子与本地基座路径。模板用 `~/` 表示当前用户的主目录，加载时展开。 |
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
 | `compute` | 权重精度、attention 实现、上下文编码器的逐层梯度检查点、编码批大小和展开 KV 缓存容量。 |
-| `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证池路径与阶段的上下文预算。启动前填写本地数据路径。 |
+| `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证数据路径与阶段的上下文预算。启动前填写本地数据路径。 |
 | `training.objective`、`training.loop` | 阶段目标、混合比例、训练步数、梯度累积与保存频率。 |
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |
 | `training.dev`、`training.swanlab` | Stage A 至 C 的验证生成长度，以及实验跟踪。Stage 0 只验证 LM，省略 `training.dev`。 |
@@ -57,13 +57,13 @@
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
 | `stage_c` | 解冻写入端，软门控温度从 1.0 退火至 0.4。QA 用 GradCache 重算证据和难负例，零展开正则重算所有块，原生样本直接训练 M5。 |
 
-`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`anchor_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
 `prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开分桶（推荐在 Stage A 完成后用 Stage A checkpoint 重跑分桶供 Stage B/C 使用；具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，另存为显式分支的 `training.data.qa_path`。`Pure-LOO` 轨道可直接对归因后的 JSONL 分桶。具体命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
-`training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各池的样本数。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与原生保底生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
+`training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各数据集的样本数。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
 
 ## 推理与计量
 

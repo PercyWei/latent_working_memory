@@ -716,7 +716,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return chunked_cross_entropy(h[0, valid], target[valid], self.lm_head)
 
     def forward_stage_a(self, sample, coarse=None, memory=None):
-        if sample["kind"] == "native_anchor":
+        if sample["kind"] == "general_instruct":
             return self._native(sample)
         if memory is None:
             memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
@@ -857,7 +857,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return loss
 
     def forward_stage_b(self, sample, metrics=None, coarse=None, memory=None):
-        if sample["kind"] == "native_anchor":
+        if sample["kind"] == "general_instruct":
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
             sample = {**sample, "evidence": ()}
@@ -870,7 +870,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             kind != "qa_collab" or not sample["evidence"]
         ):
             return self.m6.weight.new_zeros(())
-        if kind == "native_anchor":
+        if kind == "general_instruct":
             answer = self._native(sample)
             if metrics is not None:
                 metrics["reg_loss"] = answer.detach()
@@ -895,7 +895,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return stage_c_loss(kind, answer, None, None, objective)
 
     def forward_stage_b_explicit(self, sample, coarse=None, memory=None):
-        if sample["kind"] == "native_anchor":
+        if sample["kind"] == "general_instruct":
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
             sample = {**sample, "evidence": (), "actions": None}
