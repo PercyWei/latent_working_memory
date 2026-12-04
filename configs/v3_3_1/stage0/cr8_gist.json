@@ -54,7 +54,7 @@
     "dtype": "bfloat16",
     "attention_implementation": "flash_attention_2",
     "gradient_checkpointing": true,
-    "encode_batch_size": 4,
+    "encode_batch_size": 16,
     "max_cached_expanded": 8
   },
   "training": {
