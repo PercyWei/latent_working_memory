@@ -1,16 +1,24 @@
+from colorsys import rgb_to_hls
 from contextlib import nullcontext
 from copy import deepcopy
 import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from streamlit.testing.v1 import AppTest
 import torch
 from peft import LoraConfig, get_peft_model
 from transformers import DynamicCache, MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
 from latent_working_memory.v3_3.exploration import REGIONS
-from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp import run, summarize
+from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp import (
+    EXPERIMENT_ARTIFACT_ROOT,
+    dashboard,
+    run,
+    summarize,
+)
 from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.probe import (
     _project,
     _region_factors,
@@ -275,3 +283,233 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
     assert_close(factors["delta_ln_post_o_norm"], sum(factors[f"delta_ln_{name}"] for name in "bgc"))
     report = (output / "report/report.md").read_text()
     assert all(label in report for label in ("tiny-sdcc", "L4", "L6", "L7", "L8"))
+
+
+DASHBOARD_MODELS = {
+    "mistral_7b_ft_icae": "Mistral-7B-Instruct-v0.2",
+    "qwen3-4b-instruct-2507_finetune-e2_mem128-cr4": "Qwen3-4B-Instruct-2507",
+}
+DASHBOARD_VIEWS = (
+    "总览与跨模型对比",
+    "投影因子归因 (B·G·C & A·S·R)",
+    "L6 → L7 跳变与 Q 漂移",
+    "四区构成与逐题/逐头诊断",
+)
+
+
+def _dashboard_record(qid, k, variant):
+    layers = []
+    for layer in range(9):
+        regions = dict.fromkeys(REGIONS)
+        for region in REGIONS:
+            if k == 0 and region == "distractor_soft":
+                continue
+            masked = region == "sink_or_system"
+            mass = 0 if masked else (0.5 if k == 0 else 1 / 3)
+            post = 0 if masked else (layer + 1) * (2 if variant == "full" else 1)
+            logit = None if masked else float(layer)
+            regions[region] = {
+                "mass": mass, "lse": logit, "eff_per_token_logit": logit,
+                "mean_logit": logit, "max_logit": logit,
+                "s_attn": 2.0, "r_attn": 0.5, "unweighted_v_norm": 2.5,
+                "unweighted_r_bias": 0.25, "residual_norm": float(layer + 1),
+                "pre_o_norm": post, "post_o_norm": post,
+                "b": post * 2, "g": float(not masked), "c": 0.0 if masked else 0.5,
+                "top1_head_share": 0.0 if masked else 0.75, "top4_head_share": float(not masked),
+            }
+            if region == "distractor_soft":
+                regions[region].update(
+                    head_post_norm=[post * 1.5, post * 0.5], head_pre_norm=[post, post],
+                    head_mass=[mass, mass], head_s_attn=[2.0, 2.0], head_r_attn=[0.5, 0.5],
+                )
+        layers.append({
+            "layer": layer, "regions": regions,
+            "total_pre_o_norm": 0.25 + layer, "total_post_o_norm": 0.5 + layer,
+            "lse_all": 1.0 + layer, "q_norm": 1.0 + layer,
+            "q_intra_cosine": None if k == 0 else 0.5,
+            "q_norm_ratio_vs_k0": 1.0 if k == 0 else 1.0 + layer / 10,
+            "q_drift_cosine_mean": 1.0 if k == 0 else 0.75,
+            "q_drift_cosine_last": 1.0 if k == 0 else 0.5,
+        })
+    return {
+        "question_id": qid, "session_order": [0, 1],
+        "context": {"memory_tokens": 6 if qid == "q1" else 8, "encoder_tokens": 20},
+        "regions": {
+            name: [] if k == 0 and name == "distractor_soft" else [[i, i + 1]]
+            for i, name in enumerate(REGIONS)
+        },
+        "layers": layers,
+    }
+
+
+def _write_dashboard_run(root, method, checkpoint, model, compression, settings, complete=True):
+    run_dir = root / "longmemeval" / method / checkpoint / f"{compression}_s"
+    conditions = {
+        f"s_k{k}_{variant}": {
+            "benchmark": "longmemeval", "method": method, "checkpoint": checkpoint,
+            "model": model, "compression": compression, "ratio": None, "clock": "s",
+            "k": k, "variant": variant,
+        }
+        for k, variant in settings
+    }
+    run_dir.mkdir(parents=True)
+    (run_dir / "plan.json").write_text(json.dumps({
+        "question_ids": ["q1", "q2"], "conditions": conditions,
+    }), encoding="utf-8")
+    names = list(conditions)
+    for name in names if complete else names[:1]:
+        condition = conditions[name]
+        directory = run_dir / name
+        directory.mkdir()
+        (directory / "condition.json").write_text(json.dumps(condition), encoding="utf-8")
+        qids = ("q1", "q2") if complete else ("q1",)
+        lines = "".join(
+            json.dumps(_dashboard_record(qid, condition["k"], condition["variant"])) + "\n"
+            for qid in qids
+        ).encode("utf-8")
+        if not complete:
+            lines += b'{"question_id":"q2","context":"' + "未".encode("utf-8")[:1]
+        (directory / "records.jsonl").write_bytes(lines)
+    if complete:
+        (run_dir / "done.json").write_text("{}", encoding="utf-8")
+    return run_dir
+
+
+@pytest.fixture
+def dashboard_artifacts(tmp_path):
+    raw_root = tmp_path / "raw"
+    for checkpoint, model in DASHBOARD_MODELS.items():
+        _write_dashboard_run(raw_root, "icae", checkpoint, model, "cr4",
+                             ((0, "full"), ("all", "full"), ("all", "text")))
+    live_run = _write_dashboard_run(raw_root, "sdcc", dashboard.SDCC_CHECKPOINT,
+                                    "Qwen3-4B-Instruct-2507", "dynamic",
+                                    ((8, "full"), (8, "text")), complete=False)
+    report = summarize.summarize(raw_root)
+    summary_root = tmp_path / "summary_only"
+    summary_path = summary_root / "report" / "summary.json"
+    summary_path.parent.mkdir(parents=True)
+    summary_path.write_bytes((raw_root / "report" / "summary.json").read_bytes())
+    return raw_root, live_run, summary_path, report
+
+
+def test_dashboard_cli_and_palette():
+    assert dashboard.parse_args([]).input_root == EXPERIMENT_ARTIFACT_ROOT
+    assert dashboard.parse_args(["--input-root", "report/summary.json"]).input_root == Path(
+        "report/summary.json"
+    )
+    assert dashboard.k_label({"clock": "s", "k": "all"}) == "all"
+    mistral, qwen = DASHBOARD_MODELS
+    full = dashboard.series_color("icae", mistral, "cr4", "full")
+    text_color = dashboard.series_color("icae", mistral, "cr4", "text")
+    full_hls, text_hls = [
+        rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
+        for color in (full, text_color)
+    ]
+    assert full_hls[0] == pytest.approx(text_hls[0], abs=0.005)
+    assert (full_hls[1], text_hls[1]) == pytest.approx((0.40, 0.66), abs=0.005)
+    colors = {
+        full, text_color, dashboard.series_color("icae", qwen, "cr4"),
+        dashboard.series_color("sdcc", dashboard.SDCC_CHECKPOINT, "dynamic"),
+        dashboard.series_color("sdcc", dashboard.SDCC_CHECKPOINT, "ratio0.125"),
+        dashboard.series_color("icae", "other-a", "cr4"),
+        dashboard.series_color("icae", "other-b", "cr4"),
+    }
+    assert len(colors) == 7
+
+
+def test_dashboard_stamps_same_shape_datasets_separately():
+    spec = {"mark": "bar", "usermeta": {"view": "mass"}}
+    first = dashboard.stamp_vega_spec([{"layer": 4, "mass": 0.3}], spec)
+    second = dashboard.stamp_vega_spec([{"layer": 4, "mass": 0.6}], spec)
+    first_name = first["data"]["name"]
+    assert first_name != second["data"]["name"]
+    assert first["usermeta"]["data_hash"] != second["usermeta"]["data_hash"]
+    assert first["usermeta"]["view"] == "mass"
+    assert first["datasets"][first_name] == [{"layer": 4, "mass": 0.3}]
+    assert spec == {"mark": "bar", "usermeta": {"view": "mass"}}
+
+
+def test_dashboard_loads_completed_and_live_records(dashboard_artifacts):
+    raw_root, live_run, _, report = dashboard_artifacts
+    done = dashboard.load_dashboard_data(raw_root, include_incomplete=False)
+    assert done["source"] == "records" and done["has_records"]
+    assert all(entry["complete"] for entry in done["entries"])
+    assert {key: done[key] for key in report} == report
+
+    full_dir = live_run / "s_k8_full"
+    live_id = str(full_dir.relative_to(raw_root))
+    live = dashboard.load_dashboard_data(raw_root)
+    assert live["paired"] == report["paired"]
+    assert live["incomplete_conditions"] == report["incomplete_conditions"]
+    assert set(live["conditions"]) == set(done["conditions"]) | {live_id}
+    entry = next(entry for entry in live["entries"] if entry["id"] == live_id)
+    assert not entry["complete"]
+    assert (entry["samples"], entry["expected_count"]) == (1, 2)
+    assert live["records_by_condition"][live_id] == {"q1": _dashboard_record("q1", 8, "full")}
+
+    records_path = full_dir / "records.jsonl"
+    first = records_path.read_bytes().splitlines()[0].decode("utf-8")
+    second = json.dumps(_dashboard_record("q2", 8, "full"))
+    records_path.write_text(f"{first}\n{second}\n", encoding="utf-8")
+    updated = dashboard.load_dashboard_data(raw_root)
+    assert updated["conditions"][live_id]["samples"] == 2
+    assert set(updated["records_by_condition"][live_id]) == {"q1", "q2"}
+
+
+def test_dashboard_loads_summary_from_directory_or_file(dashboard_artifacts):
+    _, _, summary_path, report = dashboard_artifacts
+    from_dir = dashboard.load_dashboard_data(summary_path.parent.parent)
+    from_file = dashboard.load_dashboard_data(summary_path)
+    assert from_dir == from_file
+    assert from_dir["source"] == "summary" and not from_dir["has_records"]
+    assert not from_dir["records_by_condition"]
+    assert {key: from_dir[key] for key in report} == report
+    report["incomplete_conditions"].append("new-condition")
+    summary_path.write_text(json.dumps(report), encoding="utf-8")
+    assert dashboard.load_dashboard_data(summary_path)["incomplete_conditions"] == (
+        report["incomplete_conditions"]
+    )
+
+
+@pytest.mark.parametrize("raw", [True, False], ids=["records", "summary"])
+def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
+    raw_root, _, summary_path, _ = dashboard_artifacts
+    input_root = raw_root if raw else summary_path.parent.parent
+    app = AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import main\n"
+        f"main(['--input-root', {str(input_root)!r}])"
+    ).run()
+    assert not app.exception
+    assert bool(app.sidebar.checkbox) == raw
+    assert tuple(app.sidebar.radio[0].options) == DASHBOARD_VIEWS
+    for view, min_charts in zip(DASHBOARD_VIEWS, (6, 6, 6, 3), strict=True):
+        app.sidebar.radio[0].set_value(view).run()
+        assert not app.exception
+        charts = app.get("vega_lite_chart")
+        assert len(charts) >= min_charts
+        for chart in charts:
+            spec = json.loads(chart.proto.spec)
+            name = spec["data"]["name"]
+            assert name == f"ds_{spec['usermeta']['data_hash']}"
+            assert name in {dataset.name for dataset in chart.proto.datasets}
+
+    marks = [json.loads(chart.proto.spec).get("mark") for chart in charts]
+    assert any(mark == "rect" or isinstance(mark, dict) and mark["type"] == "rect"
+               for mark in marks) == raw
+    if raw:
+        next(box for box in app.selectbox if box.label == "题目 question_id").select("q2").run()
+        assert not app.exception
+        assert sum("memory_tokens = 8" in caption.value for caption in app.caption) == 2
+    else:
+        assert any("records.jsonl" in block.value for block in app.info)
+    for view in (DASHBOARD_VIEWS[3], DASHBOARD_VIEWS[2], DASHBOARD_VIEWS[0]):
+        app.sidebar.radio[0].set_value(view).run()
+        next(box for box in app.selectbox if "0" in box.options).select("0").run()
+        assert not app.exception
+    if raw:
+        app.sidebar.radio[0].set_value(DASHBOARD_VIEWS[1]).run()
+        next(box for box in app.selectbox if box.label == "Checkpoint").set_value(
+            ("sdcc", dashboard.SDCC_CHECKPOINT, "dynamic")
+        ).run()
+        assert not app.exception
+        assert any("缺少 full/text 同题配对" in block.value for block in app.info)

@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:13:37 Asia/Shanghai
 
-最后修订时间：20261204 16:14:55 Asia/Shanghai
+最后修订时间：20261205 00:06:57 Asia/Shanghai
 
 沿用[共用子集与输入构造](../README.md)，逐层分解回答前最后一个输入词元 `T` 的注意力输出。比较 `full` 软干扰与 `text` 等长普通词对照，测量浅层输出放大的来源和 `L6 → L7` 的几何变化。两种条件共享同题同档的证据槽与物理位置，`text` 仅替换干扰位置的嵌入。每个 checkpoint 默认使用自己的 80 道可答题，`k=0` 在同一时间轴提供问题后缀基准。仅执行前缀预填和一次问题后缀前向。
 
@@ -88,3 +88,18 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
 运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<clock>/`，包含 `plan.json` 和条件目录 `<clock>_k<k>_<variant>/`。每个条件保存 `condition.json` 和逐题 `records.jsonl`，`k=0` 仅有 `full`。全部条件发布后写入运行级 `done.json`。汇总将未完成的条件列入 `incomplete_conditions`，在 `<input-root>/report/` 写出 `summary.json` 和 `report.md`。报告按 checkpoint 展示逐层总览、`full/text` 的三个投影因子，以及 `L6 → L7` 两侧的注意力打分和 Q 漂移。
+
+## 交互式看板
+
+在仓库根目录使用项目的 `.venv/` 启动 Streamlit 看板。默认产物根目录为 `artifacts/v3-3/exploration/exp2_shallow_norm_decomp`。本地只有该目录下的 `report/summary.json` 时，也可浏览跨模型对比、投影因子归因、`L6 → L7` 跳变与四区构成。也可用 `--input-root` 直接指定 `summary.json` 的路径。
+
+```bash
+dashboard=src/latent_working_memory/v3_3/exploration/exp2_shallow_norm_decomp/scripts/dashboard.sh
+"$dashboard"
+```
+
+在服务器上或使用已复制到本地的完整产物时，将 `--input-root` 指向包含条件目录和 `records.jsonl` 的实验根目录，可同时查看逐头热力图和逐题诊断。侧边栏可选择是否包含运行中的条件，也可刷新最新落盘数据。
+
+```bash
+"$dashboard" --input-root /path/to/exp2_shallow_norm_decomp
+```
