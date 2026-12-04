@@ -26,12 +26,20 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--init-checkpoint")
+    parser.add_argument("--swanlab-group")
+    parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint")
     args = parser.parse_args(argv)
     if args.resume != bool(args.checkpoint):
         parser.error("--resume and --checkpoint must be used together")
-    if args.resume and (args.config or args.init_checkpoint or args.run_id):
+    if args.resume and (
+        args.config
+        or args.init_checkpoint
+        or args.run_id
+        or args.swanlab_group is not None
+        or args.swanlab_tag
+    ):
         parser.error("--resume uses the configuration from the existing plan")
     devices = visible_devices()
     allowed = {
@@ -64,7 +72,14 @@ def main(argv=None):
             run_id=run_id,
             init_checkpoint=str(checkpoint_file(inherited)) if inherited else None,
         )
-        config = replace(config, training=replace(config.training, run=run))
+        swanlab = config.training.swanlab
+        if args.swanlab_group is not None or args.swanlab_tag:
+            swanlab = replace(
+                swanlab,
+                group=args.swanlab_group if args.swanlab_group is not None else swanlab.group,
+                tags=tuple(dict.fromkeys((*swanlab.tags, *args.swanlab_tag))),
+            )
+        config = replace(config, training=replace(config.training, run=run, swanlab=swanlab))
         run_dir = Path(run.output_root).expanduser().resolve() / run_id
     plan = run_dir / "plan"
     output = run_dir / "train"

@@ -20,6 +20,21 @@ from .dev import validate
 from .tracking import tracking_run
 
 
+def _fmt_duration(seconds):
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _format_pools(pools):
+    return " ".join(f"{name}={len(pool.offsets):,}" for name, pool in pools.items()) or "none"
+
+
 def checkpoint_file(path):
     path = Path(path).expanduser().resolve()
     if path.is_dir():
@@ -85,7 +100,19 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
     if init_checkpoint is not None:
         run = replace(run, init_checkpoint=str(checkpoint_file(init_checkpoint)))
         config = replace(config, training=replace(config.training, run=run))
+    setup_start = time.perf_counter()
     device = initialize_device(device)
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    is_primary = (not dist.is_initialized()) or dist.get_rank() == 0
+    if is_primary:
+        enc = config.model.encoding
+        eff_batch = world_size * loop.micro_batch_size * loop.gradient_accumulation_steps
+        print(
+            f"[train] stage={config.stage} run={plan_dir.parent.name} pooling={enc.pooling_type} "
+            f"m={enc.num_coarse_tokens} world={world_size} eff_batch={eff_batch} "
+            f"steps={loop.total_steps} out={output_dir}",
+            flush=True,
+        )
     set_seed(config.seed)
     tokenizer = AutoTokenizer.from_pretrained(
         config.model_name_or_path, local_files_only=True
@@ -104,6 +131,21 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         cursor.load_state_dict(engine.cursor_state)
     elif inherited is not None:
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
+    if is_primary:
+        extra = (
+            f" resumed={checkpoint.parent.name}"
+            if resume
+            else f" init={Path(inherited).parent.name}"
+            if inherited is not None
+            else ""
+        )
+        print(
+            f"[train] ready: train({_format_pools(cursor.train_pools)}) "
+            f"dev({_format_pools(cursor.dev_pools)}) "
+            f"start_step={engine.completed_steps}/{loop.total_steps}{extra} "
+            f"({time.perf_counter() - setup_start:.1f}s)",
+            flush=True,
+        )
 
     with ExitStack() as stack:
         stack.callback(cursor.close)
@@ -121,10 +163,15 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                         engine.completed_steps if resume else None,
                     )
                 )
+        run_start = time.perf_counter()
+        start_step = engine.completed_steps
+        step_time_total = dev_time_total = 0.0
+        dev_runs = 0
         while engine.completed_steps < loop.total_steps:
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
+            prev_phase = model.stage0_phase
             started = time.perf_counter()
             scalars = engine.step(cursor.next_step(engine.world_size, engine.rank))
             step = engine.completed_steps
@@ -143,20 +190,86 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
             )
             if engine.world_size > 1:
                 dist.all_reduce(resources, op=dist.ReduceOp.MAX)
-            values["resources/step_seconds"] = resources[0].item()
-            if device.type == "cuda":
-                values["resources/peak_memory_gib"] = resources[1].item()
+            step_s = resources[0].item()
+            values["resources/step_seconds"] = step_s
+            mem_gib = resources[1].item() if device.type == "cuda" else None
+            if mem_gib is not None:
+                values["resources/peak_memory_gib"] = mem_gib
+            step_time_total += step_s
+            avg_step = step_time_total / (step - start_step)
+            rem_steps = loop.total_steps - step
+            rem_devs = (
+                sum(
+                    1
+                    for s in range(step + 1, loop.total_steps + 1)
+                    if s % loop.dev_every == 0 or s == loop.total_steps
+                )
+                if cursor.dev_pools
+                else 0
+            )
+            eta = avg_step * rem_steps + (dev_time_total / dev_runs * rem_devs if dev_runs else 0.0)
+            if is_primary:
+                if config.stage == "stage0" and prev_phase == 1 and scalars.get("stage0_phase") == 2:
+                    print(
+                        f"[train] stage0 phase 1 -> 2 (unfroze encoder LoRA, "
+                        f"max_tokens={config.training.objective.phase2_max_tokens})",
+                        flush=True,
+                    )
+                phase_part = (
+                    f" phase={int(scalars['stage0_phase'])}" if "stage0_phase" in scalars else ""
+                )
+                mem_part = f" mem={mem_gib:.2f}GiB" if mem_gib is not None else ""
+                print(
+                    f"[train] step {step}/{loop.total_steps} ({100 * step / loop.total_steps:.1f}%)"
+                    f"{phase_part} loss={scalars['loss']:.5f} step={step_s:.1f}s{mem_part} "
+                    f"elapsed={_fmt_duration(time.perf_counter() - run_start)} "
+                    f"eta={_fmt_duration(eta)}",
+                    flush=True,
+                )
             final = step == loop.total_steps
             if cursor.dev_pools and (step % loop.dev_every == 0 or final):
-                values.update(validate(model, step, cursor.dev_pools))
+                if is_primary:
+                    print(
+                        f"[dev] step {step}/{loop.total_steps} evaluating "
+                        f"{_format_pools(cursor.dev_pools)} ...",
+                        flush=True,
+                    )
+                dev_started = time.perf_counter()
+                dev_metrics = validate(model, step, cursor.dev_pools)
+                dev_elapsed = time.perf_counter() - dev_started
+                values.update(dev_metrics)
+                dev_time_total += dev_elapsed
+                dev_runs += 1
+                if is_primary:
+                    summary_parts = [
+                        f"{label}={dev_metrics[key]:.4f}"
+                        for key, label in (
+                            ("dev/loss", "loss"),
+                            ("write/coarse_effective_rank", "rank"),
+                            ("write/inter_chunk_cos", "cos"),
+                            ("dev/em", "em"),
+                            ("dev/f1", "f1"),
+                            ("read/ecr", "ecr"),
+                        )
+                        if key in dev_metrics
+                    ]
+                    print(
+                        f"[dev] step {step}/{loop.total_steps} "
+                        f"{' '.join(summary_parts)} ({dev_elapsed:.1f}s)",
+                        flush=True,
+                    )
             with _primary_io(engine) as primary:
                 if primary:
                     record(step, values)
-                    print(
-                        f"step {step}/{loop.total_steps} loss={scalars['loss']:.5f}", flush=True
-                    )
             if final or step % loop.save_every == 0:
+                ckpt_started = time.perf_counter()
                 checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict())
+                if is_primary:
+                    print(
+                        f"[ckpt] step {step}/{loop.total_steps} saved={checkpoint} "
+                        f"({time.perf_counter() - ckpt_started:.1f}s)",
+                        flush=True,
+                    )
 
         summary = {
             "step": engine.completed_steps,
@@ -167,6 +280,11 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
             if primary:
                 stack.close()
                 write_json(output_dir / "summary.json", summary)
+                print(
+                    f"[train] done: step={engine.completed_steps}/{loop.total_steps} "
+                    f"ckpt={checkpoint} total={_fmt_duration(time.perf_counter() - setup_start)}",
+                    flush=True,
+                )
     return summary
 
 
