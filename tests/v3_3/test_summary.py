@@ -8,8 +8,8 @@ import pytest
 
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval.judge import JUDGE_MODEL
-from latent_working_memory.v3_3.exploration import summarize_results
-from latent_working_memory.v3_3.exploration.summarize_results import summarize
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import summarize_results
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_results import summarize
 
 
 def record(qid, h=None, empty=False):

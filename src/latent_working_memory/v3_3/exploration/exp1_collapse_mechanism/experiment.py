@@ -13,12 +13,13 @@ from benchmarks.locomo.engine import conversations
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 from benchmarks.scoring import score_sample
 
-from . import ARTIFACT_ROOT, checkpoint_name, model_name
-from .backends import load_backend
-from .build_subset import DEFAULT_SUBSET, SINGLE_SESSION_TYPES, assemble_sessions
-from .probe import decode, prefill
-from .results import RunOutput, generation_metrics
-from .soft_inputs import compare_evidence, isolate_evidence
+from . import EXPERIMENT_ARTIFACT_ROOT
+from .. import checkpoint_name, model_name
+from ..backends import load_backend
+from ..build_subset import DEFAULT_SUBSET, SINGLE_SESSION_TYPES, assemble_sessions
+from ..probe import decode, prefill
+from ..results import RunOutput, generation_metrics
+from ..soft_inputs import compare_evidence, isolate_evidence
 
 
 def common_parser(description, step, levels):
@@ -36,7 +37,7 @@ def common_parser(description, step, levels):
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--benchmark-data", type=Path, help="所选 benchmark 的数据目录")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
-    parser.add_argument("--output-root", type=Path, default=ARTIFACT_ROOT)
+    parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--ratio", type=float, help="SDCC 固定保留比例，默认 scale=0 动态预测")
     parser.add_argument(
         "--levels",

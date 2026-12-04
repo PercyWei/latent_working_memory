@@ -7,12 +7,13 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from latent_working_memory.v3_3.exploration import (
-    checkpoint_name, experiment, model_name, step1, step2, step3, validate_name,
+from latent_working_memory.v3_3.exploration import checkpoint_name, model_name, validate_name
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import (
+    experiment, step1, step2, step3,
 )
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_results import summarize
 from latent_working_memory.v3_3.exploration.results import generation_metrics
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
-from latent_working_memory.v3_3.exploration.summarize_results import summarize
 
 
 class TinyBackend:

@@ -10,8 +10,13 @@ from pathlib import Path
 import streamlit as st
 
 from benchmarks.longmemeval.data import QUESTION_TYPES
-from latent_working_memory.v3_3.exploration import ARTIFACT_ROOT, REGIONS
-from latent_working_memory.v3_3.exploration.summarize_results import _cohort, _judgments
+from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import (
+    EXPERIMENT_ARTIFACT_ROOT,
+)
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_results import (
+    _cohort, _judgments,
+)
 
 
 K_ORDER = ("Oracle 0", "0", "2", "4", "8", "16", "32", "all")
@@ -959,7 +964,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--input-root",
         type=Path,
-        default=ARTIFACT_ROOT,
+        default=EXPERIMENT_ARTIFACT_ROOT,
         help="实验产物根目录，默认 artifacts/v3-3/exploration",
     )
     return parser.parse_args(argv)

@@ -14,7 +14,8 @@ from benchmarks.io import write_json
 from benchmarks.longmemeval.judge import JUDGE_MODEL
 from benchmarks.scoring import summarize_scores
 
-from . import ARTIFACT_ROOT, REGIONS
+from . import EXPERIMENT_ARTIFACT_ROOT
+from .. import REGIONS
 
 
 LAYER_METRICS = (*REGIONS, "pre_o_norm", "post_o_norm", "r_bias")
@@ -306,7 +307,7 @@ def summarize(input_root, output_dir=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input-root", type=Path, default=ARTIFACT_ROOT)
+    parser.add_argument("--input-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--output-dir", type=Path, help="默认写入输入根目录下的 report")
     args = parser.parse_args()
     summarize(args.input_root, args.output_dir)

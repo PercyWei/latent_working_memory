@@ -4,8 +4,8 @@ import json
 
 from streamlit.testing.v1 import AppTest
 
-from latent_working_memory.v3_3.exploration import dashboard
-from latent_working_memory.v3_3.exploration.dashboard import (
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import dashboard
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     SDCC_CHECKPOINT,
     _palette_order,
     k_label,
@@ -162,7 +162,7 @@ def test_k_label_and_color_family_separation():
         series_color("icae", "step-2000", "cr4"),
     }
     assert len(colors) == 7
-    assert str(parse_args([]).input_root) == "artifacts/v3-3/exploration"
+    assert str(parse_args([]).input_root) == "artifacts/v3-3/exploration/exp1_collapse_mechanism"
 
 
 def test_stamp_vega_spec_separates_same_shape_models():
@@ -194,7 +194,7 @@ def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
     charts = []
     monkeypatch.setattr(dashboard, "_render_vega", lambda data, spec: charts.append(data))
     app = AppTest.from_string(
-        "from latent_working_memory.v3_3.exploration.dashboard import main\n"
+        "from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import main\n"
         f"main(['--input-root', {str(tmp_path)!r}])"
     ).run()
     assert not app.exception

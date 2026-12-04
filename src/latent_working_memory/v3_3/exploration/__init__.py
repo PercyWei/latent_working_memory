@@ -1,4 +1,4 @@
-"""路线一的零训练崩溃诊断。"""
+"""路线一软压缩诊断实验的共用底座。"""
 
 from pathlib import Path
 
@@ -10,6 +10,10 @@ def validate_name(name: str) -> str:
     if not name.strip() or name in {".", ".."} or "/" in name or "\\" in name:
         raise ValueError(f"expected a single nonempty directory name, got {name!r}")
     return name
+
+
+def experiment_artifact_root(name: str) -> Path:
+    return ARTIFACT_ROOT / validate_name(name)
 
 
 def checkpoint_name(method: str, checkpoint: str | Path) -> str:
