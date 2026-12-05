@@ -33,7 +33,7 @@ VIEWS = (
 )
 REGION_LABELS = {
     "sink_or_system": "系统头",
-    "evidence_soft": "证据 soft token",
+    "evidence_soft": "证据区",
     "distractor_soft": "干扰区",
     "question_suffix": "问题后缀 Q",
 }

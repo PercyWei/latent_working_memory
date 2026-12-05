@@ -401,7 +401,7 @@ def test_dashboard_cli_and_palette():
     assert dashboard.k_label({"clock": "s", "k": "all"}) == "all"
     assert dashboard.REGION_LABELS == {
         "sink_or_system": "系统头",
-        "evidence_soft": "证据 soft token",
+        "evidence_soft": "证据区",
         "distractor_soft": "干扰区",
         "question_suffix": "问题后缀 Q",
     }
