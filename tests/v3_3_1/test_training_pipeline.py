@@ -100,7 +100,12 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
               source="fineweb", title="")
     qa = dict(
         source="musique", question="Which river?", answer="Nile", native_paragraph_count=2,
-        paragraphs=[{"title": "Map", "text": "A bridge."}, {"title": "River", "text": "Nile."}],
+        paragraphs=[
+            {"title": "Map", "text": "A bridge."},
+            {"title": "River", "text": "Nile."},
+            # 留出一个完整块的间隔，使验证能够实际测量桥接跳。
+            {"title": "Archive", "text": "A catalog of monuments and towns."},
+        ],
     )
     paths = {}
     for split in ("train", "dev"):
@@ -242,6 +247,7 @@ def test_stage_templates_round_trip():
         )
         assert config_from_dict(payload) == config
         assert config.stage == path.stem and config.model.encoding.num_coarse_tokens == 16
+        assert config.model.encoding.min_chunk_tokens == 448
         assert config.model.wrapping == WrappingConfig()
         assert config.model.expansion == ExpansionConfig()
         assert config.model.lora == ModelLoraConfig()
@@ -259,8 +265,50 @@ def test_stage0_variant_templates_round_trip():
         assert payload == json.loads(path.read_text())
         assert config_from_dict(payload) == config
         assert config.stage == "stage0"
+        assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing == "encoder"
         assert config.training.data.max_dev_samples == 200
+
+
+@pytest.mark.parametrize("width,minimum", [(512, 448), (32, 28), (16, 14), (1, 1)])
+def test_encoding_config_computes_min_chunk_tokens(width, minimum):
+    expected = EncodingConfig(max_chunk_tokens=width)
+    assert expected.min_chunk_tokens == minimum
+
+    payload = config_to_dict(ExperimentConfig())
+    payload["model"]["encoding"] = {"max_chunk_tokens": width}
+    config = config_from_dict(payload)
+    assert config.model.encoding == expected
+    serialized = config_to_dict(config)["model"]["encoding"]["min_chunk_tokens"]
+    assert type(serialized) is int and serialized == minimum
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("max_chunk_tokens", 0), ("max_chunk_tokens", 513), ("max_chunk_tokens", True),
+        ("min_chunk_tokens", 0), ("min_chunk_tokens", 513), ("min_chunk_tokens", True),
+        ("min_chunk_tokens", 448.0),
+    ],
+)
+def test_encoding_config_rejects_invalid_chunk_bounds(name, value):
+    with pytest.raises(ValueError, match=name):
+        EncodingConfig(**{name: value})
+
+    payload = config_to_dict(ExperimentConfig())
+    payload["model"]["encoding"][name] = value
+    with pytest.raises(ValueError, match=name):
+        config_from_dict(payload)
+
+
+def test_encoding_config_requires_integer_min_chunk_tokens_when_present():
+    payload = config_to_dict(ExperimentConfig())
+    payload["model"]["encoding"] = {"max_chunk_tokens": 16, "min_chunk_tokens": 16}
+    assert config_from_dict(payload).model.encoding.min_chunk_tokens == 16
+    for minimum in (None, 17):
+        payload["model"]["encoding"]["min_chunk_tokens"] = minimum
+        with pytest.raises(ValueError, match="min_chunk_tokens"):
+            config_from_dict(payload)
 
 
 @pytest.mark.parametrize(
@@ -425,8 +473,8 @@ def test_preparation(tmp_path, local_model):
     wiki = [{"title": f"Town {i}", "text": f"Which river crosses town {i}?"} for i in range(60)]
     bm = BM25([*wiki, wiki[0], {"title": "Leak", "text": "Contains NEW-YORK."}])
     assert len(bm.passages) == len(wiki) + 1 and bm.rank("river")
-    allowed = bm.negative_filter(["Town 0"], ["New York"], ["town 1"])
-    assert not any(allowed(j) for j in (0, 1, len(wiki))) and allowed(2)
+    allowed = bm.negative_filter(["Town 0"], ["New York"])
+    assert not allowed(0) and allowed(1) and not allowed(len(wiki))
     wikipedia = write_rows(tmp_path / "wiki.jsonl", wiki)
     fineweb = write_rows(tmp_path / "fw.jsonl", [{"text": "One paragraph.\n\nAnother one."}])
     build_stage0(fineweb, wikipedia, tmp_path, tokenizer, min_tokens=4, max_tokens=80)
@@ -448,12 +496,13 @@ def test_preparation(tmp_path, local_model):
     }
     source = write_rows(tmp_path / "musique.jsonl", [native])
     stats = build_qa_pool(
-        source, wikipedia, tmp_path, tokenizer, "musique", min_tokens=260, max_tokens=320
+        source, wikipedia, tmp_path, tokenizer, "musique",
+        min_tokens=260, max_tokens=320, max_paragraph_tokens=320,
     )
     qa_path = tmp_path / "qa.jsonl"
     (row,) = read_rows(qa_path)
     assert row["supporting_indices"] == [0, 1] and row["hop_order"] == [1, 0]
-    assert set(stats["added_negatives"]) == {"hard", "random"}
+    assert set(stats["added_distractors"]) == {"relevant", "random"}
     loo_path = tmp_path / "loo.jsonl"
     for _ in range(2):
         run_loo(qa_path, loo_path, teacher, tokenizer, min_tokens=1, delta_ev=-1.0)

@@ -5,6 +5,7 @@
   "model": {
     "encoding": {
       "max_chunk_tokens": 512,
+      "min_chunk_tokens": 448,
       "num_coarse_tokens": 64,
       "mask_type": "chunk_independent",
       "pooling_type": "mean_pool"

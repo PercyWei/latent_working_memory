@@ -1,64 +1,126 @@
-"""保留原始长度的边界感知切分与多跳 QA 段落交错。"""
+"""纯文本边界感知切分与实际混合视图压缩率。"""
 
-import math
-import random
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+
+from .config import _integer
 
 
 @dataclass(frozen=True)
 class Chunk:
     token_ids: tuple[int, ...]
-    raw_token_count: int
+    char_start: int | None = None
+    char_end: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.token_ids, tuple) or not 1 <= len(self.token_ids) <= 512:
             raise ValueError("token_ids must be a tuple of 1 to 512 tokens")
         if any(type(token) is not int or token < 0 for token in self.token_ids):
             raise ValueError("token IDs must be nonnegative integers")
-        if type(self.raw_token_count) is not int or not 1 <= self.raw_token_count <= len(
-            self.token_ids
+        if (self.char_start is not None or self.char_end is not None) and (
+            type(self.char_start) is not int
+            or type(self.char_end) is not int
+            or not 0 <= self.char_start <= self.char_end
         ):
-            raise ValueError("raw_token_count must count original tokens within the chunk")
+            raise ValueError("character offsets must be both None or satisfy 0 <= char_start <= char_end")
 
 
-def chunk_document(
-    paragraphs: Sequence[Sequence[int]],
+def _tokenize_with_offsets(text, tokenizer):
+    if not text:
+        return [], []
+    try:
+        encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    except TypeError:
+        pass
+    else:
+        offsets = encoded.get("offset_mapping")
+        if offsets is not None:
+            return encoded["input_ids"], offsets
+
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(ids) == len(text.encode("utf-8")):
+        return ids, [(i, i + 1) for i, char in enumerate(text) for _ in char.encode("utf-8")]
+    if len(ids) == len(text):
+        return ids, [(i, i + 1) for i in range(len(text))]
+    raise TypeError("tokenizer must provide offsets or emit one token per UTF-8 byte or character")
+
+
+def _sentence_boundary(text, cut_char, start_char):
+    if cut_char <= start_char:
+        return False
+    if text[cut_char - 1] == "\n":
+        return True
+    i = cut_char
+    while i > start_char and text[i - 1] in " \t":
+        i -= 1
+    while i > start_char and text[i - 1] in "\"'”’)]}）】【》」』":
+        i -= 1
+    return i > start_char and (
+        text[i - 1] in "。！？"
+        or (
+            text[i - 1] in ".!?"
+            and (cut_char == len(text) or text[cut_char].isspace() or i < cut_char)
+        )
+    )
+
+
+def chunk_text(
+    text: str,
+    tokenizer,
     max_chunk_tokens: int = 512,
-    continuation_header: Sequence[int] = (),
+    min_chunk_tokens: int | None = None,
+    max_tokens: int | None = None,
 ) -> list[Chunk]:
-    """切分单篇文档或单次会话。段落保留原始分隔符，续块复用已编码的短标题或会话日期头。"""
-    header = tuple(continuation_header)
-    limit = max_chunk_tokens
-    if type(limit) is not int or not 1 <= limit <= 512:
-        raise ValueError("max_chunk_tokens must be an integer in [1, 512]")
-    if len(header) >= limit:
-        raise ValueError("continuation header must leave room for original tokens")
+    """对整段文本一次分词，优先在句子边界切块，记录原文字符区间。"""
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    _integer("max_chunk_tokens", max_chunk_tokens, 1, 512)
+    if min_chunk_tokens is None:
+        min_chunk_tokens = max(1, (max_chunk_tokens * 7) // 8)
+    _integer("min_chunk_tokens", min_chunk_tokens, 1, max_chunk_tokens)
+    if max_tokens is not None:
+        _integer("max_tokens", max_tokens)
+
+    ids, offsets = _tokenize_with_offsets(text, tokenizer)
+    if max_tokens is not None and len(ids) > max_tokens:
+        limit = max_tokens
+        # 若首字符已超过预算，仍保留一个 token。
+        while limit > 1 and offsets[limit - 1][1] > offsets[limit][0]:
+            limit -= 1
+        ids, offsets = ids[:limit], offsets[:limit]
+
     chunks = []
-    body = []
-
-    def flush():
-        prefix = header if chunks else ()
-        chunks.append(Chunk(prefix + tuple(body), len(body)))
-        body.clear()
-
-    for paragraph in paragraphs:
-        if not paragraph:
-            continue
-        capacity = limit - (len(header) if chunks else 0)
-        if body and len(body) + len(paragraph) > capacity:
-            flush()
-        # 只有单个段落不能放入空块时才拆开该段。
-        offset = 0
-        while offset < len(paragraph):
-            capacity = limit - (len(header) if chunks else 0) - len(body)
-            take = min(capacity, len(paragraph) - offset)
-            body.extend(paragraph[offset : offset + take])
-            offset += take
-            if offset < len(paragraph):
-                flush()
-    if body:
-        flush()
+    pos, n = 0, len(ids)
+    while pos < n:
+        start_char = offsets[pos][0]
+        cut = min(pos + max_chunk_tokens, n)
+        if cut < n:
+            word_cut = None
+            for k in range(cut, pos + min_chunk_tokens - 1, -1):
+                cut_char = offsets[k - 1][1]
+                if cut_char > offsets[k][0]:
+                    continue
+                if _sentence_boundary(text, cut_char, start_char):
+                    cut = k
+                    break
+                if word_cut is None and (
+                    (
+                        cut_char > 0
+                        and (text[cut_char - 1].isspace() or text[cut_char - 1] in ",;:，；：、")
+                    )
+                    or (cut_char < len(text) and text[cut_char].isspace())
+                ):
+                    word_cut = k
+            else:
+                if word_cut is not None:
+                    cut = word_cut
+                else:
+                    while cut > pos and offsets[cut - 1][1] > offsets[cut][0]:
+                        cut -= 1
+                    if cut == pos:
+                        cut = pos + max_chunk_tokens
+        chunks.append(Chunk(tuple(ids[pos:cut]), start_char, offsets[cut - 1][1]))
+        pos = cut
     return chunks
 
 
@@ -84,65 +146,4 @@ def honest_ecr(
         len(chunk.token_ids) + fine_extra if j in expanded else coarse_tokens
         for j, chunk in enumerate(chunks)
     )
-    return sum(chunk.raw_token_count for chunk in chunks) / (visible + id_tokens + extra_tokens)
-
-
-def pack_multihop(
-    paragraphs: Sequence[Sequence[int]],
-    supporting_para_indices: Collection[int],
-    multihop_index: int,
-    max_chunk_tokens: int = 512,
-    dispersion_ratio: float = 0.9,
-    seed: int = 0,
-    paragraph_to_chunk: dict[int, int] | None = None,
-) -> tuple[list[Chunk], set[int]]:
-    """按多跳样本从零开始的连续序号分配分散配额，返回重排后的块及其真值证据索引。"""
-    limit = max_chunk_tokens
-    if type(limit) is not int or not 1 <= limit <= 512:
-        raise ValueError("max_chunk_tokens must be an integer in [1, 512]")
-    if type(dispersion_ratio) not in (int, float) or not 0 <= dispersion_ratio <= 1:
-        raise ValueError("dispersion_ratio must be in [0, 1]")
-    if not paragraphs or any(not 1 <= len(p) <= limit for p in paragraphs):
-        raise ValueError("each complete paragraph must fit in one chunk")
-    if type(multihop_index) is not int or multihop_index < 0:
-        raise ValueError("multihop_index must be a nonnegative integer")
-    supports = set(supporting_para_indices)
-    if any(type(i) is not int or not 0 <= i < len(paragraphs) for i in supports):
-        raise ValueError("supporting paragraph index out of bounds")
-    rng = random.Random(seed + multihop_index)
-    order = list(range(len(paragraphs)))
-    rng.shuffle(order)
-    quota = math.ceil(multihop_index * dispersion_ratio)
-    disperse = math.ceil((multihop_index + 1) * dispersion_ratio) > quota
-    units = [(i,) for i in order]
-    if not disperse and len(supports) > 1:
-        # 保留两段可自然同块的完整证据，再与其他段落交错。
-        shuffled_supports = [i for i in order if i in supports]
-        pair = next(
-            (
-                (i, j)
-                for a, i in enumerate(shuffled_supports)
-                for j in shuffled_supports[a + 1 :]
-                if len(paragraphs[i]) + len(paragraphs[j]) <= limit
-            ),
-            None,
-        )
-        if pair is not None:
-            units = [pair if i == pair[0] else (i,) for i in order if i != pair[1]]
-
-    chunks, evidence_chunks = [], set()
-    body = []
-    for unit in units:
-        is_support = any(i in supports for i in unit)
-        size = sum(len(paragraphs[i]) for i in unit)
-        if len(body) + size > limit or (disperse and is_support and len(chunks) in evidence_chunks):
-            chunks.append(Chunk(tuple(body), len(body)))
-            body.clear()
-        if is_support:
-            evidence_chunks.add(len(chunks))
-        for i in unit:
-            if paragraph_to_chunk is not None:
-                paragraph_to_chunk[i] = len(chunks)
-            body.extend(paragraphs[i])
-    chunks.append(Chunk(tuple(body), len(body)))
-    return chunks, evidence_chunks
+    return sum(len(chunk.token_ids) for chunk in chunks) / (visible + id_tokens + extra_tokens)

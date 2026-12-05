@@ -1,6 +1,6 @@
 """Route 2 记忆耦合隐式循环阅读。"""
 
-from .chunking import Chunk, chunk_document, honest_ecr, pack_multihop
+from .chunking import Chunk, chunk_text, honest_ecr
 from .config import (
     DEFAULT_MODEL_PATH,
     STAGES,
@@ -61,11 +61,10 @@ __all__ = [
     "TrainingEngine",
     "TrainingLoopConfig",
     "WrappingConfig",
-    "chunk_document",
+    "chunk_text",
     "config_from_dict",
     "config_to_dict",
     "honest_ecr",
     "load_config",
-    "pack_multihop",
     "save_config",
 ]

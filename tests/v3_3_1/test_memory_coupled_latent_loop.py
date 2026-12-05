@@ -9,7 +9,8 @@ import random
 import pytest
 import torch
 from tensordict import TensorDict
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 from latent_working_memory.v3_3_1 import (
@@ -26,10 +27,9 @@ from latent_working_memory.v3_3_1 import (
     TrainingConfig,
     TrainingEngine,
     WrappingConfig,
-    chunk_document,
+    chunk_text,
     config_to_dict,
     honest_ecr,
-    pack_multihop,
 )
 from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
@@ -80,7 +80,7 @@ def tiny_model(
 
 
 def tiny_sample(n=4):
-    chunks = [Chunk(tuple(range(i + 7, i + 12)), 5) for i in range(n)]
+    chunks = [Chunk(tuple(range(i + 7, i + 12))) for i in range(n)]
     return dict(
         kind="qa_collab",
         chunks=chunks,
@@ -104,7 +104,7 @@ def test_compact_rope_against_full_sequence(wrapping, coarse_drop, fine_drop, pa
     model = tiny_model(wrapping=wrapping).eval()
     decoder, markers = model.decoder, model.m4
     assert set(dict(markers.named_parameters())) == parameter_names
-    chunks = [Chunk(tuple(range(20, 27)), 7), Chunk(tuple(range(30, 38)), 8)]
+    chunks = [Chunk(tuple(range(20, 27))), Chunk(tuple(range(30, 38)))]
     system_ids, question_ids = tuple(range(1, 13)), (14, 15, 16, 17)
     coarse = torch.randn(2, 3, decoder.config.hidden_size)
     memory = model.prefill_memory(chunks, system_ids, coarse)
@@ -181,7 +181,7 @@ def test_candidate_matrix():
             expected.append(x[start : max(start + 1, (i + 1) * length // 4)].mean(0))
         torch.testing.assert_close(pool(x), torch.stack(expected))
 
-    chunks = [Chunk(tuple(range(n)), n) for n in (3, 7)]
+    chunks = [Chunk(tuple(range(n))) for n in (3, 7)]
     for m2, wrapping, router, readout in product(
         ("mean_pool", "gist"),
         WRAPPING_PRESETS[:2],
@@ -216,7 +216,7 @@ class ActionCodec:
 
 @torch.no_grad()
 def test_read_loops_and_ecr():
-    chunks = [Chunk((10, 11, 12), 3), Chunk((90, 91, 20, 21, 22, 23), 4), Chunk((30, 31), 2)]
+    chunks = [Chunk((10, 11, 12)), Chunk((90, 91, 20, 21, 22, 23)), Chunk((30, 31))]
     model = tiny_model(
         encoding=EncodingConfig(num_coarse_tokens=2),
         expansion=ExpansionConfig(
@@ -228,17 +228,17 @@ def test_read_loops_and_ecr():
     ).eval()
     system, question = (1, 2), (5, 6)
     memory = model.prefill_memory(chunks, system)
-    # Raw history has 9 tokens. The system and two outer boundaries add 4 visible positions.
+    # The system and two outer boundaries add 4 visible positions to the 11-token history.
     model.m9.head.weight.zero_()
     model.m9.head.bias.fill_(20)
     stopped = model.read_loop(memory, question, 1)
-    assert stopped["expansions"] == () and stopped["ecr"] == 9 / (4 + 3 * 2)
+    assert stopped["expansions"] == () and stopped["ecr"] == 11 / (4 + 3 * 2)
     model.m9.head.bias.fill_(-20)
     expanded = model.read_loop(memory, question, 1)
     assert len(memory.expanded_kv) == 1
     rounds = expanded["expansions"]
     assert tuple(map(len, rounds)) == (2, 1) and sorted(rounds[0] + rounds[1]) == [0, 1, 2]
-    assert expanded["ecr"] == 9 / (4 + 11 + 3 * 2)
+    assert expanded["ecr"] == 11 / (4 + 11 + 3 * 2)
 
     model.tokenizer = ActionCodec()
     numbered = model.prefill_memory(chunks, system, explicit=True)
@@ -260,13 +260,13 @@ def test_read_loops_and_ecr():
         assert result["status"] == status and result["expansions"] == ((1,),)
         assert result["answer"] == ("OK" if status == "answer" else None)
         # Two unexpanded [id] labels remain, each with its actual encoded width.
-        assert result["ecr"] == 9 / (4 + 2 * (3 + 2) + 6 + 2)
+        assert result["ecr"] == 11 / (4 + 2 * (3 + 2) + 6 + 2)
 
 
 @pytest.mark.parametrize("m2_type", ("mean_pool", "gist"))
 @torch.no_grad()
 def test_contextualized_mask_matches_4d_reference(m2_type):
-    chunks = [Chunk((10, 11, 12), 3), Chunk((20, 21, 22, 23, 24), 5), Chunk((30, 31), 2)]
+    chunks = [Chunk((10, 11, 12)), Chunk((20, 21, 22, 23, 24)), Chunk((30, 31))]
     m = 2
     model = tiny_model(
         encoding=EncodingConfig(
@@ -390,7 +390,7 @@ def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_typ
     if stage == "stage0":
         sample["kind"] = "ntp"
         # Exercise the chunked LM head and the frozen decoder across a long target.
-        sample["chunks"][1::2] = [Chunk((17,) * 257, 257), Chunk((18,) * 256, 256)]
+        sample["chunks"][1::2] = [Chunk((17,) * 257), Chunk((18,) * 256)]
     elif stage == "stage_b_explicit":
         sample["actions"] = ("<expand>1</expand>", "<answer>OK</answer>")
     initial = capture_rng(model.device)
@@ -660,7 +660,7 @@ def test_stage0_rank_load_balancing(monkeypatch):
     samples = [
         {
             "kind": "ae" if i % 2 else "ntp",
-            "chunks": [Chunk((7 + i,) * size, size) for size in (length, length + 1, 5)],
+            "chunks": [Chunk((7 + i,) * size) for size in (length, length + 1, 5)],
             "question_ids": (4, 5),
             "answer_ids": (6, 3),
         }
@@ -749,18 +749,111 @@ def test_checkpoint_compatibility(tmp_path):
         target.load_checkpoint(path, resume=False)
 
 
-def test_chunk_boundaries_ecr_and_dispersion():
-    max_chunk_tokens = 16
-    paragraphs = [list(range(9)), list(range(9, 21)), list(range(21, 41))]
-    header = (90, 91, 92, 93)
-    chunks = chunk_document(paragraphs, max_chunk_tokens, continuation_header=header)
-    assert all(len(chunk.token_ids) <= 16 for chunk in chunks)
-    assert chunks[0].token_ids == tuple(paragraphs[0])
-    assert all(chunk.token_ids[:4] == header for chunk in chunks[1:])
-    original = [token for chunk in chunks for token in chunk.token_ids[-chunk.raw_token_count :]]
-    assert original == list(range(41))
-    assert chunk_document(paragraphs[:2], max_chunk_tokens)[1].token_ids == tuple(paragraphs[1])
+@pytest.mark.parametrize(
+    ("text", "width", "min_width", "first_end"),
+    [
+        ("Done. aa bb cc dd", 11, 5, 6),
+        ('Done!") \tword word', 11, 4, 9),
+        ("abc\ndef ghijkl", 8, 4, 4),
+        ("a 3.14xxxxxxxx", 8, 4, 8),
+        ("example.comxxxx", 10, 8, 10),
+        ("aaaa,bc;deffff", 10, 5, 8),
+        ("aaaa bbbbb bbb", 9, 4, 5),
+        ("aa,bbbbbbbbbbbb", 8, 5, 8),
+        ("abcdefghijklmno", 8, 5, 8),
+    ],
+)
+def test_chunk_text_boundary_priorities(text, width, min_width, first_end):
+    tokenizer = ActionCodec()
+    chunks = chunk_text(text, tokenizer, width, min_width)
+    assert chunks[0].char_end == first_end
+    assert all(min_width <= len(chunk.token_ids) <= width for chunk in chunks[:-1])
+    assert chunks[0].char_start == 0 and chunks[-1].char_end == len(text)
+    assert all(left.char_end == right.char_start for left, right in zip(chunks, chunks[1:]))
+    for chunk in chunks:
+        assert chunk.token_ids == tuple(tokenizer.encode(text[chunk.char_start:chunk.char_end]))
+    assert [token for chunk in chunks for token in chunk.token_ids] == tokenizer.encode(text)
 
+
+@pytest.mark.parametrize(("newline_at", "first_end"), ((12, 16), (13, 14)))
+def test_chunk_text_default_min_width(newline_at, first_end):
+    text = "x" * newline_at + "\n" + "x" * 20
+    assert chunk_text(text, ActionCodec(), max_chunk_tokens=16)[0].char_end == first_end
+
+
+def test_chunk_text_fast_tokenizer_multibyte_boundaries():
+    vocab = {token: i for i, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    backend = Tokenizer(models.BPE(vocab, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    text = "x🙂中abcd"
+    chunks = chunk_text(text, tokenizer, max_chunk_tokens=6, min_chunk_tokens=6)
+    assert [(chunk.char_start, chunk.char_end) for chunk in chunks] == [(0, 2), (2, 6), (6, 7)]
+    assert [tokenizer.decode(chunk.token_ids) for chunk in chunks] == ["x🙂", "中abc", "d"]
+    assert [token for chunk in chunks for token in chunk.token_ids] == tokenizer.encode(text)
+    assert chunk_text(text, tokenizer, max_tokens=7) == chunks[:1]
+
+
+def test_chunk_text_character_fallback():
+    class CharacterTokenizer:
+        def __call__(self, text, add_special_tokens, return_offsets_mapping):
+            assert not add_special_tokens and return_offsets_mapping
+            return {"input_ids": self.encode(text, add_special_tokens)}
+
+        def encode(self, text, add_special_tokens=False):
+            assert not add_special_tokens
+            return list(map(ord, text))
+
+    assert chunk_text("", None) == []
+    tokenizer = CharacterTokenizer()
+    text = "甲。】乙、甲乙丙"
+    chunks = chunk_text(text, tokenizer, 5, 2)
+    assert chunks == [Chunk(tuple(map(ord, text[:3])), 0, 3), Chunk(tuple(map(ord, text[3:])), 3, 8)]
+    assert chunk_text(text, tokenizer, max_tokens=4) == [Chunk(tuple(map(ord, text[:4])), 0, 4)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"max_chunk_tokens": True}, "max_chunk_tokens"),
+        ({"max_chunk_tokens": 513}, "max_chunk_tokens"),
+        ({"min_chunk_tokens": 0}, "min_chunk_tokens"),
+        ({"max_chunk_tokens": 4, "min_chunk_tokens": 5}, "min_chunk_tokens"),
+        ({"max_tokens": 0}, "max_tokens"),
+        ({"max_tokens": 2.0}, "max_tokens"),
+    ],
+)
+def test_chunk_text_rejects_invalid_widths(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        chunk_text("", None, **kwargs)
+
+
+def test_chunk_text_rejects_non_text_and_unsupported_tokenizer():
+    class OffsetlessTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return [0]
+
+    with pytest.raises(TypeError, match="text"):
+        chunk_text(None, None)
+    with pytest.raises(TypeError, match="offsets"):
+        chunk_text("longer", OffsetlessTokenizer())
+
+
+@pytest.mark.parametrize("ids", ((), [1], (1,) * 513, (-1,), (True,)))
+def test_chunk_rejects_invalid_tokens(ids):
+    with pytest.raises(ValueError, match="token"):
+        Chunk(ids)
+
+
+@pytest.mark.parametrize("span", ((None, 2), (0, None), (-1, 0), (2, 1), (False, 1), (0, 1.0)))
+def test_chunk_rejects_invalid_character_span(span):
+    with pytest.raises(ValueError, match="char_start"):
+        Chunk((5,), *span)
+
+
+def test_honest_ecr():
+    chunks = chunk_text("x" * 41, ActionCodec(), 16)
     for wrapping, width, fine_extra in zip(WRAPPING_PRESETS, (4, 6, 4), (2, 2, 0), strict=True):
         cfg_model = ModelConfig(
             encoding=EncodingConfig(num_coarse_tokens=4),
@@ -772,20 +865,6 @@ def test_chunk_boundaries_ecr_and_dispersion():
         ) == 41 / (mixed + 3)
     with pytest.raises(ValueError, match="wrap_fine"):
         honest_ecr(chunks, {1}, 4, wrap_fine=0)
-
-    paragraphs = [(i,) * 3 for i in range(10)]
-    dispersed = 0
-    for index in range(20):
-        packed, evidence = pack_multihop(paragraphs, [2, 6, 8], index, max_chunk_tokens)
-        assert all(len(chunk.token_ids) <= 16 for chunk in packed)
-        tokens = [token for chunk in packed for token in chunk.token_ids]
-        assert sorted(tokens) == [i for i in range(10) for _ in range(3)]
-        assert all(chunk.token_ids.count(i) in (0, 3) for chunk in packed for i in range(10))
-        assert evidence == {
-            j for j, chunk in enumerate(packed) if {2, 6, 8} & set(chunk.token_ids)
-        }
-        dispersed += len(evidence) == 3
-    assert dispersed == 18
 
 
 @pytest.mark.parametrize("mode", ("overwrite", "append"))

@@ -2,29 +2,29 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261205 00:06:37 Asia/Shanghai
+最后修订时间：20261205 21:19:54 Asia/Shanghai
 
-同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练轨道和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
+同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
 | 文件 | 职责 |
 | --- | --- |
 | `config.py` | 定义实验配置、阶段校验及 JSON 读写。`model.encoding.mask_type` 选择 `chunk_independent` 或 `chunk_contextualized`。 |
-| `chunking.py` | 每次切分一个文档或会话。输入段落保留原文分隔符。`continuation_header` 传入由同一 tokenizer 编码的短标题或会话日期头。`pack_multihop` 用连续的多跳样本序号控制分散比例，返回重排后的块和从零编号的证据集合。 |
+| `chunking.py` | 统一纯文本切分（`chunk_text`，在 `[min_chunk_tokens, max_chunk_tokens]` 即默认 `[448, 512]` 区间内按句子/换行、词边界、硬切三级回退并保留原文字符区间）与实际混合视图压缩率 `honest_ecr`。 |
 | `modules.py` | M2 汇聚、M3 投影、M4 token 包裹与 ephemeral sink，以及 M6–M9 的 latent token、轮间状态、路由和停机模块。 |
 | `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。ephemeral sink 在局部因果预填后移除。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |
 | `model.py` | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
-| `preparation/` | 构造 LM 与 QA 数据、BM25 召回、Pure-LOO 教师归因、零展开分桶与 E-CoT 动作校验。 |
+| `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、零展开难度分级与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
 | `evaluation/` | 独立评估 Stage 0 checkpoint。`lm` 记录写入几何、交错续写和 AE 重构指标，`qa` 评估因果视图与预填充视图的零展开问答。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh` 和 `prepare_bucket.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`。 |
 
 ## 准备数据
 
-独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、分桶到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
+独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、难度分级到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
 
-- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。使用无标注 FineWeb／Wikipedia，自然段按目标 tokenizer 计数。每个会话独占一行，可将会话编号与日期写入 `title`，供续块复用。训练源数据按文档划分训练集与在线验证集。独立评估使用 `test/lm.jsonl`，从原始分片重新抽取源数据外的文档。
-- **QA** 保存原生段落和维基干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
+- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。每个会话独占一行，可将会话编号与日期写入 `title`。`prepare_stage0.sh` 默认从原始 Parquet 分片构造 25,000 条文档前缀，FineWeb 占 70%、Wikipedia 占 30%，各来源按 2K–4K、4K–6K、6K–8K 词元分配 25%、35%、40% 的配额。训练和在线验证按文档划分。独立测试集另行抽样，排除训练与在线验证的文档，并从预留的 10% Wikipedia 文档中抽取该来源的样本。可用 `--exclude-qa-titles` 从 LM 语料中排除指定 QA 评估集中的 Wikipedia 标题。
+- **QA** 保存原生段落和额外干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
 - **通用指令数据** 使用独立的 `instruct.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。需要上下文的指令将正文放在 `question` 中。
 
 无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
@@ -59,7 +59,7 @@
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
-`prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开分桶（推荐在 Stage A 完成后用 Stage A checkpoint 重跑分桶供 Stage B/C 使用；具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，另存为显式分支的 `training.data.qa_path`。`Pure-LOO` 轨道可直接对归因后的 JSONL 分桶。具体命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
+`prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开难度分级（推荐在 Stage A 完成后用 Stage A checkpoint 重做难度分级供 Stage B/C 使用；具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，另存为显式分支的 `training.data.qa_path`。经 `Pure-LOO` 归因后的 JSONL 也可直接执行难度分级。具体命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
@@ -78,4 +78,4 @@ with torch.inference_mode():
 
 同一份 memory 可用于同一模型版本下的多个问题。每个问题从零展开开始，`expansions` 依次记录每轮新增的块。显式分支用 `prefill_memory(..., explicit=True)` 生成带编号的粗块，再调 `explicit_read_loop`，返回答案文本和动作终止状态。解码采用贪心选词，每个生成步重算当前短后缀。
 
-ECR 分子为原历史 token 数。分母按本次视图计算，包含系统前缀、可见的包裹 token 和编号、未展开的粗块、展开原文及其续块头。问题、latent token 和生成答案属于读取后缀。ephemeral sink 的 KV 在块预填后丢弃，分母按保留的 KV 和记忆结束 token 计数。`model.expansion` 的展开数和最低 ECR 约束当前问题的选择。`compute.max_cached_expanded` 限制可跨次复用的原文 KV 数，超出容量的块再次读取时会局部重算。
+ECR 分子为原历史 token 数。分母按本次视图计算，包含系统前缀、可见的包裹 token 和编号、未展开的粗块以及展开原文。问题、latent token 和生成答案属于读取后缀。ephemeral sink 的 KV 在块预填后丢弃，分母按保留的 KV 和记忆结束 token 计数。`model.expansion` 的展开数和最低 ECR 约束当前问题的选择。`compute.max_cached_expanded` 限制可跨次复用的原文 KV 数，超出容量的块再次读取时会局部重算。

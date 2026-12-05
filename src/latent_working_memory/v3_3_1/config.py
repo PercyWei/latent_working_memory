@@ -56,12 +56,18 @@ def _validate_groups(config, types):
 @dataclass(frozen=True)
 class EncodingConfig:
     max_chunk_tokens: int = 512
+    min_chunk_tokens: int | None = None
     num_coarse_tokens: int = 16
     mask_type: str = "chunk_independent"
     pooling_type: str = "mean_pool"
 
     def __post_init__(self):
         _integer("max_chunk_tokens", self.max_chunk_tokens, 1, 512)
+        min_tokens = self.min_chunk_tokens
+        if min_tokens is None:
+            min_tokens = max(1, (self.max_chunk_tokens * 7) // 8)
+        _integer("min_chunk_tokens", min_tokens, 1, self.max_chunk_tokens)
+        object.__setattr__(self, "min_chunk_tokens", min_tokens)
         _integer("num_coarse_tokens", self.num_coarse_tokens, 1, 512)
         _choice("mask_type", self.mask_type, ("chunk_independent", "chunk_contextualized"))
         _choice("pooling_type", self.pooling_type, ("mean_pool", "gist"))
@@ -681,6 +687,9 @@ def config_from_dict(payload) -> ExperimentConfig:
                 layers = section.get("router_layers")
                 if layers is not None and not isinstance(layers, list):
                     raise ValueError("model.expansion.router_layers must be null or an array")
+            elif name == "encoding" and "min_chunk_tokens" in section:
+                if section["min_chunk_tokens"] is None:
+                    raise ValueError("model.encoding.min_chunk_tokens must be an integer")
             model[name] = cls(**section)
     top["model"] = ModelConfig(**model)
     top["compute"] = ComputeConfig(**_config_fields(top["compute"], ComputeConfig, "compute"))

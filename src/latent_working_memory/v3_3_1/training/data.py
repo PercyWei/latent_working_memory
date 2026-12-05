@@ -8,7 +8,7 @@ from pathlib import Path
 import random
 
 from .samples import (
-    ContextBudgetError, _select_qa_paragraphs, _supporting_pieces, continuation_sample,
+    ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, continuation_sample,
     lm_chunks, pack_qa, qa_ids, reconstruction_sample,
 )
 
@@ -273,12 +273,11 @@ class MixedSampleCursor:
                 if materialize:
                     sample = pack_qa(row, tok, cfg, cap, self.multihop_index, sample_seed)
                 elif defer:
-                    width = cfg.model.encoding.max_chunk_tokens
                     if row["supporting_indices"]:
-                        _supporting_pieces(row, tok, width, cap)
+                        _supporting_lengths(row, tok, cap)
                     else:
                         # 无支撑标注时，至少一个完整段落能否放入决定是否递延。
-                        _select_qa_paragraphs(row, tok, width, cap, sample_seed + self.multihop_index)
+                        _select_qa_paragraphs(row, tok, cap, sample_seed + self.multihop_index)
                 break
             except ContextBudgetError:
                 if not defer:

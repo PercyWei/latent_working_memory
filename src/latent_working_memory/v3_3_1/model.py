@@ -49,7 +49,6 @@ from .modules import (
 @dataclass
 class ContextMemory:
     token_ids: tuple[Tensor, ...]
-    raw_token_count: int
     system_kv: list[UnitKV]
     coarse_kv: list[UnitKV]
     coarse: Tensor | None
@@ -413,7 +412,6 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             system = torch.cat((system, self.m4.mem_start))
         return ContextMemory(
             tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in chunks),
-            sum(c.raw_token_count for c in chunks),
             prefill_units(
                 self.decoder, [system] if len(system) else [], use_checkpoint=use_ckpt,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
@@ -514,7 +512,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             len(memory.token_ids[j]) + fine_extra if j in expanded else kv[0][0].size(2)
             for j, kv in enumerate(memory.coarse_kv)
         )
-        return memory.raw_token_count / (mixed + overhead)
+        return sum(len(t) for t in memory.token_ids) / (mixed + overhead)
 
     def _permitted(self, memory, expanded, j):
         expansion = self.config.model.expansion

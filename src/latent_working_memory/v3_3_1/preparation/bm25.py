@@ -1,4 +1,4 @@
-"""仅依赖标准库的 Okapi BM25 和维基段落假阴性过滤。"""
+"""使用 Okapi BM25 检索高相关干扰段并过滤答案泄漏。"""
 
 from collections import Counter, defaultdict
 import heapq
@@ -28,11 +28,11 @@ class BM25:
                 continue
             seen.add(title)
             idx = len(self.passages)
-            content = normalized(paragraph["title"] + " " + paragraph["text"])
-            terms = content.split()
+            body = normalized(paragraph["text"])
+            terms = f"{title} {body}".split()
             self.titles.append(title)
             self.passages.append(paragraph)
-            self.texts.append(" " + content + " ")
+            self.texts.append(f" {body} ")
             lengths.append(len(terms))
             for word, frequency in Counter(terms).items():
                 self.postings[word].append((idx, frequency))
@@ -60,10 +60,10 @@ class BM25:
             return heapq.nsmallest(limit, scores, key=lambda i: (-scores[i], i))
         return sorted(scores, key=lambda i: (-scores[i], i))
 
-    def negative_filter(self, excluded_titles, answers, supporting_entities=()):
+    def negative_filter(self, excluded_titles, answers):
         titles = {normalized(title) for title in excluded_titles}
-        phrases = {normalized(text) for text in (*answers, *supporting_entities)}
-        needles = tuple(f" {phrase} " for phrase in phrases if phrase)
+        phrases = {normalized(answer) for answer in answers} - {"", "yes", "no"}
+        needles = tuple(f" {phrase} " for phrase in phrases)
 
         def allowed(i):
             return self.titles[i] not in titles and all(s not in self.texts[i] for s in needles)

@@ -1,11 +1,13 @@
-"""保留原生段落标注，以同源维基 hard/random 段落扩长 QA。"""
+"""保留原生段落标注，用高相关干扰段和随机干扰段扩长 QA。"""
 
 import argparse
 from collections import Counter
+from hashlib import blake2b
 from itertools import islice
 import json
 from pathlib import Path
 import random
+from tempfile import TemporaryDirectory
 import time
 
 from transformers import AutoTokenizer
@@ -13,7 +15,7 @@ from transformers import AutoTokenizer
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import DEFAULT_MODEL_PATH
-
+from . import parametric_filter
 from .bm25 import BM25, normalized
 from .records import (
     atomic_output,
@@ -27,31 +29,55 @@ from .records import (
 )
 
 
+def _token_lengths(paragraphs, tokenizer):
+    ids = tokenizer([paragraph_text(p) for p in paragraphs], add_special_tokens=False)["input_ids"]
+    return map(len, ids)
+
+
 def _wiki_passages(path, dev_ext, tokenizer, limit, train_titles):
     path = Path(path)
     if "fineweb" in path.stem.casefold() or path.parent.name.casefold() == "fineweb":
-        raise ValueError("FineWeb is ineligible for the Wikipedia negative pool")
-    last_accepted = None
+        raise ValueError("FineWeb is ineligible for the Wikipedia distractor pool")
+    compact_cap = min(limit, 512)
 
     def candidates():
-        for index, raw in enumerate(read_rows(path, split="train")):
+        for raw in read_rows(path, split="train"):
             p = wikipedia_row(raw)
+            title = normalized(p["title"])
             # 同一文章的其他段落也不能跨 train / dev-ext。
-            if reserved_wiki_title(p["title"]) != dev_ext or normalized(p["title"]) in train_titles:
+            if reserved_wiki_title(p["title"]) != dev_ext or title in train_titles:
                 continue
-            for line in p["text"].splitlines():
-                if index == last_accepted:
-                    break
-                if text := line.strip():
-                    yield index, {"title": p["title"], "text": text}
+            cap = limit if blake2b(title.encode(), digest_size=1).digest()[0] % 2 else compact_cap
+            lines = islice((text for line in p["text"].splitlines() if (text := line.strip())), 32)
+            yield p["title"], lines, cap
 
     rows = candidates()
     while batch := list(islice(rows, 256)):
-        ids = tokenizer([paragraph_text(p) for _, p in batch], add_special_tokens=False)["input_ids"]
-        for (index, paragraph), tokens in zip(batch, ids, strict=True):
-            if index != last_accepted and len(tokens) <= limit:
-                last_accepted = index
-                yield paragraph, len(tokens)
+        accepted = [None] * len(batch)
+        pending = range(len(batch))
+        caps = [cap for _, _, cap in batch]
+        while pending:
+            trials = []
+            for i in pending:
+                title, lines, _ = batch[i]
+                if (line := next(lines, None)) is not None:
+                    text = line if accepted[i] is None else accepted[i][0]["text"] + "\n\n" + line
+                    trials.append((i, {"title": title, "text": text}))
+            if not trials:
+                break
+            # 直接批量编码拼接结果，计入标题、分隔符和分词边界的开销。
+            lengths = _token_lengths((p for _, p in trials), tokenizer)
+            pending = []
+            for (i, p), length in zip(trials, lengths, strict=True):
+                if accepted[i] is None:
+                    if length > limit:
+                        pending.append(i)
+                        continue
+                    caps[i] = max(caps[i], length)
+                if length <= caps[i]:
+                    accepted[i] = (p, length)
+                    pending.append(i)
+        yield from (item for item in accepted if item is not None)
 
 
 def _native(raw, source):
@@ -90,6 +116,29 @@ def _native(raw, source):
     return paragraphs, supports, list(dict.fromkeys(hops)), entities
 
 
+def _qa_distractor_passages(raw_groups, tokenizer, limit, excluded_titles, seed, max_passages):
+    seen = set(excluded_titles)
+
+    def passages():
+        for name, rows in raw_groups:
+            for raw in rows:
+                paragraphs, _, _, _ = _native(raw, name)
+                for p in paragraphs:
+                    title = normalized(p["title"])
+                    if title not in seen and p["text"].strip():
+                        seen.add(title)
+                        yield p
+
+    rows = passages()
+    candidates = []
+    while batch := list(islice(rows, 256)):
+        lengths = _token_lengths(batch, tokenizer)
+        candidates.extend((p, n) for p, n in zip(batch, lengths, strict=True) if n <= limit)
+    if max_passages and len(candidates) > max_passages:
+        return sample_rows(candidates, max_passages, f"{seed}:qa-distractors")
+    return candidates
+
+
 def _random_indices(n, rng):
     # 稀疏 Fisher–Yates：每题只访问实际抽取的少数候选。
     swaps = {}
@@ -100,49 +149,88 @@ def _random_indices(n, rng):
         yield value
 
 
-def _expand(qa, wiki, lengths, entities, total, minimum, maximum, rng):
+def _expand(qa, pool, lengths, entities, total, minimum, maximum, rng, relevant_ratio=0.5):
+    if not 0 <= relevant_ratio <= 1:
+        raise ValueError("relevant_ratio must be between 0 and 1")
     paras = qa["paragraphs"]
     if total > maximum:
         raise ValueError(f"{qa['id']}: native paragraphs exceed max_tokens")
     target = rng.randint(minimum, maximum)
-    allowed = wiki.negative_filter(
-        [p["title"] for p in paras], [qa["answer"], *qa["answer_aliases"]], entities
+    allowed = pool.negative_filter(
+        [p["title"] for p in paras], [qa["answer"], *qa["answer_aliases"]]
     )
     used = set()
-    counts = Counter()
+    counts = {"relevant": 0, "random": 0}
 
     def ranked_candidates():
         query = " ".join([qa["question"], *entities])
         offset = 0
         for limit in (256, 2048, None):
-            ranked = wiki.rank(query, limit=limit)
+            ranked = pool.rank(query, limit=limit)
             yield from islice(ranked, offset, None)
             if limit is None or len(ranked) < limit:
                 return
             offset = len(ranked)
 
-    ranked = ranked_candidates()
-    uniform = _random_indices(len(wiki.passages), rng)
+    streams = {"relevant": ranked_candidates(), "random": _random_indices(len(pool.passages), rng)}
     while total < target:
-        kind = "hard" if counts["hard"] < round((len(used) + 1) / 4) else "random"
-        candidates = ranked if kind == "hard" else uniform
-        idx = next(
-            (
-                j
-                for j in candidates
-                if j not in used and allowed(j) and total + lengths[j] <= maximum
-            ),
-            None,
+        kinds = (
+            ("relevant", "random") if counts["relevant"] < round((len(used) + 1) * relevant_ratio)
+            else ("random", "relevant")
         )
-        if idx is None:
+        for kind in kinds:
+            idx = next((
+                j for j in streams[kind]
+                if j not in used and allowed(j) and total + lengths[j] <= maximum
+            ), None)
+            if idx is not None:
+                break
+        else:
             if total >= minimum:
                 break
-            raise ValueError(f"{qa['id']}: insufficient eligible Wikipedia {kind} negatives")
+            raise ValueError(f"{qa['id']}: insufficient eligible distractor passages")
         used.add(idx)
         counts[kind] += 1
-        paras.append(wiki.passages[idx])
+        paras.append(pool.passages[idx])
         total += lengths[idx]
     return total, counts
+
+
+def _filter_source(rows, seed, max_keep, model, tokenizer, model_path, device, batch_size, max_new_tokens):
+    order = list(range(len(rows)))
+    if max_keep is not None:
+        random.Random(seed).shuffle(order)
+    # 子进程按候选顺序截断配额，写出 QA 时再恢复来源行序。
+    records = [
+        {
+            "index": i, "question": row["question"],
+            "references": [row["answer"], *row.get("answer_aliases", [])],
+        }
+        for i, row in enumerate(rows[j] for j in order)
+    ]
+    if model is not None:
+        kept, stats = parametric_filter.filter_parametric_records(
+            records, model, tokenizer, batch_size=batch_size, max_new_tokens=max_new_tokens,
+            max_keep=max_keep,
+        )
+        indices = [r["index"] for r in kept]
+    else:
+        with TemporaryDirectory(prefix="lwm-parametric-") as temp:
+            input_path, output_path = Path(temp) / "candidates.jsonl", Path(temp) / "result.json"
+            with input_path.open("w", encoding="utf-8") as stream:
+                for record in records:
+                    write_row(stream, record)
+            args = [
+                "--input", str(input_path), "--output", str(output_path), "--model-path", str(model_path),
+                "--device", str(device), "--batch-size", str(batch_size),
+                "--max-new-tokens", str(max_new_tokens),
+            ]
+            if max_keep is not None:
+                args.extend(("--max-keep", str(max_keep)))
+            parametric_filter.main(args)
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+        indices, stats = result["kept_indices"], result["stats"]
+    return [rows[i] for i in sorted(order[j] for j in indices)], stats
 
 
 def build_qa_pool(
@@ -155,41 +243,37 @@ def build_qa_pool(
     max_tokens=32768,
     seed=42,
     dev_ext=False,
-    max_paragraph_tokens=512,
+    max_paragraph_tokens=2048,
     train_pool=None,
     max_per_source=None,
+    relevant_ratio=0.5,
+    include_qa_distractors=True,
+    filter_parametric=False,
+    filter_model=None,
+    filter_batch_size=64,
+    filter_max_new_tokens=32,
+    model_path=DEFAULT_MODEL_PATH,
+    device="cuda",
 ):
-    if not 1 <= min_tokens <= max_tokens or not 1 <= max_paragraph_tokens <= 512:
+    if dev_ext and filter_parametric:
+        raise ValueError("parametric filtering is forbidden for dev-ext")
+    if not 1 <= min_tokens <= max_tokens:
         raise ValueError("invalid QA token budget")
+    if not 1 <= max_paragraph_tokens <= max_tokens:
+        raise ValueError("expected 1 <= max_paragraph_tokens <= max_tokens")
+    if not 0 <= relevant_ratio <= 1:
+        raise ValueError("relevant_ratio must be between 0 and 1")
     if max_per_source is not None:
         if max_per_source < 1:
             raise ValueError("max_per_source must be positive")
         if dev_ext:
             raise ValueError("max_per_source is only used for training QA")
-    paths = [qa_path] if isinstance(qa_path, (str, Path)) else qa_path
-    sources = [source] if isinstance(source, str) else source
-    if dev_ext and list(sources) != ["musique"]:
+    paths = [qa_path] if isinstance(qa_path, (str, Path)) else list(qa_path)
+    sources = [source] if isinstance(source, str) else list(source)
+    inputs = list(zip(paths, sources, strict=True))
+    if dev_ext and sources != ["musique"]:
         raise ValueError("dev-ext requires an isolated MuSiQue dev input")
     split = "dev" if dev_ext else "train"
-    train_titles, train_ids = set(), set()
-    if train_pool is not None:
-        if not dev_ext:
-            raise ValueError("train_pool is only used for MuSiQue-dev-ext")
-        for item in read_rows(train_pool, split="train"):
-            train_ids.add(str(item["id"]))
-            train_titles.update(normalized(p["title"]) for p in item["paragraphs"])
-    lengths_by_title = {}
-
-    def passages():
-        for paragraph, length in _wiki_passages(
-            wikipedia_path, dev_ext, tokenizer, max_paragraph_tokens, train_titles
-        ):
-            lengths_by_title.setdefault(paragraph["title"], length)
-            yield paragraph
-
-    wiki = BM25(passages())
-    lengths = [lengths_by_title[p["title"]] for p in wiki.passages]
-    lengths_by_title.clear()
     folder = Path(output_dir)
     # 防止同一输出目录内以 dev-ext 覆盖训练集，反向亦然。
     metadata = folder / "preparation-qa.json"
@@ -198,13 +282,41 @@ def build_qa_pool(
     )
     if metadata.exists() and json.loads(metadata.read_text(encoding="utf-8"))["split"] != split:
         raise ValueError("train and MuSiQue-dev-ext require different output directories")
+    train_titles, train_ids = set(), set()
+    if train_pool is not None:
+        if not dev_ext:
+            raise ValueError("train_pool is only used for MuSiQue-dev-ext")
+        for item in read_rows(train_pool, split="train"):
+            train_ids.add(str(item["id"]))
+            train_titles.update(normalized(p["title"]) for p in item["paragraphs"])
+    raw_groups = [(name, list(read_rows(path, split=split))) for path, name in inputs]
+    wikipedia = {}
+    for p, length in _wiki_passages(wikipedia_path, dev_ext, tokenizer, max_paragraph_tokens, train_titles):
+        wikipedia.setdefault(normalized(p["title"]), (p, length))
+    qa_distractors = _qa_distractor_passages(
+        raw_groups, tokenizer, max_paragraph_tokens, train_titles | wikipedia.keys(), seed, len(wikipedia),
+    ) if include_qa_distractors else []
+
+    parametric_stats = Counter(evaluated=0, kept=0, filtered=0) if filter_parametric else None
+    for source_index, (name, rows) in enumerate(raw_groups):
+        source_seed = f"{seed}:{source_index}:{name}"
+        if parametric_stats is not None:
+            rows, filtered = _filter_source(
+                rows, f"{source_seed}:parametric", max_per_source, filter_model, tokenizer,
+                model_path, device, filter_batch_size, filter_max_new_tokens,
+            )
+            parametric_stats.update(filtered)
+        elif max_per_source is not None:
+            rows = sample_rows(rows, max_per_source, source_seed)
+        raw_groups[source_index] = (name, rows)
+
+    distractors = [*wikipedia.values(), *qa_distractors]
+    pool = BM25(p for p, _ in distractors)
+    lengths = [length for _, length in distractors]
     rng = random.Random(seed)
-    counts, negatives = Counter(), Counter()
+    counts, added_distractors = Counter(), Counter(relevant=0, random=0)
     with atomic_output(folder / "qa.jsonl") as stream:
-        for source_index, (path, name) in enumerate(zip(paths, sources, strict=True)):
-            rows = read_rows(path, split=split)
-            if max_per_source is not None:
-                rows = sample_rows(rows, max_per_source, f"{seed}:{source_index}:{name}")
+        for name, rows in raw_groups:
             for raw in rows:
                 paragraphs, supports, hops, entities = _native(raw, name)
                 native_lengths = [
@@ -226,25 +338,29 @@ def build_qa_pool(
                 if qa["id"] in train_ids:
                     raise ValueError(f"{qa['id']}: dev question also present in training pool")
                 qa["token_count"], added = _expand(
-                    qa, wiki, lengths, entities, sum(native_lengths), min_tokens, max_tokens, rng
+                    qa, pool, lengths, entities, sum(native_lengths), min_tokens, max_tokens, rng,
+                    relevant_ratio,
                 )
-                negatives.update(added)
+                added_distractors.update(added)
                 counts[name] += 1
                 write_row(stream, qa)
     stats = {
         "split": split,
-        "qa_inputs": [
-            {"source": name, "path": str(path)} for name, path in zip(sources, paths, strict=True)
-        ],
+        "qa_inputs": [{"source": name, "path": str(path)} for path, name in inputs],
         "tokenizer": getattr(tokenizer, "name_or_path", type(tokenizer).__name__),
         "train_pool": str(train_pool) if train_pool else None,
         "wikipedia": str(wikipedia_path),
         "min_tokens": min_tokens,
         "max_tokens": max_tokens,
+        "max_paragraph_tokens": max_paragraph_tokens,
         "max_per_source": max_per_source,
+        "relevant_ratio": relevant_ratio,
+        "include_qa_distractors": include_qa_distractors,
         "seed": seed,
         "samples": dict(counts),
-        "added_negatives": dict(negatives),
+        "distractor_pool": {"wikipedia": len(wikipedia), "qa": len(qa_distractors)},
+        "added_distractors": dict(added_distractors),
+        "parametric_filter": None if parametric_stats is None else dict(parametric_stats),
     }
     write_json(metadata, stats)
     return stats
@@ -263,12 +379,21 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--min-tokens", type=int, default=16384)
     parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument("--max-paragraph-tokens", type=int, default=2048)
     parser.add_argument("--max-per-source", type=int, default=None, help="每个 QA 输入的抽样上限")
+    parser.add_argument("--relevant-ratio", type=float, default=0.5)
+    parser.add_argument("--no-qa-distractors", action="store_true", help="不混入同 split QA 干扰段")
+    parser.add_argument("--filter-parametric", action="store_true", help="过滤基座模型可裸答的训练题")
+    parser.add_argument("--filter-batch-size", type=int, default=64)
+    parser.add_argument("--filter-max-new-tokens", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev-ext", action="store_true", help="单独构造 MuSiQue-dev-ext")
     parser.add_argument("--train-pool", help="dev-ext 附加去重所用的已构造训练 qa.jsonl")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
+    parser.add_argument("--device", default="cuda", help="裸答过滤设备")
     args = parser.parse_args(argv)
+    if args.dev_ext and args.filter_parametric:
+        raise ValueError("parametric filtering is forbidden for dev-ext")
     output = Path(args.output_dir) / "qa.jsonl"
     mode = "dev-ext" if args.dev_ext else "train"
     sources = dict.fromkeys(args.source)
@@ -288,15 +413,30 @@ def main(argv=None):
         args.max_tokens,
         args.seed,
         args.dev_ext,
+        max_paragraph_tokens=args.max_paragraph_tokens,
         train_pool=args.train_pool,
         max_per_source=args.max_per_source,
+        relevant_ratio=args.relevant_ratio,
+        include_qa_distractors=not args.no_qa_distractors,
+        filter_parametric=args.filter_parametric,
+        filter_batch_size=args.filter_batch_size,
+        filter_max_new_tokens=args.filter_max_new_tokens,
+        model_path=args.model_path,
+        device=args.device,
     )
     elapsed = time.perf_counter() - start
     samples = " ".join(f"{source}={stats['samples'].get(source, 0):,}" for source in sources)
-    negatives = stats["added_negatives"]
+    distractors = stats["added_distractors"]
+    pool = stats["distractor_pool"]
+    parametric = stats["parametric_filter"]
+    filtered = "" if parametric is None else (
+        f" parametric(kept={parametric['kept']:,}/{parametric['evaluated']:,} "
+        f"filtered={parametric['filtered']:,})"
+    )
     print(
-        f"[qa_pool] done: samples({samples}) negatives(hard={negatives.get('hard', 0):,} "
-        f"random={negatives.get('random', 0):,}) saved={output} ({elapsed:.1f}s)",
+        f"[qa_pool] done: samples({samples}) pool(wikipedia={pool['wikipedia']:,} qa={pool['qa']:,}) "
+        f"distractors(relevant={distractors['relevant']:,} random={distractors['random']:,})"
+        f"{filtered} saved={output} ({elapsed:.1f}s)",
         flush=True,
     )
     return stats
