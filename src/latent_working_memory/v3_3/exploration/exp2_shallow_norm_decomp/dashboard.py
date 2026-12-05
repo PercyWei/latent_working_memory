@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from colorsys import rgb_to_hls
 import json
 import math
 from pathlib import Path
@@ -13,9 +14,9 @@ from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     BASE_HUES as BASE_HUES,
     REGION_COLORS as REGION_COLORS,
-    REGION_LABELS as REGION_LABELS,
     SDCC_CHECKPOINT as SDCC_CHECKPOINT,
-    series_color as _series_color,
+    _hex,
+    series_color as series_color,
     stamp_vega_spec as stamp_vega_spec,
 )
 from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp import (
@@ -26,17 +27,29 @@ from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp import (
 
 VIEWS = (
     "总览与跨模型对比",
-    "投影因子归因 (B·G·C & A·S·R)",
-    "L6 → L7 跳变与 Q 漂移",
+    "单头分解与投影归因（阶段 1 & 2）",
+    "L6 → L7 跳变与 Q 漂移（阶段 3）",
     "四区构成与逐题/逐头诊断",
 )
+REGION_LABELS = {
+    "sink_or_system": "系统头",
+    "evidence_soft": "证据 soft token",
+    "distractor_soft": "干扰区",
+    "question_suffix": "问题后缀 Q",
+}
 DISTRACTOR = "distractor_soft"
+METRIC_HUES = (0.62, 0.08, 0.38, 0.83)
 FACTOR_LABELS = {
     "delta_ln_b": "Δln B",
     "delta_ln_g": "Δln G",
     "delta_ln_c": "Δln C",
 }
-OUTPUT_LOG_LABELS = {**FACTOR_LABELS, "delta_ln_post_o_norm": "Δln post_o_norm"}
+OUTPUT_LOG_LABELS = {
+    "delta_ln_b": "Δln B (投影前模长和)",
+    "delta_ln_g": "Δln G (o_proj 增益)",
+    "delta_ln_c": "Δln C (跨头同向性)",
+    "delta_ln_post_o_norm": "Δln ‖oᵖᵒˢᵗ‖₂ (区域投影后总输出)",
+}
 NO_POINTS = "当前筛选下暂无有效数据点。"
 
 
@@ -47,11 +60,6 @@ def parse_args(argv=None):
         help="实验产物根目录或 summary.json 文件",
     )
     return parser.parse_args(argv)
-
-
-def series_color(method, checkpoint, compression, variant="full"):
-    """沿用 exp1 的 checkpoint 色系和 full/text 深浅。"""
-    return _series_color(method, checkpoint, compression, variant)
 
 
 def series_label(c):
@@ -208,7 +216,15 @@ def _color_encoding(colors):
     }
 
 
-def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, log=False, pct=False):
+def _reference_line(axis, value):
+    return {
+        "mark": {"type": "rule", "strokeDash": [4, 4], "color": "#888888"},
+        "encoding": {axis: {"datum": value, "type": "quantitative"}},
+    }
+
+
+def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, log=False, pct=False,
+                y_title=None, y_domain=None, x_ref=None):
     data = [row for row in data if row["值"] is not None and math.isfinite(row["值"])
             and (not log or row["值"] > 0)]
     if not data:
@@ -218,17 +234,20 @@ def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, 
     colors = {label: color for label, color in colors.items() if label in present}
     color = _color_encoding(colors)
     y_scale = {"type": "log"} if log else {"zero": False}
-    if pct:
-        y_scale["domain"] = [0, 1]
-    x = {"field": "层", "type": "quantitative", "axis": {"tickMinStep": 1, "format": "d"}}
+    if not log and (y_domain is not None or pct):
+        y_scale["domain"] = list(y_domain) if y_domain is not None else [0, 1]
+    x = {
+        "field": "层", "type": "quantitative", "title": "层号",
+        "axis": {"tickMinStep": 1, "format": "d", "labelExpr": "'L' + datum.label"},
+    }
     if layer_range and layer_range[0] != layer_range[1]:
         x["scale"] = {"domain": list(layer_range), "nice": False}
-    y = {"field": "值", "type": "quantitative", "scale": y_scale, "title": None}
+    y = {"field": "值", "type": "quantitative", "scale": y_scale, "title": y_title}
     if pct:
         y["axis"] = {"format": ".0%"}
     encoding = {
         "x": x, "y": y, "color": color,
-        "tooltip": [{"field": "序列"}, {"field": "层"},
+        "tooltip": [{"field": "序列"}, {"field": "层", "type": "quantitative", "format": "d"},
                     {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
     }
     if dashes:
@@ -237,29 +256,29 @@ def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, 
         }
     layers = [{"mark": {"type": "line", "point": True, "strokeWidth": 2.4}, "encoding": encoding}]
     if reference is not None:
-        layers.insert(0, {
-            "mark": {"type": "rule", "strokeDash": [4, 4], "color": "#888888"},
-            "encoding": {"y": {"datum": reference}},
-        })
+        layers.insert(0, _reference_line("y", reference))
+    if x_ref is not None and layer_range is not None and layer_range[0] <= x_ref <= layer_range[1]:
+        layers.insert(0, _reference_line("x", x_ref))
     _render_vega(data, {"layer": layers, "height": 245})
 
 
-def _grouped_bar(data, colors, x_order):
+def _grouped_bar(data, colors, x_order, y_title=None, reference=None):
     if not data:
         st.info(NO_POINTS)
         return
-    _render_vega(data, {
-        "height": 260,
+    bar = {
         "mark": "bar",
         "encoding": {
             "x": {"field": "区域", "type": "nominal", "sort": x_order, "axis": {"labelAngle": 0}},
             "xOffset": {"field": "序列", "type": "nominal", "sort": list(colors)},
-            "y": {"field": "值", "type": "quantitative", "title": None},
+            "y": {"field": "值", "type": "quantitative", "title": y_title},
             "color": _color_encoding(colors),
             "tooltip": [{"field": "区域"}, {"field": "序列"},
                         {"field": "值", "type": "quantitative", "format": ".4g"}],
         },
-    })
+    }
+    spec = {"layer": [_reference_line("y", reference), bar]} if reference is not None else bar
+    _render_vega(data, {"height": 260, **spec})
 
 
 def _checkpoint_key(c):
@@ -308,54 +327,71 @@ def _layer_range(entries, default_max):
 def _value(layer, region, metric):
     if layer is None:
         return None
+    if callable(metric):
+        return metric(layer, region)
     if region is not None:
         layer = layer["regions"][region]
     return layer.get(metric) if layer is not None else None
 
 
 def _layer_chart(title, entries, metrics, layer_range, *, palette="series", reference=None,
-                 log=False, pct=False):
+                 log=False, pct=False, caption=None, y_title=None, y_domain=None, x_ref=None):
     """为层指标生成稳定顺序的系列，保留 full/text 及同图指标的线型区分。"""
     st.markdown(f"**{title}**")
+    if caption:
+        st.caption(caption)
     region_colors = dict(zip(REGIONS, REGION_COLORS, strict=True))
     styles = (([1, 0], [6, 4]), ([2, 3], [8, 3, 2, 3]))
-    data, colors, dashes, region_order = [], {}, {}, {}
+    compact = palette in ("region", "metric")
+    data, colors, dashes, metric_order = [], {}, {}, {}
     for entry in sorted(entries, key=lambda e: (*_checkpoint_key(e["condition"]),
                                                 e["condition"]["clock"],
                                                 e["condition"]["variant"])):
         c = entry["condition"]
         base = series_label(c)
+        control = c["variant"] == "text"
         for index, (region, field, label) in enumerate(metrics):
             name = f"{base} · {label}" if label else base
-            if palette == "region":
+            if compact:
                 name = f"{label} · {c['variant']}"
                 if c["clock"] == "oracle":
                     name += " · Oracle"
-                colors[name] = region_colors.get(region, "#666666")
-                region_order[name] = index
+                metric_order[name] = index
+            if palette == "metric":
+                colors[name] = _hex(METRIC_HUES[index], 0.66 if control else 0.40)
+            elif palette == "region":
+                color = region_colors.get(region, "#666666")
+                if control:
+                    hue, lightness, saturation = rgb_to_hls(
+                        *(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+                    )
+                    color = _hex(hue, lightness + (1 - lightness) * 0.35, saturation)
+                colors[name] = color
             else:
                 colors[name] = series_color(*_checkpoint_key(c), c["variant"])
-            style = 0 if palette == "region" else index % len(styles)
-            dashes[name] = styles[style][c["variant"] == "text"]
+            style = 0 if compact else index % len(styles)
+            dashes[name] = styles[style][control]
             data.extend(
                 {"序列": name, "层": layer["layer"], "值": _value(layer, region, field)}
                 for layer in entry["layers"]
                 if layer_range[0] <= layer["layer"] <= layer_range[1]
             )
-    if palette == "region":
-        # 每个区域的两种对照在图例中相邻。
-        colors = {name: colors[name] for name in sorted(colors, key=region_order.__getitem__)}
+    if compact:
+        colors = {name: colors[name] for name in sorted(colors, key=metric_order.__getitem__)}
     _line_chart(data, colors, dashes=dashes, layer_range=layer_range, reference=reference,
-                log=log, pct=pct)
+                log=log, pct=pct, y_title=y_title, y_domain=y_domain, x_ref=x_ref)
 
 
 def _render_overview(entries, paired):
-    k = _select_k(entries)
+    k_col, layer_col, log_col = st.columns((1, 2, 1))
+    with k_col:
+        k = _select_k(entries)
     if k is None:
         return
     entries = [entry for entry in entries if k_label(entry["condition"]) == k]
-    layer_range = _layer_range(entries, 15)
-    log = st.checkbox("模长使用对数纵轴")
+    with layer_col:
+        layer_range = _layer_range(entries, 15)
+    log = log_col.checkbox("模长使用对数纵轴")
     pairs = {pair["full"]: pair["l4_l6"] for pair in paired}
     settings = defaultdict(dict)
     for entry in entries:
@@ -380,26 +416,77 @@ def _render_overview(entries, paired):
             "L7 Q 逐位置漂移余弦": _value(l7, None, "q_drift_cosine_mean"),
             "L7 问题后缀注意力占比": _value(l7, "question_suffix", "mass"),
         })
-    st.caption("L4–L6 的倍率与对数差使用同题 full/text 配对。L6 → L7 跳变与 L7 指标取自 full。")
+    st.caption(
+        "L4–L6 倍率与对数差为阶段 2 的同题 full/text 配对统计。"
+        "L7−L6 的 Q 模长比差值和 L7 的 Q 漂移余弦属于阶段 3，"
+        "L7 问题后缀注意力占比属于阶段 1，三项均取自 full。"
+    )
     st.dataframe(rows, hide_index=True, column_config={
         "L7 问题后缀注意力占比": st.column_config.NumberColumn(format="percent"),
     })
 
-    charts = (
-        ("整体投影前 L2", None, "total_pre_o_norm", log, False),
-        ("整体投影后 L2", None, "total_post_o_norm", log, False),
-        ("干扰区投影后 L2", DISTRACTOR, "post_o_norm", log, False),
-        ("问题后缀残差 L2", "question_suffix", "residual_norm", log, False),
-        ("干扰区注意力占比 A", DISTRACTOR, "mass", False, True),
-        ("干扰区无权 Value 方向偏置", DISTRACTOR, "unweighted_r_bias", False, False),
+    st.caption("同色系区分 checkpoint；深色实线 = full（软干扰），浅色虚线 = text（等长普通 token 对照）。")
+    output_charts = (
+        (
+            "整体投影前平均模长", None, "total_pre_o_norm", "逐头平均 L2 模长",
+            "末位 token T 读取整个可见序列后的投影前输出，逐查询头取 L2 模长再平均。",
+            {"log": log},
+        ),
+        (
+            "整体投影后输出模长", None, "total_post_o_norm", "整体输出 L2 模长",
+            "末位 token T 经 `o_proj` 后的整体注意力输出 L2 模长，包含投影偏置。",
+            {"log": log},
+        ),
+        (
+            "干扰区 · 投影后输出模长", DISTRACTOR, "post_o_norm", "区域输出 L2 模长",
+            r"阶段 2 的 $\|\mathbf o_r^{\mathrm{post}}\|_2$，衡量干扰区写入 T 的合并输出幅度。",
+            {"log": log},
+        ),
+        (
+            "问题后缀 Q · 残差流模长", "question_suffix", "residual_norm", "平均残差 L2 模长",
+            "阶段 3 在每层 `input_layernorm` 前对 Q 各位置的残差向量取 L2 模长并平均。",
+            {"log": log},
+        ),
     )
-    for left in range(0, len(charts), 2):
-        for col, (title, region, field, log_axis, pct) in zip(
-            st.columns(2), charts[left:left + 2], strict=True,
-        ):
-            with col:
-                _layer_chart(title, entries, [(region, field, "")], layer_range,
-                             log=log_axis, pct=pct)
+    stage1_charts = (
+        (
+            "区域注意力占比", "mass", "注意力占比",
+            r"$\bar A_r$ 为查询头平均的区域注意力份额，越高表示干扰区分得的权重越多。",
+            {"pct": True, "y_domain": (0, 1)},
+        ),
+        (
+            "区域加权 Value 模长", "s_attn", "加权 Value 模长",
+            r"$\bar S_r^{\mathrm{attn}}$ 为查询头平均的加权 Value 模长，反映 T 所读位置的典型幅度。",
+            {"log": log},
+        ),
+        (
+            "区域加权 Value 同向性", "r_attn", "加权 Value 同向性",
+            r"$\bar R_r^{\mathrm{attn}}$ 衡量注意力加权后 Value 的方向一致程度，越接近 1 抵消越少。",
+            {"y_domain": (0, 1)},
+        ),
+        (
+            "区域无权 Value 方向偏置比", "unweighted_r_bias", "无权 Value 方向偏置比",
+            r"$\bar R_r^{\mathrm{unw}}$ 按 KV 头平均区域内等权 Value 的同向性，反映区域自带的方向偏置。",
+            {"y_domain": (0, 1)},
+        ),
+    )
+    for section, charts in (
+        ("全局输出与残差总览", output_charts),
+        ("跨模型阶段 1 干扰区核心对照", [
+            (f"干扰区 · {title}", DISTRACTOR, field, y_title, caption, options)
+            for title, field, y_title, caption, options in stage1_charts
+        ]),
+    ):
+        st.subheader(section)
+        for left in range(0, len(charts), 2):
+            for col, (title, region, field, y_title, caption, options) in zip(
+                st.columns(2), charts[left:left + 2], strict=True,
+            ):
+                with col:
+                    _layer_chart(
+                        f"{title} ({field})", entries, [(region, field, "")], layer_range,
+                        caption=caption, y_title=y_title, **options,
+                    )
 
 
 def _share_pair(values, top):
@@ -407,57 +494,186 @@ def _share_pair(values, top):
     return " / ".join("—" if share is None else f"{share:.1%}" for share in shares)
 
 
+def _norm_ratio(layer, region):
+    weighted = _value(layer, region, "s_attn")
+    unweighted = _value(layer, region, "unweighted_v_norm")
+    if weighted is None or unweighted in (None, 0) or not all(map(math.isfinite, (weighted, unweighted))):
+        return None
+    ratio = weighted / unweighted
+    return ratio if math.isfinite(ratio) else None
+
+
+def _alignment_difference(layer, region):
+    weighted = _value(layer, region, "r_attn")
+    unweighted = _value(layer, region, "unweighted_r_bias")
+    if weighted is None or unweighted is None or not all(map(math.isfinite, (weighted, unweighted))):
+        return None
+    difference = weighted - unweighted
+    return difference if math.isfinite(difference) else None
+
+
+def _render_value_comparisons(entries, region, layer_range, log):
+    label = REGION_LABELS[region]
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            f"{label} · Value 模长对照：区域加权 (s_attn) vs 区域无权 (unweighted_v_norm)",
+            entries, ((region, "s_attn", "加权模长"), (region, "unweighted_v_norm", "无权模长")),
+            layer_range, palette="metric", log=log, y_title="Value 模长",
+            caption=(
+                r"$\bar S_r^{\mathrm{attn}}$ 衡量查询头注意力加权后所读位置的典型模长，"
+                r"$\bar V_r^{\mathrm{unw}}$ 为所有实际位置等权统计的 KV 头平均模长。"
+                "加权曲线高于无权曲线时，注意力偏向高模长位置。"
+            ),
+        )
+    with right:
+        _layer_chart(
+            f"{label} · Value 同向性对照：区域加权 (r_attn) vs 区域无权 (unweighted_r_bias)",
+            entries, ((region, "r_attn", "加权同向性"), (region, "unweighted_r_bias", "无权方向偏置比")),
+            layer_range, palette="metric", y_title="Value 同向性", y_domain=(0, 1),
+            caption=(
+                r"$\bar R_r^{\mathrm{attn}}$ 为加权 Value 的方向一致程度，"
+                r"$\bar R_r^{\mathrm{unw}}$ 为 KV 头内等权 Value 的方向偏置比。"
+                "两者越接近 1，各位置的 Value 向量抵消越少。"
+            ),
+        )
+
+
 def _render_factors(entries, paired):
     groups, labels = _checkpoint_groups(entries)
-    selected = st.selectbox("Checkpoint", sorted(groups), format_func=labels.__getitem__)
-    entries = _select_clock(groups[selected])
-    k = _select_k(entries, nonzero=True)
+    checkpoint_col, k_col, region_col = st.columns((3, 1, 1))
+    selected = checkpoint_col.selectbox("Checkpoint", sorted(groups), format_func=labels.__getitem__)
+    with k_col:
+        entries = _select_clock(groups[selected])
+        k = _select_k(entries, nonzero=True)
     if k is None:
         return
     entries = [entry for entry in entries if k_label(entry["condition"]) == k]
-    region = st.selectbox("对照区域", REGIONS, index=REGIONS.index(DISTRACTOR),
-                          format_func=REGION_LABELS.__getitem__)
-    layer_range = _layer_range(entries, 15)
+    region = region_col.selectbox(
+        "对照区域", REGIONS, index=REGIONS.index(DISTRACTOR), format_func=REGION_LABELS.__getitem__,
+    )
+    layer_col, log_col = st.columns((3, 1))
+    with layer_col:
+        layer_range = _layer_range(entries, 15)
+    log = log_col.checkbox("模长使用对数纵轴")
+    label = REGION_LABELS[region]
+
+    st.subheader("阶段 1：单头读出分解与 Value 几何特征")
+    st.caption(
+        r"单头读出满足 $\|\mathbf o_{h,r}\|_2 = A_{h,r} S^{\mathrm{attn}}_{h,r} R^{\mathrm{attn}}_{h,r}$。"
+        "对照图以蓝、橙区分指标，同色系深色实线表示 full，浅色虚线表示 text。"
+    )
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            f"{label} · 区域注意力占比 (mass)", entries, ((region, "mass", "注意力占比"),),
+            layer_range, palette="metric", pct=True, y_domain=(0, 1), y_title="注意力占比",
+            caption=r"$\bar A_r$ 为分配给该区域的注意力份额，按查询头取均值。",
+        )
+    with right:
+        _layer_chart(
+            f"{label} · 区域投影前平均模长 (pre_o_norm)", entries,
+            ((region, "pre_o_norm", "投影前平均模长"),), layer_range,
+            palette="metric", log=log, y_title="平均输出 L2 模长",
+            caption=r"$\bar O^{\mathrm{pre}}_r = B_r / H_q$ 为各查询头进入 `o_proj` 前的区域读出模长均值。",
+        )
+    _render_value_comparisons(entries, region, layer_range, log)
+
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            f"{label} · Value 模长加权/无权比 (s_attn / unweighted_v_norm)", entries,
+            ((region, _norm_ratio, "模长加权/无权比"),), layer_range,
+            palette="metric", reference=1, y_title="加权 / 无权比",
+            caption=(
+                r"$\bar S_r^{\mathrm{attn}} / \bar V_r^{\mathrm{unw}}$ 大于 1 时注意力偏向高模长位置，"
+                "接近 1 时读出幅度主要由区域整体尺度决定，小于 1 时注意力偏向低模长位置。"
+            ),
+        )
+    with right:
+        _layer_chart(
+            f"{label} · Value 同向性加权−无权差 (r_attn − unweighted_r_bias)", entries,
+            ((region, _alignment_difference, "同向性加权−无权差"),), layer_range,
+            palette="metric", reference=0, y_title="加权 − 无权差",
+            caption=(
+                r"$\bar R_r^{\mathrm{attn}} - \bar R_r^{\mathrm{unw}}$ 大于 0 时注意力增强方向一致性，"
+                "接近 0 时同向性主要由原始 Value 偏置决定。"
+            ),
+        )
+    with st.expander("展开：阶段 1 逐层数值对照表（full vs text）", expanded=False):
+        fields = ("mass", "pre_o_norm", "s_attn", "unweighted_v_norm", "r_attn", "unweighted_r_bias")
+        rows = [
+            {
+                "层号": f"L{layer['layer']}", "条件": entry["condition"]["variant"],
+                **{field: _value(layer, region, field) for field in fields},
+                "模长加权/无权比": _norm_ratio(layer, region),
+                "同向性加权−无权差": _alignment_difference(layer, region),
+            }
+            for entry in entries for layer in entry["layers"]
+            if layer_range[0] <= layer["layer"] <= layer_range[1]
+        ]
+        rows.sort(key=lambda row: (int(row["层号"][1:]), row["条件"]))
+        st.dataframe(rows, hide_index=True, column_config={
+            "mass": st.column_config.NumberColumn(format="percent"),
+        })
+
     by_id = {entry["id"]: entry for entry in entries}
     pair = next((p for p in paired if p["full"] in by_id and p["text"] in by_id), None)
-
-    st.subheader("o_proj 三因子对数归因")
-    st.caption("输出模长 = B · G · C。对数差为同题 full/text 的 ln 比值均值。")
+    st.subheader("阶段 2：经 o_proj 合并多头后的三因子分解与配对归因")
+    st.caption(
+        r"$\|\mathbf o_r^{\mathrm{post}}\|_2 = B_r G_r C_r$，"
+        r"$\Delta\ln\|\mathbf o_r^{\mathrm{post}}\|_2 = \Delta\ln B_r + \Delta\ln G_r + \Delta\ln C_r$。"
+        "按同题同层对 full/text 取自然对数差，再对有效配对取平均。"
+    )
     if pair is None:
         st.info("当前条件缺少 full/text 同题配对。")
     else:
         colors = dict(zip(OUTPUT_LOG_LABELS.values(), REGION_COLORS, strict=True))
-        st.markdown(f"**{REGION_LABELS[region]} · 逐层对数差**")
-        line = [{"序列": label, "层": layer["layer"], "值": _value(layer, region, field)}
+        left, right = st.columns(2)
+        with left:
+            st.markdown(f"**{label} · 逐层三因子对数差 (Δln B / Δln G / Δln C / Δln post_o_norm)**")
+            st.caption("每层正值表示 full 提高该因子或合并输出的模长倍率，负值表示降低倍率。")
+            line = [
+                {"序列": series, "层": layer["layer"], "值": _value(layer, region, field)}
                 for layer in pair["layers"] if layer_range[0] <= layer["layer"] <= layer_range[1]
-                for field, label in OUTPUT_LOG_LABELS.items()]
-        _line_chart(line, colors, layer_range=layer_range, reference=0)
-        st.markdown("**L4–L6 四区合并对照**")
-        bars = [
-            {"区域": REGION_LABELS[name], "序列": label, "值": value}
-            for name in REGIONS for field, label in FACTOR_LABELS.items()
-            if (value := _value(pair["l4_l6"], name, field)) is not None
-        ]
-        _grouped_bar(bars, {label: colors[label] for label in FACTOR_LABELS.values()},
-                     list(REGION_LABELS.values()))
+                for field, series in OUTPUT_LOG_LABELS.items()
+            ]
+            _line_chart(line, colors, layer_range=layer_range, reference=0, y_title="Δln (full / text)")
+        with right:
+            st.markdown("**L4–L6 四区三因子对数差对照 (Δln B / Δln G / Δln C)**")
+            st.caption("各区域合并 L4–L6 的有效配对，用于比较放大或抵消主要发生在哪个因子。")
+            bars = [
+                {"区域": REGION_LABELS[name], "序列": OUTPUT_LOG_LABELS[field], "值": value}
+                for name in REGIONS for field in FACTOR_LABELS
+                if (value := _value(pair["l4_l6"], name, field)) is not None
+            ]
+            _grouped_bar(
+                bars, {OUTPUT_LOG_LABELS[field]: colors[OUTPUT_LOG_LABELS[field]] for field in FACTOR_LABELS},
+                list(REGION_LABELS.values()), reference=0, y_title="L4–L6 平均 Δln",
+            )
 
-    st.subheader("投影前注意力几何")
-    geometry = (
-        ("注意力占比 A", [("mass", "")], True),
-        ("Value 模长", [("s_attn", "加权 S"), ("unweighted_v_norm", "无权")], False),
-        ("Value 方向同向性", [("r_attn", "加权 R"), ("unweighted_r_bias", "无权")], False),
-        ("逐头输出集中度", [("top1_head_share", "Top 1"), ("top4_head_share", "Top 4")], True),
-    )
-    for left in range(0, len(geometry), 2):
-        for col, (title, fields, pct) in zip(st.columns(2), geometry[left:left + 2], strict=True):
-            with col:
-                _layer_chart(title, entries, [(region, field, label) for field, label in fields],
-                             layer_range, pct=pct)
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            f"{label} · 区域投影后输出模长 (post_o_norm)", entries,
+            ((region, "post_o_norm", "投影后输出模长"),), layer_range,
+            palette="metric", log=log, y_title="区域输出 L2 模长",
+            caption=r"$\|\mathbf o_r^{\mathrm{post}}\|_2$ 为各头经 `o_proj` 投影并相加后的区域输出模长。",
+        )
+    with right:
+        _layer_chart(
+            f"{label} · 投影后逐头输出集中度 (top1_head_share vs top4_head_share)", entries,
+            ((region, "top1_head_share", "Top 1"), (region, "top4_head_share", "Top 4")),
+            layer_range, palette="metric", pct=True, y_domain=(0, 1), y_title="逐头投影模长占比",
+            caption=(
+                r"最大一项和前四项 $\|\mathbf p_{h,r}\|_2$ 之和分别占全部头投影模长之和的比例。"
+                "占比越高，输出越集中于少数头。"
+            ),
+        )
 
-    st.subheader("完整归因表")
     if pair is None:
-        st.info("当前筛选下暂无归因数据。")
         return
+    st.subheader("完整归因表")
     st.caption("L4–L6 合并三层配对。Top 1 与 Top 4 按 full / text 顺序显示。")
     layers = {layer["layer"]: layer for layer in pair["layers"]}
     table_layers = [(f"L{layer}", layers.get(layer)) for layer in range(4, 8)]
@@ -496,12 +712,12 @@ def _jump_table(entries):
                 "整体 LSE": _value(layer, None, "lse_all"),
             }
             for region in REGIONS:
-                for field, metric_label in (("lse", "LSE"), ("eff_per_token_logit", "逐词有效 logit")):
+                for field, metric_label in (("lse", "LSE"), ("eff_per_token_logit", "逐 token 有效 logit")):
                     row[f"{REGION_LABELS[region]} {metric_label}"] = _value(layer, region, field)
             row.update({
-                "干扰投影 L2": _value(layer, "distractor_soft", "post_o_norm"),
+                "干扰区投影后输出模长": _value(layer, DISTRACTOR, "post_o_norm"),
                 "Q 逐位置漂移余弦": _value(layer, None, "q_drift_cosine_mean"),
-                "T 漂移余弦": _value(layer, None, "q_drift_cosine_last"),
+                "末位 token T 漂移余弦": _value(layer, None, "q_drift_cosine_last"),
                 "Q 模长比": _value(layer, None, "q_norm_ratio_vs_k0"),
                 "Q 内部余弦": _value(layer, None, "q_intra_cosine"),
             })
@@ -517,53 +733,78 @@ def _jump_table(entries):
 def _render_jump(entries):
     """比较跨模型的 Q 漂移，并细看一个 checkpoint 的残差与打分。"""
     groups, labels = _checkpoint_groups(entries)
-    checkpoints = st.multiselect(
-        "选择 checkpoint", list(groups), default=list(groups), format_func=labels.__getitem__
-    )
+    checkpoint_col, clock_col, k_col = st.columns([3, 1, 1])
+    with checkpoint_col:
+        checkpoints = st.multiselect(
+            "选择 checkpoint", list(groups), default=list(groups), format_func=labels.__getitem__,
+        )
     if not checkpoints:
         st.info("请选择至少一个 checkpoint。")
         return
-    selected = _select_clock([entry for checkpoint in checkpoints for entry in groups[checkpoint]])
-    k = _select_k(selected)
+    with clock_col:
+        selected = _select_clock([entry for checkpoint in checkpoints for entry in groups[checkpoint]])
+    with k_col:
+        k = _select_k(selected)
     selected = [entry for entry in selected if k_label(entry["condition"]) == k]
     available, _ = _checkpoint_groups(selected)
-    checkpoint = st.selectbox("四区细看 checkpoint", list(available), format_func=labels.__getitem__)
+    focus_col, range_col, log_col = st.columns([3, 2, 1])
+    with focus_col:
+        checkpoint = st.selectbox("四区细看 checkpoint", list(available), format_func=labels.__getitem__)
+    with range_col:
+        layer_range = _layer_range(selected, 12)
+    with log_col:
+        log = st.checkbox("残差模长使用对数纵轴")
     focus = available[checkpoint]
-    layer_range = _layer_range(selected, 12)
-    log = st.checkbox("残差模长使用对数坐标")
 
+    st.caption("竖向虚线标记 L6 → L7 的跨层边界。")
     left, right = st.columns(2)
     with left:
         _layer_chart(
-            "Q 模长比（相对 k=0）", selected,
-            ((None, "q_norm_ratio_vs_k0", "Q 模长比"),), layer_range, reference=1,
+            "Q 模长比（相对 k=0） (q_norm_ratio_vs_k0)", selected,
+            ((None, "q_norm_ratio_vs_k0", "Q 模长比"),), layer_range, reference=1, x_ref=6.5,
+            caption="同题当前 Q 的平均残差流模长除以 k=0 的平均模长。高于 1 表示模长膨胀。",
+            y_title="当前 / k=0 模长比",
         )
     with right:
         _layer_chart(
-            "Q 漂移余弦（相对 k=0）", selected,
+            "Q 漂移余弦 (q_drift_cosine_mean / q_drift_cosine_last)", selected,
             ((None, "q_drift_cosine_mean", "Q 逐位置平均"),
-             (None, "q_drift_cosine_last", "末位词元 T")), layer_range,
+             (None, "q_drift_cosine_last", "末位 token T")), layer_range,
+            palette="metric" if len(available) == 1 else "series", reference=1, x_ref=6.5,
+            caption="同题同位置相对 k=0 的余弦，分别展示 Q 全部位置的均值与末位 token T。"
+                    "越接近 1，方向越接近无干扰基准。",
+            y_title="相对 k=0 的余弦",
         )
     left, right = st.columns(2)
     with left:
         _layer_chart(
-            "四区残差流模长", focus, _region_metrics("residual_norm"),
-            layer_range, palette="region", log=log,
+            "四区残差流模长 (residual_norm)", focus, _region_metrics("residual_norm"),
+            layer_range, palette="region", log=log, x_ref=6.5,
+            caption="各区域在 `input_layernorm` 前的逐 token L2 模长均值，用于观察哪一区域随深度变大。",
+            y_title="残差流平均 L2 模长",
         )
     with right:
         _layer_chart(
-            "Q 内部余弦", selected, ((None, "q_intra_cosine", "Q 内部余弦"),), layer_range,
+            "Q 内部余弦 (q_intra_cosine)", selected, ((None, "q_intra_cosine", "Q 内部余弦"),),
+            layer_range, x_ref=6.5, y_title="位置间平均余弦",
+            caption="同层 Q 内不同位置的两两余弦均值。值增大表示问题内各位置的隐态方向趋同。",
         )
     left, right = st.columns(2)
     with left:
         _layer_chart(
-            "整体与四区 LSE", focus, [(None, "lse_all", "整体"), *_region_metrics("lse")],
-            layer_range, palette="region",
+            "整体与四区注意力得分 LSE (lse_all / lse)", focus,
+            [(None, "lse_all", "整体"), *_region_metrics("lse")], layer_range, palette="region",
+            x_ref=6.5, y_title="平均 log-sum-exp",
+            caption="对全序列或各区域的注意力得分逐头取 log-sum-exp，再对头取均值。"
+                    "区域 LSE 越大，对 softmax 分母的竞争权重越高。",
         )
     with right:
         _layer_chart(
-            "四区逐词有效 logit", focus, _region_metrics("eff_per_token_logit"),
-            layer_range, palette="region",
+            "四区逐 token 有效 logit (eff_per_token_logit)", focus,
+            _region_metrics("eff_per_token_logit"), layer_range, palette="region",
+            x_ref=6.5, y_title="逐 token 有效 logit",
+            caption=r"区域 `lse` 减去区域实际位置数的自然对数 $\ln |\mathcal I_r|$，"
+                    "用来比较不同长度区域的单位置注意力吸引力。",
         )
     _jump_table(selected)
 
@@ -591,7 +832,7 @@ def _stacked_mass(entry):
                 "axis": {"labelAngle": 0, "labelExpr": "'L' + datum.label"},
             },
             "y": {
-                "field": "注意力占比", "type": "quantitative", "stack": "zero",
+                "field": "注意力占比", "type": "quantitative", "title": "区域注意力占比", "stack": "zero",
                 "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"},
             },
             "color": {
@@ -610,11 +851,11 @@ def _stacked_mass(entry):
 
 
 HEAD_METRIC_LABELS = {
-    "head_post_norm": "投影后 L2",
-    "head_pre_norm": "投影前 L2",
-    "head_mass": "注意力占比 A",
-    "head_s_attn": "加权 Value 模长 S",
-    "head_r_attn": "加权 Value 同向性 R",
+    "head_post_norm": "单头投影后输出模长 ‖p‖₂",
+    "head_pre_norm": "单头投影前输出模长 ‖o‖₂",
+    "head_mass": "单头注意力占比 A",
+    "head_s_attn": "单头加权 Value 模长 S",
+    "head_r_attn": "单头加权 Value 同向性 R",
 }
 
 
@@ -659,7 +900,7 @@ def _head_heatmap(data, metric, upper):
     })
 
 
-def _render_question(entries, records, layer_range):
+def _render_question(entries, records, layer_range, log):
     st.subheader("逐题下钻")
     question_ids = sorted({qid for records_for_entry in records.values() for qid in records_for_entry})
     if not question_ids:
@@ -677,19 +918,37 @@ def _render_question(entries, records, layer_range):
             st.json(context, expanded=False)
 
     question_entries = [{**entry, "layers": row["layers"], "samples": 1} for entry, row in matches]
-    charts = (
-        ("整体投影后 L2", None, "total_post_o_norm"),
-        ("干扰区投影后 L2", "distractor_soft", "post_o_norm"),
-        ("干扰区注意力占比", "distractor_soft", "mass"),
-        ("Q 模长比（相对 k=0）", None, "q_norm_ratio_vs_k0"),
-    )
-    for start in range(0, len(charts), 2):
-        for col, (title, region, field) in zip(st.columns(2), charts[start:start + 2], strict=True):
-            with col:
-                _layer_chart(
-                    title, question_entries, ((region, field, title),), layer_range,
-                    pct=field == "mass", reference=1 if field == "q_norm_ratio_vs_k0" else None,
-                )
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            "整体投影后输出模长 (total_post_o_norm)", question_entries,
+            [(None, "total_post_o_norm", "整体")], layer_range, palette="metric", log=log,
+            caption="本题末位 token T 经 `o_proj` 后含偏置的整体 L2 模长。",
+            y_title="整体输出 L2 模长",
+        )
+    with right:
+        _layer_chart(
+            "干扰区 · 区域投影后输出模长 (post_o_norm)", question_entries,
+            [(DISTRACTOR, "post_o_norm", "干扰区")], layer_range, palette="metric", log=log,
+            caption=r"本题干扰区经 `o_proj` 合并多头后的输出模长 $\|\mathbf o_r^{\mathrm{post}}\|_2$。",
+            y_title="区域输出 L2 模长",
+        )
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            "干扰区 · 区域注意力占比 (mass)", question_entries,
+            [(DISTRACTOR, "mass", "干扰区")], layer_range, palette="metric", pct=True, y_domain=(0, 1),
+            caption=r"本题末位 token T 各查询头分配给干扰区的注意力份额均值 $\bar A_r$。",
+            y_title="区域注意力占比",
+        )
+    with right:
+        _layer_chart(
+            "Q 模长比（相对 k=0） (q_norm_ratio_vs_k0)", question_entries,
+            [(None, "q_norm_ratio_vs_k0", "Q 模长比")], layer_range, palette="metric", reference=1,
+            caption="本题当前 Q 的平均残差流模长与 k=0 基准之比。高于 1 表示模长膨胀。",
+            y_title="当前 / k=0 模长比",
+        )
+    _render_value_comparisons(question_entries, DISTRACTOR, layer_range, log)
 
 
 def _render_diagnostics(entries, dashboard):
@@ -701,8 +960,10 @@ def _render_diagnostics(entries, dashboard):
     selected = [entry for entry in selected if k_label(entry["condition"]) == k]
     by_variant = {entry["condition"]["variant"]: entry for entry in selected}
     layer_range = _layer_range(selected, None)
+    log = st.checkbox("模长使用对数纵轴")
 
-    st.subheader("四区注意力占比")
+    st.subheader("四区注意力构成 (mass)")
+    st.caption(r"每层堆叠四区的区域注意力占比 $\bar A_r$，总和为 100%。")
     for col, variant in zip(st.columns(2), ("full", "text"), strict=True):
         with col:
             st.markdown(f"**{variant}**")
@@ -712,9 +973,20 @@ def _render_diagnostics(entries, dashboard):
                 _stacked_mass({**by_variant[variant], "layers": filtered_layers})
             else:
                 st.info(f"当前档位暂无 {variant} 条件。")
-    _layer_chart(
-        "四区投影后输出模长", selected, _region_metrics("post_o_norm"), layer_range, palette="region",
-    )
+    st.caption("色相区分四区。同一区域用深色实线表示 full、浅色虚线表示 text。")
+    left, right = st.columns(2)
+    with left:
+        _layer_chart(
+            "四区注意力占比 (mass)", selected, _region_metrics("mass"), layer_range,
+            palette="region", pct=True, y_domain=(0, 1), y_title="区域注意力占比",
+            caption=r"逐区对照末位 token T 的区域注意力占比 $\bar A_r$，观察 full 与 text 的分配差异。",
+        )
+    with right:
+        _layer_chart(
+            "四区投影后输出模长 (post_o_norm)", selected, _region_metrics("post_o_norm"),
+            layer_range, palette="region", log=log, y_title="区域输出 L2 模长",
+            caption=r"对照四区各自经 `o_proj` 合并多头后的输出模长 $\|\mathbf o_r^{\mathrm{post}}\|_2$。",
+        )
 
     if not dashboard["has_records"]:
         st.info("当前为汇总模式。传入含 records.jsonl 的完整产物目录即可查看逐头热力图与逐题下钻。")
@@ -725,6 +997,8 @@ def _render_diagnostics(entries, dashboard):
         "干扰区逐头指标", list(HEAD_METRIC_LABELS),
         format_func=lambda field: f"{HEAD_METRIC_LABELS[field]} ({field})",
     )
+    st.caption(f"{HEAD_METRIC_LABELS[metric]} (`{metric}`) 按层和查询头对有效题目取均值。"
+               "full 与 text 共用色标，可直接比较同一层的各头强度。")
     mode = st.radio("热力图模式", ("full", "text", "并排对比"), index=2, horizontal=True)
     variants = ("full", "text") if mode == "并排对比" else (mode,)
     panels = {}
@@ -737,7 +1011,8 @@ def _render_diagnostics(entries, dashboard):
         with col:
             st.markdown(f"**{variant}**")
             _head_heatmap(points, metric, upper)
-    _render_question(selected, records, layer_range)
+    _render_question(selected, records, layer_range, log)
+
 
 def main(argv=None):
     args = parse_args(argv)

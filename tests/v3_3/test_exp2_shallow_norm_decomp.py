@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+from peft import LoraConfig, get_peft_model
+from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 import torch
-from peft import LoraConfig, get_peft_model
 from transformers import DynamicCache, MistralConfig, MistralForCausalLM, Qwen3Config, Qwen3ForCausalLM
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
@@ -291,8 +292,8 @@ DASHBOARD_MODELS = {
 }
 DASHBOARD_VIEWS = (
     "总览与跨模型对比",
-    "投影因子归因 (B·G·C & A·S·R)",
-    "L6 → L7 跳变与 Q 漂移",
+    "单头分解与投影归因（阶段 1 & 2）",
+    "L6 → L7 跳变与 Q 漂移（阶段 3）",
     "四区构成与逐题/逐头诊断",
 )
 
@@ -398,13 +399,16 @@ def test_dashboard_cli_and_palette():
         "report/summary.json"
     )
     assert dashboard.k_label({"clock": "s", "k": "all"}) == "all"
+    assert dashboard.REGION_LABELS == {
+        "sink_or_system": "系统头",
+        "evidence_soft": "证据 soft token",
+        "distractor_soft": "干扰区",
+        "question_suffix": "问题后缀 Q",
+    }
     mistral, qwen = DASHBOARD_MODELS
     full = dashboard.series_color("icae", mistral, "cr4", "full")
     text_color = dashboard.series_color("icae", mistral, "cr4", "text")
-    full_hls, text_hls = [
-        rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
-        for color in (full, text_color)
-    ]
+    full_hls, text_hls = _hls(full), _hls(text_color)
     assert full_hls[0] == pytest.approx(text_hls[0], abs=0.005)
     assert (full_hls[1], text_hls[1]) == pytest.approx((0.40, 0.66), abs=0.005)
     colors = {
@@ -471,6 +475,86 @@ def test_dashboard_loads_summary_from_directory_or_file(dashboard_artifacts):
     )
 
 
+def _hls(color):
+    return rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
+
+
+def _chart_by_title(app, *fragments):
+    charts = [
+        chart for column in app.columns
+        if any(all(fragment in block.value for fragment in fragments) for block in column.markdown)
+        for chart in column.get("vega_lite_chart")
+    ]
+    assert len(charts) == 1, fragments
+    return charts[0]
+
+
+def _assert_metric_palette(spec):
+    encoding = next(layer["encoding"] for layer in spec["layer"] if layer["mark"]["type"] == "line")
+    colors = encoding["color"]["scale"]
+    labels = colors["domain"]
+    assert len(labels) == 4
+    assert encoding["color"]["legend"]["values"] == labels
+    metrics = [label.removesuffix(" · full") for label in labels[::2]]
+    assert labels == [f"{metric} · {variant}" for metric in metrics for variant in ("full", "text")]
+    assert len(set(metrics)) == 2
+    assert encoding["strokeDash"]["scale"] == {"domain": labels, "range": [[1, 0], [6, 4]] * 2}
+    hues = []
+    for dark, light in zip(colors["range"][::2], colors["range"][1::2], strict=True):
+        full_hue, full_lightness, _ = _hls(dark)
+        text_hue, text_lightness, _ = _hls(light)
+        assert full_hue == pytest.approx(text_hue, abs=0.005)
+        assert (full_lightness, text_lightness) == pytest.approx((0.40, 0.66), abs=0.005)
+        hues.append(full_hue)
+    assert hues[0] != pytest.approx(hues[1], abs=0.05)
+    return labels
+
+
+def _has_reference(spec, axis, value):
+    return any(
+        layer["mark"]["type"] == "rule"
+        and layer["encoding"].get(axis, {}).get("datum") == value
+        for layer in spec["layer"]
+    )
+
+
+def _assert_stage_one(app):
+    _chart_by_title(app, "pre_o_norm")
+    for weighted, unweighted in (("s_attn", "unweighted_v_norm"), ("r_attn", "unweighted_r_bias")):
+        chart = _chart_by_title(app, f"({weighted})", "vs", f"({unweighted})")
+        _assert_metric_palette(json.loads(chart.proto.spec))
+    for field, reference, value in (
+        ("s_attn / unweighted_v_norm", 1, 0.8),
+        ("r_attn − unweighted_r_bias", 0, 0.25),
+    ):
+        chart = _chart_by_title(app, field)
+        spec = json.loads(chart.proto.spec)
+        assert _has_reference(spec, "y", reference)
+        data = open_stream(chart.proto.datasets[0].data.data).read_all()
+        assert set(data.column("值").to_pylist()) == {value}
+    table = next(block for block in app.expander if block.label == "展开：阶段 1 逐层数值对照表（full vs text）")
+    assert len(table.dataframe) == 1
+    stage_one = table.dataframe[0].value
+    assert {
+        "mass", "pre_o_norm", "s_attn", "unweighted_v_norm", "r_attn", "unweighted_r_bias",
+        "模长加权/无权比", "同向性加权−无权差",
+    } <= set(stage_one.columns)
+    assert set(stage_one["条件"]) == {"full", "text"}
+
+
+def _rendered_text(app, specs):
+    text = [json.dumps(spec, ensure_ascii=False) for spec in specs]
+    for element in app:
+        if element.type in {"caption", "info", "markdown", "subheader", "title", "warning"}:
+            text.append(element.value)
+        if element.type == "dataframe":
+            text.append(element.value.to_string(index=False))
+        if label := getattr(element, "label", None):
+            text.append(label)
+        text.extend(getattr(element, "options", ()))
+    return "\n".join(text)
+
+
 @pytest.mark.parametrize("raw", [True, False], ids=["records", "summary"])
 def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
     raw_root, _, summary_path, _ = dashboard_artifacts
@@ -482,18 +566,28 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
     assert not app.exception
     assert bool(app.sidebar.checkbox) == raw
     assert tuple(app.sidebar.radio[0].options) == DASHBOARD_VIEWS
-    for view, min_charts in zip(DASHBOARD_VIEWS, (6, 6, 6, 3), strict=True):
+    for view, min_charts in zip(DASHBOARD_VIEWS, (8, 10, 6, 12 if raw else 4), strict=True):
         app.sidebar.radio[0].set_value(view).run()
         assert not app.exception
         charts = app.get("vega_lite_chart")
         assert len(charts) >= min_charts
-        for chart in charts:
-            spec = json.loads(chart.proto.spec)
+        specs = [json.loads(chart.proto.spec) for chart in charts]
+        for chart, spec in zip(charts, specs, strict=True):
             name = spec["data"]["name"]
             assert name == f"ds_{spec['usermeta']['data_hash']}"
             assert name in {dataset.name for dataset in chart.proto.datasets}
+        text = _rendered_text(app, specs)
+        assert "槽" not in text and "词元" not in text
+        if view == DASHBOARD_VIEWS[1]:
+            _assert_stage_one(app)
+        elif view == DASHBOARD_VIEWS[2]:
+            assert "末位 token T" in text and "逐 token 有效 logit" in text
+            jump_columns = app.dataframe[0].value.columns
+            assert "末位 token T 漂移余弦" in jump_columns
+            assert "干扰区 逐 token 有效 logit" in jump_columns
+            assert all(_has_reference(spec, "x", 6.5) for spec in specs)
 
-    marks = [json.loads(chart.proto.spec).get("mark") for chart in charts]
+    marks = [spec.get("mark") for spec in specs]
     assert any(mark == "rect" or isinstance(mark, dict) and mark["type"] == "rect"
                for mark in marks) == raw
     if raw:
@@ -502,6 +596,13 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
         assert sum("memory_tokens = 8" in caption.value for caption in app.caption) == 2
     else:
         assert any("records.jsonl" in block.value for block in app.info)
+    app.sidebar.radio[0].set_value(DASHBOARD_VIEWS[2]).run()
+    app.multiselect[0].set_value([("icae", next(iter(DASHBOARD_MODELS)), "cr4")]).run()
+    assert not app.exception
+    chart = _chart_by_title(app, "q_drift_cosine_mean", "q_drift_cosine_last")
+    spec = json.loads(chart.proto.spec)
+    assert "末位 token T · full" in _assert_metric_palette(spec)
+    assert _has_reference(spec, "y", 1)
     for view in (DASHBOARD_VIEWS[3], DASHBOARD_VIEWS[2], DASHBOARD_VIEWS[0]):
         app.sidebar.radio[0].set_value(view).run()
         next(box for box in app.selectbox if "0" in box.options).select("0").run()
@@ -512,4 +613,5 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
             ("sdcc", dashboard.SDCC_CHECKPOINT, "dynamic")
         ).run()
         assert not app.exception
-        assert any("缺少 full/text 同题配对" in block.value for block in app.info)
+        assert any(block.value == "当前条件缺少 full/text 同题配对。" for block in app.info)
+        _chart_by_title(app, "pre_o_norm")
