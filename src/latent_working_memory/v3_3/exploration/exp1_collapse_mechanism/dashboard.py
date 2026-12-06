@@ -10,6 +10,11 @@ from pathlib import Path
 import streamlit as st
 
 from benchmarks.longmemeval.data import QUESTION_TYPES
+from latent_working_memory.dashboard_charts import (
+    interactive_line_chart_spec,
+    render_vega_chart,
+    stamp_vega_spec as stamp_vega_spec,
+)
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import (
     EXPERIMENT_ARTIFACT_ROOT,
@@ -208,22 +213,8 @@ def load_dashboard_data(input_root, include_incomplete=True):
     return _load_entries_cached(str(root), include_incomplete, signature)
 
 
-def stamp_vega_spec(data, spec):
-    """注入数据内容哈希与命名数据集，修复 Streamlit Quiver 同形状同字节长切换不刷新的问题。"""
-    digest = hashlib.sha256(
-        json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()[:16]
-    ds_name = f"ds_{digest}"
-    return {
-        **spec,
-        "data": {"name": ds_name},
-        "datasets": {ds_name: data},
-        "usermeta": {**spec.get("usermeta", {}), "data_hash": digest},
-    }
-
-
 def _render_vega(data, spec):
-    st.vega_lite_chart(stamp_vega_spec(data, spec), width="stretch")
+    render_vega_chart(data, spec)
 
 
 def _line_chart(
@@ -252,40 +243,30 @@ def _line_chart(
     }
     if x_sort:
         x_enc["sort"] = list(x_sort)
-    layers = [
-        {
-            "mark": {"type": "line", "point": True, "strokeWidth": 2.4},
-            "encoding": {
-                "x": x_enc,
-                "y": y_enc,
-                "color": {
-                    "field": "序列",
-                    "type": "nominal",
-                    "scale": {"domain": color_domain, "range": color_range},
-                    "legend": {
-                        "orient": "top",
-                        "title": None,
-                        "values": color_domain,
-                        "labelLimit": 0,
-                    },
-                },
-                "tooltip": [
-                    {"field": "序列"},
-                    {"field": x_field},
-                    {"field": y_field, "type": "quantitative", "format": ".1%" if pct else ".3f"},
-                    {"field": "样本数"},
-                ],
-            },
-        }
+    tooltip = [
+        {"field": "序列"},
+        {"field": x_field},
+        {"field": y_field, "type": "quantitative", "format": ".1%" if pct else ".3f"},
+        {"field": "样本数"},
     ]
-    if zero_rule:
-        layers.append(
-            {
-                "mark": {"type": "rule", "strokeDash": [4, 4], "color": "#888888"},
-                "encoding": {"y": {"datum": 0}},
-            }
-        )
-    _render_vega(data, {"layer": layers, "height": height})
+    present = {row["序列"] for row in data}
+    colors = {
+        label: color
+        for label, color in zip(color_domain, color_range, strict=True)
+        if label in present
+    }
+    if not colors:
+        st.info("当前筛选下暂无有效数据点。")
+        return
+    spec = interactive_line_chart_spec(
+        x=x_enc,
+        y=y_enc,
+        colors=colors,
+        tooltip=tooltip,
+        height=height,
+        y_references=(0,) if zero_rule else (),
+    )
+    _render_vega(data, spec)
 
 
 def _grouped_bar(

@@ -523,11 +523,15 @@ def _chart_by_title(app, *fragments):
 
 
 def _assert_metric_palette(spec):
-    encoding = next(layer["encoding"] for layer in spec["layer"] if layer["mark"]["type"] == "line")
+    plot_group, legend_group = spec["layer"]
+    encoding = next(
+        layer["encoding"] for layer in plot_group["layer"] if layer["mark"]["type"] == "line"
+    )
     colors = encoding["color"]["scale"]
     labels = colors["domain"]
     assert len(labels) == 4
-    assert encoding["color"]["legend"]["values"] == labels
+    assert encoding["color"]["legend"] is None
+    assert [row["序列"] for row in legend_group["data"]["values"]] == labels
     metrics = [label.removesuffix(" · full") for label in labels[::2]]
     assert labels == [f"{metric} · {variant}" for metric in metrics for variant in ("full", "text")]
     assert len(set(metrics)) == 2
@@ -544,10 +548,14 @@ def _assert_metric_palette(spec):
 
 
 def _has_reference(spec, axis, value):
+    layers = spec.get("layer", ())
+    if layers and "layer" in layers[0]:
+        layers = layers[0]["layer"]
     return any(
-        layer["mark"]["type"] == "rule"
+        isinstance(mark := layer["mark"], dict)
+        and mark["type"] == "rule"
         and layer["encoding"].get(axis, {}).get("datum") == value
-        for layer in spec["layer"]
+        for layer in layers
     )
 
 
@@ -565,6 +573,8 @@ def _assert_stage_one(app):
         assert _has_reference(spec, "y", reference)
         data = open_stream(chart.proto.datasets[0].data.data).read_all()
         assert set(data.column("值").to_pylist()) == {value}
+    bar = _chart_by_title(app, "四区三因子对数差对照")
+    assert _has_reference(json.loads(bar.proto.spec), "y", 0)
     table = next(block for block in app.expander if block.label == "展开：阶段 1 逐层数值对照表（full vs text）")
     assert len(table.dataframe) == 1
     stage_one = table.dataframe[0].value
@@ -641,10 +651,21 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
         charts = app.get("vega_lite_chart")
         assert len(charts) >= min_charts
         specs = [json.loads(chart.proto.spec) for chart in charts]
+        line_specs = []
         for chart, spec in zip(charts, specs, strict=True):
             name = spec["data"]["name"]
             assert name == f"ds_{spec['usermeta']['data_hash']}"
             assert name in {dataset.name for dataset in chart.proto.datasets}
+            if any("layer" in group for group in spec.get("layer", ())):
+                line_specs.append(spec)
+                plot_group, legend_group = spec["layer"]
+                assert spec["autosize"] == {"type": "fit-x", "contains": "padding"}
+                assert [param["name"] for param in legend_group["layer"][-1]["params"]] == [
+                    "legend_hover", "legend_hidden",
+                ]
+                assert plot_group["layer"][-1]["mark"]["type"] == "line"
+                assert chart.proto.datasets[0].name == name
+        assert line_specs
         text = _rendered_text(app, specs)
         assert "槽" not in text and "词元" not in text
         if view == DASHBOARD_VIEWS[1]:
@@ -654,7 +675,8 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
             jump_columns = app.dataframe[0].value.columns
             assert "末位 token T 漂移余弦" in jump_columns
             assert "干扰区 逐 token 有效 logit" in jump_columns
-            assert all(_has_reference(spec, "x", 6.5) for spec in specs)
+            assert len(line_specs) == len(specs)
+            assert all(_has_reference(spec, "x", 6.5) for spec in line_specs)
 
     marks = [spec.get("mark") for spec in specs]
     assert any(mark == "rect" or isinstance(mark, dict) and mark["type"] == "rect"

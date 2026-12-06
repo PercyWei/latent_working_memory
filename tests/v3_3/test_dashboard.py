@@ -192,14 +192,21 @@ def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
                 _make_condition(tmp_path, loco, [row])
 
     charts = []
-    monkeypatch.setattr(dashboard, "_render_vega", lambda data, spec: charts.append(data))
+    monkeypatch.setattr(dashboard, "_render_vega", lambda data, spec: charts.append((data, spec)))
     app = AppTest.from_string(
         "from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import main\n"
         f"main(['--input-root', {str(tmp_path)!r}])"
     ).run()
     assert not app.exception
-    lines = {row["序列"]: row["得分"] for row in charts[0]}
+    line_data, line_spec = charts[0]
+    lines = {row["序列"]: row["得分"] for row in line_data}
     assert lines == {f"ICAE · {MISTRAL} (cr4)": 0, f"ICAE · {QWEN} (cr4)": 1}
+    plot_group, legend_group = line_spec["layer"]
+    assert {row["序列"] for row in legend_group["data"]["values"]} == set(lines)
+    assert [param["name"] for param in legend_group["layer"][-1]["params"]] == [
+        "legend_hover", "legend_hidden",
+    ]
+    assert plot_group["layer"][-1]["mark"]["type"] == "line"
     assert app.dataframe[0].value.set_index("Checkpoint")["基座模型"].to_dict() == models
 
     views = app.sidebar.radio[0].options
@@ -215,8 +222,10 @@ def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
     charts.clear()
     app.sidebar.radio[0].set_value(views[2]).run()
     assert not app.exception
-    assert {row["序列"] for row in charts[0]} == {f"{label} · 仅打分校准" for label in lines}
-    bars = {row["序列"]: row["Token F1"] for row in charts[-1] if row["指标"] == "总体 F1"}
+    line_data, _ = charts[0]
+    assert {row["序列"] for row in line_data} == {f"{label} · 仅打分校准" for label in lines}
+    bar_data, _ = charts[-1]
+    bars = {row["序列"]: row["Token F1"] for row in bar_data if row["指标"] == "总体 F1"}
     assert bars == {f"{label} · 仅打分校准 · γ=0": value for label, value in lines.items()}
 
     app.sidebar.radio[0].set_value(views[3]).run()

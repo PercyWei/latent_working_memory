@@ -10,6 +10,12 @@ from statistics import fmean
 
 import streamlit as st
 
+from latent_working_memory.dashboard_charts import (
+    interactive_line_chart_spec,
+    reference_rule_layer,
+    render_vega_chart,
+    stamp_vega_spec as stamp_vega_spec,
+)
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     BASE_HUES as BASE_HUES,
@@ -17,7 +23,6 @@ from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard im
     SDCC_CHECKPOINT as SDCC_CHECKPOINT,
     _hex,
     series_color as series_color,
-    stamp_vega_spec as stamp_vega_spec,
 )
 from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp import (
     EXPERIMENT_ARTIFACT_ROOT,
@@ -217,7 +222,7 @@ def load_dashboard_data(input_root, include_incomplete=True):
 
 
 def _render_vega(data, spec):
-    st.vega_lite_chart(stamp_vega_spec(data, spec), width="stretch")
+    render_vega_chart(data, spec)
 
 
 def _color_encoding(colors):
@@ -230,10 +235,7 @@ def _color_encoding(colors):
 
 
 def _reference_line(axis, value):
-    return {
-        "mark": {"type": "rule", "strokeDash": [4, 4], "color": "#888888"},
-        "encoding": {axis: {"datum": value, "type": "quantitative"}},
-    }
+    return reference_rule_layer(axis, value)
 
 
 def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, log=False, pct=False,
@@ -245,7 +247,6 @@ def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, 
         return
     present = {row["序列"] for row in data}
     colors = {label: color for label, color in colors.items() if label in present}
-    color = _color_encoding(colors)
     y_scale = {"type": "log"} if log else {"zero": False}
     if not log and (y_domain is not None or pct):
         y_scale["domain"] = list(y_domain) if y_domain is not None else [0, 1]
@@ -258,21 +259,25 @@ def _line_chart(data, colors, *, dashes=None, layer_range=None, reference=None, 
     y = {"field": "值", "type": "quantitative", "scale": y_scale, "title": y_title}
     if pct:
         y["axis"] = {"format": ".0%"}
-    encoding = {
-        "x": x, "y": y, "color": color,
-        "tooltip": [{"field": "序列"}, {"field": "层", "type": "quantitative", "format": "d"},
-                    {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
-    }
-    if dashes:
-        encoding["strokeDash"] = {
-            **color, "scale": {"domain": list(colors), "range": [dashes[label] for label in colors]},
-        }
-    layers = [{"mark": {"type": "line", "point": True, "strokeWidth": 2.4}, "encoding": encoding}]
-    if reference is not None:
-        layers.insert(0, _reference_line("y", reference))
+    tooltip = [
+        {"field": "序列"},
+        {"field": "层", "type": "quantitative", "format": "d"},
+        {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"},
+    ]
+    y_references = (reference,) if reference is not None else ()
+    x_references = ()
     if x_ref is not None and layer_range is not None and layer_range[0] <= x_ref <= layer_range[1]:
-        layers.insert(0, _reference_line("x", x_ref))
-    _render_vega(data, {"layer": layers, "height": 245})
+        x_references = (x_ref,)
+    spec = interactive_line_chart_spec(
+        x=x,
+        y=y,
+        colors=colors,
+        dashes=dashes or None,
+        tooltip=tooltip,
+        x_references=x_references,
+        y_references=y_references,
+    )
+    _render_vega(data, spec)
 
 
 def _grouped_bar(data, colors, x_order, y_title=None, reference=None):
