@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 import hashlib
 import json
+import unicodedata
 
 import streamlit as st
 
@@ -11,6 +12,8 @@ LINE_HEIGHT = 14
 ROW_PAD_Y = 4
 ROW_GAP = 2
 LEGEND_GAP = 10
+ITEM_OVERHEAD_PX = 34.0
+LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0))
 
 
 def stamp_vega_spec(data, spec) -> dict:
@@ -46,12 +49,14 @@ def reference_rule_layer(
     }
 
 
-def _display_width(text: str) -> float:
-    return sum(1.8 if ord(ch) > 127 else 1.0 for ch in text)
+def _est_text_px(text: str) -> float:
+    return sum(
+        11.0 if unicodedata.east_asian_width(ch) in ("W", "F") else 4.95 for ch in text
+    )
 
 
-def _wrap_label(label: str, max_width: float = 50.0) -> list[str]:
-    if _display_width(label) <= max_width:
+def _wrap_label(label: str, max_px: float) -> list[str]:
+    if _est_text_px(label) <= max_px:
         return [label]
 
     lines = []
@@ -59,8 +64,8 @@ def _wrap_label(label: str, max_width: float = 50.0) -> list[str]:
         width = 0.0
         boundary = 0
         for end, char in enumerate(label):
-            width += _display_width(char)
-            if width > max_width:
+            width += _est_text_px(char)
+            if width > max_px:
                 break
             if char in " ·-_/":
                 boundary = end + 1
@@ -76,39 +81,65 @@ def _wrap_label(label: str, max_width: float = 50.0) -> list[str]:
     return lines
 
 
-def _legend_layout(
-    domain: list[str], max_cols: int, series_field: str
-) -> tuple[int, int, list[dict]]:
-    if len(domain) <= 1:
-        ncols = 1
-    elif max(_display_width(label) for label in domain) <= 22.0:
-        ncols = min(max_cols, len(domain))
-    else:
-        ncols = 1
+def _pack_rows(domain: list[str], budget_px: float, max_cols: int) -> list[list[str]]:
+    rows: list[list[str]] = []
+    index = 0
+    total = len(domain)
+    while index < total:
+        limit = min(max_cols, total - index)
+        chosen = 1
+        for k in range(limit, 1, -1):
+            # 剩余四项时优先尝试两行各两项，避免 3+1 的布局。
+            if k == 3 and total - index == 4:
+                continue
+            chunk = domain[index : index + k]
+            if all(_est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / k for label in chunk):
+                chosen = k
+                break
+        rows.append(domain[index : index + chosen])
+        index += chosen
+    return rows
 
-    legend_rows = []
-    cursor = 0
-    for start in range(0, len(domain), ncols):
-        row = domain[start : start + ncols]
-        row_lines = [_wrap_label(label) if ncols == 1 else [label] for label in row]
-        max_lines = max(len(lines) for lines in row_lines)
-        box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
-        y0, y1 = cursor, cursor + box_h
-        ys = y0 + ROW_PAD_Y + LINE_HEIGHT / 2
-        for col, (label, lines) in enumerate(zip(row, row_lines, strict=True)):
-            legend_rows.append(
-                {
-                    series_field: label,
-                    "_legend_lines": lines,
-                    "_legend_col": col,
-                    "_legend_col_end": col + 1,
-                    "_legend_y0": y0,
-                    "_legend_y1": y1,
-                    "_legend_ys": ys,
-                }
-            )
-        cursor = y1 + ROW_GAP
-    return ncols, cursor - ROW_GAP, legend_rows
+
+def _legend_layout(domain: list[str], max_cols: int, series_field: str) -> tuple[int, list[dict]]:
+    max_cols = max(1, max_cols)
+    per_tier_infos = {label: [] for label in domain}
+    max_y_extent = 0
+    for _, budget_px in LEGEND_TIERS:
+        cursor = 0
+        for row in _pack_rows(domain, budget_px, max_cols):
+            k = len(row)
+            max_text_px = max(budget_px / k - ITEM_OVERHEAD_PX, 80.0)
+            row_lines = [_wrap_label(label, max_text_px) if k == 1 else [label] for label in row]
+            max_lines = max(len(lines) for lines in row_lines)
+            box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
+            y0, y1 = cursor, cursor + box_h
+            ys = y0 + ROW_PAD_Y + LINE_HEIGHT / 2
+            for col, (label, lines) in enumerate(zip(row, row_lines, strict=True)):
+                per_tier_infos[label].append(
+                    {
+                        "lines": lines,
+                        "x0": col / k,
+                        "x1": (col + 1) / k,
+                        "y0": y0,
+                        "y1": y1,
+                        "ys": ys,
+                    }
+                )
+            cursor = y1 + ROW_GAP
+
+        shift = cursor - ROW_GAP + LEGEND_GAP
+        max_y_extent = max(max_y_extent, shift)
+        for infos in per_tier_infos.values():
+            item = infos[-1]
+            item["y0"] -= shift
+            item["y1"] -= shift
+            item["ys"] -= shift
+
+    legend_rows = [
+        {series_field: label, "_legend_tiers": infos} for label, infos in per_tier_infos.items()
+    ]
+    return max_y_extent, legend_rows
 
 
 def _hidden_opacity(dim: float) -> dict:
@@ -128,14 +159,14 @@ def interactive_line_chart_spec(
     dim_opacity: float = 0.12,
     x_references: Sequence[float | int] = (),
     y_references: Sequence[float | int] = (),
-    legend_max_cols: int = 2,
+    legend_max_cols: int = 4,
 ) -> dict:
-    """生成折线图，悬停图例突出对应序列，单击切换序列可见性。"""
+    """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
     if not colors:
         raise ValueError("colors must be non-empty")
 
     domain = list(colors)
-    ncols, total_h, legend_rows = _legend_layout(domain, legend_max_cols, series_field)
+    max_y_extent, legend_rows = _legend_layout(domain, legend_max_cols, series_field)
     color_enc = {
         "field": series_field,
         "type": "nominal",
@@ -154,27 +185,47 @@ def interactive_line_chart_spec(
         scale_resolve["strokeDash"] = "shared"
 
     x_legend = {
-        "field": "_legend_col",
+        "field": "_legend_x0",
         "type": "quantitative",
         "axis": None,
-        "scale": {"domain": [0, ncols], "nice": False},
+        "scale": {"domain": [0, 1], "nice": False},
     }
     y_scale = {
-        "domain": [0, total_h],
-        "range": [-(total_h + LEGEND_GAP), -LEGEND_GAP],
+        "domain": [-max_y_extent, 0],
+        "range": [-max_y_extent, 0],
         "nice": False,
     }
     y_top = {"field": "_legend_y0", "type": "quantitative", "axis": None, "scale": y_scale}
     y_swatch = {**y_top, "field": "_legend_ys"}
     legend_cell = {
         "x": x_legend,
-        "x2": {"field": "_legend_col_end"},
+        "x2": {"field": "_legend_x1"},
         "y": y_top,
         "y2": {"field": "_legend_y1"},
     }
+    tier_expr = "0"
+    for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
+        fallback = f"({tier_expr})" if index > 1 else tier_expr
+        tier_expr = f"datum._legend_cw >= {threshold} ? {index} : {fallback}"
     legend_group = {
         # 图例使用内联数据，保留折线数据为 Streamlit 的首个命名数据集。
         "data": {"values": legend_rows},
+        "transform": [
+            {
+                "calculate": (
+                    "width >= 0 && isValid(containerSize()[0]) && containerSize()[0] > 0"
+                    " ? containerSize()[0] : width"
+                ),
+                "as": "_legend_cw",
+            },
+            {"calculate": f"datum._legend_tiers[{tier_expr}]", "as": "_legend_active"},
+            {"calculate": "datum._legend_active.lines", "as": "_legend_lines"},
+            {"calculate": "datum._legend_active.x0", "as": "_legend_x0"},
+            {"calculate": "datum._legend_active.x1", "as": "_legend_x1"},
+            {"calculate": "datum._legend_active.y0", "as": "_legend_y0"},
+            {"calculate": "datum._legend_active.y1", "as": "_legend_y1"},
+            {"calculate": "datum._legend_active.ys", "as": "_legend_ys"},
+        ],
         "layer": [
             {
                 "mark": {"type": "rect", "cornerRadius": 4, "fill": "#888888", "tooltip": None},
@@ -196,7 +247,7 @@ def interactive_line_chart_spec(
                 },
                 "encoding": {
                     "x": x_legend,
-                    "x2": {"field": "_legend_col"},
+                    "x2": {"field": "_legend_x0"},
                     "y": y_swatch,
                     **series_enc,
                     "opacity": _hidden_opacity(0.25),
@@ -226,7 +277,9 @@ def interactive_line_chart_spec(
                     "baseline": "top",
                     "fontSize": 11,
                     "lineHeight": LINE_HEIGHT,
-                    "limit": {"expr": f"max(width / {ncols} - 34, 40)"},
+                    "limit": {
+                        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 34, 40)"
+                    },
                     "tooltip": None,
                 },
                 "encoding": {
@@ -301,7 +354,7 @@ def interactive_line_chart_spec(
     return {
         "height": height,
         # fit-x 将坐标轴计入 Streamlit 注入的容器宽度。
-        "autosize": {"type": "fit-x", "contains": "padding"},
+        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
         "resolve": {"scale": scale_resolve},
         "layer": [plot_group, legend_group],
         "config": {"view": {"stroke": None}},

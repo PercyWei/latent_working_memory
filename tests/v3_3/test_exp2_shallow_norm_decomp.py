@@ -659,7 +659,7 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
             if any("layer" in group for group in spec.get("layer", ())):
                 line_specs.append(spec)
                 plot_group, legend_group = spec["layer"]
-                assert spec["autosize"] == {"type": "fit-x", "contains": "padding"}
+                assert spec["autosize"] == {"type": "fit-x", "contains": "padding", "resize": True}
                 assert [param["name"] for param in legend_group["layer"][-1]["params"]] == [
                     "legend_hover", "legend_hidden",
                 ]

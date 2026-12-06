@@ -7,7 +7,7 @@ import jsonschema
 import pytest
 
 from latent_working_memory.dashboard_charts import (
-    _display_width,
+    _est_text_px,
     _wrap_label,
     interactive_line_chart_spec,
     stamp_vega_spec,
@@ -42,41 +42,57 @@ def test_stamp_vega_spec_is_deterministic_and_preserves_metadata():
     assert spec == {"mark": "line", "datasets": {"reference": []}, "usermeta": {"source": "test"}}
 
 
-@pytest.mark.parametrize(
-    "labels, ncols, legend_height",
-    [
-        (("A",), 1, 22),
-        (("A", "B"), 2, 22),
-        (("A", "B", "C", "D"), 2, 46),
-        (("ckpt-1000 · 证据切片剥离", "ckpt-2000 · 证据切片剥离"), 1, 46),
-    ],
-)
-def test_interactive_line_chart_legend_layout(vega_lite_schema, labels, ncols, legend_height):
-    palette = ("#228833", "#4477AA", "#CC6677", "#AA3377")
-    colors = dict(zip(labels, palette[: len(labels)], strict=True))
+def test_interactive_line_chart_legend_layout(vega_lite_schema):
+    colors = {"A": "#228833", "B": "#4477AA"}
     spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
     jsonschema.validate(spec, vega_lite_schema)
 
     assert "vconcat" not in spec
-    assert spec["autosize"] == {"type": "fit-x", "contains": "padding"}
+    assert spec["autosize"] == {"type": "fit-x", "contains": "padding", "resize": True}
     plot, legend = spec["layer"]
     assert all("width" not in view for view in (spec, plot, legend))
     assert spec["height"] == 245
     assert spec["resolve"]["scale"] == {"x": "independent", "y": "independent", "color": "shared"}
     rows = legend["data"]["values"]
-    assert [row["序列"] for row in rows] == list(labels)
-    assert [row["_legend_col"] for row in rows] == [i % ncols for i in range(len(labels))]
-    assert [row["_legend_y0"] for row in rows] == [i // ncols * 24 for i in range(len(labels))]
+    assert [row["序列"] for row in rows] == list(colors)
+    for row, x0 in zip(rows, (0, 0.5), strict=True):
+        assert (
+            row["_legend_tiers"]
+            == [{"lines": [row["序列"]], "x0": x0, "x1": x0 + 0.5, "y0": -32, "y1": -10, "ys": -21}]
+            * 4
+        )
     hitbox = legend["layer"][-1]["encoding"]
-    assert hitbox["x"]["scale"]["domain"] == [0, ncols]
-    assert hitbox["y"]["scale"] == {
-        "domain": [0, legend_height],
-        "range": [-(legend_height + 10), -10],
-        "nice": False,
-    }
+    assert hitbox["x"]["scale"]["domain"] == [0, 1]
+    assert hitbox["y"]["scale"] == {"domain": [-32, 0], "range": [-32, 0], "nice": False}
+    assert [hitbox[channel]["field"] for channel in ("x", "x2", "y", "y2")] == [
+        "_legend_x0",
+        "_legend_x1",
+        "_legend_y0",
+        "_legend_y1",
+    ]
+    tier_index = (
+        "datum._legend_cw >= 870 ? 3 : "
+        "(datum._legend_cw >= 710 ? 2 : (datum._legend_cw >= 530 ? 1 : 0))"
+    )
+    assert legend["transform"] == [
+        {
+            "calculate": (
+                "width >= 0 && isValid(containerSize()[0]) && containerSize()[0] > 0"
+                " ? containerSize()[0] : width"
+            ),
+            "as": "_legend_cw",
+        },
+        {"calculate": f"datum._legend_tiers[{tier_index}]", "as": "_legend_active"},
+        *[
+            {"calculate": f"datum._legend_active.{field}", "as": f"_legend_{field}"}
+            for field in ("lines", "x0", "x1", "y0", "y1", "ys")
+        ],
+    ]
     text = legend["layer"][3]
     assert text["mark"]["baseline"] == "top"
-    assert text["mark"]["limit"] == {"expr": f"max(width / {ncols} - 34, 40)"}
+    assert text["mark"]["limit"] == {
+        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 34, 40)"
+    }
     assert text["encoding"]["text"]["field"] == "_legend_lines"
     assert "strokeDash" not in legend["layer"][1]["encoding"]
     assert "strokeDash" not in plot["layer"][-1]["encoding"]
@@ -167,45 +183,103 @@ def test_interactive_line_chart_preserves_ordinal_and_log_axes(vega_lite_schema)
 @pytest.mark.parametrize(
     "label, limit, expected",
     [
-        ("short", 5.0, ["short"]),
-        ("abc-def_ghi/jkl·mno", 5.0, ["abc-", "def_", "ghi/", "jkl·", "mno"]),
-        ("abcdefghi", 5.0, ["abcde", "fghi"]),
-        ("证据切片剥离", 5.0, ["证据", "切片", "剥离"]),
+        ("short", 26.0, ["short"]),
+        ("abc-def_ghi/jkl·mno", 27.0, ["abc-", "def_", "ghi/", "jkl·", "mno"]),
+        ("abcdefghi", 26.0, ["abcde", "fghi"]),
+        ("证据切片剥离", 23.0, ["证据", "切片", "剥离"]),
     ],
 )
 def test_wrap_label_prefers_boundaries_and_splits_unbroken_segments(label, limit, expected):
-    assert _wrap_label(label, max_width=limit) == expected
+    assert _wrap_label(label, max_px=limit) == expected
 
 
 def test_wrap_label_avoids_empty_continuation_lines():
-    lines = _wrap_label("alpha   beta     gamma", max_width=6.0)
+    lines = _wrap_label("alpha   beta     gamma", max_px=30.5)
     assert [line.rstrip() for line in lines] == ["alpha", "beta", "gamma"]
-    assert all(_display_width(line) <= 6.0 for line in lines)
+    assert all(_est_text_px(line) <= 30.5 for line in lines)
+    assert _est_text_px("a·中") == pytest.approx(20.9)
 
 
-def test_interactive_line_chart_wraps_long_labels_without_overlapping_rows(vega_lite_schema):
-    label = (
-        "SDCC · ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-"
-        "enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora (dynamic)"
+def test_interactive_line_chart_reflows_overview_labels_by_width(vega_lite_schema):
+    checkpoint = (
+        "ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-"
+        "enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
     )
-    spec = interactive_line_chart_spec(x=X, y=Y, colors={label: "#228833", "ICAE": "#4477AA"})
+    colors = {
+        "ICAE · mistral_7b_ft_icae (cr4) · full": "#228833",
+        "ICAE · mistral_7b_ft_icae (cr4) · text": "#66AA55",
+        "ICAE · qwen3-4b-instruct-2507_finetune-e2_mem128-cr4 (cr4) · full": "#4477AA",
+        "ICAE · qwen3-4b-instruct-2507_finetune-e2_mem128-cr4 (cr4) · text": "#77AADD",
+        f"SDCC · {checkpoint} (dynamic) · full": "#CC6677",
+        f"SDCC · {checkpoint} (dynamic) · text": "#EE99AA",
+    }
+    spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
     jsonschema.validate(spec, vega_lite_schema)
 
     _, legend = spec["layer"]
-    wrapped, short = legend["data"]["values"]
-    lines = wrapped["_legend_lines"]
-    assert wrapped["序列"] == label
-    assert len(lines) > 1
-    assert all(0 < _display_width(line) <= 50 for line in lines)
-    assert "".join(lines) == label
-    assert short["_legend_lines"] == ["ICAE"]
-
-    assert wrapped["_legend_y0"] < wrapped["_legend_ys"] < wrapped["_legend_y1"]
-    assert wrapped["_legend_y1"] < short["_legend_y0"] < short["_legend_y1"]
-    assert wrapped["_legend_y1"] - wrapped["_legend_y0"] == len(lines) * 14 + 8
-    assert short["_legend_y0"] - wrapped["_legend_y1"] == 2
+    rows = legend["data"]["values"]
+    assert [row["序列"] for row in rows] == list(colors)
+    narrow = [row["_legend_tiers"][0] for row in rows]
+    wide = [row["_legend_tiers"][3] for row in rows]
+    assert narrow[-1]["y1"] == wide[-1]["y1"] == -10
+    for row, cell, wide_cell in zip(rows[4:], narrow[4:], wide[4:], strict=True):
+        lines = cell["lines"]
+        assert len(lines) > 1
+        assert all(0 < _est_text_px(line) <= 330 - 34 for line in lines)
+        assert " ".join("".join(lines).split()) == " ".join(row["序列"].split())
+        assert cell["y1"] - cell["y0"] == len(lines) * 14 + 8
+        assert wide_cell["lines"] == [row["序列"]]
+        assert (wide_cell["x0"], wide_cell["x1"]) == (0, 1)
+    assert all(
+        cell["y1"] + 2 == next_cell["y0"]
+        for cell, next_cell in zip(narrow[:-1], narrow[1:], strict=True)
+    )
+    assert [(cell["x0"], cell["x1"]) for cell in wide] == [
+        (0, 0.5),
+        (0.5, 1),
+        (0, 0.5),
+        (0.5, 1),
+        (0, 1),
+        (0, 1),
+    ]
+    assert (wide[0]["y0"], wide[-1]["y1"]) == (-104, -10)
+    assert wide[0]["y0"] - narrow[0]["y0"] >= 100
     y_scale = legend["layer"][-1]["encoding"]["y"]["scale"]
-    assert y_scale["range"][0] == -(short["_legend_y1"] + 10) < -56
+    assert y_scale["domain"] == y_scale["range"] == [narrow[0]["y0"], 0]
+
+
+def test_interactive_line_chart_balances_stage_one_rows(vega_lite_schema):
+    colors = {
+        "加权模长 · full": "#228833",
+        "加权模长 · text": "#4477AA",
+        "无权模长 · full": "#CC6677",
+        "无权模长 · text": "#AA3377",
+    }
+    spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
+    jsonschema.validate(spec, vega_lite_schema)
+    rows = spec["layer"][1]["data"]["values"]
+    narrow = [row["_legend_tiers"][0] for row in rows]
+    assert [cell["x0"] for cell in narrow] == [0, 0.5, 0, 0.5]
+    assert [cell["y0"] for cell in narrow] == [-56, -56, -32, -32]
+    wide = [row["_legend_tiers"][3] for row in rows]
+    assert [cell["x0"] for cell in wide] == [0, 0.25, 0.5, 0.75]
+    assert all(cell["y0"] == -32 for cell in wide)
+
+
+def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lite_schema):
+    colors = {
+        "ICAE · Mistral-7B-Instruct-v0.2 (cr4)": "#228833",
+        "ICAE · Qwen3-4B-Instruct-2507 (cr8)": "#4477AA",
+        "ICAE · Qwen3-8B-Instruct-2507 (cr8)": "#CC6677",
+    }
+    spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
+    jsonschema.validate(spec, vega_lite_schema)
+    rows = spec["layer"][1]["data"]["values"]
+    wide = [row["_legend_tiers"][3] for row in rows]
+    assert [cell["x0"] for cell in wide] == pytest.approx([0, 1 / 3, 2 / 3])
+    assert [cell["x1"] for cell in wide] == pytest.approx([1 / 3, 2 / 3, 1])
+    assert [cell["lines"] for cell in wide] == [[label] for label in colors]
+    assert all(cell["y0"] == -32 for cell in wide)
 
 
 def test_interactive_line_chart_requires_colors():
