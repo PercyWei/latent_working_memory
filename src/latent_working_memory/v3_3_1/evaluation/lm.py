@@ -13,7 +13,8 @@ import torch.distributed as dist
 
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..preparation.records import atomic_output, read_rows, write_row
+from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
+from ..training.samples import lm_chunks
 from ._common import (
     add_common_arguments,
     base_summary,
@@ -24,7 +25,7 @@ from ._common import (
     resolve_checkpoint,
     run_distributed_evaluation,
 )
-from ._lm import evaluate_lm_row, loss_metrics
+from ._lm import evaluate_lm_batch, loss_metrics
 
 
 def _generation_indices(rows, limit):
@@ -99,11 +100,17 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     gen_indices = _generation_indices(rows, args.num_ae_gen)
     model, tokenizer, config, step = load_stage0_model(checkpoint, device)
 
+    def prepare(index):
+        row = rows[index]
+        chunks = lm_chunks(row, tokenizer, config, args.max_tokens)
+        return index, row, index in gen_indices, chunks
+
+    indices = range(rank, len(rows), world)
+    prepared = prefetch(indices, prepare, max(args.batch_size * 2, 16))
+    local_rows = []
     with torch.inference_mode():
-        local_rows = [
-            evaluate_lm_row(model, rows[i], tokenizer, config, args.max_tokens, i, i in gen_indices)
-            for i in range(rank, len(rows), world)
-        ]
+        for batch in batches(prepared, args.batch_size):
+            local_rows.extend(evaluate_lm_batch(model, batch, tokenizer, config, args.max_tokens))
         if rank == 0:
             weight = model.decoder.embed_tokens.weight
             norms = torch.stack([block.float().norm(dim=-1).sum() for block in weight.split(4096)])
@@ -114,7 +121,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         return
     summary = base_summary("lm", output_id, checkpoint, step, config, model, {
         "data": str(data_path), "split": args.split, "max_tokens": args.max_tokens,
-        "max_samples": args.max_samples, "num_ae_gen": args.num_ae_gen,
+        "max_samples": args.max_samples, "num_ae_gen": args.num_ae_gen, "batch_size": args.batch_size,
     })
     prepare_output_dir(output, [checkpoint, data_path], args.overwrite)
     _write_results(output, summary, results, embed_norm, config.training.objective.ntp_token_share)
@@ -133,8 +140,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--max-samples", type=int)
     parser.add_argument("--num-ae-gen", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=8)
     args = parser.parse_args(argv)
-    for option in ("max_tokens", "max_samples"):
+    for option in ("max_tokens", "max_samples", "batch_size"):
         value = getattr(args, option)
         if value is not None and value < 1:
             parser.error(f"--{option.replace('_', '-')} must be positive")

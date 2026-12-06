@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -25,29 +26,27 @@ from ..scoring import score_answer
 from ..training.samples import pack_qa
 
 from .loo import short_context
-from .records import atomic_output, paragraph_text, read_rows, write_row
+from .records import atomic_output, batches, paragraph_text, prefetch, read_rows, write_row
 
 
-@torch.inference_mode()
-def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_margin=0.3):
-    config = model.config
+def _validate_bucketing(config, confidence, max_new_tokens, min_margin):
     if config.stage not in ("stage0", "stage_a"):
         raise ValueError("bucketing requires a stage0 or stage_a checkpoint")
     if not 0 <= confidence <= 1 or max_new_tokens < 1:
         raise ValueError("bucketing requires confidence in [0,1] and a positive generation budget")
     if not 0 <= min_margin <= 1:
         raise ValueError("min_margin must be in [0,1]")
-    model.eval()
+
+
+def _pack_sample(row, tokenizer, config):
     ratio = config.training.data.dispersion_ratio
-    sample = pack_qa(
+    return pack_qa(
         row, tokenizer, config, max_tokens=float("inf"),
         dispersion_ratio=ratio if ratio is not None else 0.9,
     )
-    memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
-    view = model._view(memory, set())
-    query = model._question(sample["question_ids"])
-    generated = model._generate(view, query, max_new_tokens)
-    result = score_coarse_answer(model, tokenizer, row, view, query, generated, confidence, min_margin)
+
+
+def _bucket_result(row, result):
     return dict(
         row,
         bucket="easy" if result["easy"] else "hard",
@@ -56,7 +55,36 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_
     )
 
 
-def score_coarse_answer(model, tokenizer, row, view, query, generated, confidence=0.5, min_margin=0.3):
+@torch.inference_mode()
+def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_margin=0.3):
+    _validate_bucketing(model.config, confidence, max_new_tokens, min_margin)
+    model.eval()
+    sample = _pack_sample(row, tokenizer, model.config)
+    memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
+    view = model._view(memory, set())
+    query = model._question(sample["question_ids"])
+    logps = margins = None
+    if (
+        "_generate" not in model.__dict__
+        and type(model)._generate is MemoryCoupledLatentLoopModel._generate
+    ):
+        generated, logps, margins = model._generate_with_scores(view, query, max_new_tokens)
+    else:
+        generated = model._generate(view, query, max_new_tokens)
+    result = score_coarse_answer(
+        model, tokenizer, row, view, query, generated, confidence, min_margin,
+        token_logps=logps, token_margins=margins,
+    )
+    return _bucket_result(row, result)
+
+
+_DEFAULT_BUCKET_SAMPLE = bucket_sample
+
+
+def score_coarse_answer(
+    model, tokenizer, row, view, query, generated, confidence=0.5, min_margin=0.3,
+    *, token_logps=None, token_margins=None,
+):
     eos = model.backbone.get_base_model().generation_config.eos_token_id
     eos_ids = set(eos if isinstance(eos, list) else [eos])
     eos_ids.add(tokenizer.eos_token_id)
@@ -66,7 +94,10 @@ def score_coarse_answer(model, tokenizer, row, view, query, generated, confidenc
     content = generated[:content_len]
     prediction = tokenizer.decode(content, skip_special_tokens=True).strip()
     probability = margin = 0.0
-    if content_len:
+    if content_len and token_logps is not None and token_margins is not None:
+        probability = math.exp(sum(token_logps[:content_len]) / content_len)
+        margin = min(token_margins[:content_len])
+    elif content_len:
         logits = model._predict(view, query, generated).float()
         content_logits = logits[:content_len]
         logp = content_logits.log_softmax(-1)
@@ -161,6 +192,32 @@ def synthesize_actions(
     )
 
 
+@torch.inference_mode()
+def _bucket_batches(model, tokenizer, rows, confidence, max_new_tokens, min_margin, batch_size):
+    _validate_bucketing(model.config, confidence, max_new_tokens, min_margin)
+    model.eval()
+
+    def prepare(item):
+        index, row = item
+        return index, row, _pack_sample(row, tokenizer, model.config)
+
+    window = max(batch_size * 4, 16)
+    for items in batches(prefetch(rows, prepare, window), window):
+        results = []
+        items.sort(key=lambda item: len(item[2]["chunks"]))
+        for batch in batches(items, batch_size):
+            samples = [sample for _, _, sample in batch]
+            coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
+            decoded = model.prefill_generate_batch(samples, coarse, max_new_tokens)
+            for (index, row, sample), (generated, logps, margins) in zip(batch, decoded, strict=True):
+                result = score_coarse_answer(
+                    model, tokenizer, row, None, None, generated, confidence, min_margin,
+                    token_logps=logps, token_margins=margins,
+                )
+                results.append((index, row, sample, _bucket_result(row, result)))
+        yield from sorted(results, key=lambda item: item[0])
+
+
 def bucket_file(
     model,
     tokenizer,
@@ -174,7 +231,10 @@ def bucket_file(
     min_margin=0.3,
     shard_index=0,
     num_shards=1,
+    batch_size=8,
 ):
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
     if not 0 <= shard_index < num_shards:
         raise ValueError("shard_index must be in [0,num_shards)")
     source, output = Path(input_path).resolve(), Path(output_path)
@@ -189,18 +249,28 @@ def bucket_file(
     if not 0 <= min_margin <= 1:
         raise ValueError("min_margin must be in [0,1]")
     config = model.config
-    ratio = config.training.data.dispersion_ratio
     max_rounds = config.model.expansion.max_rounds
+    rows = (
+        (index, row) for index, row in enumerate(read_rows(input_path))
+        if index % num_shards == shard_index
+    )
+    if (
+        batch_size > 1 and isinstance(model, MemoryCoupledLatentLoopModel)
+        and bucket_sample is _DEFAULT_BUCKET_SAMPLE
+    ):
+        results = _bucket_batches(
+            model, tokenizer, rows, confidence, max_new_tokens, min_margin, batch_size,
+        )
+    else:
+        results = (
+            (index, row, None, bucket_sample(model, tokenizer, row, confidence, max_new_tokens, min_margin))
+            for index, row in rows
+        )
     with atomic_output(output) as stream:
-        for index, row in enumerate(read_rows(input_path)):
-            if index % num_shards != shard_index:
-                continue
-            result = bucket_sample(model, tokenizer, row, confidence, max_new_tokens, min_margin)
+        for index, row, packed, result in results:
             if ecot:
-                packed = pack_qa(
-                    row, tokenizer, config, max_tokens=float("inf"),
-                    dispersion_ratio=ratio if ratio is not None else 0.9,
-                )
+                if packed is None:
+                    packed = _pack_sample(row, tokenizer, config)
                 if len(packed["evidence"]) + 1 > max_rounds:
                     continue
                 with model.backbone.disable_adapter():
@@ -237,6 +307,7 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--confidence", type=float, default=0.5)
     parser.add_argument("--min-margin", type=float, default=0.3)
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -244,6 +315,8 @@ def main(argv=None):
     parser.add_argument("--min-tokens", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=16384)
     args = parser.parse_args(argv)
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1")
     index, count = args.shard_index, args.num_shards
     if not 0 <= index < count:
         parser.error("--shard-index must be in [0, --num-shards)")
@@ -307,6 +380,7 @@ def main(argv=None):
         args.min_margin,
         index,
         count,
+        batch_size=args.batch_size,
     )
     if distributed:
         paths = [None] * count

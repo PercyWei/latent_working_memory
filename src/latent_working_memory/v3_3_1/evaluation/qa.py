@@ -14,7 +14,7 @@ import torch.distributed as dist
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..preparation.bucketing import score_coarse_answer
-from ..preparation.records import atomic_output, read_rows, write_row
+from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
 from ..scoring import score_answer
 from ..training.samples import pack_qa
 from ._common import (
@@ -28,7 +28,7 @@ from ._common import (
     run_distributed_evaluation,
     validate_output_id,
 )
-from ._lm import causal_generate
+from ._lm import causal_generate_batch
 
 
 def default_qa_output_id(data_path: str | Path) -> str:
@@ -36,31 +36,26 @@ def default_qa_output_id(data_path: str | Path) -> str:
     return validate_output_id(path.parent.name if path.stem.casefold() == "qa" else path.stem)
 
 
-def _evaluate_qa_row(model, tokenizer, row, index, max_tokens, max_new_tokens):
-    config = model.config
-    sample = pack_qa(
-        row, tokenizer, config, max_tokens, multihop_index=0,
-        seed=config.seed + index, dispersion_ratio=0.9,
-    )
-    coarse = model.encode_chunks(sample["chunks"])
-    references = [row["answer"], *row.get("answer_aliases", [])]
-    causal_ids = causal_generate(model, sample, coarse, max_new_tokens)
-    prediction = tokenizer.decode(causal_ids, skip_special_tokens=True).strip()
-    f1, em = score_answer(prediction, references)
-
-    memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse=coarse)
-    view = model._view(memory, set())
-    query = model._question(sample["question_ids"])
-    generated = model._generate(view, query, max_new_tokens)
-    return {
-        "index": index,
-        "id": row["id"],
-        "source": row["source"],
-        "question": row["question"],
-        "references": references,
-        "causal": {"prediction": prediction, "em": em, "f1": f1},
-        "prefill": score_coarse_answer(model, tokenizer, row, view, query, generated),
-    }
+def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
+    samples = [sample for _, _, sample in batch]
+    coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
+    causal = causal_generate_batch(model, samples, coarse, max_new_tokens)
+    prefill = model.prefill_generate_batch(samples, coarse, max_new_tokens)
+    for (index, row, _), causal_ids, (generated, logps, margins) in zip(batch, causal, prefill, strict=True):
+        references = [row["answer"], *row.get("answer_aliases", [])]
+        prediction = tokenizer.decode(causal_ids, skip_special_tokens=True).strip()
+        f1, em = score_answer(prediction, references)
+        yield {
+            "index": index,
+            "id": row["id"],
+            "source": row["source"],
+            "question": row["question"],
+            "references": references,
+            "causal": {"prediction": prediction, "em": em, "f1": f1},
+            "prefill": score_coarse_answer(
+                model, tokenizer, row, None, None, generated, token_logps=logps, token_margins=margins,
+            ),
+        }
 
 
 def _summarize_qa(rows):
@@ -91,12 +86,23 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     if first_row is None:
         raise ValueError(f"no QA samples in {data_path}")
     model, tokenizer, config, step = load_stage0_model(checkpoint, device)
+    indexed_rows = ((i, row) for i, row in enumerate(chain((first_row,), rows)) if i % world == rank)
+
+    def prepare(item):
+        index, row = item
+        sample = pack_qa(
+            row, tokenizer, config, args.max_tokens, multihop_index=0,
+            seed=config.seed + index, dispersion_ratio=0.9,
+        )
+        return index, row, sample
+
+    window = max(args.batch_size * 4, 16)
+    local_rows = []
     with torch.inference_mode():
-        local_rows = [
-            _evaluate_qa_row(model, tokenizer, row, i, args.max_tokens, args.max_new_tokens)
-            for i, row in enumerate(chain((first_row,), rows))
-            if i % world == rank
-        ]
+        for packed in batches(prefetch(indexed_rows, prepare, window), window):
+            packed.sort(key=lambda item: len(item[2]["chunks"]))
+            for batch in batches(packed, args.batch_size):
+                local_rows.extend(_evaluate_qa_batch(model, tokenizer, batch, args.max_new_tokens))
     results = gather_ordered_rows(local_rows)
     if rank != 0:
         return
@@ -109,6 +115,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "max_samples": args.max_samples,
         "max_tokens": args.max_tokens,
         "max_new_tokens": args.max_new_tokens,
+        "batch_size": args.batch_size,
     })
     summary["overall"] = _summarize_qa(results)
     summary["by_source"] = {
@@ -141,8 +148,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-samples", type=int)
     parser.add_argument("--max-tokens", type=int, default=32768)
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=8)
     args = parser.parse_args(argv)
-    for option in ("max_samples", "max_tokens", "max_new_tokens"):
+    for option in ("max_samples", "max_tokens", "max_new_tokens", "batch_size"):
         value = getattr(args, option)
         if value is not None and value < 1:
             parser.error(f"--{option.replace('_', '-')} must be positive")

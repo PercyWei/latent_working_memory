@@ -14,7 +14,8 @@ import pytest
 import torch
 
 from latent_working_memory.v3_3_1 import (
-    ExperimentConfig, StageAObjectiveConfig, TrainingConfig, TrainingDataConfig,
+    ExperimentConfig, MemoryCoupledLatentLoopModel, StageAObjectiveConfig, TrainingConfig,
+    TrainingDataConfig,
 )
 from latent_working_memory.v3_3_1.preparation import bucketing, corpus, parametric_filter, qa_pool, stage0
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25, normalized
@@ -22,6 +23,10 @@ from latent_working_memory.v3_3_1.preparation.records import (
     atomic_output, paragraph_text, read_rows, reserved_wiki_title, sample_rows, wikipedia_row, write_row,
 )
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
+import test_training_pipeline
+
+
+local_model = test_training_pipeline.local_model
 
 
 def _write_rows(path, rows):
@@ -1068,6 +1073,121 @@ def test_bucketing_shards_merge_in_source_order(tmp_path, monkeypatch, ecot):
     ]
     bucketing._merge_shards(paths[::-1], merged)
     assert merged.read_bytes() == single.read_bytes()
+
+
+def _bucket_row(index, length):
+    return {
+        "id": str(index % 5),
+        "question": "Which river?" + " Where?" * index,
+        "answer": "Nile",
+        "supporting_indices": [0],
+        "paragraphs": [
+            {"title": "Map", "text": "Nile."},
+            {"title": "Archive", "text": "A travel guide. " * length},
+        ],
+    }
+
+
+@torch.inference_mode()
+def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypatch):
+    config, tokenizer, backbone = local_model
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    row = _bucket_row(0, 3)
+    sample = bucketing._pack_sample(row, tokenizer, config)
+    memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+    view, query = model._view(memory, set()), model._question(sample["question_ids"])
+    tokens, logps, margins = model._generate_with_scores(view, query, 5)
+    assert model._generate(view, query, 5) == tokens
+    assert len(tokens) == len(logps) == len(margins)
+    tokens = [*tokens, tokenizer.eos_token_id, tokenizer.eos_token_id]
+    reference = bucketing.score_coarse_answer(model, tokenizer, row, view, query, tokens)
+    assert reference["confidence"] > 0
+
+    def reject_prediction(*_):
+        pytest.fail("scored bucketing repeated the decoder forward pass")
+
+    monkeypatch.setattr(model, "_predict", reject_prediction)
+    scored = bucketing.score_coarse_answer(
+        model, tokenizer, row, None, None, tokens,
+        token_logps=[*logps, float("-inf"), float("-inf")], token_margins=[*margins, 0.0, 0.0],
+    )
+    assert scored == pytest.approx(reference, rel=1e-5, abs=1e-5)
+    result = bucketing.bucket_sample(model, tokenizer, row, max_new_tokens=5)
+    assert result["coarse_confidence"] == pytest.approx(reference["confidence"], rel=1e-5, abs=1e-5)
+    assert result["coarse_margin"] == pytest.approx(reference["margin"], rel=1e-5, abs=1e-5)
+
+
+def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypatch):
+    config, tokenizer, backbone = local_model
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    rows = [_bucket_row(i, 1 + (i * 3) % 7) for i in range(19)]
+    with torch.inference_mode():
+        first = bucketing._pack_sample(rows[0], tokenizer, config)
+        coarse = model.encode_chunks_batch([first["chunks"]])
+        (tokens, _, _), = model.prefill_generate_batch([first], coarse, 3)
+    rows[0]["answer_aliases"] = [tokenizer.decode(tokens, skip_special_tokens=True)]
+    source, single, batched, merged = (
+        tmp_path / f"{name}.jsonl" for name in ("input", "single", "batched", "merged")
+    )
+    _write_rows(source, rows)
+    monkeypatch.setattr(
+        bucketing, "synthesize_actions",
+        lambda _model, _tokenizer, row, *_: ["<answer>Nile</answer>"] if row["id"] != "3" else None,
+    )
+    options = {"ecot": True, "max_new_tokens": 3, "confidence": 0.0, "min_margin": 0.0}
+    bucketing.bucket_file(model, tokenizer, source, single, batch_size=1, **options)
+    expected = list(read_rows(single))
+    assert expected[0]["bucket"] == "easy" and {row["bucket"] for row in expected} == {"easy", "hard"}
+    assert [row["question"] for row in expected] == [
+        row["question"] for row in rows if row["id"] != "3"
+    ]
+
+    packs, microbatches = [], []
+    original_pack, original_generate = bucketing.pack_qa, model.prefill_generate_batch
+
+    def track_packing(row, *args, **kwargs):
+        packs.append(row["question"])
+        return original_pack(row, *args, **kwargs)
+
+    def track_decoding(samples, coarse, max_new_tokens):
+        lengths = [len(sample["chunks"]) for sample in samples]
+        assert torch.is_inference_mode_enabled() and lengths == sorted(lengths)
+        microbatches.append(len(samples))
+        return original_generate(samples, coarse, max_new_tokens)
+
+    monkeypatch.setattr(bucketing, "pack_qa", track_packing)
+    monkeypatch.setattr(model, "prefill_generate_batch", track_decoding)
+    bucketing.bucket_file(model, tokenizer, source, batched, batch_size=4, **options)
+    assert microbatches == [4, 4, 4, 4, 3]
+    assert Counter(packs) == Counter(row["question"] for row in rows)
+    paths = [
+        bucketing.bucket_file(
+            model, tokenizer, source, merged, batch_size=4, shard_index=i, num_shards=2, **options,
+        )
+        for i in range(2)
+    ]
+    bucketing._merge_shards(paths[::-1], merged)
+    for path in (batched, merged):
+        for actual, reference in zip(read_rows(path), expected, strict=True):
+            for name in ("coarse_confidence", "coarse_margin"):
+                assert actual.pop(name) == pytest.approx(reference[name], rel=1e-5, abs=1e-5)
+            assert actual == {
+                key: value for key, value in reference.items()
+                if key not in ("coarse_confidence", "coarse_margin")
+            }
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_bucketing_rejects_nonpositive_batch_size(tmp_path, capsys, batch_size):
+    with pytest.raises(ValueError, match="batch_size must be at least 1"):
+        bucketing.bucket_file(None, None, "qa.jsonl", tmp_path / "out.jsonl", batch_size=batch_size)
+    with pytest.raises(SystemExit) as error:
+        bucketing.main([
+            "--input", "qa.jsonl", "--output", str(tmp_path / "out.jsonl"),
+            "--checkpoint", "state.pt", "--batch-size", str(batch_size),
+        ])
+    assert error.value.code == 2
+    assert "--batch-size must be at least 1" in capsys.readouterr().err
 
 
 def test_bucketing_launches_torchrun_with_allowed_devices(tmp_path, monkeypatch):

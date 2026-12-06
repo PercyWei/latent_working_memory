@@ -1,8 +1,10 @@
 """共享 Qwen3 上的独立写入、紧凑读取、显式动作和各阶段监督前向。"""
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import accumulate, chain, islice
 import random
 import re
 
@@ -23,6 +25,7 @@ from .attention import (
     prepare_context_kv,
     suffix_forward,
 )
+from .chunking import Chunk
 from .config import ExperimentConfig
 from .losses import (
     answer_loss,
@@ -357,7 +360,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if self.training and self._adapter_grad["encoder"] and dropout:
             width = 1
         elif not torch.is_grad_enabled():
-            width = max(width, 16)
+            width = max(width, 64)
         result = []
         for start in range(0, len(selected), width):
             inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
@@ -376,6 +379,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             )
             result.append(self.m3(pooled))
         return torch.cat(result)
+
+    def encode_chunks_batch(self, chunk_groups: Sequence[Sequence[Chunk]]) -> list[Tensor]:
+        if (
+            self.config.model.encoding.mask_type == "chunk_independent"
+            and not torch.is_grad_enabled()
+            and len(chunk_groups) > 1
+        ):
+            sizes = [len(group) for group in chunk_groups]
+            if not all(sizes):
+                raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
+            return list(self.encode_chunks(list(chain.from_iterable(chunk_groups))).split(sizes))
+        return [self.encode_chunks(group) for group in chunk_groups]
 
     def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False):
         if coarse is None:
@@ -539,7 +554,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 break
         return tuple(sorted(selected))
 
-    def _generate(self, view, prefix, max_new_tokens, action=False):
+    def _generate(self, view, prefix, max_new_tokens, action=False) -> list[int]:
+        return self._generate_with_scores(view, prefix, max_new_tokens, action)[0]
+
+    def _generate_with_scores(
+        self, view, prefix, max_new_tokens, action=False
+    ) -> tuple[list[int], list[float], list[float]]:
         self._activate("decoder")
         if torch.is_grad_enabled():
             rotated_kv = prepare_context_kv(self.decoder, view.units)
@@ -552,7 +572,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         dtype = self.decoder.embed_tokens.weight.dtype
         next_input = prefix
         pos = torch.arange(ctx_len, ctx_len + len(prefix), device=self.device)[None]
-        tokens = []
+        tokens, scores = [], []
         eos = self.backbone.get_base_model().generation_config.eos_token_id
         eos = eos if isinstance(eos, list) else [eos]
         for step in range(max_new_tokens):
@@ -563,15 +583,140 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 inputs_embeds=next_input[None].to(dtype), past_key_values=cache,
                 position_ids=pos, use_cache=True,
             ).last_hidden_state
-            token = int(self.lm_head(h[0, -1]).argmax())
-            tokens.append(token)
-            if token in eos:
+            logits = self.lm_head(h[0, -1]).detach().float()
+            token = logits.argmax()
+            logp = logits.log_softmax(-1)
+            top2 = logp.topk(2).values.exp()
+            scores.append(torch.stack((logp.gather(0, token), top2[0] - top2[1])))
+            tokens.append(int(token))
+            if tokens[-1] in eos:
                 break
             if action and _ACTION.fullmatch(
                 self.tokenizer.decode(tokens, skip_special_tokens=False)
             ):
                 break
-        return tokens
+        logps, margins = torch.stack(scores, dim=1).tolist() if scores else ([], [])
+        return tokens, logps, margins
+
+    def _greedy_decode_batch(self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False):
+        batch_size = len(prompts)
+        budgets = [max_new_tokens] * batch_size if isinstance(max_new_tokens, int) else max_new_tokens
+        dtype = self.decoder.embed_tokens.weight.dtype
+        padded = pad_sequence(prompts, batch_first=True, padding_side="left").to(dtype)
+        q_max = padded.size(1)
+        ctx_max = max(ctx_lens)
+        ctx_lengths = self._ids(ctx_lens)[:, None]
+        q_lengths = self._ids([len(prompt) for prompt in prompts])[:, None]
+        q_positions = torch.arange(q_max, device=self.device) - (q_max - q_lengths)
+        query_mask = q_positions >= 0
+        context_mask = torch.arange(ctx_max, device=self.device) >= ctx_max - ctx_lengths
+        attention_mask = torch.cat((context_mask, query_mask), dim=1)
+        position_ids = (ctx_lengths + q_positions).masked_fill(~query_mask, 0)
+        cache_position = torch.arange(ctx_max, ctx_max + q_max, device=self.device)
+
+        inputs = {"inputs_embeds": padded}
+        tokens = [[] for _ in prompts]
+        finished = [budget <= 0 for budget in budgets]
+        scores = []
+        for step in range(max(budgets)):
+            h = self.decoder(
+                **inputs, attention_mask=attention_mask, position_ids=position_ids,
+                cache_position=cache_position, past_key_values=cache, use_cache=True,
+            ).last_hidden_state
+            logits = self.lm_head(h[:, -1])
+            next_ids = logits.argmax(-1, keepdim=True)
+            if score:
+                logp = logits.float().log_softmax(-1)
+                top2 = logp.topk(2).values.exp()
+                scores.append(torch.stack(
+                    (logp.gather(-1, next_ids)[:, 0], top2[:, 0] - top2[:, 1]), dim=-1,
+                ))
+            for row, token in enumerate(next_ids[:, 0].tolist()):
+                if not finished[row]:
+                    tokens[row].append(token)
+                    finished[row] = token in eos or step + 1 == budgets[row]
+            if all(finished):
+                break
+            inputs = {"input_ids": next_ids}
+            attention_mask = torch.cat(
+                (attention_mask, attention_mask.new_ones((batch_size, 1))), dim=1,
+            )
+            position_ids = position_ids[:, -1:] + 1
+            cache_position = cache_position[-1:] + 1
+
+        histories = torch.stack(scores, dim=1).tolist() if scores else [()] * batch_size
+        results = []
+        for row_tokens, history in zip(tokens, histories, strict=True):
+            history = history[: len(row_tokens)]
+            results.append((row_tokens, [p for p, _ in history], [m for _, m in history]))
+        return results
+
+    @torch.inference_mode()
+    def prefill_generate_batch(
+        self, samples, coarse_list, max_new_tokens=32
+    ) -> list[tuple[list[int], list[float], list[float]]]:
+        if not samples:
+            return []
+        if len(samples) == 1:
+            sample, = samples
+            coarse, = coarse_list
+            memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+            return [self._generate_with_scores(
+                self._view(memory, set()), self._question(sample["question_ids"]), max_new_tokens,
+            )]
+
+        self._activate("decoder")
+        coarse_kv = []
+        coarse_slots = chain.from_iterable(coarse_list)
+        while units := [self.m4.coarse(c) for c in islice(coarse_slots, 256)]:
+            coarse_kv.extend(prefill_units(
+                self.decoder, units, [self.m4.coarse_drop_prefix] * len(units),
+            ))
+
+        systems = [tuple(sample.get("system_ids", ())) for sample in samples]
+        system_kv = {}
+        for sys_ids in dict.fromkeys(systems):
+            if self.m4.wrap_memory or sys_ids:
+                system = self._embed(sys_ids)
+                if self.m4.wrap_memory:
+                    system = torch.cat((system, self.m4.mem_start))
+                system_kv[sys_ids] = prefill_units(self.decoder, [system])
+
+        offsets = [0, *accumulate(map(len, coarse_list))]
+        unit_groups = [
+            [*system_kv.get(sys_ids, ()), *coarse_kv[start:end]]
+            for sys_ids, start, end in zip(systems, offsets[:-1], offsets[1:], strict=True)
+        ]
+        del coarse_kv, system_kv
+        ctx_lens = [sum(unit[0][0].size(2) for unit in units) for units in unit_groups]
+        ctx_max = max(ctx_lens)
+        padded_kv = []
+        for row, (units, length) in enumerate(zip(unit_groups, ctx_lens, strict=True)):
+            if not length:
+                continue
+            rotated_kv = prepare_context_kv(self.decoder, units)
+            units.clear()
+            if not padded_kv:
+                padded_kv = [
+                    (
+                        k.new_zeros((len(samples), k.size(1), ctx_max, k.size(3))),
+                        v.new_zeros((len(samples), v.size(1), ctx_max, v.size(3))),
+                    )
+                    for k, v in rotated_kv
+                ]
+            for (dst_k, dst_v), (k, v) in zip(padded_kv, rotated_kv, strict=True):
+                dst_k[row, :, -length:] = k[0]
+                dst_v[row, :, -length:] = v[0]
+            del rotated_kv, k, v
+        cache = DynamicCache(padded_kv) if padded_kv else DynamicCache()
+        del padded_kv
+
+        prompts = [self._question(sample["question_ids"]) for sample in samples]
+        eos = self.backbone.get_base_model().generation_config.eos_token_id
+        return self._greedy_decode_batch(
+            prompts, max_new_tokens, eos if isinstance(eos, list) else [eos], cache, ctx_lens,
+            score=True,
+        )
 
     @torch.no_grad()
     def read_loop(self, memory, question_ids, max_new_tokens=32):

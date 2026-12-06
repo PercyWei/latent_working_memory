@@ -1,6 +1,9 @@
 """本地语料读写与数据来源边界。"""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import blake2b
+from itertools import islice
 import json
 from pathlib import Path
 import random
@@ -44,6 +47,33 @@ def read_rows(path, split=None):
             if split is not None and actual != split:
                 raise ValueError(f"unexpected {actual!r} split in {path}, expected {split!r}")
             yield row
+
+
+def batches(items, size):
+    items = iter(items)
+    while batch := list(islice(items, size)):
+        yield batch
+
+
+def prefetch(items, prepare, size):
+    """按输入顺序返回 CPU 预处理结果，最多预取 size 条。"""
+    items = iter(items)
+    try:
+        first = next(items)
+    except StopIteration:
+        return
+    # Fast tokenizer 首次编码可能重置 padding 和 truncation 设置。
+    first = prepare(first)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = deque(executor.submit(prepare, item) for item in islice(items, size))
+        yield first
+        del first
+        for item in items:
+            result = pending.popleft().result()
+            pending.append(executor.submit(prepare, item))
+            yield result
+        while pending:
+            yield pending.popleft().result()
 
 
 def sample_rows(rows, limit, seed):

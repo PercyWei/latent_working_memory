@@ -4,7 +4,9 @@ import math
 import random
 import re
 
+import torch
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
 from transformers import DynamicCache
 
 from ..attention import forward_decoder_layers
@@ -59,13 +61,18 @@ def _ntp_losses(model, sample, coarse, tokenizer, ntp_tokens):
     raw = chunked_cross_entropy(h[0, valid], target[valid], model.lm_head)
 
     sep = tokenizer.encode("\n\n", add_special_tokens=False) or [tokenizer.eos_token_id]
+    odd_chunks = chunks[1::2]
+    prefixes = [model._ids([*sep, *chunk.token_ids[:-1]]) for chunk in odd_chunks]
+    padded = pad_sequence(prefixes, batch_first=True, padding_value=0)
+    lengths = model._ids([len(prefix) for prefix in prefixes])
+    mask = torch.arange(padded.size(1), device=padded.device)[None] < lengths[:, None]
+    h = model.decoder(input_ids=padded, attention_mask=mask, use_cache=False).last_hidden_state
+    start = len(sep) - 1
     no_ctx = 0.0
-    for chunk in chunks[1::2]:
+    for hidden, chunk in zip(h, odd_chunks, strict=True):
         target = model._ids(chunk.token_ids)
-        prefix = model._ids([*sep, *chunk.token_ids[:-1]])[None]
-        h = model.decoder(input_ids=prefix, use_cache=False).last_hidden_state
         no_ctx += chunked_cross_entropy(
-            h[0, -len(target):], target, model.lm_head, reduction="sum"
+            hidden[start : start + len(target)], target, model.lm_head, reduction="sum"
         )
     return float(compressed), float(raw), float(no_ctx / ntp_tokens)
 
@@ -98,12 +105,39 @@ def _greedy_tokens(model, prompt, max_new_tokens):
     return tokens
 
 
+def _greedy_tokens_batch(model, prompts, max_new_tokens) -> list[list[int]]:
+    if not prompts:
+        return []
+    if len(prompts) == 1:
+        limit = max_new_tokens if isinstance(max_new_tokens, int) else max_new_tokens[0]
+        return [_greedy_tokens(model, prompts[0], limit)]
+    eos = model.backbone.get_base_model().generation_config.eos_token_id
+    stops = set(eos if isinstance(eos, list) else [eos])
+    stops.add(model.tokenizer.eos_token_id)
+    generated = model._greedy_decode_batch(
+        prompts, max_new_tokens, stops, DynamicCache(), [0] * len(prompts),
+    )
+    return [ids[:-1] if ids and ids[-1] in stops else ids for ids, _, _ in generated]
+
+
 def causal_generate(model, sample, coarse, max_new_tokens):
     """以 Stage 0 的因果粗记忆提示生成，返回终止标记前的词元。"""
     prompt, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
     try:
         with model.backbone.disable_adapter():
             return _greedy_tokens(model, prompt, max_new_tokens)
+    finally:
+        model._restore_adapter_grads()
+
+
+def causal_generate_batch(model, samples, coarse_list, max_new_tokens) -> list[list[int]]:
+    prompts = [
+        model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)[0]
+        for sample, coarse in zip(samples, coarse_list, strict=True)
+    ]
+    try:
+        with model.backbone.disable_adapter():
+            return _greedy_tokens_batch(model, prompts, max_new_tokens)
     finally:
         model._restore_adapter_grads()
 
@@ -144,26 +178,18 @@ def _ae_generation_metrics(tokenizer, prediction_ids, reference_ids):
     }
 
 
-def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
-    chunks = lm_chunks(row, tokenizer, config, max_tokens)
-    coarse = model.encode_chunks(chunks)
+def _evaluate_lm_item(model, row, tokenizer, config, index, chunks, coarse):
     ntp = {"kind": "ntp", "chunks": chunks}
     ntp_tokens = model.stage0_token_count(ntp)
     ae = reconstruction_sample(chunks, tokenizer, random.Random(config.seed + index))
     ae_tokens = model.stage0_token_count(ae)
     start = next(i for i, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
     x, labels = model._stage0_inputs(ae, coarse[start : start + len(ae["chunks"])])
-    try:
-        with model.backbone.disable_adapter():
-            ntp_losses = (
-                _ntp_losses(model, ntp, coarse, tokenizer, ntp_tokens)
-                if ntp_tokens else (None, None, None)
-            )
-            ae_loss, ae_acc = _ae_teacher_forcing(model, x, labels, ae_tokens)
-            if generate:
-                prediction_ids = _greedy_tokens(model, x[:-ae_tokens], min(ae_tokens + 16, 1024))
-    finally:
-        model._restore_adapter_grads()
+    ntp_losses = (
+        _ntp_losses(model, ntp, coarse, tokenizer, ntp_tokens)
+        if ntp_tokens else (None, None, None)
+    )
+    ae_loss, ae_acc = _ae_teacher_forcing(model, x, labels, ae_tokens)
     result = {
         "index": index,
         "id": row["id"],
@@ -179,6 +205,45 @@ def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
         "ae_token_acc": ae_acc,
         **loss_metrics(*ntp_losses, ae_loss, config.training.objective.ntp_token_share),
     }
+    return result, x[:-ae_tokens], ae["answer_ids"]
+
+
+def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
+    chunks = lm_chunks(row, tokenizer, config, max_tokens)
+    coarse = model.encode_chunks(chunks)
+    try:
+        with model.backbone.disable_adapter():
+            result, prompt, reference_ids = _evaluate_lm_item(
+                model, row, tokenizer, config, index, chunks, coarse,
+            )
+            if generate:
+                prediction_ids = _greedy_tokens(model, prompt, min(len(reference_ids) + 16, 1024))
+    finally:
+        model._restore_adapter_grads()
     if generate:
-        result.update(_ae_generation_metrics(tokenizer, prediction_ids, ae["answer_ids"]))
+        result.update(_ae_generation_metrics(tokenizer, prediction_ids, reference_ids))
     return result
+
+
+def evaluate_lm_batch(model, batch_items, tokenizer, config, max_tokens):
+    """以已按 max_tokens 切分的样本批量编码粗记忆和生成重构。"""
+    coarse_list = model.encode_chunks_batch([chunks for _, _, _, chunks in batch_items])
+    results, generation = [], []
+    try:
+        with model.backbone.disable_adapter():
+            for (index, row, generate, chunks), coarse in zip(batch_items, coarse_list, strict=True):
+                result, prompt, reference_ids = _evaluate_lm_item(
+                    model, row, tokenizer, config, index, chunks, coarse,
+                )
+                results.append(result)
+                if generate:
+                    generation.append((result, prompt, reference_ids))
+            predictions = _greedy_tokens_batch(
+                model, [prompt for _, prompt, _ in generation],
+                [min(len(ref) + 16, 1024) for _, _, ref in generation],
+            )
+    finally:
+        model._restore_adapter_grads()
+    for (result, _, reference_ids), prediction_ids in zip(generation, predictions, strict=True):
+        result.update(_ae_generation_metrics(tokenizer, prediction_ids, reference_ids))
+    return results
