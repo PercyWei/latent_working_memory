@@ -258,7 +258,12 @@ def test_stage_templates_round_trip():
 
 def test_stage0_variant_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1/stage0").glob("*.json"))
-    assert {path.stem for path in paths} == {"cr8_gist", "cr8_mean-pool"}
+    assert {path.stem for path in paths} == {
+        "cr8_gist",
+        "cr8_gist_r64_s5000",
+        "cr8_mean-pool",
+        "cr8_mean-pool_r64_s5000",
+    }
     for path in paths:
         config = load_config(path)
         payload = config_to_dict(config)
