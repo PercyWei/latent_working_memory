@@ -39,9 +39,14 @@ def _read_records(path):
     return records
 
 
+def _is_scalar_field(key, value):
+    return (key != "layer" and not key.startswith(("head_", "kv_head_"))
+            and not isinstance(value, (dict, list)))
+
+
 def _scalar_means(rows):
     return {key: _mean(row[key] for row in rows) for key, val in rows[0].items()
-            if key != "layer" and not isinstance(val, (dict, list))}
+            if _is_scalar_field(key, val)}
 
 
 def _layer_mean(layers):
@@ -54,7 +59,7 @@ def _layer_mean(layers):
 
 def _scalar_delta(a, b):
     return {key: val - b[key] if val is not None and b[key] is not None else None
-            for key, val in a.items() if key != "layer" and not isinstance(val, (dict, list))}
+            for key, val in a.items() if _is_scalar_field(key, val)}
 
 
 def _layer_delta(a, b):

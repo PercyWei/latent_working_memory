@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:13:37 Asia/Shanghai
 
-最后修订时间：20261205 18:05:48 Asia/Shanghai
+最后修订时间：20261206 12:17:19 Asia/Shanghai
 
 沿用[共用子集与输入构造](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
 
@@ -50,7 +50,7 @@ $$
   - $S^{\mathrm{attn}}_{h,r}$ 较小表示被读取的 Value 幅度平缓；$S^{\mathrm{attn}}_{h,r}$ 偏大则说明被关注位置的 Value 本身更长（可能源于区域整体 Value 模长偏大，或注意力偏向高模长位置），即便注意力占比不变也会放大读出模长。
 - **$R^{\mathrm{attn}}_{h,r} \in [0, 1]$（单头加权 Value 同向性）**：
   - 向量和模长与模长加权和之比（三角不等式比值），衡量加权 Value 向量之间的方向一致程度。
-  - $R^{\mathrm{attn}}$ 较小 较小表示区域中各位置方向分散、互相抵消；$R^{\mathrm{attn}}$ 趋近于 1 则说明各位置方向高度一致、几乎不发生抵消。
+  - $R^{\mathrm{attn}}$ 较小表示区域中各位置方向分散、互相抵消；$R^{\mathrm{attn}}$ 趋近于 1 则说明各位置方向高度一致、几乎不发生抵消。
 
 上述乘积恒等式在每个查询头 $h$ 内成立。我们对全部 $H_q$ 个查询头取算术均值：
 
@@ -92,48 +92,180 @@ $$
   \bar R^{\mathrm{unw}}_r = \frac{1}{H_{\mathrm{kv}}}\sum_{g=1}^{H_{\mathrm{kv}}}\rho_{g,r} = \frac{1}{H_{\mathrm{kv}}}\sum_{g=1}^{H_{\mathrm{kv}}}\frac{\|\bar{\mathbf v}_{g,r}\|_2}{\bar v_{g,r}}
   $$
 
-### 阶段 2：经 `o_proj` 合并多头后的三因子分解与配对归因
+### 阶段 2：多头输出时的放大归因与头分布
 
-各注意力头算出 $\mathbf o_{h,r}$ 后，拼接通过输出投影 `o_proj` 写回残差流。设 $P$ 是 `o_proj` 的线性部分，$\mathbf p_{h,r}=P(\operatorname{block}_h(\mathbf o_{h,r}))$，其中 `block` 将指定头放在拼接空间的相应位置，其余位置置零。诊断调用原投影模块，包含当前启用的 LoRA；模块带偏置时减去零输入的投影结果。区域 $r$ 投影后的总输出为 $\mathbf o_r^{\mathrm{post}} = \sum_h \mathbf p_{h,r}$，其 L2 模长同样可严格恒等地拆为三个因子的乘积：
+#### 1）多头输出合成
+
+各查询头算出 $\mathbf o_{h,r}$ 后，按头拼接并通过输出投影 `o_proj` 写回残差流。设 $P$ 为 `o_proj` 的线性部分（包含当前启用的 LoRA；模块带偏置时，减去零输入的投影结果以剥离偏置），$\mathbf p_{h,r}=P(\operatorname{block}_h(\mathbf o_{h,r}))$，其中 `block` 将第 $h$ 个头放在拼接空间的相应位置、其余位置置零（即 $\operatorname{block}_h(\mathbf o_{h,r}) = [\mathbf 0, \dots, \mathbf 0, \mathbf o_{h,r}, \mathbf 0, \dots, \mathbf 0]$）。区域 $r$ 投影后的总输出 $\mathbf o_r^{\mathrm{post}}$ 为各头投影向量之和，其 L2 模长可以严格恒等地分解为三个因子的乘积：
 
 $$
 \begin{aligned}
-\mathbf o_r^{\mathrm{post}} &= \sum_h \mathbf p_{h,r}, &
-B_r &= \sum_h \|\mathbf o_{h,r}\|_2,\\
-G_r &= \frac{\sum_h \|\mathbf p_{h,r}\|_2}{B_r}, &
-C_r &= \frac{\|\sum_h \mathbf p_{h,r}\|_2}{\sum_h \|\mathbf p_{h,r}\|_2},\\
+\mathbf o_r^{\mathrm{post}} &= \sum_{h=1}^{H_q} \mathbf p_{h,r}, \\
+B_r = \sum_{h=1}^{H_q} \|\mathbf o_{h,r}\|_2,\quad
+G_r &= \frac{\sum_{h=1}^{H_q} \|\mathbf p_{h,r}\|_2}{B_r}, &
+C_r = \frac{\left\|\sum_{h=1}^{H_q} \mathbf p_{h,r}\right\|_2}{\sum_{h=1}^{H_q} \|\mathbf p_{h,r}\|_2}, \\
 \|\mathbf o_r^{\mathrm{post}}\|_2 &= B_r G_r C_r.
 \end{aligned}
 $$
 
-这三个因子分别检验投影前后各环节是否提供了异常放大：
+这三个因子分别检验进入投影前的总信号量、`o_proj` 线性增益与跨头方向同向性：
 
-- **$B_r$（投影前各头模长之和）**：所有头在进入 `o_proj` 前的原始输出模长总和（$B_r = H_q \bar O^{\mathrm{pre}}_r$），直接汇总自阶段 1 各头的 $A_{h,r}S^{\mathrm{attn}}_{h,r}R^{\mathrm{attn}}_{h,r}$。
-- **$G_r$（`o_proj` 逐头增益）**：投影后各头模长之和与投影前模长之和的比值，检验 `o_proj` 权重本身是否平均拉伸或压缩了各头的输出向量。
-- **$C_r \in [0, 1]$（投影后跨头方向同向性）**：与阶段 1 的 $R^{\mathrm{attn}}$ 对偶，衡量角度从“区域内跨位置”转为“投影后跨注意力头”；检验各头投影向量相加合并时，是同向共振（$C_r \to 1$）还是彼此抵消。
+- **$B_r$（投影前各头模长之和）**：
+  - 全部 $H_q$ 个查询头在进入 `o_proj` 前的区域读出模长之和，即各头 $A_{h,r}S^{\mathrm{attn}}_{h,r}R^{\mathrm{attn}}_{h,r}$ 的累加总和（满足 $B_r = H_q \bar O^{\mathrm{pre}}_r$）。
+  - $B_r$ 越大，说明信号在进入 `o_proj` 之前就已经具备越高的原始输出幅度；若区域出力异常主要体现在 $B_r$，则根源位于阶段 1 的注意力分配或 Value 几何。
+- **$G_r$（`o_proj` 逐头增益）**：
+  - 投影后各头向量模长之和 $\sum_{h=1}^{H_q}\|\mathbf p_{h,r}\|_2$ 除以投影前模长之和 $B_r$，衡量 `o_proj` 的线性权重平均对单头读出向量产生的拉伸或压缩倍数。
+  - $G_r \approx 1$ 表示 `o_proj` 整体接近等距变换；若 $G_r$ 在软干扰条件下显著高于普通 token 对照，说明 `o_proj` 权重对特定读出方向存在异常线性放大。
+- **$C_r \in [0, 1]$（投影后跨头方向同向性）**：
+  - 全部查询头投影输出向量之和的模长 $\|\sum_{h=1}^{H_q}\mathbf p_{h,r}\|_2$ 与各自模长之和 $\sum_{h=1}^{H_q}\|\mathbf p_{h,r}\|_2$ 之比，与阶段 1 的 $R^{\mathrm{attn}}$ 对偶，将同向性考察从“区域内跨位置”转为“投影后跨注意力头”。
+  - $C_r$ 较小说明各头经过 `o_proj` 映射到残差流后方向分散、彼此抵消；$C_r$ 趋近于 1 则说明多个注意力头在投影后朝相同方向产生共振叠加。
 
-为量化同题同层上 `full` 相对 `text` 输出模长倍率的精确归因，汇总对相同运行、干扰档、题号和层的 `full` 与 `text` 配对。由于 $\|\mathbf o_r^{\mathrm{post}}\|_2 = B_r G_r C_r$ 为乘积关系，在模长及三因子均为正的配对上取比值的自然对数 $\Delta\ln X=\ln X_{\mathrm{full}}-\ln X_{\mathrm{text}}$，乘法即转化为精确加法：
+层内各区域的投影分解展示指标如下（$O^{\mathrm{post}}_r$、$B_r$、$G_r$、$C_r$ 均基于单层多头合并结果直接定义）：
+
+- **区域投影后输出模长**（`post_o_norm`，记作 $O^{\mathrm{post}}_r$）：$O^{\mathrm{post}}_r = \|\mathbf o_r^{\mathrm{post}}\|_2 = B_r G_r C_r$
+- **投影前各头模长之和**（`b`）：$B_r = \sum_{h=1}^{H_q}\|\mathbf o_{h,r}\|_2$
+- **`o_proj` 逐头增益**（`g`）：$G_r = \frac{\sum_{h=1}^{H_q}\|\mathbf p_{h,r}\|_2}{B_r}$
+- **投影后跨头方向同向性**（`c`）：$C_r = \frac{\|\sum_{h=1}^{H_q}\mathbf p_{h,r}\|_2}{\sum_{h=1}^{H_q}\|\mathbf p_{h,r}\|_2}$
+
+#### 2）`full` / `text` 配对归因
+
+为量化同一道题在 `full`（软干扰）与 `text`（等长普通 token 对照）之间输出模长差异的贡献来源，汇总针对相同运行、干扰档位、题号和层（以及合并 `L4–L6` 三层的配对观测）构建同题配对。设有效配对集合 $\mathcal P_r$ 为满足两侧 $O^{\mathrm{post}}_r, B_r, G_r, C_r > 0$ 的配对集合，对任意配对 $i \in \mathcal P_r$ 与正因子 $X \in \{O^{\mathrm{post}}_r, B_r, G_r, C_r\}$，定义自然对数差：
 
 $$
-\Delta\ln\|\mathbf o_r^{\mathrm{post}}\|_2=\Delta\ln B_r+\Delta\ln G_r+\Delta\ln C_r.
+\Delta\ln X^{(i)} = \ln X^{(i)}_{\mathrm{full}} - \ln X^{(i)}_{\mathrm{text}} = \ln \frac{X^{(i)}_{\mathrm{full}}}{X^{(i)}_{\mathrm{text}}}, \qquad
+\Delta\ln O^{\mathrm{post},(i)}_r = \Delta\ln B^{(i)}_r + \Delta\ln G^{(i)}_r + \Delta\ln C^{(i)}_r.
 $$
 
-判读符号含义时：$\Delta\ln X > 0$ 表示 `full` 在该因子上高于 `text`，正向推高输出倍率；$\Delta\ln X \approx 0$ 表示两侧相近，该因子并非放大来源；$\Delta\ln X < 0$ 表示 `full` 更低，在实际合成中起抵消或压低作用。汇总时先求每对的对数差再取均值，相应输出倍率是几何均值，等于三项平均对数差之和的指数。
+- **$\Delta\ln X^{(i)}$（单对因子的对数差）**：
+  - 取 `full` 与 `text` 比值的自然对数，把原恒等式中的三因子乘积关系精确拆解为严格可加的三项贡献之和。
+  - $\Delta\ln X^{(i)} > 0$ 表示 `full` 在该因子上高于 `text`，正向推高输出倍率；$\Delta\ln X^{(i)} \approx 0$ 表示两侧接近，该因子并非放大来源；$\Delta\ln X^{(i)} < 0$ 表示 `full` 更低，在实际合并中起抵消或压低作用。
 
-为判断放大是由少数异常头主导还是普遍存在于多数头中，实验同时计算 `top1_head_share` 与 `top4_head_share`，即逐头投影后模长 $\|\mathbf p_{h,r}\|_2$ 中最大一项与前四项之和占 $\sum_h \|\mathbf p_{h,r}\|_2$ 的比例；干扰区另存逐头 `head_pre_norm`、`head_post_norm`、`head_mass`、`head_s_attn`、`head_r_attn` 以供逐头分布诊断。
+对有效配对集合 $\mathcal P_r$ 先逐对求对数差再取算术均值，得到配对汇总与归因展示指标：
+
+- **因子平均对数差**（`delta_ln_b`、`delta_ln_g`、`delta_ln_c`、`delta_ln_post_o_norm`，记作 $\overline{\Delta\ln X}$）：
+  $$
+  \overline{\Delta\ln X} = \frac{1}{|\mathcal P_r|}\sum_{i\in\mathcal P_r}\Delta\ln X^{(i)}, \qquad X \in \{B_r, G_r, C_r, O^{\mathrm{post}}_r\}
+  $$
+- **输出模长几何倍率**（`post_o_ratio`，记作 $\mathrm{Ratio}^{\mathrm{post}}_r$）：
+  $$
+  \mathrm{Ratio}^{\mathrm{post}}_r = \exp\!\left(\overline{\Delta\ln O^{\mathrm{post}}_r}\right) = \left(\prod_{i\in\mathcal P_r}\frac{O^{\mathrm{post},(i)}_{r,\mathrm{full}}}{O^{\mathrm{post},(i)}_{r,\mathrm{text}}}\right)^{1/|\mathcal P_r|}
+  $$
+- **因子乘积几何倍率**（`factor_ratio`，记作 $\mathrm{Ratio}^{\mathrm{fac}}_r$）：
+  $$
+  \mathrm{Ratio}^{\mathrm{fac}}_r = \exp\!\left(\overline{\Delta\ln B_r} + \overline{\Delta\ln G_r} + \overline{\Delta\ln C_r}\right) = \mathrm{Ratio}^{\mathrm{post}}_r
+  $$
+
+汇总中另外提供合并 `L4–L6` 三层配对观测的对应行，用于比较浅层区间各因子的稳定贡献。
+
+#### 3）逐头输出集中度与逐头记录
+
+为区分异常输出是由少数几个极端注意力头主导，还是均匀分布在全部注意力头中，按投影后单头模长 $\|\mathbf p_{h,r}\|_2$ 从大到小排序为 $p_{(1),r} \ge p_{(2),r} \ge \dots \ge p_{(H_q),r}$，记总和 $P^{\mathrm{sum}}_r = \sum_{h=1}^{H_q}\|\mathbf p_{h,r}\|_2$，计算前 $k$ 项占比：
+
+$$
+s^{\mathrm{top}k}_r = \frac{\sum_{m=1}^{\min(k, H_q)} p_{(m),r}}{P^{\mathrm{sum}}_r}, \qquad k \in \{1, 4\}.
+$$
+
+- **$s^{\mathrm{top1}}_r$ / $s^{\mathrm{top4}}_r \in [0, 1]$（投影后前 1 头 / 前 4 头集中度）**：
+  - 将逐头投影后模长排序并取最大 1 项或前 4 项之和除以全部头模长之和，衡量区域投影输出能量在不同查询头之间的集中程度。
+  - 若数值接近均匀分配基准（约 $1/H_q$ 与 $4/H_q$），说明多数注意力头表现一致；若显著偏高甚至趋近于 1，则表明区域投影输出由个别异常头高度主导。
+
+层内展示指标对应如下（归因表中同时按 `full / text` 顺序列出配对均值）：
+
+- **前 1 头输出占比**（`top1_head_share`）：$s^{\mathrm{top1}}_r = \frac{p_{(1),r}}{P^{\mathrm{sum}}_r}$
+- **前 4 头输出占比**（`top4_head_share`）：$s^{\mathrm{top4}}_r = \frac{\sum_{m=1}^{\min(4, H_q)} p_{(m),r}}{P^{\mathrm{sum}}_r}$
+
+此外，针对干扰区 `distractor_soft` 另行逐头保留 5 项逐查询头与 2 项逐 KV 头数组字段（共 7 项，仅作逐头热力图与分布诊断，不参与标量汇总；未采集时记为 `null`）：
+`head_mass`（$\{A_{h,r}\}_{h=1}^{H_q}$）、`head_s_attn`（$\{S^{\mathrm{attn}}_{h,r}\}_{h=1}^{H_q}$）、`head_r_attn`（$\{R^{\mathrm{attn}}_{h,r}\}_{h=1}^{H_q}$）、`head_pre_norm`（$\{\|\mathbf o_{h,r}\|_2\}_{h=1}^{H_q}$）、`head_post_norm`（$\{\|\mathbf p_{h,r}\|_2\}_{h=1}^{H_q}$）、`kv_head_unweighted_v_norm`（$\{\bar v_{g,r}\}_{g=1}^{H_{\mathrm{kv}}}$）与 `kv_head_unweighted_r_bias`（$\{\rho_{g,r}\}_{g=1}^{H_{\mathrm{kv}}}$）。
 
 ### 阶段 3：残差流演化、`Q` 漂移与注意力打分
 
-前两阶段定位了读出信号强度的内部来源；写回残差流后，本阶段指标进一步跟踪各区域隐态幅度的逐层变化、问题后缀表示的偏移程度，以及后续层（尤其是 `L6 → L7` 同题两层差值）的注意力打分竞争格局。
+前两阶段分别从单头读出与 `o_proj` 合并的角度定位了输出信号强度的来源；当注意力输出写回残差流后，本阶段指标进一步跟踪各区域隐态幅度的逐层演化、问题后缀表示相对干净基准的偏移程度，以及中浅层（尤其是 `L6 → L7` 同题两层差值）各区域的注意力打分竞争格局。
 
-| 指标组 | 口径与符号 | 诊断目的 |
-|---|---|---|
-| 残差流模长 | 每层 `input_layernorm` 前逐 token L2 模长的区域均值。长前缀分块原生预填，只累加模长与计数。 | 跟踪四区隐态幅度随深度的演化与跨层跃迁。 |
-| Q 方向与漂移 | Q 指问题后缀的残差流隐态。`q_norm_ratio_vs_k0` 取同题当前与 `k=0` 的后缀平均模长之比；`q_drift_cosine_mean` 与 `q_drift_cosine_last` 分别取同题同位置相对于 `k=0` 的平均余弦和 `T` 余弦；`q_intra_cosine` 是同层后缀内不同位置的两两余弦均值。 | 检验干扰注入后问题隐态是否发生模长膨胀、语义方向偏离，以及内部各位置是否向单一方向塌缩。 |
-| 注意力与得分 | `mass` 为阶段 1 定义的区域注意力占比 $\bar A_r$。`lse` 为区域得分的 log-sum-exp，`lse_all` 覆盖全序列。`eff_per_token_logit` 为区域 `lse` 减去区域实际位置数的自然对数。`mean_logit` 和 `max_logit` 基于窗口内位置。各项先逐头计算，再取头均值。 | 衡量各区在 softmax 分母中的总竞争权重（`lse`），并借助 `eff_per_token_logit` 剥离区域长度差异以比较单位置平均吸引力。 |
-| 整体输出与口径 | `total_pre_o_norm` 为 `T` 的整体输出逐头 L2 均值，`total_post_o_norm` 为 `T` 经 `o_proj` 后含偏置的整体 L2，模长归约沿用共用探针口径。区域分解和整体校验使用同一套 FP32 末位注意力得分、Value 聚合与投影诊断；查询残差流按模型精度传播。 | 对全序列注意力的总输出模长提供一致性校验，并记录 `L6 → L7` 同题差值基线。 |
+#### 1）四区残差流模长
 
-边界处理上，各比值指标的分母为零时相应分解因子记为 `0`；空区域写入 `null`（例如 `k=0` 时的干扰区）；当区域全部落在滑动窗口外时，注意力占比为 `0`，得分统计写入 `null`，Value 几何特征仍覆盖该区域的全部实际位置。
+设 $\mathbf h_j$ 为进入当前层 `input_layernorm` 之前位置 $j$ 的残差流隐状态向量（按模型精度传播）。长前缀在分块原生预填时仅在各层前向钩子中累加区域模长与位置计数，与问题后缀的统计按相同公式汇总区域平均残差模长：
+
+$$
+\bar H_r = \frac{1}{|\mathcal I_r|}\sum_{j\in\mathcal I_r}\|\mathbf h_j\|_2.
+$$
+
+- **区域残差流模长**（`residual_norm`，记作 $\bar H_r$；问题后缀同步记作 `q_norm`）：
+  - 对区域 $r$ 内全部实际位置的残差流向量先逐位置取 FP32 L2 模长，再对区域内位置数 $|\mathcal I_r|$ 取算术均值，衡量进入该层前不同区域残差流隐态的典型幅度。
+  - $\bar H_r$ 随层数平稳增长反映常规的层间残差累积；若某一区域在相邻层间（如 `L6 → L7`）发生数倍至十余倍的剧烈跃升，则指示该区域出现了巨幅激活（Massive Activation）现象。
+
+#### 2）问题后缀 `Q` 的模长膨胀、方向漂移与内部塌缩
+
+记当前条件下问题后缀 `question_suffix` 进入当前层 `input_layernorm` 前的 FP32 残差流隐态为 $\mathbf q_1,\dots,\mathbf q_n$（其中 $n=|\mathcal I_Q|$，末尾 $\mathbf q_n$ 对应末位 token `T`），并记同一道题在 `k=0` 无干扰基准、同一层的对应隐态为 $\mathbf q_1^{(0)},\dots,\mathbf q_n^{(0)}$（均值为 $\bar H_Q^{(0)}$）。围绕幅度膨胀、方向偏离和内部坍缩计算四项指标：
+
+$$
+\begin{aligned}
+\gamma_Q &= \frac{\bar H_Q}{\bar H_Q^{(0)}}, \\
+\bar c_Q^{\mathrm{drift}} &= \frac{1}{n}\sum_{i=1}^{n}\cos(\mathbf q_i, \mathbf q_i^{(0)}),\quad
+c_T^{\mathrm{drift}} = \cos(\mathbf q_n, \mathbf q_n^{(0)}), \\
+c_Q^{\mathrm{intra}} &= \frac{1}{n(n-1)}\sum_{1 \le i \ne j \le n}\cos(\mathbf q_i, \mathbf q_j).
+\end{aligned}
+$$
+
+- **Q 模长比（相对 `k=0`）**（`q_norm_ratio_vs_k0`，记作 $\gamma_Q$）：
+  - 当前层问题后缀的平均残差模长 $\bar H_Q$ 除以同一道题 `k=0` 基准下的平均模长 $\bar H_Q^{(0)}$，衡量干扰注入后问题隐态相对干净基准的幅度变化倍数。
+  - $\gamma_Q \approx 1$ 表示问题后缀幅度基本未受干扰影响；$\gamma_Q$ 显著大于 1 说明问题后缀本身发生了明显的模长膨胀。
+- **Q 逐位置漂移余弦 / 末位 token `T` 漂移余弦**（`q_drift_cosine_mean` / `q_drift_cosine_last`，记作 $\bar c_Q^{\mathrm{drift}}$ / $c_T^{\mathrm{drift}}$）：
+  - 在相同位置索引上一一计算当前隐态 $\mathbf q_i$ 与 `k=0` 基准 $\mathbf q_i^{(0)}$ 的余弦相似度（向量逐元素完全相同时记为 1），分别对全部 $n$ 个位置取均值或单取末位 token `T` 的值，衡量问题隐态在语义方向上的保持程度。
+  - 余弦接近 1 说明问题隐态方向基本未受浅层干扰污染；数值大幅跌落则说明浅层干扰已经把问题表征推离原有语义流形。
+- **Q 内部余弦**（`q_intra_cosine`，记作 $c_Q^{\mathrm{intra}}$）：
+  - 对同层问题后缀内全部不同位置对 $(i \ne j)$ 的归一化隐态计算两两余弦相似度并取均值（仅在 $n > 1$ 时计算，$n \le 1$ 记为 `null`），衡量问题后缀不同 token 位置之间的方向重合程度。
+  - $c_Q^{\mathrm{intra}}$ 保持适中说明不同位置各自保留差异化语义；若在干扰下明显升高，则说明问题内部各位置正失去区分度、向单一公共方向塌缩。
+
+#### 3）注意力打分与去长度竞争指标
+
+在每层对末位 token `T` 沿用 FP32 重算缩放点积得分 $s_{h,j}$（被因果或滑动窗口掩码屏蔽的位置记为 $-\infty$），设区域 $r$ 内当前查询头窗口可见的位置集合为 $\mathcal I_r^{\mathrm{vis}} = \{j \in \mathcal I_r : s_{h,j} > -\infty\}$。围绕 softmax 分母竞争权重、去长度吸引力与窗口内得分分布定义以下指标：
+
+$$
+\begin{aligned}
+\mathrm{LSE}_{h,\mathrm{all}} &= \ln\sum_{j} e^{s_{h,j}}, &
+\mathrm{LSE}_{h,r} &= \ln\sum_{j\in\mathcal I_r} e^{s_{h,j}}, &
+A_{h,r} &= \exp(\mathrm{LSE}_{h,r} - \mathrm{LSE}_{h,\mathrm{all}}), \\
+\overline{\mathrm{LSE}}_{\mathrm{all}} &= \frac{1}{H_q}\sum_{h=1}^{H_q}\mathrm{LSE}_{h,\mathrm{all}}, &
+\overline{\mathrm{LSE}}_r &= \frac{1}{H_q}\sum_{h=1}^{H_q}\mathrm{LSE}_{h,r}, &
+\bar\ell_r^{\mathrm{eff}} &= \overline{\mathrm{LSE}}_r - \ln|\mathcal I_r|, \\
+\bar m_r &= \frac{1}{H_q}\sum_{h=1}^{H_q}\frac{1}{|\mathcal I_r^{\mathrm{vis}}|}\sum_{j\in\mathcal I_r^{\mathrm{vis}}} s_{h,j}, &
+\bar M_r &= \frac{1}{H_q}\sum_{h=1}^{H_q}\max_{j\in\mathcal I_r} s_{h,j}.
+\end{aligned}
+$$
+
+- **整体 LSE / 区域 LSE**（`lse_all` / `lse`，记作 $\overline{\mathrm{LSE}}_{\mathrm{all}}$ / $\overline{\mathrm{LSE}}_r$）：
+  - 对全序列或区域 $r$ 的指数得分之和取自然对数（log-sum-exp），先逐查询头计算再对 $H_q$ 取均值，直接对应各区域在 softmax 归一化分母中贡献的对数竞争体量（区域注意力占比由 $\mathrm{LSE}_{h,r}-\mathrm{LSE}_{h,\mathrm{all}}$ 的指数决定）。
+  - 区域 $\overline{\mathrm{LSE}}_r$ 越接近整体 $\overline{\mathrm{LSE}}_{\mathrm{all}}$，说明该区域在注意力竞争中越占主导地位；当某区域主导 softmax 分母时，其余区域的注意力份额会被整体压低。
+- **逐 token 有效 logit**（`eff_per_token_logit`，记作 $\bar\ell_r^{\mathrm{eff}}$）：
+  - 从区域平均 $\overline{\mathrm{LSE}}_r$ 中减去区域实际位置数的自然对数 $\ln|\mathcal I_r|$（等价于将 $\sum_{j\in\mathcal I_r}e^{s_{h,j}}/|\mathcal I_r|$ 取对数后跨头平均），从而严格剥离“区域长度差异”对 LSE 的放大，使上万个 token 的干扰区与数十个 token 的系统头或问题区能在同一尺度下比较。
+  - $\bar\ell_r^{\mathrm{eff}}$ 越高，代表该区域平均每个物理位置本身的注意力吸引力越强（即使该区域总 token 数很少）；结合总 LSE 与 $\bar\ell_r^{\mathrm{eff}}$，即可分辨高注意力究竟源自单位置高打分还是大量位置堆叠。
+- **窗口内平均 / 最大打分**（`mean_logit` / `max_logit`，记作 $\bar m_r$ / $\bar M_r$）：
+  - 仅在窗口可见位置 $\mathcal I_r^{\mathrm{vis}}$ 上先逐头求算术平均 logit 与最大 logit，再对查询头取均值，辅助观察区域打分是由整体平移抬高还是由少数尖峰位置拉高（`mass` 为阶段 1 定义的区域注意力占比 $\bar A_r$，此处复用同一套打分计算）。
+
+针对 `L6 → L7` 跃迁分析，汇总同时按同题收集 `L4–L8` 逐层指标，并在同题第 6 层与第 7 层均可观测时逐项计算 **`L7 − L6` 同题差值**，再对有效题目取均值。
+
+#### 4）整体注意力输出校验与数值边界口径
+
+在拆解四个物理区域之外，探针同时记录末位 token `T` 对整个可见序列（全序列合并）的整体注意力输出模长，作为区域分解的一致性校验基准：
+
+$$
+\bar O^{\mathrm{total,pre}} = \frac{1}{H_q}\sum_{h=1}^{H_q}\left\|\sum_j \alpha_{h,j}\mathbf v_{g(h),j}\right\|_2, \qquad
+O^{\mathrm{total,post}} = \left\|\mathrm{o\_proj}\!\left(\operatorname{concat}_{h=1}^{H_q}\sum_j \alpha_{h,j}\mathbf v_{g(h),j}\right)\right\|_2.
+$$
+
+- **整体投影前平均模长**（`total_pre_o_norm`，记作 $\bar O^{\mathrm{total,pre}}$）：
+  - 末位 token `T` 读取整个可见序列后，在进入 `o_proj` 前逐查询头输出向量的 L2 模长均值（对应全序列尺度的 $\bar O^{\mathrm{pre}}$）。
+  - 可与各区域的阶段 1 输出对比，观察局部异常放大在多大程度上拉高了全局读出幅度。
+- **整体投影后输出模长**（`total_post_o_norm`，记作 $O^{\mathrm{total,post}}$）：
+  - 末位 token `T` 经 `o_proj`（含当前启用 LoRA 与原始偏置，模长归约沿用共用探针口径）后写回残差流的总注意力输出 L2 模长。
+  - 若把四区各自扣除偏置的投影输出 $\mathbf o_r^{\mathrm{post}}$ 相加并补回偏置，与该整体输出严格一致，从而在数值上验证区域分解的完备性。
+
+数值精度与边界口径遵循以下约定：
+
+- **数值精度**：区域分解与整体校验共用同一套 FP32 末位注意力得分、Value 聚合与投影诊断；查询残差流则沿用模型前向精度传播。
+- **零分母处理**：阶段 1 与阶段 2 中各比值指标的分母为零时，相应分解因子（及占比）统一记为 `0`。
+- **空区域**：序列中不存在该区域时整区记录写入 `null`（例如 `k=0` 时的干扰区 `distractor_soft`）。
+- **滑动窗口外区域**：当区域全部位置落在当前层滑动窗口外时，注意力占比 `mass` 记为 `0`，得分统计（`lse`、`eff_per_token_logit`、`mean_logit`、`max_logit`）写入 `null`；阶段 1 的 Value 几何特征仍覆盖该区域的全部实际位置。
 
 ## A100 运行
 

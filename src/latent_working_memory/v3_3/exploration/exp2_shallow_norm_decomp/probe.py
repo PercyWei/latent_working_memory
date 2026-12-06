@@ -9,7 +9,7 @@ from transformers import DynamicCache
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
 from .. import REGIONS
-from ..probe import _lm, _region_map, _working_cache, value_bias_ratio
+from ..probe import _lm, _region_map, _working_cache
 
 
 @torch.inference_mode()
@@ -107,9 +107,13 @@ def _output_metrics(scores_last, lse_all, values, indices, groups, attn, residua
                       / eligible.sum(dim=-1).clamp_min(1)).mean()
         logit_max = scores.amax(dim=-1).mean()
         pre_norm = pre.norm(dim=-1)
+        kv_v_norm = region_values.norm(dim=-1).mean(dim=1)
+        kv_r_bias = region_values.mean(dim=1).norm(dim=-1) / kv_v_norm.clamp_min(
+            torch.finfo(region_values.dtype).tiny
+        )
         stats = torch.stack((
             mass.mean(), lse, logit_mean, logit_max, s_attn.mean(), r_attn.mean(),
-            pre_norm.mean(), region_values.norm(dim=-1).mean(), value_bias_ratio(region_values),
+            pre_norm.mean(), kv_v_norm.mean(), kv_r_bias.mean(),
         )).tolist()
         row = dict(zip((
             "mass", "lse", "mean_logit", "max_logit", "s_attn", "r_attn", "pre_o_norm",
@@ -124,6 +128,8 @@ def _output_metrics(scores_last, lse_all, values, indices, groups, attn, residua
         pre_outputs.append(pre)
         populated.append((name, pre_norm))
         if name == "distractor_soft":
+            row["kv_head_unweighted_v_norm"] = kv_v_norm.tolist()
+            row["kv_head_unweighted_r_bias"] = kv_r_bias.tolist()
             for key, values_per_head in zip(
                 ("head_pre_norm", "head_mass", "head_s_attn", "head_r_attn"),
                 torch.stack((pre_norm, mass, s_attn, r_attn)).tolist(), strict=True,

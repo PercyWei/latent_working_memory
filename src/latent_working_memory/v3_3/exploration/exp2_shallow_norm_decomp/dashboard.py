@@ -116,6 +116,19 @@ def _read_records(path, complete):
             layers = {layer["layer"]: layer for layer in row["layers"]}
             if qid in records or not layers or len(layers) != len(row["layers"]):
                 raise ValueError(f"{path}: duplicate question or missing/duplicate layers for {qid}")
+            for layer in layers.values():
+                distractor = layer["regions"][DISTRACTOR]
+                if distractor is None:
+                    continue
+                location = f"{path}: {qid} L{layer['layer']} {DISTRACTOR}"
+                if not isinstance(distractor, dict):
+                    raise ValueError(f"{location} must be an object or null")
+                for metric in HEAD_METRIC_LABELS:
+                    if metric not in distractor:
+                        raise ValueError(f"{location} missing {metric}")
+                    value = distractor[metric]
+                    if value is not None and not isinstance(value, list):
+                        raise ValueError(f"{location} {metric} must be a list or null")
             records[qid], observations[qid] = row, layers
     if complete and not records:
         raise ValueError(f"{path}: no records")
@@ -619,7 +632,7 @@ def _render_factors(entries, paired):
 
     by_id = {entry["id"]: entry for entry in entries}
     pair = next((p for p in paired if p["full"] in by_id and p["text"] in by_id), None)
-    st.subheader("阶段 2：经 o_proj 合并多头后的三因子分解与配对归因")
+    st.subheader("阶段 2：多头输出时的放大归因与头分布")
     st.caption(
         r"$\|\mathbf o_r^{\mathrm{post}}\|_2 = B_r G_r C_r$，"
         r"$\Delta\ln\|\mathbf o_r^{\mathrm{post}}\|_2 = \Delta\ln B_r + \Delta\ln G_r + \Delta\ln C_r$。"
@@ -856,20 +869,28 @@ HEAD_METRIC_LABELS = {
     "head_mass": "单头注意力占比 A",
     "head_s_attn": "单头加权 Value 模长 S",
     "head_r_attn": "单头加权 Value 同向性 R",
+    "kv_head_unweighted_v_norm": "单 KV 头无权 Value 模长 v̄",
+    "kv_head_unweighted_r_bias": "单 KV 头无权 Value 同向性 ρ",
 }
 
 
+def _head_axis(metric):
+    return ("KV Head", "KV 头") if metric.startswith("kv_head_") else ("Query Head", "查询头")
+
+
 def _head_points(records, metric):
-    """按层和 Query Head 对有效题目取均值。"""
+    """按层和头号对有效题目取均值。"""
+    axis, _ = _head_axis(metric)
     values = defaultdict(list)
     for row in records.values():
         for layer in row["layers"]:
-            per_head = _value(layer, "distractor_soft", metric)
+            region = layer["regions"][DISTRACTOR]
+            per_head = region[metric] if region is not None else None
             if per_head is not None:
                 for head, value in enumerate(per_head):
                     if value is not None:
                         values[(layer["layer"], head)].append(value)
-    return [{"层号": layer, "Query Head": head, "均值": fmean(group), "样本数": len(group)}
+    return [{"层号": layer, axis: head, "均值": fmean(group), "样本数": len(group)}
             for (layer, head), group in sorted(values.items())]
 
 
@@ -877,6 +898,7 @@ def _head_heatmap(data, metric, upper):
     if not data:
         st.info("当前条件暂无干扰区逐头记录。")
         return
+    axis, _ = _head_axis(metric)
     fmt = ".1%" if metric == "head_mass" else ".4g"
     _render_vega(data, {
         "mark": "rect",
@@ -886,14 +908,14 @@ def _head_heatmap(data, metric, upper):
                 "field": "层号", "type": "ordinal",
                 "axis": {"labelAngle": 0, "labelExpr": "'L' + datum.label"},
             },
-            "y": {"field": "Query Head", "type": "ordinal"},
+            "y": {"field": axis, "type": "ordinal"},
             "color": {
                 "field": "均值", "type": "quantitative", "title": HEAD_METRIC_LABELS[metric],
                 "scale": {"domain": [0, upper], "scheme": "viridis"},
                 "legend": {"format": fmt},
             },
             "tooltip": [
-                {"field": "层号"}, {"field": "Query Head"}, {"field": "样本数"},
+                {"field": "层号"}, {"field": axis}, {"field": "样本数"},
                 {"field": "均值", "type": "quantitative", "format": fmt},
             ],
         },
@@ -997,7 +1019,8 @@ def _render_diagnostics(entries, dashboard):
         "干扰区逐头指标", list(HEAD_METRIC_LABELS),
         format_func=lambda field: f"{HEAD_METRIC_LABELS[field]} ({field})",
     )
-    st.caption(f"{HEAD_METRIC_LABELS[metric]} (`{metric}`) 按层和查询头对有效题目取均值。"
+    _, head_label = _head_axis(metric)
+    st.caption(f"{HEAD_METRIC_LABELS[metric]} (`{metric}`) 按层和 {head_label} 对有效题目取均值。"
                "full 与 text 共用色标，可直接比较同一层的各头强度。")
     mode = st.radio("热力图模式", ("full", "text", "并排对比"), index=2, horizontal=True)
     variants = ("full", "text") if mode == "并排对比" else (mode,)

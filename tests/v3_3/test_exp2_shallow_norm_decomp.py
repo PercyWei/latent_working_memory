@@ -110,6 +110,14 @@ def check_layer_geometry(layer, attn, scores, values, weights, native_pre, nativ
             assert_close(row["head_mass"], mass)
             assert_close(row["head_s_attn"], scale)
             assert_close(row["head_r_attn"], alignment)
+            kv_v_norm = region_values.norm(dim=-1).mean(dim=1)
+            kv_r_bias = torch.stack([value_bias_ratio(head[None]) for head in region_values])
+            for metric, expected in (("unweighted_v_norm", kv_v_norm),
+                                     ("unweighted_r_bias", kv_r_bias)):
+                per_head = row[f"kv_head_{metric}"]
+                assert len(per_head) == region_values.size(0)
+                assert_close(per_head, expected)
+                assert_close(torch.tensor(per_head).mean(), row[metric])
         all_pre.append(pre)
         all_post.append(post)
 
@@ -322,6 +330,7 @@ def _dashboard_record(qid, k, variant):
                 regions[region].update(
                     head_post_norm=[post * 1.5, post * 0.5], head_pre_norm=[post, post],
                     head_mass=[mass, mass], head_s_attn=[2.0, 2.0], head_r_attn=[0.5, 0.5],
+                    kv_head_unweighted_v_norm=[2.5, 2.5], kv_head_unweighted_r_bias=[0.25, 0.25],
                 )
         layers.append({
             "layer": layer, "regions": regions,
@@ -475,6 +484,30 @@ def test_dashboard_loads_summary_from_directory_or_file(dashboard_artifacts):
     )
 
 
+@pytest.mark.parametrize("field,invalid_value", [
+    ("kv_head_unweighted_v_norm", None),
+    ("kv_head_unweighted_r_bias", None),
+    ("head_mass", 0.5),
+    ("distractor_soft", []),
+])
+def test_dashboard_rejects_invalid_head_schema(tmp_path, field, invalid_value):
+    checkpoint, model = next(iter(DASHBOARD_MODELS.items()))
+    run_dir = _write_dashboard_run(tmp_path, "icae", checkpoint, model, "cr4", (("all", "full"),))
+    path = run_dir / "s_kall_full/records.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    regions = rows[-1]["layers"][-1]["regions"]
+    if field == "distractor_soft":
+        regions[field] = invalid_value
+    elif invalid_value is None:
+        del regions["distractor_soft"][field]
+    else:
+        regions["distractor_soft"][field] = invalid_value
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    with pytest.raises(ValueError, match=field) as error:
+        dashboard.load_dashboard_data(tmp_path)
+    assert str(error.value).startswith(f"{path.resolve()}: ")
+
+
 def _hls(color):
     return rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
 
@@ -555,14 +588,50 @@ def _rendered_text(app, specs):
     return "\n".join(text)
 
 
+def _dashboard_app(input_root):
+    return AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import main\n"
+        f"main(['--input-root', {str(input_root)!r}])"
+    ).run()
+
+
+def test_null_head_metrics_are_excluded_from_summary_and_heatmap(tmp_path):
+    checkpoint, model = next(iter(DASHBOARD_MODELS.items()))
+    run_dir = _write_dashboard_run(tmp_path, "icae", checkpoint, model, "cr4", (("all", "full"),))
+    directory = run_dir / "s_kall_full"
+    path = directory / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    mixed_rows = [rows[0], deepcopy(rows[1])]
+    for row in rows:
+        for layer in row["layers"]:
+            layer["regions"]["distractor_soft"].update(
+                head_mass=None, kv_head_unweighted_v_norm=None, kv_head_unweighted_r_bias=None,
+            )
+    condition = json.loads((directory / "condition.json").read_text(encoding="utf-8"))
+    summary = summarize._condition_summary(condition, {
+        row["question_id"]: {layer["layer"]: layer for layer in row["layers"]} for row in mixed_rows
+    })
+    for layer in (*summary["layers"], summary["l8_plus"], summary["l6_to_l7"]):
+        assert not any(key.startswith(("head_", "kv_head_"))
+                       for key in layer["regions"]["distractor_soft"])
+
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    app = _dashboard_app(tmp_path)
+    app.sidebar.radio[0].set_value(DASHBOARD_VIEWS[3]).run()
+    next(radio for radio in app.radio if radio.label == "热力图模式").set_value("full").run()
+    for metric in ("kv_head_unweighted_v_norm", "kv_head_unweighted_r_bias"):
+        next(box for box in app.selectbox if box.label == "干扰区逐头指标").select(metric).run()
+        assert not app.exception
+        assert any(block.value == "当前条件暂无干扰区逐头记录。" for block in app.info)
+        specs = [json.loads(chart.proto.spec) for chart in app.get("vega_lite_chart")]
+        assert not any(spec["mark"] == "rect" for spec in specs if "mark" in spec)
+
+
 @pytest.mark.parametrize("raw", [True, False], ids=["records", "summary"])
 def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
     raw_root, _, summary_path, _ = dashboard_artifacts
     input_root = raw_root if raw else summary_path.parent.parent
-    app = AppTest.from_string(
-        "from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import main\n"
-        f"main(['--input-root', {str(input_root)!r}])"
-    ).run()
+    app = _dashboard_app(input_root)
     assert not app.exception
     assert bool(app.sidebar.checkbox) == raw
     assert tuple(app.sidebar.radio[0].options) == DASHBOARD_VIEWS
@@ -591,6 +660,26 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
     assert any(mark == "rect" or isinstance(mark, dict) and mark["type"] == "rect"
                for mark in marks) == raw
     if raw:
+        assert all(spec["encoding"]["y"]["field"] == "Query Head"
+                   for spec in specs if spec.get("mark") == "rect")
+        for metric, expected in (("kv_head_unweighted_v_norm", 2.5),
+                                 ("kv_head_unweighted_r_bias", 0.25)):
+            next(box for box in app.selectbox if box.label == "干扰区逐头指标").select(metric).run()
+            assert not app.exception
+            charts = app.get("vega_lite_chart")
+            specs = [json.loads(chart.proto.spec) for chart in charts]
+            heatmaps = [(chart, spec["encoding"]) for chart, spec in zip(charts, specs, strict=True)
+                        if spec.get("mark") == "rect"]
+            assert len(heatmaps) == 2
+            for chart, encoding in heatmaps:
+                assert encoding["y"]["field"] == "KV Head"
+                assert "KV Head" in {item["field"] for item in encoding["tooltip"]}
+                data = open_stream(chart.proto.datasets[0].data.data).read_all()
+                assert set(data.column("KV Head").to_pylist()) == {0, 1}
+                assert set(data.column("均值").to_pylist()) == {expected}
+            text = _rendered_text(app, specs)
+            assert "按层和 KV 头" in text
+            assert "槽" not in text and "词元" not in text
         next(box for box in app.selectbox if box.label == "题目 question_id").select("q2").run()
         assert not app.exception
         assert sum("memory_tokens = 8" in caption.value for caption in app.caption) == 2
