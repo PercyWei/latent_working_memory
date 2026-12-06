@@ -10,6 +10,7 @@
 |---|---|---|---|---|
 | `exp1_collapse_mechanism` | 超长软压缩崩溃机理三步验证 | 用干扰梯度、等长文本对照和中深层校准诊断生成退化 | [README](exp1_collapse_mechanism/README.md) | `artifacts/v3-3/exploration/exp1_collapse_mechanism/` |
 | `exp2_shallow_norm_decomp` | 浅层输出模长与方向同向性分解 | 分解末位查询注意力输出的模长来源，检验浅层干扰注入与 L6 → L7 跳变 | [README](exp2_shallow_norm_decomp/README.md) | `artifacts/v3-3/exploration/exp2_shallow_norm_decomp/` |
+| `exp3_soft_token_geometry` | 软上下文压缩几何特征与模态偏置解剖 | 全层解剖 soft token 多阶能量、低秩谱、残差惯性与 2-Fold K/V 静态偏置 | [README](exp3_soft_token_geometry/README.md) | `artifacts/v3-3/exploration/exp3_soft_token_geometry/` |
 
 ## 共用模块
 
