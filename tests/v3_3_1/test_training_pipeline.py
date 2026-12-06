@@ -275,6 +275,26 @@ def test_stage0_variant_templates_round_trip():
         assert config.training.data.max_dev_samples == 200
 
 
+def test_stage_a_variant_templates_round_trip():
+    paths = sorted(Path("configs/v3_3_1/stage_a").glob("*.json"))
+    assert {path.stem for path in paths} == {
+        "cr8_gist_r64_s4000",
+        "cr8_mean-pool_r64_s4000",
+    }
+    for path in paths:
+        config = load_config(path)
+        payload = config_to_dict(config)
+        assert payload == json.loads(path.read_text())
+        assert config_from_dict(payload) == config
+        assert config.stage == "stage_a"
+        assert config.model.encoding.min_chunk_tokens == 448
+        assert config.compute.gradient_checkpointing is True
+        assert config.training.data.max_dev_samples == 150
+        stage0_path = Path("configs/v3_3_1/stage0") / f"{path.stem.removesuffix('_s4000')}_s5000.json"
+        stage0_config = load_config(stage0_path)
+        assert replace(stage0_config.model, lora=config.model.lora) == config.model
+
+
 @pytest.mark.parametrize("width,minimum", [(512, 448), (32, 28), (16, 14), (1, 1)])
 def test_encoding_config_computes_min_chunk_tokens(width, minimum):
     expected = EncodingConfig(max_chunk_tokens=width)
