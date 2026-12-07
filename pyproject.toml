@@ -54,15 +54,7 @@ conflicts = [[{ group = "torch2.6-cuda12.4" }, { group = "torch2.14" }]]
 
 [tool.uv.sources]
 flash-attn = { path = ".wheels/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
-flashinfer-python = [
-    { path = ".wheels/flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
-    { index = "pypi", marker = "sys_platform == 'darwin'" },
-]
-
-[[tool.uv.index]]
-name = "pypi"
-url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/"
-default = true
+flashinfer-python = { path = ".wheels/flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/latent_working_memory", "benchmarks"]

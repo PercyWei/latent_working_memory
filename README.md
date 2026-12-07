@@ -1,6 +1,6 @@
 # 20260912_latent_working_memory
 
-最后修订时间：20261130 01:10:41 Asia/Shanghai
+最后修订时间：20261207 15:28:00 Asia/Shanghai
 
 本项目用于研究 streaming mutable latent working memory，并开展 matched-budget context compression 实验。论文复现与新方法分开管理，入口见 [reproductions](reproductions/README.md)。Full-context 和六种复现基线支持 LoCoMo、LongMemEval-S 和 LongMemEval-Oracle。Full-context、ICAE、AutoCompressors 和 SDCC 还支持 QASPER 论文全文问答和 MuSiQue-Ans 多跳问答。[软上下文压缩复现](reproductions/README.md#软上下文压缩的-locomo-评估) · [LongMemEval 评估协议](benchmarks/longmemeval/README.md#评估约定) · [QASPER 评估协议](benchmarks/qasper/README.md#评估约定) · [MuSiQue 评估协议](benchmarks/musique/README.md#评估约定)
 
@@ -14,7 +14,7 @@
 
 主环境使用 **Python 3.11**，默认启用 `dev`、`macos` 和 `torch2.6-cuda12.4`。`dev` 提供 `pytest` 和 `ruff`，`macos` 仅在 macOS 上安装本地测试所需的 `flashinfer-python==0.2.5`。`torch2.6-cuda12.4` 固定 **PyTorch 2.6.0**，并在 Linux x86_64 上安装匹配的 FlashInfer 与 FlashAttention 2。
 
-根目录 `pyproject.toml` 与 `uv.lock` 默认使用[清华 PyPI 镜像](https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/)。Linux 的 FlashInfer 与 FlashAttention 2 使用项目 `.wheels/` 下的本地 wheel，由 uv 管理安装。PyTorch 2.6.0 的 Linux x86_64 PyPI 构建使用 CUDA 12.4，macOS 安装对应平台构建。当前 GPU 服务器的 NVIDIA 550.144.03 驱动满足默认运行环境，安装依赖不修改服务器系统、驱动或系统 CUDA。
+PyPI 镜像由各机器的 `~/.config/uv/uv.toml` 统一配置（当前约定使用[阿里云镜像](https://mirrors.aliyun.com/pypi/simple/)），`pyproject.toml` 不固定 PyPI 源。Linux 的 FlashInfer 与 FlashAttention 2 使用项目 `.wheels/` 下的本地 wheel，由 uv 管理安装。PyTorch 2.6.0 的 Linux x86_64 PyPI 构建使用 CUDA 12.4，macOS 安装对应平台构建。当前 GPU 服务器的 NVIDIA 550.144.03 驱动满足默认运行环境，安装依赖不修改服务器系统、驱动或系统 CUDA。
 
 数据构造、主实验训练与评估统一使用项目根目录 `.venv/`，依赖由根目录 `pyproject.toml` 与 `uv.lock` 管理。通用数据构造入口位于 `src/latent_working_memory/data_preparation/`，训练与实验代码按阶段放在 `src/latent_working_memory/v1/` 的对应子目录，正式配置位于 `configs/`；执行记录与日志写入 `artifacts/`。
 
