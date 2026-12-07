@@ -381,8 +381,8 @@ def test_stage_a_variant_templates_round_trip():
         assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing is True
         assert config.training.data.max_dev_samples == 150
-        assert config.training.data.qa_path == "data/v3-3-1/gold/qa.jsonl"
-        assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-heldout/qa.jsonl"
+        assert config.training.data.qa_path == "data/v3-3-1/multihop-gold-train/qa.jsonl"
+        assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-dev/qa.jsonl"
         stage0_path = Path("configs/v3_3_1/stage0") / f"{path.stem.removesuffix('_s4000')}_s5000.json"
         stage0_config = load_config(stage0_path)
         assert replace(stage0_config.model, lora=config.model.lora) == config.model

@@ -123,7 +123,7 @@ def test_prepare_output_dir_protects_inputs(tmp_path):
 
 @pytest.mark.parametrize(("data", "output_id"), [
     ("musique-dev-ext/qa.jsonl", "musique-dev-ext"),
-    ("multihop-gold-heldout/qa.jsonl", "multihop-gold-heldout"),
+    ("multihop-gold-dev/qa.jsonl", "multihop-gold-dev"),
     ("musique/QA.jsonl", "musique"),
     ("musique/custom.jsonl", "custom"),
 ])
@@ -190,7 +190,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert lm_output == step_dir / "lm_test"
     lm_summary = (lm_output / "summary.json").read_bytes()
 
-    data = tmp_path / "multihop-gold-heldout/qa.jsonl"
+    data = tmp_path / "multihop-gold-dev/qa.jsonl"
     ext = tmp_path / "musique-dev-ext/qa.jsonl"
     row = {
         "question": "Which river?", "answer": "Nile", "answer_aliases": ["the Nile"],
@@ -205,7 +205,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
 
     common += ["--max-new-tokens", "2"]
     argv = [*common, "--data", str(data)]
-    output = step_dir / "multihop-gold-heldout"
+    output = step_dir / "multihop-gold-dev"
     assert qa.main(argv) == output
     summary = assert_products(output, "qa", "# QA 生成样例\n\n")
     assert summary["overall"]["samples"] == 2
@@ -237,7 +237,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert qa.main(redirected_argv) == redirected
     assert_products(redirected, "qa", "# QA 生成样例")
     assert {path.name for path in step_dir.iterdir()} == {
-        "lm_test", "multihop-gold-heldout", "musique-dev-ext",
+        "lm_test", "multihop-gold-dev", "musique-dev-ext",
     }
     assert (lm_output / "summary.json").read_bytes() == lm_summary
 

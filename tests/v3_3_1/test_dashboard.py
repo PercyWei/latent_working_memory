@@ -104,9 +104,9 @@ def artifacts(tmp_path):
     second = tmp_path / "run10/eval"
     for step in (100, 900):
         _write_eval(first / f"global_step_{step}/lm_test", "lm", step, "run2")
-        _write_eval(first / f"global_step_{step}/multihop-gold-heldout", "qa", step, "run2")
+        _write_eval(first / f"global_step_{step}/multihop-gold-dev", "qa", step, "run2")
     _write_eval(second / "global_step_300/lm_test", "lm", 300, "run10")
-    _write_eval(second / "global_step_300/multihop-gold-heldout", "qa", 300, "run10")
+    _write_eval(second / "global_step_300/multihop-gold-dev", "qa", 300, "run10")
     _write_eval(first / "global_step_900/musique-dev-ext", "qa", 900, "run2")
     _write_eval(
         second / "global_step_300/musique-dev-ext", "qa", 300, "run10", details=False
@@ -143,9 +143,9 @@ def test_discover_eval_entries_at_each_granularity(artifacts, monkeypatch):
         ("lm", "lm_test", "run2", 100),
         ("lm", "lm_test", "run2", 900),
         ("lm", "lm_test", "run10", 300),
-        ("qa", "multihop-gold-heldout", "run2", 100),
-        ("qa", "multihop-gold-heldout", "run2", 900),
-        ("qa", "multihop-gold-heldout", "run10", 300),
+        ("qa", "multihop-gold-dev", "run2", 100),
+        ("qa", "multihop-gold-dev", "run2", 900),
+        ("qa", "multihop-gold-dev", "run10", 300),
         ("qa", "musique-dev-ext", "run2", 900),
         ("qa", "musique-dev-ext", "run10", 300),
     ]

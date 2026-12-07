@@ -69,8 +69,8 @@ data/
     │   └── instruct.jsonl                    # 通用指令验证集
     ├── test/lm.jsonl                         # Stage 0 独立 LM 测试集
     ├── gold-all/qa.jsonl                     # 划分前的扩长 Gold QA 数据
-    ├── gold/qa.jsonl                         # 扩长 Gold QA 训练集（扣除 held-out）
-    ├── multihop-gold-heldout/qa.jsonl         # 扩长 Gold QA 验证集
+    ├── multihop-gold-train/qa.jsonl          # 扩长 Gold QA 训练集
+    ├── multihop-gold-dev/qa.jsonl            # 扩长 Gold QA 验证集
     ├── musique-dev-ext/qa.jsonl               # 正式评测用 MuSiQue-dev-ext（16K–32K）
     └── <variant>/
         ├── {train,dev}/qa_sa.jsonl           # Stage A checkpoint 难度分级（供 Stage B / C）
@@ -87,10 +87,10 @@ data/
 | :--- | :--- | :--- |
 | Stage 0（训练与在线验证） | `data/v3-3-1/{train,dev}/lm.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.3（Stage 0）` |
 | Stage 0（独立 LM 评估） | `data/v3-3-1/test/lm.jsonl` | `3.4（独立 LM 测试集）` |
-| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/multihop-gold-heldout/qa.jsonl` 或 `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.3（扩长多跳 QA 数据）` 或 `3.4（MuSiQue-dev-ext 扩长评测集）` |
-| Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl`、`gold/qa.jsonl` 与 `multihop-gold-heldout/qa.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
+| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/multihop-gold-dev/qa.jsonl` 或 `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.3（扩长多跳 QA 数据）` 或 `3.4（MuSiQue-dev-ext 扩长评测集）` |
+| Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl`、`multihop-gold-train/qa.jsonl` 与 `multihop-gold-dev/qa.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
 | Stage B / B-Explicit / Stage C | 复用 `{train,dev}/{lm,instruct}.jsonl`，换用按 Stage A checkpoint 分级的 `<variant>/{train,dev}/qa_sa.jsonl`（E-CoT 分支另存 `ecot/{train,dev}/qa_sa.jsonl`） | `4.3（难度分级）` |
-| 无标注 / 去标签消融（可选） | `data/v3-3-1/loo.jsonl`（替代 `gold/qa.jsonl` 作为难度分级输入） | `3.3（可选：Pure-LOO）` |
+| 无标注 / 去标签消融（可选） | `data/v3-3-1/loo.jsonl`（替代 `multihop-gold-train/qa.jsonl` 作为难度分级输入） | `3.3（可选：Pure-LOO）` |
 | Stage A–C 正式评测 | `data/benchmarks/{musique,longmemeval,locomo}/`、`data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.4（公共 Benchmark 与 MuSiQue-dev-ext）` |
 
 ### 3.1 下载基座模型与训练原始语料
@@ -176,7 +176,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-lm \
 
 #### Stage A–C：扩长多跳 QA 数据（难度分级前基础数据）
 
-输出 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`。扩长前可通过 `--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（多卡可见时仅过滤阶段自动启用 `torchrun` 分片，过滤后按来源补足抽样上限，二元 `yes`/`no` 题不丢弃），并通过 `--max-per-source 20000` 限制各来源的保留样本数（省略时使用全量输入）。`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。
+输出 `data/v3-3-1/multihop-gold-train/qa.jsonl` 与 `data/v3-3-1/multihop-gold-dev/qa.jsonl`。扩长前可通过 `--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（多卡可见时仅过滤阶段自动启用 `torchrun` 分片，过滤后按来源补足抽样上限，二元 `yes`/`no` 题不丢弃），并通过 `--max-per-source 20000` 限制各来源的保留样本数（省略时使用全量输入）。`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh \
@@ -189,8 +189,8 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_q
   --output-dir data/v3-3-1/gold-all
 bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-qa \
   --input data/v3-3-1/gold-all/qa.jsonl \
-  --train-output data/v3-3-1/gold/qa.jsonl \
-  --dev-output data/v3-3-1/multihop-gold-heldout/qa.jsonl
+  --train-output data/v3-3-1/multihop-gold-train/qa.jsonl \
+  --dev-output data/v3-3-1/multihop-gold-dev/qa.jsonl
 ```
 
 #### 可选（无标注 QA / 去标签消融）：Pure-LOO 离线归因
@@ -199,7 +199,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-qa \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_loo.sh \
-  --input data/v3-3-1/gold/qa.jsonl \
+  --input data/v3-3-1/multihop-gold-train/qa.jsonl \
   --output data/v3-3-1/loo.jsonl
 ```
 
@@ -263,12 +263,12 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_lm.s
 
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
   --checkpoint artifacts/v3-3-1/gist_cr8_stage0_20261204 \
-  --data data/v3-3-1/multihop-gold-heldout/qa.jsonl
+  --data data/v3-3-1/multihop-gold-dev/qa.jsonl
 ```
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 输入为 `qa.jsonl` 时默认使用所在目录名，比如 `multihop-gold-heldout` 或 `musique-dev-ext`，其他文件使用不含扩展名的文件名。将 `--data` 改为 `data/v3-3-1/musique-dev-ext/qa.jsonl` 即可运行 MuSiQue 扩长评测。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 输入为 `qa.jsonl` 时默认使用所在目录名，比如 `multihop-gold-dev` 或 `musique-dev-ext`，其他文件使用不含扩展名的文件名。将 `--data` 改为 `data/v3-3-1/musique-dev-ext/qa.jsonl` 即可运行 MuSiQue 扩长评测。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
@@ -286,7 +286,7 @@ bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh --input \
 
 ### 4.2 Stage A：混合视图适配
 
-Stage A 从 Stage 0 checkpoint 初始化，训练和在线验证分别直接读取未分级的 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`，无需用 Stage 0 checkpoint 进行难度分级。两份 Stage A 变体配置将 25% 的训练样本分配给零展开，其中 LM 续写和 `train/instruct.jsonl` 的压缩问答各占一半，即零展开问答约占全部训练样本的 12.5%。压缩问答只分块编码 `context`，以 `question` 作为提问。
+Stage A 从 Stage 0 checkpoint 初始化，训练和在线验证分别直接读取未分级的 `data/v3-3-1/multihop-gold-train/qa.jsonl` 与 `data/v3-3-1/multihop-gold-dev/qa.jsonl`，无需用 Stage 0 checkpoint 进行难度分级。两份 Stage A 变体配置将 25% 的训练样本分配给零展开，其中 LM 续写和 `train/instruct.jsonl` 的压缩问答各占一半，即零展开问答约占全部训练样本的 12.5%。压缩问答只分块编码 `context`，以 `question` 作为提问。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
@@ -300,12 +300,12 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/gold/qa.jsonl \
+  --input data/v3-3-1/multihop-gold-train/qa.jsonl \
   --checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt \
   --output data/v3-3-1/<variant>/train/qa_sa.jsonl
 
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/multihop-gold-heldout/qa.jsonl \
+  --input data/v3-3-1/multihop-gold-dev/qa.jsonl \
   --checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt \
   --output data/v3-3-1/<variant>/dev/qa_sa.jsonl
 
