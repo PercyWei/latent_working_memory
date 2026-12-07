@@ -47,6 +47,32 @@ def _session_hash(session):
     return sha1(json.dumps(dialogue, ensure_ascii=False).encode()).hexdigest()
 
 
+def _assign_gram_devices(primary, requested, measurements, region_bytes):
+    needed = region_bytes * sum(1 if k == 0 else 2 for k, _ in measurements)
+    single = choose_gram_device(primary, requested, needed)
+    if (
+        requested != "auto" or primary.type != "cuda"
+        or single.type == "cuda" or torch.cuda.device_count() < 2
+    ):
+        return dict.fromkeys(measurements, single)
+    budgets = {}
+    for index in range(torch.cuda.device_count()):
+        free, _ = torch.cuda.mem_get_info(index)
+        reserve = (14 if index == primary.index else 4) * (1 << 30)
+        budgets[index] = max(0, free - reserve)
+    order = [i for i in range(torch.cuda.device_count()) if i != primary.index] + [primary.index]
+    assigned = {}
+    for key in sorted(measurements, key=lambda item: item[0] == 0):
+        need = region_bytes * (1 if key[0] == 0 else 2)
+        target = next((index for index in order if budgets[index] >= need), None)
+        if target is not None:
+            budgets[target] -= need
+            assigned[key] = torch.device("cuda", target)
+        else:
+            assigned[key] = torch.device("cpu")
+    return assigned
+
+
 def _new_accumulators(layers, shapes, gram_device, level, positions, work_device="cpu",
                       gram_spaces=SPACES):
     return {
@@ -234,13 +260,17 @@ def run(args):
     kv_shape = (config.num_key_value_heads, lm.model.layers[0].self_attn.head_dim)
     shapes = ((config.hidden_size,),) * 2 + (kv_shape,) * 2
     icae = args.method == "icae"
-    gram_size = layers * 8 * sum(prod(shape) * shape[-1] for shape in shapes)
+    region_bytes = layers * 8 * sum(prod(shape) * shape[-1] for shape in shapes[:2])
     measurements = list(dict.fromkeys([("all", "full"), *conditions]))
-    needed = gram_size * sum(1 if k == 0 else 2 for k, _ in measurements)
-    gram_device = choose_gram_device(embed.weight.device, args.gram_device, needed)
+    gram_devices = _assign_gram_devices(embed.weight.device, args.gram_device, measurements, region_bytes)
+    unique_devices = set(gram_devices.values())
+    gram_label = (
+        str(next(iter(unique_devices))) if len(unique_devices) == 1
+        else ", ".join(f"{conditions.get(k, k)}={v}" for k, v in gram_devices.items())
+    )
     plan.update(dtype=str(embed.weight.dtype).removeprefix("torch."),
-                prefix_attention=config._attn_implementation, gram_device=str(gram_device))
-    print(f"FP64 累计 {gram_device} | 每块 {args.chunk_size} token", flush=True)
+                prefix_attention=config._attn_implementation, gram_device=gram_label)
+    print(f"FP64 累计 {gram_label} | 每块 {args.chunk_size} token", flush=True)
 
     unique_inputs = {}
     unique_acc = SpaceAccumulator(1, shapes[0], device=embed.weight.device, positions=True) if icae else None
@@ -331,12 +361,12 @@ def run(args):
                 continue
             fold_totals = {
                 key: _new_accumulators(
-                    layers, shapes, gram_device, key[0], icae, work_device=embed.weight.device,
+                    layers, shapes, gram_devices[key], key[0], icae, work_device=embed.weight.device,
                 )
                 for key in measurements
             }
             oos = _new_accumulators(
-                layers, shapes, gram_device, "all", False,
+                layers, shapes, "cpu", "all", False,
                 work_device=embed.weight.device, gram_spaces=("k_pre_rope", "v"),
             ) if overlap else None
             for n, qid in enumerate(qids, 1):
@@ -355,6 +385,10 @@ def run(args):
             basis = extract_oos_basis(source)
             fold_bases.append(basis)
             del source, oos
+            if embed.weight.device.type == "cuda":
+                for index in range(torch.cuda.device_count()):
+                    with torch.cuda.device(index):
+                        torch.cuda.empty_cache()
         print(f"Pass 2A | Fold 0 | {len(folds[0])} 题 | 复用 CPU BF16 缓存", flush=True)
         for n, qid in enumerate(folds[0], 1):
             scan(qid, 0, None, None, basis, streams, replay=True)
