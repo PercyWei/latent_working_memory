@@ -218,10 +218,15 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                 phase_part = (
                     f" phase={int(scalars['stage0_phase'])}" if "stage0_phase" in scalars else ""
                 )
+                split_part = "".join(
+                    f" {label}={scalars[key]:.4f}"
+                    for key, label in (("ntp_loss", "ntp"), ("ae_loss", "ae"))
+                    if key in scalars
+                )
                 mem_part = f" mem={mem_gib:.2f}GiB" if mem_gib is not None else ""
                 print(
                     f"[train] step {step}/{loop.total_steps} ({100 * step / loop.total_steps:.1f}%)"
-                    f"{phase_part} loss={scalars['loss']:.5f} step={step_s:.1f}s{mem_part} "
+                    f"{phase_part} loss={scalars['loss']:.5f}{split_part} step={step_s:.1f}s{mem_part} "
                     f"elapsed={_fmt_duration(time.perf_counter() - run_start)} "
                     f"eta={_fmt_duration(eta)}",
                     flush=True,

@@ -264,7 +264,7 @@ class TrainingEngine(BaseEngine):
         batches = data.get_non_tensor("microbatches")
         stage = self.config.stage
         training = self.config.training
-        keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss")
+        keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss", "ntp_loss", "ae_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         for sample in self._local_samples(batches):
             assert sample is not None
@@ -284,6 +284,8 @@ class TrainingEngine(BaseEngine):
                     if not forward_only:
                         (weight * loss).backward()
             components["loss"] = loss.detach()
+            if stage == "stage0":
+                components[f"{sample['kind']}_loss"] = components["loss"]
             for index, key in enumerate(keys):
                 if key in components:
                     totals[index, 0] += weight * components[key]
@@ -292,8 +294,10 @@ class TrainingEngine(BaseEngine):
             dist.all_reduce(totals)
         values = totals.tolist()
         self._normalizer = values[0][1]
+        per_key_mean = {"ntp_loss", "ae_loss"}
         metrics = {
-            key: total / self._normalizer for key, (total, count) in zip(keys, values, strict=True)
+            key: total / (count if key in per_key_mean else self._normalizer)
+            for key, (total, count) in zip(keys, values, strict=True)
             if count
         }
         metrics["samples"] = sum(map(len, batches))

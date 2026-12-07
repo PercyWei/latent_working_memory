@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tensordict import TensorDict
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
@@ -200,7 +201,12 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     assert groups["m4"]["eps"] == 1e-7
     assert groups["m4"]["weight_decay"] == 0.02
     assert all(moment["step"].item() == 1 for moment in phase2["state"].values())
-    assert [r["train/stage0_phase"] for r in read_rows(dst / "metrics.jsonl")] == [1, 2, 2]
+    metrics_rows = read_rows(dst / "metrics.jsonl")
+    assert [r["train/stage0_phase"] for r in metrics_rows] == [1, 2, 2]
+    for row in metrics_rows:
+        split_keys = {"train/ntp_loss", "train/ae_loss"} & set(row)
+        assert split_keys
+        assert all(isinstance(row[k], float) and math.isfinite(row[k]) for k in split_keys)
     assert train(s0, "cpu", resume=True, checkpoint=resumed["checkpoint"]) == resumed
 
     checkpoints = {"stage0": resumed["checkpoint"]}
@@ -284,6 +290,46 @@ def test_stage0_work_counts_spans_and_wrappers(mask_type, encoder_tokens):
     assert TrainingEngine._sample_work(engine, ae) == 2 * (4 + 4 + 2 + 2 + 1 + 2)
     engine.config = ExperimentConfig(stage="stage_a")
     assert TrainingEngine._sample_work(engine, ae) == 2 + 2 + 1 + 2
+
+
+def test_stage0_split_loss_metrics():
+    scale = torch.nn.Parameter(torch.tensor(1.0))
+    chunks_a = [Chunk((1,) * 4), Chunk((2,) * 10)]
+    chunks_b = [Chunk((1,) * 5), Chunk((2,) * 20)]
+    ntp1 = {"kind": "ntp", "chunks": chunks_a, "spans": ((1, 1),), "target_loss": 2.0}
+    ntp2 = {"kind": "ntp", "chunks": chunks_b, "spans": ((1, 1),), "target_loss": 1.4}
+    ae1 = {"kind": "ae", "chunks": chunks_a[:1], "answer_ids": [1, 2, 3, 4, 5, 6], "target_loss": 0.5}
+
+    class _MockModel:
+        stage0_phase = 2
+        stage0_token_count = staticmethod(MemoryCoupledLatentLoopModel.stage0_token_count)
+
+        def __call__(self, sample, components=None):
+            return scale * sample["target_loss"]
+
+    engine = SimpleNamespace(
+        config=ExperimentConfig(stage="stage0"),
+        device=torch.device("cpu"),
+        world_size=1,
+        rank=0,
+        completed_steps=0,
+        model=_MockModel(),
+        _local_samples=lambda batches: [s for batch in batches for s in batch],
+    )
+    mixed = TensorDict({}, batch_size=[])
+    mixed.set_non_tensor("microbatches", [[ntp1], [ntp2], [ae1]])
+    out = TrainingEngine.forward_backward_batch(engine, mixed)["metrics"]
+    assert out["ntp_loss"] == pytest.approx((10 * 2.0 + 20 * 1.4) / 30)
+    assert out["ae_loss"] == pytest.approx(0.5)
+    assert out["loss"] == pytest.approx((10 * 2.0 + 20 * 1.4 + 6 * 0.5) / 36)
+    assert engine._normalizer == 36
+    assert scale.grad.item() == pytest.approx(10 * 2.0 + 20 * 1.4 + 6 * 0.5)
+
+    single = TensorDict({}, batch_size=[])
+    single.set_non_tensor("microbatches", [[ntp1]])
+    only_ntp = TrainingEngine.forward_backward_batch(engine, single, forward_only=True)["metrics"]
+    assert only_ntp["ntp_loss"] == pytest.approx(2.0)
+    assert "ae_loss" not in only_ntp
 
 
 def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_model):
@@ -404,8 +450,10 @@ def test_stage0_variant_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1/stage0").glob("*.json"))
     assert {path.stem for path in paths} == {
         "cr8_gist",
+        "cr8_gist_r64_bs64_s1250",
         "cr8_gist_r64_s5000",
         "cr8_mean-pool",
+        "cr8_mean-pool_r64_bs64_s1250",
         "cr8_mean-pool_r64_s5000",
     }
     for path in paths:
@@ -417,6 +465,16 @@ def test_stage0_variant_templates_round_trip():
         assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing == "encoder"
         assert config.training.data.max_dev_samples == 200
+        if path.stem.endswith("_bs64_s1250"):
+            assert config.training.loop.gradient_accumulation_steps == 32
+            assert config.training.loop.total_steps == 1250
+            assert config.training.objective.proj_warmup_steps == 100
+            assert config.training.loop.dev_every == 125
+            assert config.training.loop.save_every == 250
+            assert config.training.optimizer.warmup_module_lr == 0.0008
+            assert config.training.optimizer.encoder_lora_lr == 0.0002
+            assert config.training.optimizer.encoder_module_lr == 0.0004
+            assert config.training.optimizer.wrapping_lr == 0.0004
 
 
 def test_stage_a_variant_templates_round_trip():
@@ -436,9 +494,11 @@ def test_stage_a_variant_templates_round_trip():
         assert config.training.data.max_dev_samples == 150
         assert config.training.data.qa_path == "data/v3-3-1/multihop-gold-train/qa.jsonl"
         assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-dev/qa.jsonl"
-        stage0_path = Path("configs/v3_3_1/stage0") / f"{path.stem.removesuffix('_s4000')}_s5000.json"
-        stage0_config = load_config(stage0_path)
-        assert replace(stage0_config.model, lora=config.model.lora) == config.model
+        base_stem = path.stem.removesuffix("_s4000")
+        for suffix in ("s5000", "bs64_s1250"):
+            stage0_path = Path("configs/v3_3_1/stage0") / f"{base_stem}_{suffix}.json"
+            stage0_config = load_config(stage0_path)
+            assert replace(stage0_config.model, lora=config.model.lora) == config.model
 
 
 @pytest.mark.parametrize("width,minimum", [(512, 448), (32, 28), (16, 14), (1, 1)])
