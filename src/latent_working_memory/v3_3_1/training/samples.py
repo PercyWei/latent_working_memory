@@ -32,6 +32,26 @@ def qa_ids(row, tokenizer):
     return {**chat_prompt(tokenizer, row["question"]), "answer_ids": target}
 
 
+def instruct_ids(row, tokenizer):
+    context = (row.get("context") or "").strip()
+    question = f"{context}\n\n{row['question']}" if context else row["question"]
+    return qa_ids({**row, "question": question}, tokenizer)
+
+
+def compressed_instruct_sample(row, tokenizer, config, cap):
+    context = (row.get("context") or "").strip()
+    if not context:
+        raise ValueError("compressed instruct sample requires nonempty context")
+    enc = config.model.encoding
+    chunks = chunk_text(
+        context, tokenizer, max_chunk_tokens=enc.max_chunk_tokens,
+        min_chunk_tokens=enc.min_chunk_tokens, max_tokens=cap,
+    )
+    if not chunks:
+        raise ValueError("compressed instruct sample requires nonempty context")
+    return {"kind": "zero_expand_reg", "chunks": chunks, "evidence": [], **qa_ids(row, tokenizer)}
+
+
 class ContextBudgetError(ValueError):
     """完整 QA 证据放不进当前课程窗口。"""
 

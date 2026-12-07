@@ -16,8 +16,8 @@ from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.training import data as cursor_data
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.samples import (
-    ContextBudgetError, _supporting_lengths, continuation_sample, lm_chunks, pack_qa,
-    reconstruction_sample,
+    ContextBudgetError, _supporting_lengths, chat_prompt, compressed_instruct_sample,
+    continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample,
 )
 
 
@@ -41,6 +41,34 @@ def qa_row(paragraphs, supports, **fields):
         "split": "train", "bucket": "hard", "question": "Which river?", "answer": "Nile",
         "paragraphs": paragraphs, "supporting_indices": supports, **fields,
     }
+
+
+def test_instruct_ids_and_compressed_instruct_sample():
+    tokenizer = ByteTokenizer()
+    config = ExperimentConfig(stage="stage_a", model=ModelConfig(
+        encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=14),
+    ))
+    row = {"question": "Which river?", "answer": "Nile"}
+    context = "A bridge crosses the Nile. The map shows its route."
+    contextual = {**row, "context": f" {context}\n"}
+    target = [*b"Nile", tokenizer.eos_token_id]
+    assert instruct_ids(row, tokenizer) == {
+        **chat_prompt(tokenizer, row["question"]), "answer_ids": target,
+    }
+    assert instruct_ids(contextual, tokenizer) == {
+        **chat_prompt(tokenizer, f"{context}\n\n{row['question']}"), "answer_ids": target,
+    }
+
+    sample = compressed_instruct_sample(contextual, tokenizer, config, 35)
+    assert sample == {
+        "kind": "zero_expand_reg",
+        "chunks": chunk_text(context, tokenizer, 16, 14, max_tokens=35),
+        "evidence": [],
+        **chat_prompt(tokenizer, row["question"]),
+        "answer_ids": target,
+    }
+    with pytest.raises(ValueError, match="compressed instruct sample requires nonempty context"):
+        compressed_instruct_sample(row, tokenizer, config, 35)
 
 
 @pytest.mark.parametrize("index", [-1, 2, True, "0"])

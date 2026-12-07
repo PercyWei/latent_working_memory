@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261207 09:07:34 Asia/Shanghai
+最后修订时间：20261207 16:32:42 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -73,8 +73,7 @@ data/
     ├── multihop-gold-heldout/qa.jsonl         # 扩长 Gold QA 验证集
     ├── musique-dev-ext/qa.jsonl               # 正式评测用 MuSiQue-dev-ext（16K–32K）
     └── <variant>/
-        ├── {train,dev}/qa_s0.jsonl           # Stage 0 checkpoint 首次难度分级（供 Stage A）
-        ├── {train,dev}/qa_sa.jsonl           # Stage A checkpoint 重做难度分级（供 Stage B / C）
+        ├── {train,dev}/qa_sa.jsonl           # Stage A checkpoint 难度分级（供 Stage B / C）
         └── ecot/{train,dev}/qa_sa.jsonl      # 可选：含 E-CoT 轨迹的难度分级结果（供 Stage B-Explicit E-CoT）
 ```
 
@@ -89,8 +88,8 @@ data/
 | Stage 0（训练与在线验证） | `data/v3-3-1/{train,dev}/lm.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.3（Stage 0）` |
 | Stage 0（独立 LM 评估） | `data/v3-3-1/test/lm.jsonl` | `3.4（独立 LM 测试集）` |
 | Stage 0（独立零展开 QA 评估） | `data/v3-3-1/multihop-gold-heldout/qa.jsonl` 或 `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.3（扩长多跳 QA 数据）` 或 `3.4（MuSiQue-dev-ext 扩长评测集）` |
-| Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl` 与 `<variant>/{train,dev}/qa_s0.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）→ 4.2（首次难度分级）` |
-| Stage B / B-Explicit / Stage C | 复用 `{train,dev}/{lm,instruct}.jsonl`，换用 Stage A 重做难度分级的 `<variant>/{train,dev}/qa_sa.jsonl`（E-CoT 分支另存 `ecot/{train,dev}/qa_sa.jsonl`） | `4.3（重做难度分级）` |
+| Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl`、`gold/qa.jsonl` 与 `multihop-gold-heldout/qa.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
+| Stage B / B-Explicit / Stage C | 复用 `{train,dev}/{lm,instruct}.jsonl`，换用按 Stage A checkpoint 分级的 `<variant>/{train,dev}/qa_sa.jsonl`（E-CoT 分支另存 `ecot/{train,dev}/qa_sa.jsonl`） | `4.3（难度分级）` |
 | 无标注 / 去标签消融（可选） | `data/v3-3-1/loo.jsonl`（替代 `gold/qa.jsonl` 作为难度分级输入） | `3.3（可选：Pure-LOO）` |
 | Stage A–C 正式评测 | `data/benchmarks/{musique,longmemeval,locomo}/`、`data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.4（公共 Benchmark 与 MuSiQue-dev-ext）` |
 
@@ -138,13 +137,13 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh prepare-sources
 
 #### Stage A–C 起必需：生成通用指令数据
 
-PwC 样本合并正文与指令，按问题与答案去重后写入 `data/v3-3-1/{train,dev}/instruct.jsonl`：
+PwC 样本分别以 `context` 保存正文、以 `question` 保存指令，按正文、指令和答案去重后写入 `data/v3-3-1/{train,dev}/instruct.jsonl`。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh prepare-instruct
 ```
 
-`--dev-size 200` 设置通用指令验证集大小，`--max-chars 6000` 限制合并后问题的字符数，`--seed 42` 控制随机划分。
+`--dev-size 200` 设置通用指令验证集大小，`--max-chars 6000` 限制正文、两个换行符和指令的总字符数，`--seed 42` 控制随机划分。
 
 #### Stage A–C 起必需：清洗多跳 QA 训练集
 
@@ -177,7 +176,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-lm \
 
 #### Stage A–C：扩长多跳 QA 数据（难度分级前基础数据）
 
-输出 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`。扩长前可通过 `--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（多卡可见时仅过滤阶段自动启用 `torchrun` 分片，过滤后按来源补足抽样上限，二元 `yes`/`no` 题不丢弃），并通过 `--max-per-source 20000` 限制各来源的保留样本数（省略时使用全量输入）；`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。按模型变体与压缩倍率执行难度分级需先有 Stage 0 或 Stage A checkpoint，命令见[第 4 节](#4-分阶段训练与恢复)。
+输出 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`。扩长前可通过 `--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（多卡可见时仅过滤阶段自动启用 `torchrun` 分片，过滤后按来源补足抽样上限，二元 `yes`/`no` 题不丢弃），并通过 `--max-per-source 20000` 限制各来源的保留样本数（省略时使用全量输入）。`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh \
@@ -244,7 +243,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
 ## 4. 分阶段训练与恢复
 
 - 拷贝 [`configs/v3_3_1/`](../../../../configs/v3_3_1/) 模板后填入 `data/v3-3-1/...` 路径，默认上报至 SwanLab 项目 `latent-working-memory-v3.3`。
-- 零展开难度分级须按模型变体与压缩倍率分别保存到独立目录；建议在 Stage A 完成后用 Stage A checkpoint 重做难度分级再训练 Stage B / Stage C。
+- Stage B / C 使用的零展开难度分级结果按模型变体与压缩倍率分别保存。
 - 需要多组对照并行时，可为各组分配互不重叠的 `CUDA_VISIBLE_DEVICES` 并统一放开 `LWM_ALLOWED_PHYSICAL_GPUS`（例如两组各自 2 卡并行时设为 `4,5` 与 `6,7`，并导出 `LWM_ALLOWED_PHYSICAL_GPUS=4,5,6,7`），并通过 `--swanlab-group`（及可选 `--swanlab-tag`）为同组运行指定共享的 `training.swanlab.group`，无需在配置文件中写死实验组名。
 
 ### 4.1 Stage 0：写入端通用热启与独立评估
@@ -285,29 +284,19 @@ bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh --input \
 
 浏览器默认访问 `http://127.0.0.1:8501`。在启动命令前加 `STREAMLIT_SERVER_PORT=8502` 可临时更换端口。在另一台机器查看时，按原目录结构仅同步 `summary.json` 即可查看汇总指标，同步同目录的 `details.jsonl` 即可对照逐样本 AE 重构和 QA 回答。
 
-### 4.2 Stage A：首次难度分级与混合视图适配
+### 4.2 Stage A：混合视图适配
 
-使用 Stage 0 checkpoint 按当前模型变体与压缩倍率分别对训练集与在线验证集执行零展开难度分级，再初始化 Stage A 训练：
+Stage A 从 Stage 0 checkpoint 初始化，训练和在线验证分别直接读取未分级的 `data/v3-3-1/gold/qa.jsonl` 与 `data/v3-3-1/multihop-gold-heldout/qa.jsonl`，无需用 Stage 0 checkpoint 进行难度分级。两份 Stage A 变体配置将 25% 的训练样本分配给零展开，其中 LM 续写和 `train/instruct.jsonl` 的压缩问答各占一半，即零展开问答约占全部训练样本的 12.5%。压缩问答只分块编码 `context`，以 `question` 作为提问。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/gold/qa.jsonl \
-  --checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt \
-  --output data/v3-3-1/<variant>/train/qa_s0.jsonl
-
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/multihop-gold-heldout/qa.jsonl \
-  --checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt \
-  --output data/v3-3-1/<variant>/dev/qa_s0.jsonl
-
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
-  --config <stage_a.json> --run-id <run_stagea> \
+  --config configs/v3_3_1/stage_a/cr8_gist_r64_s4000.json --run-id <run_stagea> \
   --init-checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt
 ```
 
-### 4.3 Stage B / Stage B-Explicit：重做难度分级与循环路由训练
+### 4.3 Stage B / Stage B-Explicit：难度分级与循环路由训练
 
-使用 Stage A checkpoint 重做难度分级，并从 Stage A checkpoint 启动 Stage B 或 Stage B-Explicit（两条分支均从 Stage A 初始化）。训练 E-CoT 显式分支时，在 `prepare_bucket.sh` 中追加 `--ecot` 并另存至 `data/v3-3-1/<variant>/ecot/{train,dev}/qa_sa.jsonl`：
+使用 Stage A checkpoint 进行难度分级，并从该 checkpoint 启动 Stage B 或 Stage B-Explicit。训练 E-CoT 显式分支时，在 `prepare_bucket.sh` 中追加 `--ecot` 并另存至 `data/v3-3-1/<variant>/ecot/{train,dev}/qa_sa.jsonl`。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \

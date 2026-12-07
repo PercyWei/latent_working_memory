@@ -46,6 +46,7 @@ from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
+from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import chat_prompt
 from latent_working_memory.v3_3_1.training.train import train
 
@@ -234,6 +235,96 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     assert expected <= metrics[-1].keys()
 
 
+def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_model):
+    base, tokenizer, _ = local_model
+    instruct = {
+        "split": "train", "question": "Which river?", "answer": "Nile",
+        "context": "The route follows a bridge over the Nile.",
+    }
+    qa = {
+        "split": "train", "question": "What is on the map?", "answer": "A bridge",
+        "paragraphs": [{"title": "Map", "text": "A bridge."}], "supporting_indices": [0],
+    }
+    paths = {
+        "lm_path": write_rows(tmp_path / "lm.jsonl", [
+            {"split": "train", "paragraphs": ["A river flows past the village. " * 3]},
+        ]),
+        "qa_path": write_rows(tmp_path / "qa.jsonl", [qa]),
+        "instruct_path": write_rows(tmp_path / "instruct.jsonl", [
+            {"split": "train", "question": "Say A.", "answer": "A"}, instruct,
+        ]),
+    }
+    loop = TrainingLoopConfig(total_steps=4, gradient_accumulation_steps=8)
+    config = replace(base, stage="stage_a", training=TrainingConfig.for_stage(
+        "stage_a", data=TrainingDataConfig.for_stage("stage_a", **paths), loop=loop,
+    ))
+    global_cursor, *workers = [MixedSampleCursor(config, tokenizer) for _ in range(3)]
+    try:
+        assert global_cursor.order["instruct_ctx"] == [1]
+        assert global_cursor.order["hard"] == [0]
+        assert "easy" not in global_cursor.order
+        zero_samples = {}
+        for _ in range(loop.total_steps):
+            expected = global_cursor.next_step(world_size=2)
+            for rank, worker in enumerate(workers):
+                assert worker.next_step(world_size=2, rank=rank) == [
+                    [sample if i % 2 == rank else None for i, sample in enumerate(batch)]
+                    for batch in expected
+                ]
+                assert worker.state_dict() == global_cursor.state_dict()
+            zero_samples.update(
+                (tuple(sample["question_ids"]), sample)
+                for batch in expected for sample in batch if sample["kind"] == "zero_expand_reg"
+            )
+    finally:
+        for cursor in (global_cursor, *workers):
+            cursor.close()
+
+    assert zero_samples.keys() == {
+        tuple(chat_prompt(tokenizer, question)["question_ids"])
+        for question in ("Continue the passage.", instruct["question"])
+    }
+    model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer).eval()
+    with torch.no_grad():
+        for sample in zero_samples.values():
+            assert torch.isfinite(model.forward_stage_a(sample))
+
+    stage_b = replace(config, stage="stage_b", training=TrainingConfig.for_stage(
+        "stage_b", data=TrainingDataConfig.for_stage("stage_b", **paths), loop=loop,
+    ))
+    cursor = MixedSampleCursor(stage_b, tokenizer)
+    try:
+        assert "instruct_ctx" not in cursor.state_dict()["order"]
+    finally:
+        cursor.close()
+
+
+def test_validate_contextual_dev_instruct(tmp_path, local_model, monkeypatch):
+    base, tokenizer, _ = local_model
+    row = {"split": "dev", "context": "The bridge crosses the Nile.",
+           "question": "Which river?", "answer": "Nile"}
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    data = TrainingDataConfig.for_stage(
+        "stage_a", dev_instruct_path=write_rows(dev / "instruct.jsonl", [row]),
+    )
+    config = replace(
+        base, stage="stage_a", training=TrainingConfig.for_stage("stage_a", data=data),
+    )
+    model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
+    prompt = chat_prompt(tokenizer, f"{row['context']}\n\n{row['question']}")
+
+    def generate(input_ids, **kwargs):
+        assert input_ids.tolist() == [prompt["system_ids"] + prompt["question_ids"]]
+        answer = tokenizer.encode(row["answer"], add_special_tokens=False)
+        return torch.cat((input_ids, input_ids.new_tensor([answer])), dim=1)
+
+    monkeypatch.setattr(model.backbone, "generate", generate)
+    metrics = validate(model, completed_steps=1)
+    assert metrics["read/uncompressed_instruct_acc"] == 1.0
+    assert math.isfinite(metrics["dev/loss"])
+
+
 def test_stage_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1").glob("*.json"))
     assert {path.stem for path in paths} == set(STAGES)
@@ -290,6 +381,8 @@ def test_stage_a_variant_templates_round_trip():
         assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing is True
         assert config.training.data.max_dev_samples == 150
+        assert config.training.data.qa_path == "data/v3-3-1/gold/qa.jsonl"
+        assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-heldout/qa.jsonl"
         stage0_path = Path("configs/v3_3_1/stage0") / f"{path.stem.removesuffix('_s4000')}_s5000.json"
         stage0_config = load_config(stage0_path)
         assert replace(stage0_config.model, lora=config.model.lora) == config.model

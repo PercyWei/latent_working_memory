@@ -436,19 +436,20 @@ def test_prepare_instruct_deduplicates_and_splits_disjoint_pools(tmp_path):
         {"prompt": "Who?", "answer": "A"},
         dict(raw, prompt=" "),
         dict(raw, answer=None),
-        dict(raw, input="Longer context."),
+        dict(raw, input="Context.!"),
         dict(raw, answer="B"),
-        dict(raw, input="Else."),
-        dict(raw, input="Here."),
+        dict(raw, input="Else.", prompt="X\n\nY?"),
+        dict(raw, input="Else.\n\nX", prompt="Y?"),
     ])
     original = input_path.read_bytes()
     expected = [
-        {"id": f"pwc:{i}", "source": "pwc", "question": f"{context}\n\nWho?", "answer": answer}
-        for i, context, answer in (
-            (0, "Context.", "A"), (6, "Context.", "B"), (7, "Else.", "A"), (8, "Here.", "A"),
+        {"id": f"pwc:{i}", "source": "pwc", "context": context, "question": question, "answer": answer}
+        for i, context, question, answer in (
+            (0, "Context.", "Who?", "A"), (6, "Context.", "Who?", "B"),
+            (7, "Else.", "X\n\nY?", "A"), (8, "Else.\n\nX", "Y?", "A"),
         )
     ]
-    max_chars = len(expected[0]["question"])
+    max_chars = len(expected[0]["context"]) + 2 + len(expected[0]["question"])
 
     for train, dev in ((input_path, dev_path), (train_path, input_path), (train_path, train_path)):
         with pytest.raises(ValueError, match="separate output file"):

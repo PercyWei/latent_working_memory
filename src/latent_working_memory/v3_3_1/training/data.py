@@ -8,14 +8,14 @@ from pathlib import Path
 import random
 
 from .samples import (
-    ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, continuation_sample,
-    lm_chunks, pack_qa, qa_ids, reconstruction_sample,
+    ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
+    continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample,
 )
 
 
 def _select_stratified(records, limit):
     by_group = {}
-    for index, (_, _, source, bucket) in enumerate(records):
+    for index, (_, _, source, bucket, _) in enumerate(records):
         by_group.setdefault((source, bucket), []).append(index)
     groups = sorted(by_group)
     if limit < len(groups):
@@ -47,6 +47,7 @@ class _Pool:
         self.offsets = []
         self.ids = set()
         self.buckets = {"easy": [], "hard": []}
+        self.contextual = []
         digest = blake2b(digest_size=16)
         stratify = dev and limit is not None
         records = []
@@ -71,12 +72,15 @@ class _Pool:
                         identifier = identifier.rsplit(":", 1)[0]
                     self.ids.add((source.removesuffix("-dev-ext"), identifier))
                 elif name == "instruct":
-                    self.ids.add(("instruct", (row["question"], row["answer"])))
+                    self.ids.add(("instruct", (row.get("context", ""), row["question"], row["answer"])))
                 bucket = row.get("bucket", "hard")
                 bucket_indices = self.buckets[bucket]
+                contextual = name == "instruct" and bool((row.get("context") or "").strip())
                 if stratify:
-                    records.append((offset, line, source, bucket))
+                    records.append((offset, line, source, bucket, contextual))
                 else:
+                    if contextual:
+                        self.contextual.append(len(self.offsets))
                     bucket_indices.append(len(self.offsets))
                     self.offsets.append(offset)
                     digest.update(line)
@@ -85,7 +89,9 @@ class _Pool:
                 _select_stratified(records, limit) if len(records) > limit else range(len(records))
             )
             for index, original in enumerate(selected):
-                offset, line, _, bucket = records[original]
+                offset, line, _, bucket, contextual = records[original]
+                if contextual:
+                    self.contextual.append(index)
                 self.buckets[bucket].append(index)
                 self.offsets.append(offset)
                 digest.update(line)
@@ -151,6 +157,8 @@ class MixedSampleCursor:
                 self.order.update({k: v.copy() for k, v in pool.buckets.items() if v})
             else:
                 self.order[name] = list(range(len(pool.offsets)))
+            if config.stage == "stage_a" and name == "instruct" and pool.contextual:
+                self.order["instruct_ctx"] = pool.contextual.copy()
         for order in self.order.values():
             self.rng.shuffle(order)
         objective = config.training.objective
@@ -162,8 +170,13 @@ class MixedSampleCursor:
                 raise ValueError("QA training requires at least 90% multihop dispersion")
             if objective.qa_ratio and "qa" not in self.train_pools:
                 raise ValueError("QA sampling requires qa_path")
-            if objective.zero_expand_ratio and "lm" not in self.order and "easy" not in self.order:
-                raise ValueError("zero-expand sampling requires LM data or Easy QA")
+            if (
+                objective.zero_expand_ratio
+                and "lm" not in self.order
+                and "easy" not in self.order
+                and "instruct_ctx" not in self.order
+            ):
+                raise ValueError("zero-expand sampling requires LM data, contextual instruct, or Easy QA")
             if objective.instruct_ratio and "instruct" not in self.order:
                 raise ValueError("general instruct sampling requires instruct_path")
         self.step = self.multihop_index = 0
@@ -207,7 +220,9 @@ class MixedSampleCursor:
             self.offsets[name] = 0
         index = order[self.offsets[name]]
         self.offsets[name] += 1
-        pool = self.train_pools["qa" if name in {"hard", "easy"} else name]
+        pool = self.train_pools[
+            "qa" if name in {"hard", "easy"} else ("instruct" if name == "instruct_ctx" else name)
+        ]
         return pool[index]
 
     def _kind(self):
@@ -242,14 +257,21 @@ class MixedSampleCursor:
             return sample
         if kind == "general_instruct":
             row = self._take("instruct")
-            return {"kind": kind, **qa_ids(row, tok)} if materialize else None
+            return {"kind": kind, **instruct_ids(row, tok)} if materialize else None
         zero = kind == "zero_expand_reg"
         if zero:
             cap = min(cap, 8192)
-            if "lm" in self.order and ("easy" not in self.order or rng.random() < 0.5):
+            use_instruct_ctx = stage == "stage_a" and "instruct_ctx" in self.order
+            has_zero_qa = use_instruct_ctx or "easy" in self.order
+            if "lm" in self.order and (not has_zero_qa or rng.random() < 0.5):
                 row = self._take("lm")
                 if materialize:
                     return continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
+                return None
+            if use_instruct_ctx:
+                row = self._take("instruct_ctx")
+                if materialize:
+                    return compressed_instruct_sample(row, tok, cfg, cap)
                 return None
         b_stage = stage in {"stage_b", "stage_b_explicit"}
         b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio

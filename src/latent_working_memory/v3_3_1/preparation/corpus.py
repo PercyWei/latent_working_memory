@@ -98,12 +98,16 @@ def prepare_instruct(pwc_path, train_output, dev_output, dev_size=200, max_chars
         answer = (row.get("answer") or "").strip()
         if not context or not prompt or not answer:
             continue
-        question = f"{context}\n\n{prompt}"
-        key = (question, answer)
-        if len(question) > max_chars or key in seen:
+        if len(context) + 2 + len(prompt) > max_chars:
+            continue
+        key = (context, prompt, answer)
+        if key in seen:
             continue
         seen.add(key)
-        rows.append({"id": f"pwc:{i}", "source": "pwc", "question": question, "answer": answer})
+        rows.append({
+            "id": f"pwc:{i}", "source": "pwc", "context": context, "question": prompt,
+            "answer": answer,
+        })
 
     if not 0 <= dev_size <= len(rows):
         raise ValueError("dev_size must be between 0 and the number of valid distinct instruct samples")

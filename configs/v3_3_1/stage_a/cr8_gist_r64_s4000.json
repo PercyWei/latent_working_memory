@@ -66,10 +66,10 @@
     },
     "data": {
       "lm_path": "data/v3-3-1/train/lm.jsonl",
-      "qa_path": "data/v3-3-1/cr8_gist_r64_s5000/train/qa_s0.jsonl",
+      "qa_path": "data/v3-3-1/gold/qa.jsonl",
       "instruct_path": "data/v3-3-1/train/instruct.jsonl",
       "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
-      "dev_qa_path": "data/v3-3-1/cr8_gist_r64_s5000/dev/qa_s0.jsonl",
+      "dev_qa_path": "data/v3-3-1/multihop-gold-heldout/qa.jsonl",
       "dev_instruct_path": "data/v3-3-1/dev/instruct.jsonl",
       "dispersion_ratio": 0.9,
       "length_curriculum": [

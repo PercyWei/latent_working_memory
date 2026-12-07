@@ -12,7 +12,7 @@ from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
 from ..model import _ACTION
 from ..scoring import score_answer
 from .data import context_cap, load_pools
-from .samples import continuation_sample, lm_chunks, pack_qa, qa_ids, reconstruction_sample
+from .samples import continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample
 
 
 def _write_metrics(coarse, add):
@@ -134,7 +134,7 @@ def validate(model, completed_steps, pools=None):
                         if "actions" in sample:
                             sample["actions"] = sample["actions"][-1:]
                 elif name == "instruct":
-                    sample = {"kind": "general_instruct", **qa_ids(row, tok)}
+                    sample = {"kind": "general_instruct", **instruct_ids(row, tok)}
                     model._activate("decoder")
                     prompt = model._ids(sample["system_ids"] + sample["question_ids"])[None]
                     generated = model.backbone.generate(
