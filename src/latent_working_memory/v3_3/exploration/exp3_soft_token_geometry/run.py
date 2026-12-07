@@ -47,10 +47,15 @@ def _session_hash(session):
     return sha1(json.dumps(dialogue, ensure_ascii=False).encode()).hexdigest()
 
 
-def _new_accumulators(layers, shapes, device, level, positions):
+def _new_accumulators(layers, shapes, gram_device, level, positions, work_device="cpu",
+                      gram_spaces=SPACES):
     return {
         region: {
-            space: SpaceAccumulator(layers, shape, device=device, positions=positions)
+            space: SpaceAccumulator(
+                layers, shape, device=work_device, positions=positions,
+                gram=space in gram_spaces,
+                gram_device=work_device if space in ("k_pre_rope", "v") else gram_device,
+            )
             for space, shape in zip(SPACES, shapes, strict=True)
         }
         for region in SOFT_REGIONS if level != 0 or region == "evidence_soft"
@@ -68,7 +73,7 @@ def _mean_comparison(a, b, layer):
     return mean_cosine(left, right) if left is not None and right is not None else None
 
 
-def _merge_geometry(totals, conditions, layers, vocab, fold_bases):
+def _merge_geometry(totals, conditions, layers, vocab, fold_bases, eigen_device=None):
     stability = {}
     first, second = totals
     for key, groups in first.items():
@@ -113,12 +118,15 @@ def _merge_geometry(totals, conditions, layers, vocab, fold_bases):
                         reference = (control.mean(layer), centered_text[k, region])
                     else:
                         reference = None
-                    centered = acc.centered_spectrum(layer, 16) if acc.mean(layer) is not None else None
+                    centered = acc.centered_spectrum(
+                        layer, 16, eigen_device=eigen_device,
+                    ) if acc.mean(layer) is not None else None
                     if variant == "text" and centered is not None:
                         centered_text[k, region] = centered[1]
                     row = acc.summary(
                         layer, reference=reference, centered=centered,
                         vocab=vocab if space == "hidden" and layer == 0 else None,
+                        eigen_device=eigen_device,
                     )
                     if row is not None:
                         row["fold_mean_cosine"] = stability[key, region, space][layer]
@@ -228,14 +236,14 @@ def run(args):
     icae = args.method == "icae"
     gram_size = layers * 8 * sum(prod(shape) * shape[-1] for shape in shapes)
     measurements = list(dict.fromkeys([("all", "full"), *conditions]))
-    needed = gram_size * (sum(1 if k == 0 else 2 for k, _ in measurements) + 2 * bool(overlap))
+    needed = gram_size * sum(1 if k == 0 else 2 for k, _ in measurements)
     gram_device = choose_gram_device(embed.weight.device, args.gram_device, needed)
     plan.update(dtype=str(embed.weight.dtype).removeprefix("torch."),
                 prefix_attention=config._attn_implementation, gram_device=str(gram_device))
     print(f"FP64 累计 {gram_device} | 每块 {args.chunk_size} token", flush=True)
 
     unique_inputs = {}
-    unique_acc = SpaceAccumulator(1, shapes[0], positions=True) if icae else None
+    unique_acc = SpaceAccumulator(1, shapes[0], device=embed.weight.device, positions=True) if icae else None
     cached = {}
     totals = []
     basis_counts = []
@@ -322,9 +330,15 @@ def run(args):
                 basis = None
                 continue
             fold_totals = {
-                key: _new_accumulators(layers, shapes, gram_device, key[0], icae) for key in measurements
+                key: _new_accumulators(
+                    layers, shapes, gram_device, key[0], icae, work_device=embed.weight.device,
+                )
+                for key in measurements
             }
-            oos = _new_accumulators(layers, shapes, gram_device, "all", False) if overlap else None
+            oos = _new_accumulators(
+                layers, shapes, gram_device, "all", False,
+                work_device=embed.weight.device, gram_spaces=("k_pre_rope", "v"),
+            ) if overlap else None
             for n, qid in enumerate(qids, 1):
                 if fold == 0:
                     cached[qid] = {}
@@ -347,13 +361,15 @@ def run(args):
             print(f"[{n}/{len(folds[0])}] {qid} | {perf_counter() - started:.1f}s", flush=True)
 
     print("汇总全层 FP64 几何与词表基线", flush=True)
+    if embed.weight.device.type == "cuda":
+        torch.cuda.empty_cache()
     baseline, vocab = vocab_baseline(embed.weight, backend.vocab_size)
-    geometry = _merge_geometry(totals, conditions, layers, vocab, fold_bases)
+    geometry = _merge_geometry(totals, conditions, layers, vocab, fold_bases, eigen_device=embed.weight.device)
     unique = None
     if unique_acc is not None:
         unique = {
             "sessions": len(unique_inputs), "tokens": sum(unique_inputs.values()),
-            "hidden": unique_acc.summary(0, vocab=vocab),
+            "hidden": unique_acc.summary(0, vocab=vocab, eigen_device=embed.weight.device),
         }
     write_json(directory / "geometry.json", {
         "conditions": geometry, "vocab_baseline": baseline, "icae_l0_unique_sessions": unique,

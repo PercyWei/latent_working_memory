@@ -28,7 +28,7 @@ def choose_gram_device(device, gram_device, needed_bytes):
         return device
     if device.type == "cuda" and gram_device == "auto":
         free, _ = torch.cuda.mem_get_info(device)
-        if free > 2 * needed_bytes + 6 * (1 << 30):
+        if free > needed_bytes + 12 * (1 << 30):
             return device
     return torch.device("cpu")
 
@@ -87,15 +87,16 @@ def _compare_basis(mean, basis, reference, label):
 class SpaceAccumulator:
     """单个区域和空间的逐层 FP64 累计量。每层可跨多个 chunk 接收同一会话。"""
 
-    def __init__(self, layers, shape, device="cpu", positions=False, gram=True):
+    def __init__(self, layers, shape, device="cpu", positions=False, gram=True, gram_device=None):
         self.device = torch.device(device)
+        self.gram_device = self.device if gram_device is None else torch.device(gram_device)
         self.shape = tuple(shape)
         self.positions = positions
 
-        def zeros(*dims):
-            return torch.zeros(dims, device=self.device, dtype=torch.float64)
+        def zeros(*dims, target=self.device):
+            return torch.zeros(dims, device=target, dtype=torch.float64)
 
-        self.gram = zeros(layers, *shape, shape[-1]) if gram else None
+        self.gram = zeros(layers, *shape, shape[-1], target=self.gram_device) if gram else None
         self.sum = zeros(layers, *shape)
         self.sum_sq = zeros(layers, *shape[:-1])
         self.sum_norm = zeros(layers, *shape[:-1])
@@ -122,12 +123,12 @@ class SpaceAccumulator:
         self.sum_sq[layer].add_(x.square().sum(dim=(0, -1)).to(self.device))
         self.sum_norm[layer].add_(x.norm(dim=-1).sum(dim=0).to(self.device))
         if gram and self.gram is not None:
-            if x.device != self.device and len(x) > self.shape[-1]:
+            if x.device != self.gram_device and (x.device.type == "cuda" or len(x) > self.shape[-1]):
                 batch = x.transpose(0, 1)
                 delta = batch @ x if x.ndim == 2 else batch.mT @ batch
-                self.gram[layer].add_(delta.to(self.device))
+                self.gram[layer].add_(delta.to(self.gram_device))
             else:
-                x = x.to(self.device)
+                x = x.to(self.gram_device)
                 batch = x.transpose(0, 1)
                 if x.ndim == 2:
                     self.gram[layer].addmm_(batch, x)
@@ -204,18 +205,21 @@ class SpaceAccumulator:
         return self.sum[layer] / n if n else None
 
     def covariance(self, layer):
-        mean = self.mean(layer)
+        mean = self.mean(layer).to(self.gram_device)
         return self.gram[layer] / self.count[layer] - mean.unsqueeze(-1) * mean.unsqueeze(-2)
 
-    def centered_spectrum(self, layer, rank):
-        values, basis = torch.linalg.eigh(self.covariance(layer))
-        return values, basis[..., -rank:].flip(-1)
+    def centered_spectrum(self, layer, rank, eigen_device=None):
+        cov = self.covariance(layer)
+        if eigen_device is not None:
+            cov = cov.to(eigen_device)
+        values, basis = torch.linalg.eigh(cov)
+        return values.to(self.device), basis[..., -rank:].flip(-1).to(self.device)
 
-    def centered_basis(self, layer, rank):
+    def centered_basis(self, layer, rank, eigen_device=None):
         mean = self.mean(layer)
         if mean is None:
             return None
-        _, basis = self.centered_spectrum(layer, rank)
+        _, basis = self.centered_spectrum(layer, rank, eigen_device=eigen_device)
         return mean, basis
 
     def region_metrics(self, layer):
@@ -261,15 +265,18 @@ class SpaceAccumulator:
                        p_residual=_ratio(within - position_energy, total))
         return row
 
-    def summary(self, layer, top=None, reference=None, vocab=None, centered=None):
+    def summary(self, layer, top=None, reference=None, vocab=None, centered=None, eigen_device=None):
         row = self.region_metrics(layer)
         if not row["tokens"]:
             return None
         if top is None:
             top = (1, 4, 16 if len(self.shape) == 1 else 8)
-        raw = torch.linalg.eigvalsh(self.gram[layer] / self.count[layer])
+        raw_gram = self.gram[layer] / self.count[layer]
+        if eigen_device is not None:
+            raw_gram = raw_gram.to(eigen_device)
+        raw = torch.linalg.eigvalsh(raw_gram).to(self.device)
         if centered is None:
-            centered = self.centered_spectrum(layer, 16)
+            centered = self.centered_spectrum(layer, 16, eigen_device=eigen_device)
         eigenvalues, basis = centered
         row.update(_spectrum(raw, top, "raw"))
         row.update(_spectrum(eigenvalues, top, "centered"))
@@ -296,6 +303,7 @@ class SpaceAccumulator:
             if isinstance(value, torch.Tensor):
                 setattr(self, name, value.cpu())
         self.device = torch.device("cpu")
+        self.gram_device = torch.device("cpu")
         return self
 
 
@@ -304,9 +312,9 @@ def vocab_baseline(weight, vocab_size=None):
     stats = SpaceAccumulator(1, (weight.shape[-1],))
     for block in embeddings.detach().split(4096):
         stats.update(0, block)
-    centered = stats.centered_spectrum(0, 16)
+    centered = stats.centered_spectrum(0, 16, eigen_device=weight.device)
     mean, basis = stats.mean(0), centered[1]
-    result = stats.summary(0, centered=centered)
+    result = stats.summary(0, centered=centered, eigen_device=weight.device)
     result.update(mean_vector=mean.tolist(), top16_basis=basis.tolist())
     return result, (mean, basis)
 
@@ -314,7 +322,12 @@ def vocab_baseline(weight, vocab_size=None):
 def extract_oos_basis(acc):
     return {
         region: {
-            name: [space.centered_basis(layer, 8) for layer in range(len(space.count))]
+            name: [
+                space.centered_basis(layer, 8)
+                if name in ("k_pre_rope", "v") and space.gram is not None
+                else ((mean, None) if (mean := space.mean(layer)) is not None else None)
+                for layer in range(len(space.count))
+            ]
             for name, space in spaces.items()
         }
         for region, spaces in acc.items()
@@ -618,7 +631,7 @@ def _prefill_geometry(lm, prefix, session_spans, accumulator, question, oos, exc
     # 无长度裁剪的原生 cache 保留每层前缀，原生 attention 仍按模型窗口执行。
     cache = DynamicCache()
     residuals = {
-        region: torch.zeros((len(lm.model.layers), 3), dtype=torch.float64)
+        region: torch.zeros((len(lm.model.layers), 3), device=prefix.device, dtype=torch.float64)
         for region in SOFT_REGIONS
     } if question is not None or accumulator is not None else None
     handles = []
@@ -698,7 +711,7 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, accumul
     if collect:
         question = {
             region: {
-                space: SpaceAccumulator(len(lm.model.layers), dims, gram=False)
+                space: SpaceAccumulator(len(lm.model.layers), dims, device=prefix.device, gram=False)
                 for space, dims in zip(SPACES, ((prefix.size(-1),),) * 2 + (shape,) * 2, strict=True)
             }
             for region in SOFT_REGIONS
