@@ -1,0 +1,317 @@
+from colorsys import rgb_to_hls
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from latent_working_memory.v3_3_1.evaluation import dashboard
+
+
+LM_METRICS = {
+    "num_chunks": 8,
+    "ntp_tokens": 256,
+    "ae_tokens": 128,
+    "ntp_recovery": 1.25,
+    "stage0_loss": 1.1,
+    "ntp_loss": 1.0,
+    "ntp_raw_loss": 1.5,
+    "ntp_no_ctx_loss": 3.5,
+    "ae_loss": 1.2,
+    "ntp_delta_vs_raw": -0.5,
+    "ntp_ppl": 2.72,
+    "ntp_raw_ppl": 4.48,
+    "ntp_no_ctx_ppl": 33.12,
+    "ae_ppl": 3.32,
+    "ae_token_acc": 0.8,
+    "coarse_effective_rank": 14.0,
+    "inter_chunk_cos": -0.2,
+    "intra_chunk_cos": 0.6,
+    "coarse_norm": 2.2,
+    "backbone_embed_norm": 2.0,
+    "coarse_to_embed_norm_ratio": 1.1,
+}
+AE_METRICS = {
+    "ae_gen_rouge_l": 0.7,
+    "ae_gen_token_f1": 0.8,
+    "ae_gen_number_recall": 1.0,
+    "ae_gen_len_ratio": 0.9,
+}
+QA_METRICS = {
+    "causal": {"em": 0.0, "f1": 0.2},
+    "prefill": {"em": 1.0, "f1": 1.0, "confidence": 0.7, "margin": 0.4, "easy_rate": 1.0},
+}
+
+
+def _write_eval(directory, task, step, run, *, details=True):
+    if task == "lm":
+        sources = ("fineweb", "wikipedia")
+        summary_metrics = {**LM_METRICS, **AE_METRICS, "ae_gen_samples": 2}
+        row = {
+            **LM_METRICS,
+            **AE_METRICS,
+            "title": "Tiny LM article",
+            "ae_reference": "The original AE sample contains 12 tokens.",
+            "ae_prediction": f"AE sample reconstructed by {run}.",
+        }
+    else:
+        sources = (
+            ("musique",) if directory.name == "musique-dev-ext" else ("musique", "hotpotqa", "2wiki")
+        )
+        summary_metrics = QA_METRICS
+        row = {
+            "question": "Where was the answer found?",
+            "references": ["Reference City", "Reference"],
+            "causal": {**QA_METRICS["causal"], "prediction": f"Wrong city from {run}"},
+            "prefill": {
+                "em": 1.0, "f1": 1.0, "confidence": 0.7, "margin": 0.4, "easy": True,
+                "prediction": "Reference City",
+            },
+        }
+    encoding = (
+        {"pooling_type": "gist", "num_coarse_tokens": 64, "mask_type": "chunk_independent"}
+        if run == "run2"
+        else {"pooling_type": "mean_pool", "num_coarse_tokens": 32,
+              "mask_type": "chunk_contextualized"}
+    )
+    checkpoint_path = f"/remote/{run}/train/checkpoints/global_step_{step}/state.pt"
+    summary = {
+        "task": task,
+        "output_id": directory.name,
+        "checkpoint": {"path": checkpoint_path, "step": step, "stage": "stage0"},
+        "config": {"encoding": {**encoding, "max_chunk_tokens": 512}},
+        "inputs": {"data": f"/remote/data/{directory.name}.jsonl"},
+        "overall": {"samples": len(sources), **summary_metrics},
+        "by_source": {source: {"samples": 1, **summary_metrics} for source in sources},
+    }
+    directory.mkdir(parents=True)
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    if details:
+        rows = [
+            {"index": index, "id": f"id-{index}", "source": source, **row}
+            for index, source in enumerate(sources)
+        ]
+        (directory / "details.jsonl").write_text(
+            "".join(json.dumps(record) + "\n" for record in rows), encoding="utf-8"
+        )
+    return directory
+
+
+@pytest.fixture
+def artifacts(tmp_path):
+    first = tmp_path / "run2/eval"
+    second = tmp_path / "run10/eval"
+    for step in (100, 900):
+        _write_eval(first / f"global_step_{step}/lm_test", "lm", step, "run2")
+        _write_eval(first / f"global_step_{step}/multihop-gold-heldout", "qa", step, "run2")
+    _write_eval(second / "global_step_300/lm_test", "lm", 300, "run10")
+    _write_eval(second / "global_step_300/multihop-gold-heldout", "qa", 300, "run10")
+    _write_eval(first / "global_step_900/musique-dev-ext", "qa", 900, "run2")
+    _write_eval(
+        second / "global_step_300/musique-dev-ext", "qa", 300, "run10", details=False
+    )
+    train = tmp_path / "run2/train"
+    train.mkdir()
+    (train / "summary.json").write_text('{"stage": "stage0"}', encoding="utf-8")
+    (tmp_path / "unused.json").write_text("{}", encoding="utf-8")
+    _write_eval(tmp_path / ".locks/lm_test", "lm", 1, "locked")
+    return tmp_path
+
+
+def test_parse_args_defaults_and_repeated_input(tmp_path):
+    assert dashboard.DEFAULT_INPUT_ROOT == Path("artifacts/v3-3-1")
+    assert dashboard.parse_args([]).input == [dashboard.DEFAULT_INPUT_ROOT]
+    inputs = [Path("first"), tmp_path / "second", Path("third")]
+    args = dashboard.parse_args(["--input", *map(str, inputs[:2]), "--input", str(inputs[2])])
+    assert args.input == inputs
+
+
+def test_discover_eval_entries_at_each_granularity(artifacts, monkeypatch):
+    run2, run10 = (artifacts / name for name in ("run2", "run10"))
+    step = run2 / "eval/global_step_900"
+    directory = step / "lm_test"
+    monkeypatch.chdir(artifacts)
+    from_root = dashboard.discover_eval_entries([artifacts])
+    assert dashboard.discover_eval_entries([Path("run10"), directory, run2, step]) == from_root
+    assert dashboard.discover_eval_entries([step]) == [
+        entry for entry in from_root if entry["directory"].parent == step.resolve()
+    ]
+    assert dashboard.discover_eval_entries([directory]) == [from_root[1]]
+    assert [(entry["task"], entry["output_id"], entry["run_name"], entry["step"])
+            for entry in from_root] == [
+        ("lm", "lm_test", "run2", 100),
+        ("lm", "lm_test", "run2", 900),
+        ("lm", "lm_test", "run10", 300),
+        ("qa", "multihop-gold-heldout", "run2", 100),
+        ("qa", "multihop-gold-heldout", "run2", 900),
+        ("qa", "multihop-gold-heldout", "run10", 300),
+        ("qa", "musique-dev-ext", "run2", 900),
+        ("qa", "musique-dev-ext", "run10", 300),
+    ]
+    assert {entry["stage"] for entry in from_root} == {"stage0"}
+    assert from_root[0]["config_tag"] == "gist · 8× (m=64) · indep"
+    assert from_root[2]["config_tag"] == "mean_pool · 16× (m=32) · ctx"
+    assert all(entry["directory"].is_absolute() for entry in from_root)
+    assert [entry["run_name"] for entry in from_root if not entry["has_details"]] == ["run10"]
+    monkeypatch.chdir(run2)
+    monkeypatch.setattr(dashboard, "PROJECT_ROOT", artifacts)
+    assert dashboard.discover_eval_entries([Path("run10")]) == [
+        entry for entry in from_root if entry["run_name"] == "run10"
+    ]
+
+
+@pytest.mark.parametrize(("layout", "path", "expected"), [
+    ("eval/copied-checkpoint/lm_test", "/remote/run2/checkpoints/global_step_9/state.pt",
+     "copied-checkpoint"),
+    ("summary-copy/lm_test", "/remote/run2/train/checkpoints/global_step_9/state.pt", "run2"),
+    ("summary-copy/lm_test", "/remote/run2/checkpoints/global_step_9/state.pt", "run2"),
+    ("summary-copy/lm_test", "/remote/state.pt", "lm_test"),
+])
+def test_run_name_for_copied_outputs(tmp_path, layout, path, expected):
+    directory = _write_eval(tmp_path / layout, "lm", 9, "run2")
+    summary = directory / "summary.json"
+    data = json.loads(summary.read_text(encoding="utf-8"))
+    data["checkpoint"]["path"] = path
+    summary.write_text(json.dumps(data), encoding="utf-8")
+    entry, = dashboard.discover_eval_entries([directory])
+    assert entry["run_name"] == expected
+
+
+def test_cached_reads_follow_summary_and_details_changes(tmp_path):
+    directory = _write_eval(tmp_path / "run2/eval/global_step_9/lm_test", "lm", 9, "run2")
+    summary_path = directory / "summary.json"
+    details_path = directory / "details.jsonl"
+    data = dashboard.discover_eval_entries([directory])[0]["summary"]
+    rows = dashboard.load_details(directory)
+    assert data["overall"]["samples"] == len(rows) == 2
+
+    data["overall"]["samples"] = 100
+    summary_path.write_text(json.dumps(data), encoding="utf-8")
+    with details_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({**rows[0], "id": "new-record", "index": 2}) + "\n")
+    assert dashboard.discover_eval_entries([directory])[0]["summary"]["overall"]["samples"] == 100
+    assert dashboard.load_details(directory)[-1]["id"] == "new-record"
+
+
+def _hls(color):
+    return rgb_to_hls(*(int(color[offset:offset + 2], 16) / 255 for offset in (1, 3, 5)))
+
+
+def test_run_and_condition_colors_share_ordered_hue():
+    names = ["run2", "run10"]
+    indices = {"run2": 0, "run10": 1}
+    expected_hues = (0.60, (0.60 + 0.61803398875) % 1)
+    palette = dashboard.qa_condition_colors(names, indices)
+    assert list(palette) == [f"{run} · {view}" for run in names for view in ("prefill", "causal")]
+    for run, expected_hue in zip(names, expected_hues, strict=True):
+        hue, lightness, _ = _hls(dashboard.run_color(indices[run]))
+        assert hue == pytest.approx(expected_hue, abs=0.005)
+        assert lightness == pytest.approx(0.46, abs=0.005)
+        for view, expected_lightness in (("prefill", 0.42), ("causal", 0.68)):
+            hue, lightness, _ = _hls(palette[f"{run} · {view}"])
+            assert hue == pytest.approx(expected_hue, abs=0.005)
+            assert lightness == pytest.approx(expected_lightness, abs=0.005)
+
+
+def _app(input_path):
+    return AppTest.from_string(
+        "from latent_working_memory.v3_3_1.evaluation.dashboard import main\n"
+        f"main(['--input', {str(input_path)!r}])"
+    ).run()
+
+
+def _rendered_text(app):
+    return "\n".join(
+        str(element.value)
+        for element in app
+        if element.type in {"caption", "code", "info", "markdown", "subheader", "text", "title"}
+    )
+
+
+def _chart_specs(app):
+    return [json.loads(chart.proto.spec) for chart in app.get("vega_lite_chart")]
+
+
+def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
+    app = _app(artifacts)
+    assert not app.exception
+    lm_charts = _chart_specs(app)
+    assert len(lm_charts) >= 10
+    quality = next(spec for spec in lm_charts if spec.get("description") == "恢复率与 AE 质量")
+    assert {
+        layer["encoding"]["y"]["datum"] for layer in quality["layer"]
+        if isinstance(mark := layer["mark"], dict) and mark["type"] == "rule"
+    } == {0, 1}
+    lm_bar = next(layer["encoding"] for layer in quality["layer"] if layer["mark"] == "bar")
+    assert lm_bar["y"]["scale"]["domain"] == [0, 1.25]
+    step = next(widget for widget in app.sidebar.selectbox if widget.label.startswith("run2"))
+    assert step.options == ["100", "900"]
+    assert step.value == 900
+    step.select(100).run()
+    assert not app.exception
+    summary = app.dataframe[0].value.set_index("run")
+    assert summary["step"].to_dict() == {"run2": 100, "run10": 300}
+    assert {"ntp_delta_vs_raw", "ntp_ppl", "ae_gen_len_ratio", "backbone_embed_norm"} <= set(
+        summary.columns
+    )
+    lm_text = _rendered_text(app)
+    assert "参考原文" in lm_text
+    assert "AE sample reconstructed by run2." in lm_text
+    assert "AE sample reconstructed by run10." in lm_text
+    assert next(
+        widget for widget in app.checkbox if widget.label == "仅看含 AE 生成样例"
+    ).value
+
+    app.sidebar.radio[0].set_value("qa").run()
+    assert not app.exception
+    qa_charts = _chart_specs(app)
+    assert len(qa_charts) >= 5
+    qa_scores = next(spec for spec in qa_charts if spec.get("description") == "问答 EM / F1")
+    qa_bar = next(layer["encoding"] for layer in qa_scores["layer"] if layer["mark"] == "bar")
+    assert qa_bar["color"]["scale"]["domain"] == [
+        "run2 · prefill", "run2 · causal", "run10 · prefill", "run10 · causal",
+    ]
+    assert {"causal_em", "causal_f1", "prefill_em", "prefill_f1", "prefill_easy_rate"} <= set(
+        app.dataframe[0].value.columns
+    )
+    qa_text = _rendered_text(app)
+    assert "Where was the answer found?" in qa_text
+    assert "Reference City" in qa_text
+    assert "Wrong city from run2" in qa_text
+    assert "Wrong city from run10" in qa_text
+
+    output = next(widget for widget in app.sidebar.selectbox if "musique-dev-ext" in widget.options)
+    output.select("musique-dev-ext").run()
+    assert not app.exception
+    assert len(app.get("vega_lite_chart")) == 2
+    assert len(app.sidebar.selectbox) == 1
+    assert "Where was the answer found?" in _rendered_text(app)
+    assert any("details.jsonl" in block.value and "run10" in block.value for block in app.info)
+    for run in app.sidebar.checkbox:
+        run.uncheck()
+    app.run()
+    assert not app.exception and not app.get("vega_lite_chart")
+    assert app.info
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_dashboard_empty_input(tmp_path, exists):
+    directory = tmp_path / "empty"
+    if exists:
+        directory.mkdir()
+    app = _app(directory)
+    assert not app.exception
+    assert any("eval_lm.sh" in block.value and "eval_qa.sh" in block.value for block in app.info)
+
+
+def test_dashboard_script_help_outside_project_root(tmp_path):
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "src/latent_working_memory/v3_3_1/scripts/dashboard.sh"
+    )
+    assert script.is_file() and script.stat().st_mode & 0o111
+    result = subprocess.run(
+        ["bash", str(script), "--help"], cwd=tmp_path, capture_output=True, text=True, check=True
+    )
+    assert "--input" in result.stdout

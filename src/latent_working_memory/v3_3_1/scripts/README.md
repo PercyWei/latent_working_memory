@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261206 13:43:52 Asia/Shanghai
+最后修订时间：20261207 09:07:34 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -22,6 +22,7 @@
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 对 Stage 0 checkpoint 独立评估因果视图与预填充视图的零展开 QA 并保存生成样例 |
+| `dashboard.sh` | `evaluation.dashboard` | 在本地交互式比较 Stage 0 独立评估的汇总指标与逐样本生成 |
 
 ---
 
@@ -272,6 +273,18 @@ LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用�
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
+启动本地评估看板，默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。
+
+```bash
+bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh
+
+bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh --input \
+  artifacts/v3-3-1/gist_cr8_stage0_20261204 \
+  artifacts/v3-3-1/mean_pool_cr8_stage0_20261204
+```
+
+浏览器默认访问 `http://127.0.0.1:8501`。在启动命令前加 `STREAMLIT_SERVER_PORT=8502` 可临时更换端口。在另一台机器查看时，按原目录结构仅同步 `summary.json` 即可查看汇总指标，同步同目录的 `details.jsonl` 即可对照逐样本 AE 重构和 QA 回答。
+
 ### 4.2 Stage A：首次难度分级与混合视图适配
 
 使用 Stage 0 checkpoint 按当前模型变体与压缩倍率分别对训练集与在线验证集执行零展开难度分级，再初始化 Stage A 训练：
@@ -348,3 +361,4 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 - `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/test/lm.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
 - `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每个视图生成的答案长度。
 - 两个评估脚本都必填 `--checkpoint`，可用 `--max-samples` 限制样本数。`--batch-size` 设置每个进程的评估批大小，默认为 `8`，最小为 `1`。默认使用 `--device cuda`。输出控制使用 `--output-id`、`--output-root` 和 `--overwrite`。
+- `dashboard.sh` 的 `--input` 接受一个或多个目录，也可重复指定。可传产物根目录、训练 run 目录、`eval/global_step_<N>` 目录或直接包含 `summary.json` 的评估结果目录。省略时扫描 `artifacts/v3-3-1`。

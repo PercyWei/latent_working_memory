@@ -1,0 +1,685 @@
+"""本地比较 v3.3.1 Stage 0 的 LM 与 QA 独立评估结果。"""
+
+import argparse
+from collections.abc import Sequence
+from colorsys import hls_to_rgb
+import json
+from math import isfinite
+from os import walk
+from pathlib import Path
+import re
+
+import streamlit as st
+
+from latent_working_memory.dashboard_charts import (
+    interactive_line_chart_spec,
+    reference_rule_layer,
+    render_vega_chart,
+)
+
+
+DEFAULT_INPUT_ROOT = Path("artifacts/v3-3-1")
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+PAGE_TITLE = "v3.3.1 Stage 0 评估看板"
+TASK_LABELS = {"lm": "LM 评估", "qa": "QA 评估"}
+_CHECKPOINT_STEP = re.compile(r"global_step_\d+")
+_SUMMARY_MAPPINGS = ("checkpoint", "config", "inputs", "overall", "by_source")
+_MASK_LABELS = {"chunk_independent": "indep", "chunk_contextualized": "ctx"}
+
+LM_QUALITY = {
+    "ntp_recovery": "NTP 恢复率",
+    "ae_token_acc": "AE 词元准确率",
+    "ae_gen_rouge_l": "ROUGE-L",
+    "ae_gen_token_f1": "Token F1",
+    "ae_gen_number_recall": "Number Recall",
+}
+LM_LOSSES = {
+    "stage0_loss": "Stage 0",
+    "ntp_loss": "NTP",
+    "ntp_raw_loss": "NTP Raw",
+    "ntp_no_ctx_loss": "NTP No Ctx",
+    "ae_loss": "AE",
+}
+LM_GEOMETRY = (
+    ("有效秩", {"coarse_effective_rank": "有效秩"}, ()),
+    ("余弦相似度", {"inter_chunk_cos": "块间", "intra_chunk_cos": "块内"}, ()),
+    ("粗向量 / 词嵌入范数比", {"coarse_to_embed_norm_ratio": "范数比"}, (1,)),
+)
+LM_SOURCE_METRICS = {
+    "ntp_recovery": "NTP 恢复率",
+    "ntp_loss": "NTP 损失（NLL）",
+    "ae_token_acc": "AE 词元准确率",
+    "ae_gen_rouge_l": "ROUGE-L",
+    "coarse_effective_rank": "有效秩",
+    "inter_chunk_cos": "块间余弦相似度",
+}
+LM_TRENDS = {
+    "stage0_loss": "Stage 0 损失（NLL）",
+    "ntp_recovery": LM_QUALITY["ntp_recovery"],
+    "ae_token_acc": LM_QUALITY["ae_token_acc"],
+    "coarse_effective_rank": LM_SOURCE_METRICS["coarse_effective_rank"],
+}
+QA_VIEWS = ("prefill", "causal")
+QA_SCORES = {"em": "EM", "f1": "F1"}
+QA_DIAGNOSTICS = {"easy_rate": "Easy rate", "confidence": "Confidence", "margin": "Margin"}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--input", type=Path, nargs="+", action="extend", default=[], metavar="DIRECTORY",
+        help=f"一个或多个总产物、训练 run、评估 checkpoint 或结果目录（默认 {DEFAULT_INPUT_ROOT}）",
+    )
+    args = parser.parse_args(argv)
+    args.input = args.input or [DEFAULT_INPUT_ROOT]
+    return args
+
+
+def _resolve_input(path):
+    path = Path(path).expanduser()
+    return (path if path.exists() else PROJECT_ROOT / path).resolve()
+
+
+def natural_key(value):
+    parts = re.split(r"([0-9]+)", value)
+    return tuple(int(part) if index % 2 else part.casefold() for index, part in enumerate(parts)), value
+
+
+def _run_name(directory, output_id, checkpoint_path):
+    step_dir = directory.parent
+    if directory.name == output_id and step_dir.parent.name == "eval":
+        if _CHECKPOINT_STEP.fullmatch(step_dir.name):
+            return step_dir.parent.parent.name
+        return step_dir.name
+
+    checkpoint = Path(checkpoint_path)
+    if (
+        checkpoint.name == "state.pt" and _CHECKPOINT_STEP.fullmatch(checkpoint.parent.name)
+        and checkpoint.parent.parent.name == "checkpoints"
+    ):
+        run_dir = checkpoint.parents[2]
+        if run_dir.name == "train":
+            run_dir = run_dir.parent
+        if run_dir.name:
+            return run_dir.name
+    return directory.name
+
+
+def _encoding_settings(config):
+    encoding = config.get("encoding", {})
+    chunk_tokens = encoding.get("max_chunk_tokens")
+    m = encoding.get("num_coarse_tokens")
+    return {
+        "pooling": encoding.get("pooling_type"),
+        "mask": encoding.get("mask_type"),
+        "cr": (
+            chunk_tokens / m
+            if isinstance(chunk_tokens, int) and isinstance(m, int) and m > 0 else None
+        ),
+        "m": m,
+    }
+
+
+def _config_tag(config):
+    settings = _encoding_settings(config)
+    cr, m, mask = settings["cr"], settings["m"], settings["mask"]
+    compression = f"{cr:g}× (m={m})" if cr is not None else None
+    mask_label = _MASK_LABELS.get(mask, mask) if isinstance(mask, str) else None
+    return " · ".join(
+        part for part in (settings["pooling"], compression, mask_label) if isinstance(part, str) and part
+    )
+
+
+def _signature(path):
+    stat = path.stat()
+    return path, stat.st_size, stat.st_mtime_ns
+
+
+@st.cache_data(show_spinner=False)
+def _load_summary(signature):
+    path, _, _ = signature
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def discover_eval_entries(input_paths):
+    """扫描四种粒度的产物目录，仅解析评估摘要，不读取逐条结果。"""
+    directories = set()
+    for input_path in input_paths:
+        root = _resolve_input(input_path)
+        if ".locks" in root.parts:
+            continue
+        for current, children, files in walk(root):
+            if ".locks" in children:
+                children.remove(".locks")
+            if "summary.json" in files:
+                directories.add(Path(current).resolve())
+
+    entries = []
+    for directory in directories:
+        try:
+            summary = _load_summary(_signature(directory / "summary.json"))
+        except OSError:
+            continue
+        if (
+            not isinstance(summary, dict) or summary.get("task") not in ("lm", "qa")
+            or not isinstance(summary.get("output_id"), str)
+            or any(not isinstance(summary.get(key), dict) for key in _SUMMARY_MAPPINGS)
+            or not isinstance(summary["config"].get("encoding", {}), dict)
+        ):
+            continue
+        checkpoint = summary["checkpoint"]
+        checkpoint_path = checkpoint.get("path") or ""
+        if not isinstance(checkpoint_path, str):
+            continue
+        try:
+            step = int(checkpoint["step"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        output_id = summary["output_id"]
+        entries.append({
+            "directory": directory,
+            "task": summary["task"],
+            "output_id": output_id,
+            "run_name": _run_name(directory, output_id, checkpoint_path),
+            "step": step,
+            "stage": checkpoint.get("stage"),
+            "summary": summary,
+            "has_details": (directory / "details.jsonl").is_file(),
+            "config_tag": _config_tag(summary["config"]),
+        })
+    return sorted(entries, key=lambda entry: (
+        entry["task"], entry["output_id"], natural_key(entry["run_name"]),
+        entry["step"], natural_key(str(entry["directory"])),
+    ))
+
+
+@st.cache_data(show_spinner=False)
+def _load_details_cached(signature):
+    path, _, _ = signature
+    with path.open(encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+def load_details(directory):
+    """按需读取逐条结果，同步更新后的文件使用新的缓存签名。"""
+    path = Path(directory).resolve() / "details.jsonl"
+    try:
+        return _load_details_cached(_signature(path))
+    except FileNotFoundError:
+        return []
+
+
+def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65) -> str:
+    hue = (0.60 + run_index * 0.61803398875) % 1.0
+    return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
+
+
+def qa_condition_colors(run_names: Sequence[str], run_indices: dict[str, int]) -> dict[str, str]:
+    return {
+        f"{run} · {view}": run_color(run_indices[run], lightness)
+        for run in run_names
+        for view, lightness in (("prefill", 0.42), ("causal", 0.68))
+    }
+
+
+def _stats(entry, source=None):
+    summary = entry["summary"]
+    return summary["overall"] if source is None else summary["by_source"].get(source, {})
+
+
+def _sources(entries):
+    return sorted({source for entry in entries for source in entry["summary"]["by_source"]}, key=natural_key)
+
+
+def _metric_points(entries, metrics, source=None, view=None):
+    rows = []
+    for entry in entries:
+        stats = _stats(entry, source)
+        if view is not None:
+            stats = stats.get(view, {})
+        run = entry["run_name"]
+        for metric, label in metrics.items():
+            value = stats.get(metric)
+            if not isinstance(value, (int, float)) or not isfinite(value):
+                continue
+            rows.append({
+                "run": run,
+                "series": run if view is None else f"{run} · {view}",
+                "step": entry["step"],
+                "category": label,
+                "metric": metric,
+                "source": "Overall" if source is None else source,
+                "value": value,
+            })
+    return rows
+
+
+def _y_encoding(rows, percent):
+    encoding = {"field": "value", "type": "quantitative", "title": None}
+    if percent:
+        values = [row["value"] for row in rows]
+        encoding["axis"] = {"format": ".0%"}
+        encoding["scale"] = {
+            "domain": [min(0, *values), max(1, *values)],
+            "nice": False,
+        }
+    return encoding
+
+
+def _metric_tooltip(series_field, percent):
+    return [
+        {"field": series_field, "type": "nominal", "title": "运行"},
+        {"field": "step", "type": "quantitative", "title": "Checkpoint step", "format": "d"},
+        {"field": "source", "type": "nominal", "title": "来源"},
+        {"field": "metric", "type": "nominal", "title": "指标"},
+        {"field": "value", "type": "quantitative", "title": "数值", "format": ".3%" if percent else ".5g"},
+    ]
+
+
+def _bar_chart(title, rows, colors, categories, percent=False, references=(), height=230, series_field="run"):
+    st.markdown(f"**{title}**")
+    if not rows:
+        st.caption("当前范围暂无可绘制的指标。")
+        return
+    domain = list(colors)
+    position = {
+        "x": {"field": "category", "type": "nominal", "sort": list(categories),
+              "axis": {"title": None, "labelAngle": 0}},
+        "xOffset": {"field": series_field, "type": "nominal", "sort": domain},
+        "y": _y_encoding(rows, percent),
+    }
+    render_vega_chart(rows, {
+        "description": title,
+        "height": height,
+        "padding": {"top": 15},
+        "layer": [
+            *[reference_rule_layer("y", value) for value in references],
+            {"mark": "bar", "encoding": {
+                **position,
+                "color": {
+                    "field": series_field, "type": "nominal",
+                    "scale": {"domain": domain, "range": list(colors.values())},
+                    "legend": {"orient": "top", "title": None, "values": domain, "labelLimit": 0},
+                },
+                "tooltip": _metric_tooltip(series_field, percent),
+            }},
+            {"mark": {"type": "text", "dy": -7, "fontSize": 11}, "encoding": {
+                **position,
+                "text": {"field": "value", "type": "quantitative", "format": ".1%" if percent else ".3g"},
+            }},
+        ],
+    })
+
+
+def _trend_chart(title, rows, colors, percent=False, references=(), series_field="run"):
+    st.markdown(f"**{title}**")
+    if not rows:
+        st.caption("当前范围暂无可绘制的指标。")
+        return
+    render_vega_chart(rows, interactive_line_chart_spec(
+        x={"field": "step", "type": "quantitative", "title": "Checkpoint step",
+           "scale": {"zero": False}, "axis": {"format": "d", "tickMinStep": 1}},
+        y=_y_encoding(rows, percent),
+        colors=colors,
+        series_field=series_field,
+        tooltip=_metric_tooltip(series_field, percent),
+        y_references=references,
+    ))
+
+
+def _render_lm_charts(entries, colors, history):
+    _bar_chart("恢复率与 AE 质量", _metric_points(entries, LM_QUALITY), colors, LM_QUALITY.values(),
+               percent=True, references=(0, 1))
+    _bar_chart("损失对比（NLL，越低越好）", _metric_points(entries, LM_LOSSES), colors, LM_LOSSES.values())
+    st.subheader("写入几何")
+    for column, (title, metrics, references) in zip(st.columns(3), LM_GEOMETRY, strict=True):
+        with column:
+            _bar_chart(title, _metric_points(entries, metrics), colors, metrics.values(),
+                       references=references, height=165)
+
+    sources = _sources(entries)
+    if len(sources) > 1:
+        st.subheader("分来源对比")
+        metric = st.selectbox("来源对比指标", list(LM_SOURCE_METRICS), format_func=LM_SOURCE_METRICS.__getitem__)
+        categories = ["Overall", *sources]
+        rows = [
+            row for source, label in zip([None, *sources], categories, strict=True)
+            for row in _metric_points(entries, {metric: label}, source=source)
+        ]
+        _bar_chart(LM_SOURCE_METRICS[metric], rows, colors, categories, percent=metric in LM_QUALITY,
+                   references=(0, 1) if metric == "ntp_recovery" else ())
+
+    if history:
+        st.subheader("多步数趋势")
+        columns = [column for _ in range(2) for column in st.columns(2)]
+        for column, (metric, title) in zip(columns, LM_TRENDS.items(), strict=True):
+            with column:
+                _trend_chart(title, _metric_points(history, {metric: title}), colors,
+                             percent=metric in LM_QUALITY, references=(0, 1) if metric == "ntp_recovery" else ())
+
+
+def _render_qa_charts(entries, colors, condition_colors, history):
+    rows = [row for view in QA_VIEWS for row in _metric_points(entries, QA_SCORES, view=view)]
+    _bar_chart("问答 EM / F1", rows, condition_colors, QA_SCORES.values(), percent=True, series_field="series")
+    _bar_chart("预填充视图诊断", _metric_points(entries, QA_DIAGNOSTICS, view="prefill"),
+               colors, QA_DIAGNOSTICS.values(), percent=True)
+
+    sources = _sources(entries)
+    if len(sources) > 1:
+        st.subheader("分来源对比")
+        view = st.radio("来源对比视图", QA_VIEWS, horizontal=True)
+        view_colors = {name: condition_colors[f"{name} · {view}"] for name in colors}
+        for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
+            with column:
+                rows = [
+                    row for source in sources
+                    for row in _metric_points(entries, {metric: source}, source=source, view=view)
+                ]
+                _bar_chart(f"{view} {label}", rows, view_colors, sources, percent=True)
+
+    if history:
+        st.subheader("多步数趋势")
+        for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
+            with column:
+                rows = [row for view in QA_VIEWS for row in _metric_points(history, {metric: label}, view=view)]
+                _trend_chart(label, rows, condition_colors, percent=True, series_field="series")
+
+
+def _render_statistics(entries):
+    st.subheader("汇总统计")
+    source = st.selectbox(
+        "查看范围", [None, *_sources(entries)],
+        format_func=lambda value: "overall" if value is None else value,
+    )
+    rows = []
+    for entry in entries:
+        stats = _stats(entry, source)
+        row = {"run": entry["run_name"], "step": entry["step"], **_encoding_settings(entry["summary"]["config"])}
+        for key, value in stats.items():
+            if isinstance(value, dict):
+                row.update({f"{key}_{metric}": score for metric, score in value.items()})
+            else:
+                row[key] = value
+        rows.append(row)
+    st.dataframe(rows, hide_index=True)
+
+    with st.expander("评估配置与目录"):
+        for entry in entries:
+            summary = entry["summary"]
+            st.markdown(f"**{entry['run_name']} · step {entry['step']}**")
+            st.text(str(entry["directory"]))
+            st.json({key: summary[key] for key in ("checkpoint", "config", "inputs")}, expanded=False)
+
+
+def _group_details(entries):
+    # 数据筛选或分片顺序可能不同，按来源与样本 ID 对齐各 run。
+    groups = {}
+    missing = []
+    for entry in entries:
+        run = entry["run_name"]
+        try:
+            rows = load_details(entry["directory"]) if entry["has_details"] else []
+        except (OSError, ValueError) as error:
+            st.warning(f"{run} 的 details.jsonl 读取失败（{error}）。")
+            continue
+        if not rows:
+            missing.append(run)
+        for row in rows:
+            groups.setdefault((row["source"], row["id"]), {})[run] = row
+    if missing:
+        st.info(f"这些 run 缺少可用的 details.jsonl（{'、'.join(missing)}）。")
+    return groups
+
+
+def _show_references(title, texts_by_run):
+    if not texts_by_run:
+        return
+    by_text = {}
+    for run, text in texts_by_run.items():
+        by_text.setdefault(text, []).append(run)
+    st.caption(title)
+    for text, runs in by_text.items():
+        if len(by_text) > 1:
+            st.caption("、".join(runs))
+        st.code(text, language=None, wrap_lines=True)
+
+
+def render_lm_samples(entries):
+    st.subheader("逐样本 AE 重构与指标对照")
+    groups = _group_details(entries)
+    if not groups:
+        return
+    scope = entries[0]["output_id"]
+    first_run = entries[0]["run_name"]
+    references = {key: rows.get(first_run, next(iter(rows.values()))) for key, rows in groups.items()}
+    source_col, search_col, sort_col = st.columns([1, 2, 2])
+    source = source_col.selectbox(
+        "样本来源", [None, *sorted({key[0] for key in groups})],
+        format_func=lambda value: value if value is not None else "全部",
+        key=f"lm-sample-source:{scope}",
+    )
+    query = search_col.text_input("搜索样本 ID 或标题", key=f"lm-sample-query:{scope}").strip().casefold()
+    order = sort_col.selectbox(
+        "样本排序", ["index", "ae_gen_rouge_l", "ntp_recovery"],
+        format_func=lambda value: value if value == "index" else f"首个 run 的 {value}（降序）",
+        key=f"lm-sample-order:{scope}",
+    )
+    generated = {
+        key for key, rows in groups.items() if any("ae_prediction" in row for row in rows.values())
+    }
+    only_generated = bool(generated) and st.checkbox(
+        "仅看含 AE 生成样例", value=True, key=f"lm-sample-generated:{scope}",
+    )
+    candidates = [
+        key for key, row in references.items()
+        if (source is None or key[0] == source)
+        and (not only_generated or key in generated)
+        and (query in str(key[1]).casefold() or query in (row.get("title") or "").casefold())
+    ]
+    candidates.sort(key=lambda key: (references[key]["index"], key))
+    if order != "index":
+        # 未评该样本或指标为空的记录排在有数值的记录之后。
+        scores = {key: groups[key].get(first_run, {}).get(order) for key in candidates}
+        candidates.sort(key=lambda key: float("-inf") if scores[key] is None else scores[key], reverse=True)
+    if not candidates:
+        st.info("当前筛选条件下没有样本。")
+        return
+    sample = st.selectbox(
+        "样本", candidates,
+        format_func=lambda key: f'{references[key]["index"]} · {key[0]} · {key[1]}'
+        + (f' · {references[key]["title"]}' if references[key].get("title") else ""),
+        key=f"lm-sample:{scope}",
+    )
+    selected = groups[sample]
+    row = references[sample]
+    st.text(f'index {row["index"]} · {row["source"]} · {row["id"]}')
+    if row.get("title"):
+        st.text(row["title"])
+
+    generation_metrics = {
+        "ae_gen_rouge_l": "ROUGE-L", "ae_gen_token_f1": "Token F1",
+        "ae_gen_number_recall": "Number Recall", "ae_gen_len_ratio": "Len Ratio",
+    }
+    metadata = {"index", "id", "source", "title", "ae_reference", "ae_prediction"}
+    st.dataframe([
+        {
+            "run": run, "step": entry["step"],
+            **{key: value for key, value in selected[run].items()
+               if key not in metadata and key not in generation_metrics},
+        }
+        for entry in entries if (run := entry["run_name"]) in selected
+    ], hide_index=True)
+    if sample not in generated:
+        return
+
+    _show_references("参考原文", {
+        run: row["ae_reference"] for run, row in selected.items() if "ae_reference" in row
+    })
+    st.markdown("**AE 重构输出**")
+    for entry in entries:
+        run = entry["run_name"]
+        row = selected.get(run, {})
+        st.caption(run)
+        if "ae_prediction" not in row:
+            st.text("该 run 没有此样本的 AE 生成结果。")
+            continue
+        st.code(row["ae_prediction"] or "（空输出）", language=None, wrap_lines=True)
+        values = []
+        for metric, label in generation_metrics.items():
+            value = row.get(metric)
+            values.append(f"{label} {value:.3f}" if value is not None else f"{label} —")
+        st.caption(" · ".join(values))
+
+
+def _qa_status_matches(rows, status):
+    if status == "全部":
+        return True
+    if status == "仅看 easy":
+        return any(row["prefill"]["easy"] for row in rows.values())
+    answers = [row[view] for row in rows.values() for view in QA_VIEWS]
+    if status == "仅看答错":
+        return any(answer["em"] == 0 for answer in answers)
+    return len({(answer["prediction"], answer["em"]) for answer in answers}) > 1
+
+
+def render_qa_samples(entries):
+    st.subheader("逐题回答合并对照")
+    groups = _group_details(entries)
+    if not groups:
+        return
+    scope = entries[0]["output_id"]
+    references = {key: next(iter(rows.values())) for key, rows in groups.items()}
+    source_col, status_col, query_col = st.columns([1, 2, 2])
+    source = source_col.selectbox(
+        "题目来源", [None, *sorted({key[0] for key in groups})],
+        format_func=lambda value: value if value is not None else "全部",
+        key=f"qa-sample-source:{scope}",
+    )
+    status = status_col.selectbox(
+        "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
+        help="答错指至少一个预测的 EM 为 0。分歧指不同视图或不同 run 的预测文本或 EM 有差异。",
+        key=f"qa-sample-status:{scope}",
+    )
+    query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
+    candidates = [
+        key for key, row in references.items()
+        if (source is None or key[0] == source)
+        and query in row["question"].casefold()
+        and _qa_status_matches(groups[key], status)
+    ]
+    candidates.sort(key=lambda key: (references[key]["index"], key))
+    if not candidates:
+        st.info("当前筛选条件下没有题目。")
+        return
+    sample = st.selectbox(
+        "题目", candidates,
+        format_func=lambda key: f'{key[0]} · {key[1]} · {references[key]["question"]}',
+        key=f"qa-sample:{scope}",
+    )
+    selected = groups[sample]
+    st.text(references[sample]["question"])
+    _show_references("参考答案", {
+        run: "\n".join(row["references"]) for run, row in selected.items()
+    })
+    table = []
+    for entry in entries:
+        run = entry["run_name"]
+        st.caption(run)
+        if run not in selected:
+            st.text("该 run 没有此题的回答记录。")
+            continue
+        for view, column in zip(QA_VIEWS, st.columns(2), strict=True):
+            answer = selected[run][view]
+            column.caption(view)
+            column.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
+            table.append({
+                "run": run, "step": entry["step"], "view": view,
+                "EM": answer["em"], "F1": answer["f1"],
+                "confidence": answer.get("confidence"), "margin": answer.get("margin"),
+                "easy": answer.get("easy"),
+            })
+    st.dataframe(table, hide_index=True)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    paths = list(dict.fromkeys(_resolve_input(path) for path in args.input))
+    st.set_page_config(page_title=PAGE_TITLE, layout="wide")
+    st.title(PAGE_TITLE)
+
+    st.sidebar.header("扫描路径")
+    for path in paths:
+        st.sidebar.caption(str(path))
+    if st.sidebar.button("刷新结果"):
+        st.cache_data.clear()
+        st.rerun()
+
+    entries = discover_eval_entries(paths)
+    if not entries:
+        st.info("未找到 LM 或 QA 评估结果。请检查扫描路径，或先运行 eval_lm.sh / eval_qa.sh。")
+        return
+
+    run_indices = {
+        name: index for index, name in enumerate(sorted({entry["run_name"] for entry in entries}, key=natural_key))
+    }
+    tasks = [task for task in TASK_LABELS if any(entry["task"] == task for entry in entries)]
+    if len(tasks) > 1:
+        task = st.sidebar.radio("评估任务", tasks, format_func=TASK_LABELS.__getitem__)
+    else:
+        task = tasks[0]
+        st.sidebar.caption(TASK_LABELS[task])
+
+    task_entries = [entry for entry in entries if entry["task"] == task]
+    output_ids = sorted({entry["output_id"] for entry in task_entries}, key=natural_key)
+    if len(output_ids) > 1:
+        output_id = st.sidebar.selectbox("数据集 / output_id", output_ids, key=f"dataset:{task}")
+    else:
+        output_id = output_ids[0]
+        st.sidebar.caption(f"数据集 · {output_id}")
+
+    runs = {}
+    for entry in task_entries:
+        if entry["output_id"] == output_id:
+            runs.setdefault(entry["run_name"], {}).setdefault(entry["step"], entry)
+    st.sidebar.header("运行筛选")
+    selected = {}
+    for name, by_step in runs.items():
+        tag = by_step[max(by_step)]["config_tag"]
+        label = f"{name} · {tag}" if tag else name
+        if st.sidebar.checkbox(label, value=True, key=f"run:{task}:{output_id}:{name}"):
+            selected[name] = by_step
+    if not selected:
+        st.info("请在侧边栏勾选需要比较的运行。")
+        return
+
+    multiple_steps = any(len(by_step) > 1 for by_step in selected.values())
+    if multiple_steps:
+        st.sidebar.header("对比步数")
+    current = []
+    for name, by_step in selected.items():
+        steps = sorted(by_step)
+        step = steps[-1]
+        if len(steps) > 1:
+            step = st.sidebar.selectbox(
+                f"{name} · checkpoint step", steps, index=len(steps) - 1,
+                key=f"step:{task}:{output_id}:{name}",
+            )
+        current.append(by_step[step])
+    history = [entry for by_step in selected.values() for entry in by_step.values()] if multiple_steps else []
+    colors = {name: run_color(run_indices[name]) for name in selected}
+    if task == "lm":
+        _render_lm_charts(current, colors, history)
+    else:
+        _render_qa_charts(current, colors, qa_condition_colors(list(selected), run_indices), history)
+    _render_statistics(current)
+    if task == "lm":
+        render_lm_samples(current)
+    else:
+        render_qa_samples(current)
+
+
+if __name__ == "__main__":
+    main()
