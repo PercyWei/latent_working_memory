@@ -11,13 +11,15 @@ from latent_working_memory.v3_3_1 import (
     STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig, TrainingConfig,
     TrainingDataConfig, TrainingLoopConfig,
 )
-from latent_working_memory.v3_3_1.chunking import chunk_text
+from latent_working_memory.v3_3_1.chunking import Chunk, chunk_text
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.training import data as cursor_data
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.samples import (
-    ContextBudgetError, _supporting_lengths, chat_prompt, compressed_instruct_sample,
-    continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample,
+    AE_PROMPTS, DEFAULT_SYSTEM_PROMPT, QA_SYSTEM_PROMPT, ContextBudgetError, _supporting_lengths,
+    chat_prompt, compressed_instruct_sample, continuation_sample, instruct_ids,
+    interleaved_lm_sample, lm_chunks, memory_prompt, ntp_span_indices, pack_qa, qa_ids,
+    reconstruction_sample,
 )
 
 
@@ -48,15 +50,18 @@ def test_instruct_ids_and_compressed_instruct_sample():
     config = ExperimentConfig(stage="stage_a", model=ModelConfig(
         encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=14),
     ))
-    row = {"question": "Which river?", "answer": "Nile"}
+    row = {"question": "\n\nWhich river?", "answer": "Nile"}
     context = "A bridge crosses the Nile. The map shows its route."
     contextual = {**row, "context": f" {context}\n"}
     target = [*b"Nile", tokenizer.eos_token_id]
+    system = list(b"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n")
+    question = b"Which river?<|im_end|>\n<|im_start|>assistant\n"
     assert instruct_ids(row, tokenizer) == {
-        **chat_prompt(tokenizer, row["question"]), "answer_ids": target,
+        "system_ids": system, "question_ids": list(question), "answer_ids": target,
     }
     assert instruct_ids(contextual, tokenizer) == {
-        **chat_prompt(tokenizer, f"{context}\n\n{row['question']}"), "answer_ids": target,
+        "system_ids": system, "question_ids": [*context.encode(), *b"\n\n", *question],
+        "answer_ids": target,
     }
 
     sample = compressed_instruct_sample(contextual, tokenizer, config, 35)
@@ -69,6 +74,59 @@ def test_instruct_ids_and_compressed_instruct_sample():
     }
     with pytest.raises(ValueError, match="compressed instruct sample requires nonempty context"):
         compressed_instruct_sample(row, tokenizer, config, 35)
+
+
+def test_qa_prompt_and_packing_keep_context_inside_the_user_turn():
+    tokenizer = ByteTokenizer()
+    paragraph = {"title": "map", "text": "A bridge across the Nile."}
+    row = qa_row([paragraph], [0])
+    ids = qa_ids(row, tokenizer)
+    assert bytes(ids["system_ids"]).decode() == (
+        "<|im_start|>system\nAnswer the question using the provided context. Give only a short answer."
+        "<|im_end|>\n<|im_start|>user\nContext:\n"
+    )
+    assert bytes(ids["question_ids"]) == b"\n\nQuestion: Which river?<|im_end|>\n<|im_start|>assistant\n"
+    assert ids["answer_ids"] == [*b"Nile", tokenizer.eos_token_id]
+    packed = pack_qa(row, tokenizer, ExperimentConfig(stage="stage_a"), 128)
+    assert {key: packed[key] for key in ids} == ids
+    tokenizer.eos_token_id = None
+    assert qa_ids(row, tokenizer)["answer_ids"] == list(b"Nile")
+
+
+def test_chat_prompt_uses_and_caches_rendered_template_bounds():
+    class TemplateTokenizer(ByteTokenizer):
+        chat_template = "test-template"
+        bos_token = "<bos>"
+        eos_token = "<eos>"
+
+        def __init__(self):
+            super().__init__()
+            self.system_prompts = []
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking):
+            assert not tokenize and add_generation_prompt and not enable_thinking
+            system, user = messages
+            assert system["role"] == "system" and user == {
+                "role": "user", "content": "<|lwm_memory_slot_placeholder|>",
+            }
+            self.system_prompts.append(system["content"])
+            return f"{self.bos_token}{self.chat_template}/{system['content']}/{user['content']}{self.eos_token}"
+
+    first, second = TemplateTokenizer(), TemplateTokenizer()
+    prompt = chat_prompt(first, "Nile?")
+    assert bytes(prompt["system_ids"]).decode() == f"<bos>test-template/{QA_SYSTEM_PROMPT}/Context:\n"
+    assert bytes(prompt["question_ids"]) == b"\n\nQuestion: Nile?<eos>"
+    assert chat_prompt(second, "Nile?") == prompt
+    assert second.system_prompts == []
+    memory_prompt(first, "Continue the passage.")
+    assert first.system_prompts == [QA_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT]
+
+    for field, value in (("bos_token", "<b>"), ("eos_token", "<e>"), ("chat_template", "other-template")):
+        setattr(second, field, value)
+        updated = chat_prompt(second, "Nile?")
+        assert updated != prompt
+        prompt = updated
+    assert second.system_prompts == [QA_SYSTEM_PROMPT] * 3
 
 
 @pytest.mark.parametrize("index", [-1, 2, True, "0"])
@@ -215,16 +273,57 @@ def test_short_lm_chunks_and_supervision():
     row = {"paragraphs": ["abcd"]}
     chunks = lm_chunks(row, tokenizer, cfg, 16)
     assert [bytes(c.token_ids) for c in chunks] == [b"abc", b"d\n\n"]
-    reconstruction = reconstruction_sample(chunks, tokenizer, random.Random(0))
-    assert reconstruction["chunks"] == chunks
-    assert reconstruction["answer_ids"] == list(b"abcd\n\n")
     continuation = continuation_sample(chunks, tokenizer)
-    assert continuation["chunks"] == chunks[:1]
-    assert continuation["answer_ids"] == tuple(b"d\n\n")
+    assert continuation == {
+        "kind": "zero_expand_reg", "chunks": chunks[:1], "evidence": [],
+        **memory_prompt(tokenizer, "Continue the passage."), "answer_ids": tuple(b"d\n\n"),
+    }
     with pytest.raises(ValueError, match="too short for continuation supervision"):
         lm_chunks(row, tokenizer, cfg, 1)
     with pytest.raises(ValueError, match="prefix and a continuation"):
         lm_chunks({"paragraphs": []}, tokenizer, cfg, 16)
+
+
+@pytest.mark.parametrize("eos", [256, None])
+def test_reconstruction_selects_contiguous_chunks_before_choosing_ae_prompt(eos):
+    chunks = [Chunk((i,)) for i in range(8)]
+    tokenizer = ByteTokenizer()
+    tokenizer.eos_token_id = eos
+    rng = random.Random(9)
+    count = rng.randint(1, 2)
+    start = rng.randrange(len(chunks) - count + 1)
+    prompt = rng.choice(AE_PROMPTS)
+    assert len(set(AE_PROMPTS)) == 8
+    assert reconstruction_sample(chunks, tokenizer, random.Random(9)) == {
+        "kind": "ae", "chunks": chunks[start : start + count],
+        **memory_prompt(tokenizer, prompt),
+        "answer_ids": [*range(start, start + count), *([eos] if eos is not None else [])],
+    }
+
+
+@pytest.mark.parametrize(("size", "spans", "compressed", "raw"), [
+    (2, ((1, 1),), (0,), ((1, 2),)),
+    (3, ((2, 1),), (0, 1), ((2, 3),)),
+    (12, ((1, 1), (2, 1), (1, 1), (4, 1)), (0, 2, 3, 5, 7, 8, 9, 10),
+     ((1, 2), (4, 5), (6, 7), (11, 12))),
+])
+def test_interleaved_lm_uses_positive_spans_and_no_chatml(size, spans, compressed, raw):
+    chunks = [Chunk((i,)) for i in range(size)]
+    assert interleaved_lm_sample(chunks, random.Random(0)) == {
+        "kind": "ntp", "chunks": chunks, "spans": spans,
+    }
+    assert ntp_span_indices(chunks, spans) == (compressed, raw)
+
+
+@pytest.mark.parametrize("spans", [(), (2,), ((1,),), ((1, 1, 1),), ((0, 3),), ((True, 2),), ((1, 1),)])
+def test_ntp_span_indices_reject_malformed_spans(spans):
+    with pytest.raises(ValueError, match="spans"):
+        ntp_span_indices([Chunk((i,)) for i in range(3)], spans)
+
+
+def test_interleaved_lm_requires_both_prefix_and_continuation():
+    with pytest.raises(ValueError, match="prefix and a continuation"):
+        interleaved_lm_sample([Chunk((0,))], random.Random(0))
 
 
 @pytest.mark.parametrize("stage", STAGES)

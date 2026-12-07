@@ -1,7 +1,6 @@
 """本地比较 v3.3.1 Stage 0 的 LM 与 QA 独立评估结果。"""
 
 import argparse
-from collections.abc import Sequence
 from colorsys import hls_to_rgb
 import json
 from math import isfinite
@@ -59,7 +58,6 @@ LM_TRENDS = {
     "ae_token_acc": LM_QUALITY["ae_token_acc"],
     "coarse_effective_rank": LM_SOURCE_METRICS["coarse_effective_rank"],
 }
-QA_VIEWS = ("prefill", "causal")
 QA_SCORES = {"em": "EM", "f1": "F1"}
 QA_DIAGNOSTICS = {"easy_rate": "Easy rate", "confidence": "Confidence", "margin": "Margin"}
 
@@ -168,6 +166,8 @@ def discover_eval_entries(input_paths):
             or not isinstance(summary.get("output_id"), str)
             or any(not isinstance(summary.get(key), dict) for key in _SUMMARY_MAPPINGS)
             or not isinstance(summary["config"].get("encoding", {}), dict)
+            or (summary["task"] == "qa"
+                and not isinstance(summary["overall"].get("em"), (int, float)))
         ):
             continue
         checkpoint = summary["checkpoint"]
@@ -217,14 +217,6 @@ def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65)
     return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
 
 
-def qa_condition_colors(run_names: Sequence[str], run_indices: dict[str, int]) -> dict[str, str]:
-    return {
-        f"{run} · {view}": run_color(run_indices[run], lightness)
-        for run in run_names
-        for view, lightness in (("prefill", 0.42), ("causal", 0.68))
-    }
-
-
 def _stats(entry, source=None):
     summary = entry["summary"]
     return summary["overall"] if source is None else summary["by_source"].get(source, {})
@@ -234,20 +226,16 @@ def _sources(entries):
     return sorted({source for entry in entries for source in entry["summary"]["by_source"]}, key=natural_key)
 
 
-def _metric_points(entries, metrics, source=None, view=None):
+def _metric_points(entries, metrics, source=None):
     rows = []
     for entry in entries:
         stats = _stats(entry, source)
-        if view is not None:
-            stats = stats.get(view, {})
-        run = entry["run_name"]
         for metric, label in metrics.items():
             value = stats.get(metric)
             if not isinstance(value, (int, float)) or not isfinite(value):
                 continue
             rows.append({
-                "run": run,
-                "series": run if view is None else f"{run} · {view}",
+                "run": entry["run_name"],
                 "step": entry["step"],
                 "category": label,
                 "metric": metric,
@@ -255,6 +243,15 @@ def _metric_points(entries, metrics, source=None, view=None):
                 "value": value,
             })
     return rows
+
+
+def _source_metric_points(entries, metric, sources):
+    return [
+        row for source in (None, *sources)
+        for row in _metric_points(
+            entries, {metric: "Overall" if source is None else source}, source=source,
+        )
+    ]
 
 
 def _y_encoding(rows, percent):
@@ -269,9 +266,9 @@ def _y_encoding(rows, percent):
     return encoding
 
 
-def _metric_tooltip(series_field, percent):
+def _metric_tooltip(percent):
     return [
-        {"field": series_field, "type": "nominal", "title": "运行"},
+        {"field": "run", "type": "nominal", "title": "运行"},
         {"field": "step", "type": "quantitative", "title": "Checkpoint step", "format": "d"},
         {"field": "source", "type": "nominal", "title": "来源"},
         {"field": "metric", "type": "nominal", "title": "指标"},
@@ -279,7 +276,7 @@ def _metric_tooltip(series_field, percent):
     ]
 
 
-def _bar_chart(title, rows, colors, categories, percent=False, references=(), height=230, series_field="run"):
+def _bar_chart(title, rows, colors, categories, percent=False, references=(), height=230):
     st.markdown(f"**{title}**")
     if not rows:
         st.caption("当前范围暂无可绘制的指标。")
@@ -288,7 +285,7 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
     position = {
         "x": {"field": "category", "type": "nominal", "sort": list(categories),
               "axis": {"title": None, "labelAngle": 0}},
-        "xOffset": {"field": series_field, "type": "nominal", "sort": domain},
+        "xOffset": {"field": "run", "type": "nominal", "sort": domain},
         "y": _y_encoding(rows, percent),
     }
     render_vega_chart(rows, {
@@ -300,11 +297,11 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
             {"mark": "bar", "encoding": {
                 **position,
                 "color": {
-                    "field": series_field, "type": "nominal",
+                    "field": "run", "type": "nominal",
                     "scale": {"domain": domain, "range": list(colors.values())},
                     "legend": {"orient": "top", "title": None, "values": domain, "labelLimit": 0},
                 },
-                "tooltip": _metric_tooltip(series_field, percent),
+                "tooltip": _metric_tooltip(percent),
             }},
             {"mark": {"type": "text", "dy": -7, "fontSize": 11}, "encoding": {
                 **position,
@@ -314,7 +311,7 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
     })
 
 
-def _trend_chart(title, rows, colors, percent=False, references=(), series_field="run"):
+def _trend_chart(title, rows, colors, percent=False, references=()):
     st.markdown(f"**{title}**")
     if not rows:
         st.caption("当前范围暂无可绘制的指标。")
@@ -324,8 +321,8 @@ def _trend_chart(title, rows, colors, percent=False, references=(), series_field
            "scale": {"zero": False}, "axis": {"format": "d", "tickMinStep": 1}},
         y=_y_encoding(rows, percent),
         colors=colors,
-        series_field=series_field,
-        tooltip=_metric_tooltip(series_field, percent),
+        series_field="run",
+        tooltip=_metric_tooltip(percent),
         y_references=references,
     ))
 
@@ -345,10 +342,7 @@ def _render_lm_charts(entries, colors, history):
         st.subheader("分来源对比")
         metric = st.selectbox("来源对比指标", list(LM_SOURCE_METRICS), format_func=LM_SOURCE_METRICS.__getitem__)
         categories = ["Overall", *sources]
-        rows = [
-            row for source, label in zip([None, *sources], categories, strict=True)
-            for row in _metric_points(entries, {metric: label}, source=source)
-        ]
+        rows = _source_metric_points(entries, metric, sources)
         _bar_chart(LM_SOURCE_METRICS[metric], rows, colors, categories, percent=metric in LM_QUALITY,
                    references=(0, 1) if metric == "ntp_recovery" else ())
 
@@ -361,31 +355,25 @@ def _render_lm_charts(entries, colors, history):
                              percent=metric in LM_QUALITY, references=(0, 1) if metric == "ntp_recovery" else ())
 
 
-def _render_qa_charts(entries, colors, condition_colors, history):
-    rows = [row for view in QA_VIEWS for row in _metric_points(entries, QA_SCORES, view=view)]
-    _bar_chart("问答 EM / F1", rows, condition_colors, QA_SCORES.values(), percent=True, series_field="series")
-    _bar_chart("预填充视图诊断", _metric_points(entries, QA_DIAGNOSTICS, view="prefill"),
+def _render_qa_charts(entries, colors, history):
+    _bar_chart("问答 EM / F1", _metric_points(entries, QA_SCORES), colors, QA_SCORES.values(), percent=True)
+    _bar_chart("粗读诊断", _metric_points(entries, QA_DIAGNOSTICS),
                colors, QA_DIAGNOSTICS.values(), percent=True)
 
     sources = _sources(entries)
     if len(sources) > 1:
         st.subheader("分来源对比")
-        view = st.radio("来源对比视图", QA_VIEWS, horizontal=True)
-        view_colors = {name: condition_colors[f"{name} · {view}"] for name in colors}
+        categories = ["Overall", *sources]
         for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
             with column:
-                rows = [
-                    row for source in sources
-                    for row in _metric_points(entries, {metric: source}, source=source, view=view)
-                ]
-                _bar_chart(f"{view} {label}", rows, view_colors, sources, percent=True)
+                rows = _source_metric_points(entries, metric, sources)
+                _bar_chart(label, rows, colors, categories, percent=True)
 
     if history:
         st.subheader("多步数趋势")
         for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
             with column:
-                rows = [row for view in QA_VIEWS for row in _metric_points(history, {metric: label}, view=view)]
-                _trend_chart(label, rows, condition_colors, percent=True, series_field="series")
+                _trend_chart(label, _metric_points(history, {metric: label}), colors, percent=True)
 
 
 def _render_statistics(entries):
@@ -396,14 +384,10 @@ def _render_statistics(entries):
     )
     rows = []
     for entry in entries:
-        stats = _stats(entry, source)
-        row = {"run": entry["run_name"], "step": entry["step"], **_encoding_settings(entry["summary"]["config"])}
-        for key, value in stats.items():
-            if isinstance(value, dict):
-                row.update({f"{key}_{metric}": score for metric, score in value.items()})
-            else:
-                row[key] = value
-        rows.append(row)
+        rows.append({
+            "run": entry["run_name"], "step": entry["step"],
+            **_encoding_settings(entry["summary"]["config"]), **_stats(entry, source),
+        })
     st.dataframe(rows, hide_index=True)
 
     with st.expander("评估配置与目录"):
@@ -538,11 +522,10 @@ def _qa_status_matches(rows, status):
     if status == "全部":
         return True
     if status == "仅看 easy":
-        return any(row["prefill"]["easy"] for row in rows.values())
-    answers = [row[view] for row in rows.values() for view in QA_VIEWS]
+        return any(row["easy"] for row in rows.values())
     if status == "仅看答错":
-        return any(answer["em"] == 0 for answer in answers)
-    return len({(answer["prediction"], answer["em"]) for answer in answers}) > 1
+        return any(row["em"] == 0 for row in rows.values())
+    return len({(row["prediction"], row["em"]) for row in rows.values()}) > 1
 
 
 def render_qa_samples(entries):
@@ -560,7 +543,7 @@ def render_qa_samples(entries):
     )
     status = status_col.selectbox(
         "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
-        help="答错指至少一个预测的 EM 为 0。分歧指不同视图或不同 run 的预测文本或 EM 有差异。",
+        help="答错指至少一个预测的 EM 为 0。分歧指不同 run 的预测文本或 EM 有差异。",
         key=f"qa-sample-status:{scope}",
     )
     query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
@@ -591,16 +574,13 @@ def render_qa_samples(entries):
         if run not in selected:
             st.text("该 run 没有此题的回答记录。")
             continue
-        for view, column in zip(QA_VIEWS, st.columns(2), strict=True):
-            answer = selected[run][view]
-            column.caption(view)
-            column.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
-            table.append({
-                "run": run, "step": entry["step"], "view": view,
-                "EM": answer["em"], "F1": answer["f1"],
-                "confidence": answer.get("confidence"), "margin": answer.get("margin"),
-                "easy": answer.get("easy"),
-            })
+        answer = selected[run]
+        st.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
+        table.append({
+            "run": run, "step": entry["step"], "EM": answer["em"], "F1": answer["f1"],
+            "confidence": answer.get("confidence"), "margin": answer.get("margin"),
+            "easy": answer.get("easy"),
+        })
     st.dataframe(table, hide_index=True)
 
 
@@ -673,7 +653,7 @@ def main(argv=None):
     if task == "lm":
         _render_lm_charts(current, colors, history)
     else:
-        _render_qa_charts(current, colors, qa_condition_colors(list(selected), run_indices), history)
+        _render_qa_charts(current, colors, history)
     _render_statistics(current)
     if task == "lm":
         render_lm_samples(current)

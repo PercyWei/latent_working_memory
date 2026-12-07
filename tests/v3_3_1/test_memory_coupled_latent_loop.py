@@ -37,7 +37,12 @@ from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
 from latent_working_memory.v3_3_1.training.data import context_cap
 from latent_working_memory.v3_3_1.training.dev import validate
-from latent_working_memory.v3_3_1.training.samples import lm_chunks, reconstruction_sample
+from latent_working_memory.v3_3_1.training.samples import (
+    interleaved_lm_sample,
+    lm_chunks,
+    ntp_span_indices,
+    reconstruction_sample,
+)
 
 
 WRAPPING_PRESETS = (
@@ -204,6 +209,8 @@ def test_candidate_matrix():
 
 
 class ActionCodec:
+    eos_token_id = None
+
     def encode(self, text, add_special_tokens=False):
         return list(text.encode("ascii"))
 
@@ -388,7 +395,7 @@ def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_typ
 
     sample = tiny_sample()
     if stage == "stage0":
-        sample["kind"] = "ntp"
+        sample = {"kind": "ntp", "chunks": sample["chunks"], "spans": ((1, 1), (1, 1))}
         # Exercise the chunked LM head and the frozen decoder across a long target.
         sample["chunks"][1::2] = [Chunk((17,) * 257), Chunk((18,) * 256)]
     elif stage == "stage_b_explicit":
@@ -456,6 +463,53 @@ def test_long_general_instruct_checkpointing_parity():
     torch.testing.assert_close(grads, torch.autograd.grad(expected, params), rtol=3e-4, atol=3e-6)
 
 
+@pytest.mark.parametrize("wrap_coarse", (False, True))
+@torch.no_grad()
+def test_stage0_input_layout(wrap_coarse):
+    model = tiny_model("stage0", wrapping=WrappingConfig(wrap_coarse=wrap_coarse))
+    chunks = [Chunk((i, i + 1)) for i in range(10, 22, 2)]
+    ntp = {"kind": "ntp", "chunks": chunks, "spans": ((2, 1), (1, 2))}
+    coarse = model.encode_chunks(chunks, (0, 1, 3))
+    m4 = model.m4
+    units = [m4.coarse(c) if wrap_coarse else c for c in coarse]
+    x, labels = model._stage0_inputs(ntp, coarse)
+    first, second = (14, 15), (18, 19, 20, 21)
+    torch.testing.assert_close(x, torch.cat((
+        m4.mem_start, *units[:2], m4.mem_end, model._embed(first),
+        m4.mem_start, units[2], m4.mem_end, model._embed(second),
+    )))
+    assert labels.tolist() == [
+        *([-100] * (2 + 2 * len(units[0]))), *first,
+        *([-100] * (2 + len(units[2]))), *second,
+    ]
+    assert model.stage0_token_count(ntp) == len(first) + len(second)
+
+    system, question, answer = (1, 2), (4, 5), (6, 3)
+    ae = dict(kind="ae", chunks=chunks[:3], system_ids=system, question_ids=question, answer_ids=answer)
+    x, labels = model._stage0_inputs(ae, coarse)
+    torch.testing.assert_close(x, torch.cat((
+        model._embed(system), m4.mem_start, *units, m4.mem_end,
+        model._embed(question), model._embed(answer),
+    )))
+    assert labels.tolist() == [-100] * (len(x) - len(answer)) + list(answer)
+    assert model.stage0_token_count(ae) == len(answer)
+
+    with pytest.raises(ValueError, match="does not accept system_ids"):
+        model._stage0_inputs(dict(ntp, system_ids=system), coarse)
+    with pytest.raises(ValueError, match="coarse length does not match compressed Stage 0 spans"):
+        model._stage0_inputs(ntp, coarse[:-1])
+    with pytest.raises(ValueError, match="coarse length does not match chunks"):
+        model._stage0_inputs(ae, coarse[:-1])
+
+
+def test_stage0_rejects_block_attention_prefill():
+    model = tiny_model("stage0")
+    with pytest.raises(ValueError, match="stage0 uses causal generation"):
+        model.prefill_memory(tiny_sample()["chunks"])
+    with pytest.raises(ValueError, match="stage0 uses causal generation"):
+        model.prefill_generate_batch([], [])
+
+
 @pytest.mark.parametrize("mask_type", ("chunk_independent", "chunk_contextualized"))
 @torch.no_grad()
 def test_stage0_validation_reuses_coarse(tmp_path, monkeypatch, mask_type):
@@ -471,8 +525,10 @@ def test_stage0_validation_reuses_coarse(tmp_path, monkeypatch, mask_type):
         model.config, seed=0, training=replace(training, data=replace(training.data, dev_lm_path=str(path))),
     )
     chunks = lm_chunks(row, model.tokenizer, cfg, context_cap(cfg, 0))
-    ntp = {"kind": "ntp", "chunks": chunks}
-    ae = reconstruction_sample(chunks, model.tokenizer, random.Random(cfg.seed))
+    rng = random.Random(cfg.seed)
+    ae = reconstruction_sample(chunks, model.tokenizer, rng)
+    ntp = interleaved_lm_sample(chunks, rng)
+    comp_indices, _ = ntp_span_indices(chunks, ntp["spans"])
     assert ae["chunks"][0] is chunks[3]
     ntp_loss, ae_loss = model(ntp), model(ae)
     encode = model.encode_chunks
@@ -487,7 +543,7 @@ def test_stage0_validation_reuses_coarse(tmp_path, monkeypatch, mask_type):
         return encode(chunks, indices)
 
     monkeypatch.setattr(model, "encode_chunks", counted_encode)
-    torch.testing.assert_close(model.forward_stage0(ntp, coarse=coarse[0::2]), ntp_loss)
+    torch.testing.assert_close(model.forward_stage0(ntp, coarse=coarse[list(comp_indices)]), ntp_loss)
     torch.testing.assert_close(model(ae, coarse=ae_coarse), ae_loss)
     with pytest.raises(ValueError, match="coarse tensor must have shape"):
         model(ntp, coarse=coarse)
@@ -659,16 +715,17 @@ def test_stage0_rank_load_balancing(monkeypatch):
     engine._configure_optimizer(2)
     samples = [
         {
-            "kind": "ae" if i % 2 else "ntp",
             "chunks": [Chunk((7 + i,) * size) for size in (length, length + 1, 5)],
-            "question_ids": (4, 5),
-            "answer_ids": (6, 3),
+            **(
+                dict(kind="ae", system_ids=(1, 2), question_ids=(4, 5), answer_ids=(6, 3))
+                if i % 2 else dict(kind="ntp", spans=((2, 1),))
+            ),
         }
         for i, length in enumerate((35, 5, 6, 7, 35, 8, 9, 10))
     ]
     batches = [samples[:4], samples[4:]]
     costs = {id(sample): engine._sample_work(sample) for sample in samples}
-    assert (costs[id(samples[0])], costs[id(samples[1])]) == (320, 111)
+    assert (costs[id(samples[0])], costs[id(samples[1])]) == (260, 115)
     order = {id(sample): i for i, sample in enumerate(samples)}
     assert [id(s) for s in engine._local_samples(batches)] == list(order)
 
@@ -723,7 +780,10 @@ def test_engine_step_and_stage_checkpoints(tmp_path):
             assert not engine.optimizer.state
             for name, weight in model.trainable_state_dict().items():
                 assert torch.equal(weight, previous[name])
-        row = {**sample, "kind": "ntp"} if stage == "stage0" else sample
+        row = (
+            dict(kind="ntp", chunks=sample["chunks"], spans=((2, 2),))
+            if stage == "stage0" else sample
+        )
         metrics = engine.step([row])
         assert metrics["grad_norm"] > 0 and torch.isfinite(torch.tensor(metrics["loss"]))
         previous = model.trainable_state_dict()

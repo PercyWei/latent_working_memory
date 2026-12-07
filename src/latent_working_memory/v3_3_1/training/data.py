@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 import random
 
+from ..model import MemoryCoupledLatentLoopModel
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
-    continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample,
+    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, pack_qa, reconstruction_sample,
 )
 
 
@@ -251,8 +252,8 @@ class MixedSampleCursor:
             if (self.tokens["ae"] + count) > (1 - objective.ntp_token_share) * (
                 self.tokens.total() + count
             ):
-                sample = {"kind": "ntp", "chunks": chunks}
-                count = sum(len(c.token_ids) for c in chunks[1::2])
+                sample = interleaved_lm_sample(chunks, rng)
+                count = MemoryCoupledLatentLoopModel.stage0_token_count(sample)
             self.tokens[sample["kind"]] += count
             return sample
         if kind == "general_instruct":

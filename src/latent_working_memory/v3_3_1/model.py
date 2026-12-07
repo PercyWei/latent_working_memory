@@ -47,6 +47,7 @@ from .modules import (
     SimilarityRouter,
     TokenWrapping,
 )
+from .training.samples import ntp_span_indices
 
 
 @dataclass
@@ -73,6 +74,7 @@ _ACTION = re.compile(
     r"\s*(?:<think>.*?</think>\s*)?(?:<expand>\s*(\d+)\s*</expand>|<answer>(.*?)</answer>)\s*",
     re.DOTALL,
 )
+_BLOCK_PREFILL_STAGE_ERROR = "Block Attention prefill requires stage_a or later; stage0 uses causal generation"
 
 
 class MemoryCoupledLatentLoopModel(nn.Module):
@@ -393,6 +395,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return [self.encode_chunks(group) for group in chunk_groups]
 
     def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False):
+        if self.config.stage == "stage0":
+            raise ValueError(_BLOCK_PREFILL_STAGE_ERROR)
         if coarse is None:
             coarse = self.encode_chunks(chunks)
         expected_shape = (
@@ -554,6 +558,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 break
         return tuple(sorted(selected))
 
+    def _stop_token_ids(self) -> set[int]:
+        eos = self.backbone.get_base_model().generation_config.eos_token_id
+        stops = eos if isinstance(eos, (list, tuple)) else (eos,)
+        return {
+            token for token in (*stops, getattr(self.tokenizer, "eos_token_id", None))
+            if isinstance(token, int)
+        }
+
     def _generate(self, view, prefix, max_new_tokens, action=False) -> list[int]:
         return self._generate_with_scores(view, prefix, max_new_tokens, action)[0]
 
@@ -569,52 +581,36 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             rotated_kv = view.rotated_kv
         cache = DynamicCache(rotated_kv) if rotated_kv else DynamicCache()
         ctx_len = rotated_kv[0][0].size(2) if rotated_kv else 0
-        dtype = self.decoder.embed_tokens.weight.dtype
-        next_input = prefix
-        pos = torch.arange(ctx_len, ctx_len + len(prefix), device=self.device)[None]
-        tokens, scores = [], []
-        eos = self.backbone.get_base_model().generation_config.eos_token_id
-        eos = eos if isinstance(eos, list) else [eos]
-        for step in range(max_new_tokens):
-            if step:
-                next_input = self._embed(tokens[-1:])
-                pos = torch.tensor([[ctx_len + len(prefix) + step - 1]], device=self.device)
-            h = self.decoder(
-                inputs_embeds=next_input[None].to(dtype), past_key_values=cache,
-                position_ids=pos, use_cache=True,
-            ).last_hidden_state
-            logits = self.lm_head(h[0, -1]).detach().float()
-            token = logits.argmax()
-            logp = logits.log_softmax(-1)
-            top2 = logp.topk(2).values.exp()
-            scores.append(torch.stack((logp.gather(0, token), top2[0] - top2[1])))
-            tokens.append(int(token))
-            if tokens[-1] in eos:
-                break
-            if action and _ACTION.fullmatch(
-                self.tokenizer.decode(tokens, skip_special_tokens=False)
-            ):
-                break
-        logps, margins = torch.stack(scores, dim=1).tolist() if scores else ([], [])
-        return tokens, logps, margins
+        return self._greedy_decode_batch(
+            [prefix], max_new_tokens, self._stop_token_ids(), cache, [ctx_len],
+            score=True, action=action,
+        )[0]
 
-    def _greedy_decode_batch(self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False):
+    def _greedy_decode_batch(
+        self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False, action=False,
+    ):
         batch_size = len(prompts)
         budgets = [max_new_tokens] * batch_size if isinstance(max_new_tokens, int) else max_new_tokens
         dtype = self.decoder.embed_tokens.weight.dtype
-        padded = pad_sequence(prompts, batch_first=True, padding_side="left").to(dtype)
-        q_max = padded.size(1)
         ctx_max = max(ctx_lens)
-        ctx_lengths = self._ids(ctx_lens)[:, None]
-        q_lengths = self._ids([len(prompt) for prompt in prompts])[:, None]
-        q_positions = torch.arange(q_max, device=self.device) - (q_max - q_lengths)
-        query_mask = q_positions >= 0
-        context_mask = torch.arange(ctx_max, device=self.device) >= ctx_max - ctx_lengths
-        attention_mask = torch.cat((context_mask, query_mask), dim=1)
-        position_ids = (ctx_lengths + q_positions).masked_fill(~query_mask, 0)
-        cache_position = torch.arange(ctx_max, ctx_max + q_max, device=self.device)
+        if batch_size == 1:
+            prompt = prompts[0][None].to(dtype)
+            attention_mask = None
+            cache_position = torch.arange(ctx_max, ctx_max + prompt.size(1), device=self.device)
+            position_ids = cache_position[None]
+        else:
+            prompt = pad_sequence(prompts, batch_first=True, padding_side="left").to(dtype)
+            q_max = prompt.size(1)
+            ctx_lengths = self._ids(ctx_lens)[:, None]
+            q_lengths = self._ids([len(row) for row in prompts])[:, None]
+            q_positions = torch.arange(q_max, device=self.device) - (q_max - q_lengths)
+            query_mask = q_positions >= 0
+            context_mask = torch.arange(ctx_max, device=self.device) >= ctx_max - ctx_lengths
+            attention_mask = torch.cat((context_mask, query_mask), dim=1)
+            position_ids = (ctx_lengths + q_positions).masked_fill(~query_mask, 0)
+            cache_position = torch.arange(ctx_max, ctx_max + q_max, device=self.device)
 
-        inputs = {"inputs_embeds": padded}
+        inputs = {"inputs_embeds": prompt}
         tokens = [[] for _ in prompts]
         finished = [budget <= 0 for budget in budgets]
         scores = []
@@ -623,7 +619,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 **inputs, attention_mask=attention_mask, position_ids=position_ids,
                 cache_position=cache_position, past_key_values=cache, use_cache=True,
             ).last_hidden_state
-            logits = self.lm_head(h[:, -1])
+            logits = self.lm_head(h[:, -1]).detach()
             next_ids = logits.argmax(-1, keepdim=True)
             if score:
                 logp = logits.float().log_softmax(-1)
@@ -634,13 +630,20 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             for row, token in enumerate(next_ids[:, 0].tolist()):
                 if not finished[row]:
                     tokens[row].append(token)
-                    finished[row] = token in eos or step + 1 == budgets[row]
+                    finished[row] = (
+                        token in eos
+                        or bool(action and _ACTION.fullmatch(
+                            self.tokenizer.decode(tokens[row], skip_special_tokens=False)
+                        ))
+                        or step + 1 == budgets[row]
+                    )
             if all(finished):
                 break
             inputs = {"input_ids": next_ids}
-            attention_mask = torch.cat(
-                (attention_mask, attention_mask.new_ones((batch_size, 1))), dim=1,
-            )
+            if attention_mask is not None:
+                attention_mask = torch.cat(
+                    (attention_mask, attention_mask.new_ones((batch_size, 1))), dim=1,
+                )
             position_ids = position_ids[:, -1:] + 1
             cache_position = cache_position[-1:] + 1
 
@@ -652,9 +655,32 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return results
 
     @torch.inference_mode()
+    def causal_generate_batch(
+        self, samples, coarse_list, max_new_tokens=32, *, score=True,
+    ) -> list[tuple[list[int], list[float], list[float]]]:
+        if not samples:
+            return []
+        if max_new_tokens < 1:
+            return [([], [], []) for _ in samples]
+        prompts = [
+            self._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)[0]
+            for sample, coarse in zip(samples, coarse_list, strict=True)
+        ]
+        try:
+            with self.backbone.disable_adapter():
+                return self._greedy_decode_batch(
+                    prompts, max_new_tokens, self._stop_token_ids(), DynamicCache(),
+                    [0] * len(prompts), score=score,
+                )
+        finally:
+            self._restore_adapter_grads()
+
+    @torch.inference_mode()
     def prefill_generate_batch(
         self, samples, coarse_list, max_new_tokens=32
     ) -> list[tuple[list[int], list[float], list[float]]]:
+        if self.config.stage == "stage0":
+            raise ValueError(_BLOCK_PREFILL_STAGE_ERROR)
         if not samples:
             return []
         if len(samples) == 1:
@@ -712,10 +738,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         del padded_kv
 
         prompts = [self._question(sample["question_ids"]) for sample in samples]
-        eos = self.backbone.get_base_model().generation_config.eos_token_id
         return self._greedy_decode_batch(
-            prompts, max_new_tokens, eos if isinstance(eos, list) else [eos], cache, ctx_lens,
-            score=True,
+            prompts, max_new_tokens, self._stop_token_ids(), cache, ctx_lens, score=True,
         )
 
     @torch.no_grad()
@@ -822,16 +846,19 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if sample["kind"] == "ae":
             return len(sample["answer_ids"])
         if sample["kind"] == "ntp":
-            return sum(len(c.token_ids) for c in sample["chunks"][1::2])
+            chunks = sample["chunks"]
+            _, raw_spans = ntp_span_indices(chunks, sample["spans"])
+            return sum(len(c.token_ids) for start, end in raw_spans for c in chunks[start:end])
         raise ValueError("stage 0 requires ntp or ae")
 
     def _stage0_inputs(self, sample, coarse):
         chunks = sample["chunks"]
-        ntp = sample["kind"] == "ntp"
         segments = []
         labels = []
 
         def append(x, targets=None):
+            if not len(x):
+                return
             segments.append(x)
             labels.append(
                 self._ids(targets)
@@ -839,19 +866,34 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 else torch.full((len(x),), -100, device=self.device, dtype=torch.long)
             )
 
-        append(self._embed(sample.get("system_ids", ())))
-        for j, c in enumerate(coarse):
-            if self.m4.wrap_memory and (ntp or j == 0):
+        def append_coarse_span(span_coarse):
+            if self.m4.wrap_memory:
                 append(self.m4.mem_start)
-            if self.m4.wrap_coarse:
-                c = torch.cat((self.m4.coarse_start, c, self.m4.coarse_end))
-            append(c)
-            if self.m4.wrap_memory and (ntp or j == len(coarse) - 1):
+            for c in span_coarse:
+                if self.m4.wrap_coarse:
+                    c = torch.cat((self.m4.coarse_start, c, self.m4.coarse_end))
+                append(c)
+            if self.m4.wrap_memory:
                 append(self.m4.mem_end)
-            if ntp and 2 * j + 1 < len(chunks):
-                raw = chunks[2 * j + 1].token_ids
+
+        if sample["kind"] == "ntp":
+            if sample.get("system_ids"):
+                raise ValueError("Stage 0 interleaved NTP does not accept system_ids")
+            compressed, raw_spans = ntp_span_indices(chunks, sample["spans"])
+            if len(coarse) != len(compressed):
+                raise ValueError("coarse length does not match compressed Stage 0 spans")
+            offset = 0
+            for (comp_len, _), (raw_start, raw_end) in zip(sample["spans"], raw_spans, strict=True):
+                append_coarse_span(coarse[offset : offset + comp_len])
+                offset += comp_len
+                raw = [token for chunk in chunks[raw_start:raw_end] for token in chunk.token_ids]
                 append(self._embed(raw), raw)
-        if not ntp:
+        else:
+            if len(coarse) != len(chunks):
+                raise ValueError("coarse length does not match chunks")
+            append(self._embed(sample.get("system_ids", ())))
+            if len(coarse):
+                append_coarse_span(coarse)
             append(self._embed(sample["question_ids"]))
             append(self._embed(sample["answer_ids"]), sample["answer_ids"])
         return torch.cat(segments).to(self.decoder.embed_tokens.weight.dtype), torch.cat(labels)
@@ -860,10 +902,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         chunks = sample["chunks"]
         if self.stage0_token_count(sample) < 1:
             raise ValueError("stage 0 requires supervised tokens")
-        indices = range(0, len(chunks), 2) if sample["kind"] == "ntp" else None
+        indices = ntp_span_indices(chunks, sample["spans"])[0] if sample["kind"] == "ntp" else None
         if coarse is None:
             coarse = self.encode_chunks(chunks, indices)
-        elif coarse.shape != (
+        if coarse.shape != (
             len(indices) if indices is not None else len(chunks),
             self.config.model.encoding.num_coarse_tokens,
             self.decoder.config.hidden_size,

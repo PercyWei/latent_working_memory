@@ -1090,15 +1090,25 @@ def _bucket_row(index, length):
 
 
 @torch.inference_mode()
-def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypatch):
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
+def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypatch, stage):
     config, tokenizer, backbone = local_model
+    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     row = _bucket_row(0, 3)
     sample = bucketing._pack_sample(row, tokenizer, config)
-    memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
-    view, query = model._view(memory, set()), model._question(sample["question_ids"])
-    tokens, logps, margins = model._generate_with_scores(view, query, 5)
-    assert model._generate(view, query, 5) == tokens
+
+    if stage == "stage0":
+        model.backbone.get_base_model().generation_config.eos_token_id = None
+        coarse = model.encode_chunks(sample["chunks"])
+        (tokens, logps, margins), = model.causal_generate_batch([sample], [coarse], 5)
+        query, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
+        view = None
+    else:
+        memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+        view, query = model._view(memory, set()), model._question(sample["question_ids"])
+        tokens, logps, margins = model._generate_with_scores(view, query, 5)
+        assert model._generate(view, query, 5) == tokens
     assert len(tokens) == len(logps) == len(margins)
     tokens = [*tokens, tokenizer.eos_token_id, tokenizer.eos_token_id]
     reference = bucketing.score_coarse_answer(model, tokenizer, row, view, query, tokens)
@@ -1118,14 +1128,20 @@ def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypa
     assert result["coarse_margin"] == pytest.approx(reference["margin"], rel=1e-5, abs=1e-5)
 
 
-def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypatch):
+@pytest.mark.parametrize(("stage", "decode_name"), [
+    ("stage0", "causal_generate_batch"),
+    ("stage_a", "prefill_generate_batch"),
+])
+def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypatch, stage, decode_name):
     config, tokenizer, backbone = local_model
+    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    decode = getattr(model, decode_name)
     rows = [_bucket_row(i, 1 + (i * 3) % 7) for i in range(19)]
     with torch.inference_mode():
         first = bucketing._pack_sample(rows[0], tokenizer, config)
         coarse = model.encode_chunks_batch([first["chunks"]])
-        (tokens, _, _), = model.prefill_generate_batch([first], coarse, 3)
+        (tokens, _, _), = decode([first], coarse, 3)
     rows[0]["answer_aliases"] = [tokenizer.decode(tokens, skip_special_tokens=True)]
     source, single, batched, merged = (
         tmp_path / f"{name}.jsonl" for name in ("input", "single", "batched", "merged")
@@ -1144,7 +1160,7 @@ def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypat
     ]
 
     packs, microbatches = [], []
-    original_pack, original_generate = bucketing.pack_qa, model.prefill_generate_batch
+    original_pack = bucketing.pack_qa
 
     def track_packing(row, *args, **kwargs):
         packs.append(row["question"])
@@ -1154,10 +1170,10 @@ def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypat
         lengths = [len(sample["chunks"]) for sample in samples]
         assert torch.is_inference_mode_enabled() and lengths == sorted(lengths)
         microbatches.append(len(samples))
-        return original_generate(samples, coarse, max_new_tokens)
+        return decode(samples, coarse, max_new_tokens)
 
     monkeypatch.setattr(bucketing, "pack_qa", track_packing)
-    monkeypatch.setattr(model, "prefill_generate_batch", track_decoding)
+    monkeypatch.setattr(model, decode_name, track_decoding)
     bucketing.bucket_file(model, tokenizer, source, batched, batch_size=4, **options)
     assert microbatches == [4, 4, 4, 4, 3]
     assert Counter(packs) == Counter(row["question"] for row in rows)

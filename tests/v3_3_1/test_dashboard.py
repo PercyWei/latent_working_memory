@@ -39,8 +39,7 @@ AE_METRICS = {
     "ae_gen_len_ratio": 0.9,
 }
 QA_METRICS = {
-    "causal": {"em": 0.0, "f1": 0.2},
-    "prefill": {"em": 1.0, "f1": 1.0, "confidence": 0.7, "margin": 0.4, "easy_rate": 1.0},
+    "em": 0.0, "f1": 0.2, "confidence": 0.7, "margin": 0.4, "easy_rate": 0.0,
 }
 
 
@@ -60,14 +59,16 @@ def _write_eval(directory, task, step, run, *, details=True):
             ("musique",) if directory.name == "musique-dev-ext" else ("musique", "hotpotqa", "2wiki")
         )
         summary_metrics = QA_METRICS
+        if run == "run2":
+            summary_metrics = dict(QA_METRICS, em=1.0, f1=1.0, easy_rate=1.0)
+        answer_metrics = summary_metrics.copy()
+        easy = bool(answer_metrics.pop("easy_rate"))
         row = {
             "question": "Where was the answer found?",
             "references": ["Reference City", "Reference"],
-            "causal": {**QA_METRICS["causal"], "prediction": f"Wrong city from {run}"},
-            "prefill": {
-                "em": 1.0, "f1": 1.0, "confidence": 0.7, "margin": 0.4, "easy": True,
-                "prediction": "Reference City",
-            },
+            "prediction": "Reference" if easy else f"Wrong city from {run}",
+            "easy": easy,
+            **answer_metrics,
         }
     encoding = (
         {"pooling_type": "gist", "num_coarse_tokens": 64, "mask_type": "chunk_independent"}
@@ -85,6 +86,8 @@ def _write_eval(directory, task, step, run, *, details=True):
         "overall": {"samples": len(sources), **summary_metrics},
         "by_source": {source: {"samples": 1, **summary_metrics} for source in sources},
     }
+    if task == "qa":
+        summary["inputs"]["read_mode"] = "causal"
     directory.mkdir(parents=True)
     (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     if details:
@@ -194,24 +197,29 @@ def test_cached_reads_follow_summary_and_details_changes(tmp_path):
     assert dashboard.load_details(directory)[-1]["id"] == "new-record"
 
 
+@pytest.mark.parametrize("overall", [
+    {"samples": 1, "causal": {"em": 0.0}, "prefill": {"em": 1.0}},
+    {"samples": 1, "em": "invalid"},
+])
+def test_discover_eval_entries_rejects_noncanonical_qa_summary(tmp_path, overall):
+    directory = _write_eval(tmp_path / "qa_test", "qa", 10, "run2")
+    path = directory / "summary.json"
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    summary["overall"] = overall
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    assert dashboard.discover_eval_entries([directory]) == []
+
+
 def _hls(color):
     return rgb_to_hls(*(int(color[offset:offset + 2], 16) / 255 for offset in (1, 3, 5)))
 
 
-def test_run_and_condition_colors_share_ordered_hue():
-    names = ["run2", "run10"]
-    indices = {"run2": 0, "run10": 1}
+def test_run_colors_have_distinct_hues():
     expected_hues = (0.60, (0.60 + 0.61803398875) % 1)
-    palette = dashboard.qa_condition_colors(names, indices)
-    assert list(palette) == [f"{run} · {view}" for run in names for view in ("prefill", "causal")]
-    for run, expected_hue in zip(names, expected_hues, strict=True):
-        hue, lightness, _ = _hls(dashboard.run_color(indices[run]))
+    for index, expected_hue in enumerate(expected_hues):
+        hue, lightness, _ = _hls(dashboard.run_color(index))
         assert hue == pytest.approx(expected_hue, abs=0.005)
         assert lightness == pytest.approx(0.46, abs=0.005)
-        for view, expected_lightness in (("prefill", 0.42), ("causal", 0.68)):
-            hue, lightness, _ = _hls(palette[f"{run} · {view}"])
-            assert hue == pytest.approx(expected_hue, abs=0.005)
-            assert lightness == pytest.approx(expected_lightness, abs=0.005)
 
 
 def _app(input_path):
@@ -266,20 +274,32 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.sidebar.radio[0].set_value("qa").run()
     assert not app.exception
     qa_charts = _chart_specs(app)
-    assert len(qa_charts) >= 5
+    assert len(qa_charts) == 6
     qa_scores = next(spec for spec in qa_charts if spec.get("description") == "问答 EM / F1")
     qa_bar = next(layer["encoding"] for layer in qa_scores["layer"] if layer["mark"] == "bar")
-    assert qa_bar["color"]["scale"]["domain"] == [
-        "run2 · prefill", "run2 · causal", "run10 · prefill", "run10 · causal",
-    ]
-    assert {"causal_em", "causal_f1", "prefill_em", "prefill_f1", "prefill_easy_rate"} <= set(
-        app.dataframe[0].value.columns
-    )
+    assert qa_bar["color"]["scale"] == lm_bar["color"]["scale"]
+    assert any(spec.get("description") == "粗读诊断" for spec in qa_charts)
+    for metric in ("EM", "F1"):
+        source_chart = next(spec for spec in qa_charts if spec.get("description") == metric)
+        encoding = next(layer["encoding"] for layer in source_chart["layer"] if layer["mark"] == "bar")
+        assert encoding["x"]["sort"] == ["Overall", "2wiki", "hotpotqa", "musique"]
+        assert encoding["color"]["scale"] == qa_bar["color"]["scale"]
+    assert QA_METRICS.keys() <= set(app.dataframe[0].value.columns)
+    details = app.dataframe[1].value
+    assert list(details.columns) == ["run", "step", "EM", "F1", "confidence", "margin", "easy"]
+    assert details["run"].to_list() == ["run2", "run10"]
     qa_text = _rendered_text(app)
     assert "Where was the answer found?" in qa_text
     assert "Reference City" in qa_text
-    assert "Wrong city from run2" in qa_text
-    assert "Wrong city from run10" in qa_text
+    assert [block.value for block in app.code] == [
+        "Reference City\nReference", "Reference", "Wrong city from run10",
+    ]
+
+    status = next(widget for widget in app.selectbox if widget.label == "答题状态")
+    for option in ("仅看 easy", "仅看答错", "仅看分歧"):
+        status.select(option).run()
+        assert not app.exception and any(widget.label == "题目" for widget in app.selectbox)
+    status.select("全部").run()
 
     output = next(widget for widget in app.sidebar.selectbox if "musique-dev-ext" in widget.options)
     output.select("musique-dev-ext").run()

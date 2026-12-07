@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingEngine
+from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
 from latent_working_memory.v3_3_1 import model as model_module
 from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.evaluation import lm, qa
@@ -19,6 +19,7 @@ from latent_working_memory.v3_3_1.evaluation._common import (
     resolve_output_target,
 )
 from latent_working_memory.v3_3_1.evaluation._lm import (
+    _evaluate_lm_item,
     _ntp_losses,
     causal_generate,
     causal_generate_batch,
@@ -208,23 +209,30 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     output = step_dir / "multihop-gold-dev"
     assert qa.main(argv) == output
     summary = assert_products(output, "qa", "# QA 生成样例\n\n")
+    assert summary["inputs"]["read_mode"] == "causal"
     assert summary["overall"]["samples"] == 2
     assert list(summary["by_source"]) == ["hotpotqa", "musique"]
     details = read_rows(output / "details.jsonl")
     assert [detail["id"] for detail in details] == ["m1", "h1"]
+    metrics = ("em", "f1", "confidence", "margin")
     for detail in details:
-        group = summary["by_source"][detail["source"]]
-        assert group["samples"] == 1
-        assert group["causal"] == {metric: detail["causal"][metric] for metric in ("em", "f1")}
-        assert group["prefill"] == {
-            **{metric: detail["prefill"][metric] for metric in ("em", "f1", "confidence", "margin")},
-            "easy_rate": float(detail["prefill"]["easy"]),
+        assert detail.keys() == {
+            "index", "id", "source", "question", "references", "prediction", "easy", *metrics,
         }
-    for condition in ("causal", "prefill"):
-        assert summary["overall"][condition] == pytest.approx({
-            metric: sum(group[condition][metric] for group in summary["by_source"].values()) / 2
-            for metric in summary["overall"][condition]
-        })
+        group = summary["by_source"][detail["source"]]
+        assert group == {
+            "samples": 1,
+            **{metric: detail[metric] for metric in metrics},
+            "easy_rate": float(detail["easy"]),
+        }
+    assert summary["overall"] == pytest.approx({
+        "samples": 2,
+        **{
+            metric: sum(group[metric] for group in summary["by_source"].values()) / 2
+            for metric in (*metrics, "easy_rate")
+        },
+    })
+    assert (output / "qualitative.md").read_text().count("生成\n\n<pre>") == 2
 
     ext_output = step_dir / "musique-dev-ext"
     assert qa.main([*common, "--data", str(ext)]) == ext_output
@@ -244,11 +252,14 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
 
 @pytest.mark.parametrize("attention", ["sdpa", "eager"])
 @pytest.mark.parametrize("wrap_memory", [True, False])
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
 @torch.inference_mode()
-def test_batch_encoding_and_generation_match_single_rows(local_model, attention, wrap_memory, monkeypatch):
+def test_batch_encoding_and_generation_match_single_rows(local_model, attention, wrap_memory, stage, monkeypatch):
     config, tokenizer, backbone = local_model
     config = replace(
         config,
+        stage=stage,
+        training=TrainingConfig.for_stage(stage),
         compute=replace(config.compute, attention_implementation=attention),
         model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_memory=wrap_memory)),
     )
@@ -273,37 +284,53 @@ def test_batch_encoding_and_generation_match_single_rows(local_model, attention,
     batched_coarse = model.encode_chunks_batch(chunk_groups)
     for single, batched in zip(single_coarse, batched_coarse, strict=True):
         torch.testing.assert_close(single, batched, rtol=1e-5, atol=1e-5)
-    assert causal_generate_batch(model, samples, batched_coarse, 5) == [
-        causal_generate(model, sample, coarse, 5)
-        for sample, coarse in zip(samples, single_coarse, strict=True)
-    ]
-    calls = []
-    prefill_units = model_module.prefill_units
+    if stage == "stage0":
+        assert causal_generate_batch(model, samples, batched_coarse, 5) == [
+            causal_generate(model, sample, coarse, 5)
+            for sample, coarse in zip(samples, single_coarse, strict=True)
+        ]
+        batch_results = model.causal_generate_batch(samples, batched_coarse, 5)
+        single_results = []
+        for sample, coarse in zip(samples, single_coarse, strict=True):
+            prompt, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
+            with model.backbone.disable_adapter():
+                reference = model._generate_with_scores(model_module._View([], [], [], None), prompt, 5)
+            assert model.causal_generate_batch([sample], [coarse], 5) == [reference]
+            single_results.append(reference)
+    else:
+        calls = []
+        prefill_units = model_module.prefill_units
 
-    def count_prefills(decoder, units, *args, **kwargs):
-        calls.append(len(units))
-        return prefill_units(decoder, units, *args, **kwargs)
+        def count_prefills(decoder, units, *args, **kwargs):
+            calls.append(len(units))
+            return prefill_units(decoder, units, *args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(model_module, "prefill_units", count_prefills)
-        batch_results = model.prefill_generate_batch(samples, batched_coarse, 5)
-    assert calls == [sum(map(len, chunk_groups))] + [1] * (2 + wrap_memory)
-    assert len(batch_results) == len(samples)
-    for sample, coarse, result in zip(samples, single_coarse, batch_results, strict=True):
+        with monkeypatch.context() as patch:
+            patch.setattr(model_module, "prefill_units", count_prefills)
+            batch_results = model.prefill_generate_batch(samples, batched_coarse, 5)
+        assert calls == [sum(map(len, chunk_groups))] + [1] * (2 + wrap_memory)
+        single_results = [
+            model.prefill_generate_batch([sample], [coarse], 5)[0]
+            for sample, coarse in zip(samples, single_coarse, strict=True)
+        ]
+    for result, reference in zip(batch_results, single_results, strict=True):
         tokens, logps, margins = result
-        (ref_tokens, ref_logps, ref_margins), = model.prefill_generate_batch([sample], [coarse], 5)
+        ref_tokens, ref_logps, ref_margins = reference
         assert tokens == ref_tokens
         assert logps == pytest.approx(ref_logps, rel=1e-5, abs=1e-5)
         assert margins == pytest.approx(ref_margins, rel=1e-5, abs=1e-5)
 
 
-def test_prefill_batch_with_empty_context_stops_each_row_at_eos(local_model, monkeypatch):
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
+def test_batch_with_empty_context_stops_each_row_at_eos(local_model, monkeypatch, stage):
     config, tokenizer, backbone = local_model
     config = replace(
-        config, model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_memory=False)),
+        config, stage=stage, training=TrainingConfig.for_stage(stage),
+        model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_memory=False)),
     )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     eos = tokenizer.eos_token_id
+    model.backbone.get_base_model().generation_config.eos_token_id = None
     choices = iter([[eos, 7], [8, eos]])
 
     def scripted_logits(hidden):
@@ -314,33 +341,54 @@ def test_prefill_batch_with_empty_context_stops_each_row_at_eos(local_model, mon
     monkeypatch.setattr(model.lm_head, "forward", scripted_logits)
     samples = [{"chunks": [], "question_ids": ids} for ids in [(3,), (4, 5, 6)]]
     coarse = model.decoder.embed_tokens.weight.new_empty((0, 2, 16))
-    assert model.prefill_generate_batch([], []) == []
-    results = model.prefill_generate_batch(samples, [coarse, coarse], 5)
+    decode = model.causal_generate_batch if stage == "stage0" else model.prefill_generate_batch
+    assert decode([], []) == []
+    assert decode(samples, [coarse, coarse], 0) == [([], [], []), ([], [], [])]
+    results = decode(samples, [coarse, coarse], 5)
     assert [tokens for tokens, _, _ in results] == [[eos], [7, eos]]
     assert [len(logps) for _, logps, _ in results] == [1, 2]
     assert [len(margins) for _, _, margins in results] == [1, 2]
+    if stage == "stage0":
+        choices = iter([[eos, 7], [8, eos]])
+        assert decode(samples, [coarse, coarse], 5, score=False) == [([eos], [], []), ([7, eos], [], [])]
+        choices = iter([[eos, 7], [8, eos]])
+        assert causal_generate_batch(model, samples, [coarse, coarse], 5) == [[], [7]]
 
 
 @torch.inference_mode()
 def test_ntp_no_context_matches_unpadded_losses(local_model):
     config, tokenizer, backbone = local_model
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
-    chunks = [Chunk(ids) for ids in [(3, 4), (5,), (6, 7), (8, 9, 10, 11), (12,), (13, 14)]]
-    sample = {"kind": "ntp", "chunks": chunks}
+    chunks = [Chunk(ids) for ids in [(3, 4), (5,), (6, 7), (8, 9, 10, 11), (12,), (13, 14, 15)]]
+    sample = {"kind": "ntp", "chunks": chunks, "spans": ((1, 2), (1, 2))}
     count = model.stage0_token_count(sample)
     coarse = model.encode_chunks(chunks)
     sep = tokenizer.encode("\n\n", add_special_tokens=False)
     with model.backbone.disable_adapter():
         _, _, batched_loss = _ntp_losses(model, sample, coarse, tokenizer, count)
         total = 0.0
-        for chunk in chunks[1::2]:
-            ids = model._ids([*sep, *chunk.token_ids[:-1]])[None]
+        for tokens in [(5, 6, 7), (12, 13, 14, 15)]:
+            ids = model._ids([*sep, *tokens[:-1]])[None]
             hidden = model.decoder(input_ids=ids, use_cache=False).last_hidden_state
             total += float(chunked_cross_entropy(
-                hidden[0, -len(chunk.token_ids):], model._ids(chunk.token_ids), model.lm_head,
+                hidden[0, -len(tokens):], model._ids(tokens), model.lm_head,
                 reduction="sum",
             ))
     assert batched_loss == pytest.approx(total / count, rel=1e-5, abs=1e-5)
+
+
+@torch.inference_mode()
+def test_lm_ae_reference_uses_raw_tokens(local_model):
+    config, tokenizer, backbone = local_model
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    chunks = [Chunk((3, 4)), Chunk((5, 6, 7))]
+    coarse = model.encode_chunks(chunks)
+    with model.backbone.disable_adapter():
+        result, _, reference = _evaluate_lm_item(
+            model, {"id": "lm", "source": "test"}, tokenizer, config, 0, chunks, coarse,
+        )
+    assert reference in ([3, 4], [5, 6, 7], [3, 4, 5, 6, 7])
+    assert result["ae_tokens"] == len(reference) + 1
 
 
 def test_lm_main_batch_metrics_and_generation_match_single_rows(tmp_path, stage0_checkpoint):
@@ -405,8 +453,7 @@ def test_qa_main_batch_scores_and_order_match_single_rows(tmp_path, stage0_check
     assert [row["index"] for row in actual] == list(range(len(rows)))
     assert [row["id"] for row in actual] == [row["id"] for row in rows]
     for ref, row in zip(expected, actual, strict=True):
-        assert row["causal"] == ref["causal"]
-        assert row["prefill"] == pytest.approx(ref["prefill"], rel=1e-5, abs=1e-5)
+        assert row == pytest.approx(ref, rel=1e-5, abs=1e-5)
     assert (batched / "qualitative.md").read_bytes() == (single / "qualitative.md").read_bytes()
 
     ref, actual = [
@@ -418,9 +465,7 @@ def test_qa_main_batch_scores_and_order_match_single_rows(tmp_path, stage0_check
     groups = [actual["overall"], *actual["by_source"].values()]
     expected_groups = [ref["overall"], *ref["by_source"].values()]
     for group, expected_group in zip(groups, expected_groups, strict=True):
-        assert group["samples"] == expected_group["samples"]
-        assert group["causal"] == expected_group["causal"]
-        assert group["prefill"] == pytest.approx(expected_group["prefill"], rel=1e-5, abs=1e-5)
+        assert group == pytest.approx(expected_group, rel=1e-5, abs=1e-5)
 
 
 @pytest.mark.parametrize("main", [lm.main, qa.main])

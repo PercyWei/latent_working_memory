@@ -20,6 +20,7 @@ from transformers import AutoTokenizer
 from latent_working_memory.devices import visible_devices
 from latent_working_memory.runtime import initialize_device
 
+from ..attention import forward_decoder_layers
 from ..config import config_from_dict
 from ..model import MemoryCoupledLatentLoopModel
 from ..scoring import score_answer
@@ -60,17 +61,22 @@ def bucket_sample(model, tokenizer, row, confidence=0.5, max_new_tokens=32, min_
     _validate_bucketing(model.config, confidence, max_new_tokens, min_margin)
     model.eval()
     sample = _pack_sample(row, tokenizer, model.config)
-    memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
-    view = model._view(memory, set())
-    query = model._question(sample["question_ids"])
-    logps = margins = None
-    if (
-        "_generate" not in model.__dict__
-        and type(model)._generate is MemoryCoupledLatentLoopModel._generate
-    ):
-        generated, logps, margins = model._generate_with_scores(view, query, max_new_tokens)
+    if model.config.stage == "stage0":
+        coarse = model.encode_chunks(sample["chunks"])
+        (generated, logps, margins), = model.causal_generate_batch([sample], [coarse], max_new_tokens)
+        view = query = None
     else:
-        generated = model._generate(view, query, max_new_tokens)
+        memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()))
+        view = model._view(memory, set())
+        query = model._question(sample["question_ids"])
+        if (
+            "_generate" not in model.__dict__
+            and type(model)._generate is MemoryCoupledLatentLoopModel._generate
+        ):
+            generated, logps, margins = model._generate_with_scores(view, query, max_new_tokens)
+        else:
+            generated = model._generate(view, query, max_new_tokens)
+            logps = margins = None
     result = score_coarse_answer(
         model, tokenizer, row, view, query, generated, confidence, min_margin,
         token_logps=logps, token_margins=margins,
@@ -85,9 +91,14 @@ def score_coarse_answer(
     model, tokenizer, row, view, query, generated, confidence=0.5, min_margin=0.3,
     *, token_logps=None, token_margins=None,
 ):
-    eos = model.backbone.get_base_model().generation_config.eos_token_id
-    eos_ids = set(eos if isinstance(eos, list) else [eos])
-    eos_ids.add(tokenizer.eos_token_id)
+    if hasattr(model, "_stop_token_ids"):
+        eos_ids = model._stop_token_ids()
+    else:
+        eos = model.backbone.get_base_model().generation_config.eos_token_id
+        eos = eos if isinstance(eos, (list, tuple)) else (eos,)
+        eos_ids = {
+            token for token in (*eos, getattr(tokenizer, "eos_token_id", None)) if token is not None
+        }
     content_len = len(generated)
     while content_len and generated[content_len - 1] in eos_ids:
         content_len -= 1
@@ -98,9 +109,17 @@ def score_coarse_answer(
         probability = math.exp(sum(token_logps[:content_len]) / content_len)
         margin = min(token_margins[:content_len])
     elif content_len:
-        logits = model._predict(view, query, generated).float()
-        content_logits = logits[:content_len]
-        logp = content_logits.log_softmax(-1)
+        if view is None:
+            suffix = torch.cat((query, model._embed(generated[:-1])))
+            try:
+                with model.backbone.disable_adapter():
+                    hidden = forward_decoder_layers(model.decoder, suffix[None])
+                    logits = model.lm_head(hidden[0, -len(generated) :])
+            finally:
+                model._restore_adapter_grads()
+        else:
+            logits = model._predict(view, query, generated)
+        logp = logits[:content_len].float().log_softmax(-1)
         probability = logp.gather(-1, model._ids(content)[:, None]).mean().exp().item()
         top_two = logp.topk(2, dim=-1).values.exp()
         margin = (top_two[:, 0] - top_two[:, 1]).min().item()
@@ -196,6 +215,7 @@ def synthesize_actions(
 def _bucket_batches(model, tokenizer, rows, confidence, max_new_tokens, min_margin, batch_size):
     _validate_bucketing(model.config, confidence, max_new_tokens, min_margin)
     model.eval()
+    decode = model.causal_generate_batch if model.config.stage == "stage0" else model.prefill_generate_batch
 
     def prepare(item):
         index, row = item
@@ -208,7 +228,7 @@ def _bucket_batches(model, tokenizer, rows, confidence, max_new_tokens, min_marg
         for batch in batches(items, batch_size):
             samples = [sample for _, _, sample in batch]
             coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-            decoded = model.prefill_generate_batch(samples, coarse, max_new_tokens)
+            decoded = decode(samples, coarse, max_new_tokens)
             for (index, row, sample), (generated, logps, margins) in zip(batch, decoded, strict=True):
                 result = score_coarse_answer(
                     model, tokenizer, row, None, None, generated, confidence, min_margin,

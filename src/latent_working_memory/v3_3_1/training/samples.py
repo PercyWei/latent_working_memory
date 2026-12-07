@@ -1,6 +1,7 @@
 """将原生段落与段级证据打包为当前阶段的 Qwen3 监督样本。"""
 
 from collections import deque
+from collections.abc import Sequence
 from itertools import combinations
 import math
 import random
@@ -8,6 +9,21 @@ import re
 
 from ..chunking import Chunk, chunk_text
 from ..preparation.records import paragraph_text
+
+
+DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
+QA_SYSTEM_PROMPT = "Answer the question using the provided context. Give only a short answer."
+AE_PROMPTS = (
+    "Reproduce the above context verbatim.",
+    "Repeat the passage word for word.",
+    "Reproduce the original text exactly.",
+    "Transcribe the provided context verbatim.",
+    "Write out the above passage without any changes.",
+    "Copy the given context exactly as written.",
+    "Repeat the above text verbatim.",
+    "Output the original passage word for word.",
+)
+_CHAT_BOUNDS = {}
 
 
 def _encode(tokenizer, text):
@@ -18,24 +34,66 @@ def _encode_batch(tokenizer, texts):
     return tokenizer(texts, add_special_tokens=False)["input_ids"]
 
 
+def _chat_bounds(tokenizer, system_prompt):
+    template = getattr(tokenizer, "chat_template", None)
+    template = template if isinstance(template, str) else None
+    key = (
+        template, getattr(tokenizer, "bos_token", None), getattr(tokenizer, "eos_token", None),
+        system_prompt,
+    )
+    if key not in _CHAT_BOUNDS:
+        if template and template.strip() and hasattr(tokenizer, "apply_chat_template"):
+            marker = "<|lwm_memory_slot_placeholder|>"
+            rendered = tokenizer.apply_chat_template(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": marker}],
+                tokenize=False, add_generation_prompt=True, enable_thinking=False,
+            )
+            assert rendered.count(marker) == 1
+            bounds = tuple(rendered.split(marker))
+        else:
+            bounds = (
+                f"<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n",
+                "<|im_end|>\n<|im_start|>assistant\n",
+            )
+        _CHAT_BOUNDS[key] = bounds
+    return _CHAT_BOUNDS[key]
+
+
+def _answer_ids(tokenizer, answer):
+    eos = tokenizer.eos_token_id
+    return _encode(tokenizer, answer) + ([eos] if eos is not None else [])
+
+
+def memory_prompt(tokenizer, instruction, *, system_prompt=DEFAULT_SYSTEM_PROMPT):
+    # 原文或粗块插在用户消息内，位置 0 的系统头同时充当全局 sink。
+    prefix, suffix = _chat_bounds(tokenizer, system_prompt)
+    return {
+        "system_ids": _encode(tokenizer, f"{prefix}Context:\n"),
+        "question_ids": _encode(tokenizer, f"\n\n{instruction}{suffix}"),
+    }
+
+
 def chat_prompt(tokenizer, question):
-    # 原文或粗块插在用户消息头与问题之间，位置 0 的系统头同时充当全局 sink。
-    system = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
-    suffix = f"\n{question}<|im_end|>\n<|im_start|>assistant\n"
-    return {"system_ids": _encode(tokenizer, system), "question_ids": _encode(tokenizer, suffix)}
+    return memory_prompt(tokenizer, f"Question: {question}", system_prompt=QA_SYSTEM_PROMPT)
 
 
 def qa_ids(row, tokenizer):
-    target = _encode(tokenizer, row["answer"])
-    if tokenizer.eos_token_id is not None:
-        target.append(tokenizer.eos_token_id)
-    return {**chat_prompt(tokenizer, row["question"]), "answer_ids": target}
+    return {
+        **chat_prompt(tokenizer, row["question"]),
+        "answer_ids": _answer_ids(tokenizer, row["answer"]),
+    }
 
 
 def instruct_ids(row, tokenizer):
     context = (row.get("context") or "").strip()
-    question = f"{context}\n\n{row['question']}" if context else row["question"]
-    return qa_ids({**row, "question": question}, tokenizer)
+    question = row["question"].lstrip("\n")
+    content = f"{context}\n\n{question}" if context else question
+    prefix, suffix = _chat_bounds(tokenizer, DEFAULT_SYSTEM_PROMPT)
+    return {
+        "system_ids": _encode(tokenizer, prefix),
+        "question_ids": _encode(tokenizer, f"{content}{suffix}"),
+        "answer_ids": _answer_ids(tokenizer, row["answer"]),
+    }
 
 
 def compressed_instruct_sample(row, tokenizer, config, cap):
@@ -249,13 +307,53 @@ def reconstruction_sample(chunks, tokenizer, rng):
     start = rng.randrange(len(chunks) - n + 1)
     segment = chunks[start : start + n]
     answer = [token for c in segment for token in c.token_ids]
-    prompt = rng.choice(("Repeat the passage.", "Reproduce the original text."))
+    if tokenizer.eos_token_id is not None:
+        answer.append(tokenizer.eos_token_id)
+    prompt = rng.choice(AE_PROMPTS)
     return {
         "kind": "ae",
         "chunks": segment,
-        "question_ids": _encode(tokenizer, prompt),
+        **memory_prompt(tokenizer, prompt),
         "answer_ids": answer,
     }
+
+
+def _split_positive(total, parts, rng):
+    if parts == 1:
+        return [total]
+    cuts = sorted(rng.sample(range(1, total), parts - 1))
+    return [b - a for a, b in zip((0, *cuts), (*cuts, total))]
+
+
+def interleaved_lm_sample(chunks, rng):
+    m = len(chunks)
+    if m < 2:
+        raise ValueError("LM sample needs a prefix and a continuation")
+    pairs = 1 if m <= 3 else rng.randint(1, min(4, m // 2))
+    comp_total = min(m - pairs, max(pairs, round(m * rng.uniform(0.5, 0.7))))
+    comp_runs = _split_positive(comp_total, pairs, rng)
+    raw_runs = _split_positive(m - comp_total, pairs, rng)
+    return {"kind": "ntp", "chunks": chunks, "spans": tuple(zip(comp_runs, raw_runs, strict=True))}
+
+
+def ntp_span_indices(chunks, spans):
+    if not isinstance(spans, Sequence) or not spans or any(
+        not isinstance(span, Sequence) or len(span) != 2
+        or any(type(v) is not int or v < 1 for v in span)
+        for span in spans
+    ):
+        raise ValueError("Stage 0 spans must contain positive compressed/raw length pairs")
+    if sum(c + r for c, r in spans) != len(chunks):
+        raise ValueError("Stage 0 spans do not cover chunks")
+    compressed_indices, raw_spans = [], []
+    offset = 0
+    for comp_len, raw_len in spans:
+        raw_start = offset + comp_len
+        raw_end = raw_start + raw_len
+        compressed_indices.extend(range(offset, raw_start))
+        raw_spans.append((raw_start, raw_end))
+        offset = raw_end
+    return tuple(compressed_indices), tuple(raw_spans)
 
 
 def continuation_sample(chunks, tokenizer):
@@ -263,6 +361,6 @@ def continuation_sample(chunks, tokenizer):
         "kind": "zero_expand_reg",
         "chunks": chunks[:-1],
         "evidence": [],
-        **chat_prompt(tokenizer, "Continue the passage."),
+        **memory_prompt(tokenizer, "Continue the passage."),
         "answer_ids": chunks[-1].token_ids,
     }

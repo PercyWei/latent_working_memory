@@ -12,7 +12,7 @@ from transformers import DynamicCache
 from ..attention import forward_decoder_layers
 from ..losses import chunked_cross_entropy, coarse_effective_rank, inter_chunk_cosine_similarity
 from ..scoring import score_answer
-from ..training.samples import lm_chunks, reconstruction_sample
+from ..training.samples import interleaved_lm_sample, lm_chunks, ntp_span_indices, reconstruction_sample
 
 
 def loss_metrics(ntp_loss, ntp_raw_loss, ntp_no_ctx_loss, ae_loss, ntp_share):
@@ -43,34 +43,35 @@ def _intra_chunk_cosine(coarse):
 
 
 def _ntp_losses(model, sample, coarse, tokenizer, ntp_tokens):
-    x, labels = model._stage0_inputs(sample, coarse[0::2])
+    chunks = sample["chunks"]
+    comp_indices, raw_spans = ntp_span_indices(chunks, sample["spans"])
+    x, labels = model._stage0_inputs(sample, coarse[list(comp_indices)])
     target = labels[1:]
     valid = target != -100
     h = forward_decoder_layers(model.decoder, x[None, :-1])
     compressed = chunked_cross_entropy(h[0, valid], target[valid], model.lm_head)
 
-    chunks = sample["chunks"]
-    ids = list(sample.get("system_ids", ()))
-    labels = [-100] * len(ids)
+    raw_chunks = {i for start, end in raw_spans for i in range(start, end)}
+    ids, labels = [], []
     for i, chunk in enumerate(chunks):
         ids.extend(chunk.token_ids)
-        labels.extend(chunk.token_ids if i % 2 else [-100] * len(chunk.token_ids))
+        labels.extend(chunk.token_ids if i in raw_chunks else [-100] * len(chunk.token_ids))
     target = model._ids(labels)[1:]
     valid = target != -100
     h = model.decoder(input_ids=model._ids(ids)[None, :-1], use_cache=False).last_hidden_state
     raw = chunked_cross_entropy(h[0, valid], target[valid], model.lm_head)
 
-    sep = tokenizer.encode("\n\n", add_special_tokens=False) or [tokenizer.eos_token_id]
-    odd_chunks = chunks[1::2]
-    prefixes = [model._ids([*sep, *chunk.token_ids[:-1]]) for chunk in odd_chunks]
+    sep = tokenizer.encode("\n\n", add_special_tokens=False) or [tokenizer.eos_token_id or 0]
+    span_tokens = [[token for chunk in chunks[start:end] for token in chunk.token_ids] for start, end in raw_spans]
+    prefixes = [model._ids([*sep, *tokens[:-1]]) for tokens in span_tokens]
     padded = pad_sequence(prefixes, batch_first=True, padding_value=0)
     lengths = model._ids([len(prefix) for prefix in prefixes])
     mask = torch.arange(padded.size(1), device=padded.device)[None] < lengths[:, None]
     h = model.decoder(input_ids=padded, attention_mask=mask, use_cache=False).last_hidden_state
     start = len(sep) - 1
     no_ctx = 0.0
-    for hidden, chunk in zip(h, odd_chunks, strict=True):
-        target = model._ids(chunk.token_ids)
+    for hidden, tokens in zip(h, span_tokens, strict=True):
+        target = model._ids(tokens)
         no_ctx += chunked_cross_entropy(
             hidden[start : start + len(target)], target, model.lm_head, reduction="sum"
         )
@@ -88,58 +89,29 @@ def _ae_teacher_forcing(model, x, labels, count):
     return float(loss / count), float(correct / count)
 
 
-def _greedy_tokens(model, prompt, max_new_tokens):
-    eos = model.backbone.get_base_model().generation_config.eos_token_id
-    stops = set(eos if isinstance(eos, list) else [eos])
-    stops.add(model.tokenizer.eos_token_id)
-    tokens = []
-    cache = DynamicCache()
-    inputs = {"inputs_embeds": prompt[None]}
-    for _ in range(max_new_tokens):
-        h = model.decoder(**inputs, past_key_values=cache, use_cache=True).last_hidden_state
-        token = int(model.lm_head(h[0, -1]).argmax())
-        if token in stops:
-            break
-        tokens.append(token)
-        inputs = {"input_ids": model._ids([[token]])}
-    return tokens
+def _tokens_before_stop(decoded, stops):
+    return [ids[:-1] if ids and ids[-1] in stops else ids for ids, _, _ in decoded]
 
 
 def _greedy_tokens_batch(model, prompts, max_new_tokens) -> list[list[int]]:
     if not prompts:
         return []
-    if len(prompts) == 1:
-        limit = max_new_tokens if isinstance(max_new_tokens, int) else max_new_tokens[0]
-        return [_greedy_tokens(model, prompts[0], limit)]
-    eos = model.backbone.get_base_model().generation_config.eos_token_id
-    stops = set(eos if isinstance(eos, list) else [eos])
-    stops.add(model.tokenizer.eos_token_id)
+    stops = model._stop_token_ids()
     generated = model._greedy_decode_batch(
         prompts, max_new_tokens, stops, DynamicCache(), [0] * len(prompts),
     )
-    return [ids[:-1] if ids and ids[-1] in stops else ids for ids, _, _ in generated]
+    return _tokens_before_stop(generated, stops)
 
 
 def causal_generate(model, sample, coarse, max_new_tokens):
     """以 Stage 0 的因果粗记忆提示生成，返回终止标记前的词元。"""
-    prompt, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
-    try:
-        with model.backbone.disable_adapter():
-            return _greedy_tokens(model, prompt, max_new_tokens)
-    finally:
-        model._restore_adapter_grads()
+    tokens, = causal_generate_batch(model, [sample], [coarse], max_new_tokens)
+    return tokens
 
 
 def causal_generate_batch(model, samples, coarse_list, max_new_tokens) -> list[list[int]]:
-    prompts = [
-        model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)[0]
-        for sample, coarse in zip(samples, coarse_list, strict=True)
-    ]
-    try:
-        with model.backbone.disable_adapter():
-            return _greedy_tokens_batch(model, prompts, max_new_tokens)
-    finally:
-        model._restore_adapter_grads()
+    decoded = model.causal_generate_batch(samples, coarse_list, max_new_tokens, score=False)
+    return _tokens_before_stop(decoded, model._stop_token_ids())
 
 
 def _rouge_l(prediction, reference):
@@ -179,9 +151,10 @@ def _ae_generation_metrics(tokenizer, prediction_ids, reference_ids):
 
 
 def _evaluate_lm_item(model, row, tokenizer, config, index, chunks, coarse):
-    ntp = {"kind": "ntp", "chunks": chunks}
+    sample_rng = random.Random(config.seed + index)
+    ae = reconstruction_sample(chunks, tokenizer, sample_rng)
+    ntp = interleaved_lm_sample(chunks, sample_rng)
     ntp_tokens = model.stage0_token_count(ntp)
-    ae = reconstruction_sample(chunks, tokenizer, random.Random(config.seed + index))
     ae_tokens = model.stage0_token_count(ae)
     start = next(i for i, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
     x, labels = model._stage0_inputs(ae, coarse[start : start + len(ae["chunks"])])
@@ -205,7 +178,8 @@ def _evaluate_lm_item(model, row, tokenizer, config, index, chunks, coarse):
         "ae_token_acc": ae_acc,
         **loss_metrics(*ntp_losses, ae_loss, config.training.objective.ntp_token_share),
     }
-    return result, x[:-ae_tokens], ae["answer_ids"]
+    reference_ids = [token for chunk in ae["chunks"] for token in chunk.token_ids]
+    return result, x[:-ae_tokens], reference_ids
 
 
 def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
@@ -217,7 +191,7 @@ def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
                 model, row, tokenizer, config, index, chunks, coarse,
             )
             if generate:
-                prediction_ids = _greedy_tokens(model, prompt, min(len(reference_ids) + 16, 1024))
+                prediction_ids, = _greedy_tokens_batch(model, [prompt], min(len(reference_ids) + 16, 1024))
     finally:
         model._restore_adapter_grads()
     if generate:

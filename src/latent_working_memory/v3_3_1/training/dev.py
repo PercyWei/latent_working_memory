@@ -12,7 +12,10 @@ from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
 from ..model import _ACTION
 from ..scoring import score_answer
 from .data import context_cap, load_pools
-from .samples import continuation_sample, instruct_ids, lm_chunks, pack_qa, reconstruction_sample
+from .samples import (
+    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_span_indices, pack_qa,
+    reconstruction_sample,
+)
 
 
 def _write_metrics(coarse, add):
@@ -154,16 +157,18 @@ def validate(model, completed_steps, pools=None):
                     coarse = model.encode_chunks(chunks)
                     _write_metrics(coarse, add)
                     if stage == "stage0":
-                        ae = reconstruction_sample(chunks, tok, random.Random(cfg.seed + i))
+                        sample_rng = random.Random(cfg.seed + i)
+                        ae = reconstruction_sample(chunks, tok, sample_rng)
+                        ntp = interleaved_lm_sample(chunks, sample_rng)
+                        comp_indices, _ = ntp_span_indices(chunks, ntp["spans"])
                         start = next(j for j, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
-                        ntp = {"kind": "ntp", "chunks": chunks}
                         # 独立重构的首块在 contextualized 模式下没有文档前缀。
                         ae_coarse = (
                             None
                             if start and cfg.model.encoding.mask_type == "chunk_contextualized"
                             else coarse[start : start + len(ae["chunks"])]
                         )
-                        for sample, encoded in ((ntp, coarse[0::2]), (ae, ae_coarse)):
+                        for sample, encoded in ((ntp, coarse[list(comp_indices)]), (ae, ae_coarse)):
                             add(
                                 sample["kind"],
                                 model(sample, coarse=encoded),

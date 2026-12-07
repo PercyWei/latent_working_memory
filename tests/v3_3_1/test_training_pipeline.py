@@ -37,6 +37,7 @@ from latent_working_memory.v3_3_1 import (
     load_config,
     save_config,
 )
+from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25
 from latent_working_memory.v3_3_1.preparation.bucketing import (
     bucket_sample, synthesize_actions, verify_actions,
@@ -47,7 +48,7 @@ from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
 from latent_working_memory.v3_3_1.training.dev import validate
-from latent_working_memory.v3_3_1.training.samples import chat_prompt
+from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.train import train
 
 
@@ -235,6 +236,56 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     assert expected <= metrics[-1].keys()
 
 
+def test_stage0_cursor_tracks_supervised_tokens(tmp_path, local_model):
+    config, tokenizer, _ = local_model
+    lm_path = write_rows(tmp_path / "lm.jsonl", [
+        {"id": "lm", "source": "fineweb", "split": "train", "paragraphs": ["A separate paragraph."] * 8},
+    ])
+    config = replace(config, training=TrainingConfig.for_stage(
+        "stage0", data=TrainingDataConfig(lm_path=lm_path),
+    ))
+    cursor = MixedSampleCursor(config, tokenizer)
+    counts = Counter()
+    share = 1 - config.training.objective.ntp_token_share
+    try:
+        for _ in range(8):
+            for batch in cursor.next_step():
+                for sample in batch:
+                    chunks = sample["chunks"]
+                    if sample["kind"] == "ntp":
+                        _, spans = ntp_span_indices(chunks, sample["spans"])
+                        counts["ntp"] += sum(len(chunk.token_ids) for start, end in spans for chunk in chunks[start:end])
+                    else:
+                        assert sample["answer_ids"][-1] == tokenizer.eos_token_id
+                        counts["ae"] += sum(len(chunk.token_ids) for chunk in chunks) + 1
+                    assert counts["ae"] <= share * counts.total()
+            assert cursor.tokens == counts
+        assert counts.keys() == {"ntp", "ae"}
+    finally:
+        cursor.close()
+
+
+@pytest.mark.parametrize("mask_type,encoder_tokens", [("chunk_independent", 21), ("chunk_contextualized", 24)])
+def test_stage0_work_counts_spans_and_wrappers(mask_type, encoder_tokens):
+    config = ExperimentConfig(
+        model=ModelConfig(
+            encoding=EncodingConfig(mask_type=mask_type, num_coarse_tokens=2, pooling_type="gist"),
+            wrapping=WrappingConfig(wrap_coarse=True),
+        ),
+        compute=ComputeConfig(gradient_checkpointing=False),
+    )
+    model = SimpleNamespace(stage0_phase=1, stage0_token_count=MemoryCoupledLatentLoopModel.stage0_token_count)
+    engine = SimpleNamespace(config=config, model=model)
+    chunks = [Chunk((3,) * count) for count in (2, 5, 7, 4, 9)]
+    ntp = {"kind": "ntp", "chunks": chunks, "spans": ((2, 1), (1, 1))}
+    # The encoder reads three compressed chunks and, with context, also the first raw span.
+    assert TrainingEngine._sample_work(engine, ntp) == 2 * (encoder_tokens + 3 * 4 + 2 * 2 + 16)
+    ae = {"kind": "ae", "chunks": chunks[:1], "system_ids": [1, 2], "question_ids": [3], "answer_ids": [4, 5]}
+    assert TrainingEngine._sample_work(engine, ae) == 2 * (4 + 4 + 2 + 2 + 1 + 2)
+    engine.config = ExperimentConfig(stage="stage_a")
+    assert TrainingEngine._sample_work(engine, ae) == 2 + 2 + 1 + 2
+
+
 def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_model):
     base, tokenizer, _ = local_model
     instruct = {
@@ -281,8 +332,8 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
             cursor.close()
 
     assert zero_samples.keys() == {
-        tuple(chat_prompt(tokenizer, question)["question_ids"])
-        for question in ("Continue the passage.", instruct["question"])
+        tuple(memory_prompt(tokenizer, "Continue the passage.")["question_ids"]),
+        tuple(chat_prompt(tokenizer, instruct["question"])["question_ids"]),
     }
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer).eval()
     with torch.no_grad():
@@ -312,10 +363,12 @@ def test_validate_contextual_dev_instruct(tmp_path, local_model, monkeypatch):
         base, stage="stage_a", training=TrainingConfig.for_stage("stage_a", data=data),
     )
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
-    prompt = chat_prompt(tokenizer, f"{row['context']}\n\n{row['question']}")
 
     def generate(input_ids, **kwargs):
-        assert input_ids.tolist() == [prompt["system_ids"] + prompt["question_ids"]]
+        assert tokenizer.decode(input_ids[0]) == (
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
+            f"{row['context']}\n\n{row['question']}<|im_end|>\n<|im_start|>assistant\n"
+        )
         answer = tokenizer.encode(row["answer"], add_special_tokens=False)
         return torch.cat((input_ids, input_ids.new_tensor([answer])), dim=1)
 
@@ -669,13 +722,18 @@ def test_bucket_scores_content_and_requires_margin(
         model_eos if stage == "stage0" else [model_eos]
     )
     generated = [*body, model_eos, tokenizer.eos_token_id]
-    logits = torch.full((len(generated), len(tokenizer)), -torch.inf)
-    logits[:, 0] = 0
-    for position, (token, probability) in enumerate(zip(body, probabilities, strict=True)):
-        logits[position, token] = math.log(probability)
-        logits[position, 0] = math.log1p(-probability)
-    monkeypatch.setattr(model, "_generate", lambda *_: generated)
-    monkeypatch.setattr(model, "_predict", lambda *_: logits)
+    if stage == "stage0":
+        logps = [*(math.log(p) for p in probabilities), 0.0, 0.0]
+        margins = [*(2 * p - 1 for p in probabilities), 1.0, 1.0]
+        monkeypatch.setattr(model, "causal_generate_batch", lambda *_: [(generated, logps, margins)])
+    else:
+        logits = torch.full((len(generated), len(tokenizer)), -torch.inf)
+        logits[:, 0] = 0
+        for position, (token, probability) in enumerate(zip(body, probabilities, strict=True)):
+            logits[position, token] = math.log(probability)
+            logits[position, 0] = math.log1p(-probability)
+        monkeypatch.setattr(model, "_generate", lambda *_: generated)
+        monkeypatch.setattr(model, "_predict", lambda *_: logits)
 
     result = bucket_sample(model, tokenizer, row)
     assert result["bucket"] == bucket

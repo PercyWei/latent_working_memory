@@ -18,6 +18,7 @@ from verl.workers.engine import BaseEngine
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
 from .config import config_from_dict, config_to_dict
+from .training.samples import ntp_span_indices
 
 
 class TrainingEngine(BaseEngine):
@@ -215,6 +216,7 @@ class TrainingEngine(BaseEngine):
         if self.config.stage != "stage0":
             return (
                 sum(len(c.token_ids) for c in sample.get("chunks", ()))
+                + len(sample.get("system_ids", ()))
                 + len(sample.get("question_ids", ()))
                 + len(sample.get("answer_ids", ()))
             )
@@ -223,17 +225,21 @@ class TrainingEngine(BaseEngine):
         compute = self.config.compute
         gist = enc.num_coarse_tokens if enc.pooling_type == "gist" else 0
         is_ntp = sample["kind"] == "ntp"
-        enc_chunks = chunks[0::2] if is_ntp else chunks
-        enc_tokens = len(enc_chunks) * (max((len(c.token_ids) for c in enc_chunks), default=0) + gist)
-        wrap_mem = 2 * int(self.config.model.wrapping.wrap_memory)
-        coarse_tokens = len(enc_chunks) * self.config.model.coarse_unit_tokens
-        if is_ntp:
-            dec_tokens = (
-                coarse_tokens + len(enc_chunks) * wrap_mem
-                + sum(len(c.token_ids) for c in chunks[1::2])
-            )
+        comp_indices = ntp_span_indices(chunks, sample["spans"])[0] if is_ntp else range(len(chunks))
+        enc_chunks = [chunks[i] for i in comp_indices]
+        if enc.mask_type == "chunk_contextualized" and enc_chunks:
+            enc_tokens = sum(len(c.token_ids) for c in chunks[: comp_indices[-1] + 1]) + len(enc_chunks) * gist
         else:
-            dec_tokens = coarse_tokens + wrap_mem + len(sample["question_ids"]) + len(sample["answer_ids"])
+            enc_tokens = len(enc_chunks) * (max((len(c.token_ids) for c in enc_chunks), default=0) + gist)
+        wrap_mem = 2 * int(self.config.model.wrapping.wrap_memory)
+        dec_tokens = len(enc_chunks) * self.config.model.coarse_unit_tokens
+        if is_ntp:
+            dec_tokens += len(sample["spans"]) * wrap_mem + self.model.stage0_token_count(sample)
+        else:
+            dec_tokens += (
+                wrap_mem * bool(enc_chunks) + len(sample.get("system_ids", ()))
+                + len(sample["question_ids"]) + len(sample["answer_ids"])
+            )
         enc_mult = (3 if compute.checkpoint_encoder else 2) if (self.model.stage0_phase == 2 or gist) else 1
         dec_mult = 3 if compute.checkpoint_decoder else 2
         return enc_mult * enc_tokens + dec_mult * dec_tokens

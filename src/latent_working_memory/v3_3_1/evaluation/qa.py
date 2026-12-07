@@ -15,7 +15,6 @@ from latent_working_memory.v3_1_1.io import write_json
 
 from ..preparation.bucketing import score_coarse_answer
 from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
-from ..scoring import score_answer
 from ..training.samples import pack_qa
 from ._common import (
     add_common_arguments,
@@ -28,7 +27,6 @@ from ._common import (
     run_distributed_evaluation,
     validate_output_id,
 )
-from ._lm import causal_generate_batch
 
 
 def default_qa_output_id(data_path: str | Path) -> str:
@@ -39,35 +37,27 @@ def default_qa_output_id(data_path: str | Path) -> str:
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
     samples = [sample for _, _, sample in batch]
     coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-    causal = causal_generate_batch(model, samples, coarse, max_new_tokens)
-    prefill = model.prefill_generate_batch(samples, coarse, max_new_tokens)
-    for (index, row, _), causal_ids, (generated, logps, margins) in zip(batch, causal, prefill, strict=True):
+    decoded = model.causal_generate_batch(samples, coarse, max_new_tokens)
+    for (index, row, _), (generated, logps, margins) in zip(batch, decoded, strict=True):
         references = [row["answer"], *row.get("answer_aliases", [])]
-        prediction = tokenizer.decode(causal_ids, skip_special_tokens=True).strip()
-        f1, em = score_answer(prediction, references)
+        scored = score_coarse_answer(
+            model, tokenizer, row, None, None, generated, token_logps=logps, token_margins=margins,
+        )
         yield {
             "index": index,
             "id": row["id"],
             "source": row["source"],
             "question": row["question"],
             "references": references,
-            "causal": {"prediction": prediction, "em": em, "f1": f1},
-            "prefill": score_coarse_answer(
-                model, tokenizer, row, None, None, generated, token_logps=logps, token_margins=margins,
-            ),
+            **scored,
         }
 
 
 def _summarize_qa(rows):
-    causal = [row["causal"] for row in rows]
-    prefill = [row["prefill"] for row in rows]
     return {
         "samples": len(rows),
-        "causal": {metric: mean(causal, metric) for metric in ("em", "f1")},
-        "prefill": {
-            **{metric: mean(prefill, metric) for metric in ("em", "f1", "confidence", "margin")},
-            "easy_rate": mean(prefill, "easy"),
-        },
+        **{metric: mean(rows, metric) for metric in ("em", "f1", "confidence", "margin")},
+        "easy_rate": mean(rows, "easy"),
     }
 
 
@@ -116,6 +106,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "max_tokens": args.max_tokens,
         "max_new_tokens": args.max_new_tokens,
         "batch_size": args.batch_size,
+        "read_mode": "causal",
     })
     summary["overall"] = _summarize_qa(results)
     summary["by_source"] = {
@@ -132,8 +123,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
             stream.write(f"### 样本 {row['index']}\n\n<pre>{escape(row['question'])}</pre>\n\n")
             references = "\n".join(row["references"])
             stream.write(f"参考\n\n<pre>{escape(references)}</pre>\n\n")
-            for view in ("causal", "prefill"):
-                stream.write(f"{view}\n\n<pre>{escape(row[view]['prediction'])}</pre>\n\n")
+            stream.write(f"生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
     write_json(output / "summary.json", summary)
     print(
         f"[eval-qa] done samples={len(results):,} saved={output} ({time.perf_counter() - started:.1f}s)",
