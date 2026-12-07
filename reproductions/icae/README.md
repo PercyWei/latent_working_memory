@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261130 01:10:41 Asia/Shanghai
+最后修订时间：20261130 09:41:44 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -153,7 +153,7 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 - **正文编码**：整个微批内的全部正文段左填充后只执行一次 Writer 前向，按文档和段顺序取回记忆槽。Reader 对变长输入带掩码计算注意力。Writer 与 Reader 默认均启用非重入梯度检查点，以反向重算减少激活显存。
 - **损失计算**：仅对有效监督位置使用 CCE 融合词表投影与交叉熵，不保存完整 logits，训练与验证只返回 loss。采用 `cce_exact`，关闭梯度过滤并以 FP32 累加输入梯度；冻结 Reader 权重仍保留对记忆的反向传播。
 - **训练目标**：损失先对每篇的有效监督 token 求均值，再按文档等权汇总，梯度累积按窗口内的文档数归一化。融合算子、FlashAttention 2 的浮点归约以及不同批量下 LoRA dropout 的随机数顺序可能带来数值差异。
-- 保留独立冻结 Reader。共享约可节省一份 4B 基座的 BF16 权重（约 8 GB），但 Reader 在反向的 checkpoint 重算可能发生在 `disable_adapter()` 退出之后，届时 adapter 状态已恢复。在 DDP 下共享参数还需验证梯度同步。当前实现让 Reader 的参数与 adapter 状态独立。
+- **基座共享**：每个训练进程加载一份冻结基座，Writer 与 Reader 使用独立模块并共享权重。LoRA 只挂在 Writer 上，Reader 的损失只使用基座原词表。Qwen3-4B 按 BF16 权重估算，每卡少驻留约 7.5 GiB。
 - 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。项目 v1/v2 的 verl 接入主要承担 DDP 初始化与优化器管理；ICAE 已具备这些能力，根环境的 `verl==0.8.0` 默认组合使用 Torch 2.6 / CUDA 12.4、FlashAttention 2.7.4，与 ICAE 的 Torch 2.8 / CUDA 12.8、FlashAttention 2.8.3 需要不同的二进制 wheel。ICAE 保持独立环境。
 
 **预训练**

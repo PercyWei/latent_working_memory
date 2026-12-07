@@ -2,13 +2,13 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261130 00:05:15 Asia/Shanghai
+最后修订时间：20261130 09:41:44 Asia/Shanghai
 
 ## ICAE v2
 
 源码固定为 [getao/icae 的 469a468](https://github.com/getao/icae/tree/469a46886a92dd5e76b2d12a8bac0fb7ed7d4cdd)。[source/icae](source/icae) 保留上游 `code/icae_v2` 下的全部 Python 与 shell 源码、README 与 CC0-1.0 许可证。项目从该目录导入 `ICAE` 模型，训练与评估共用它的分段规则和特殊 token 嵌入。
 
-Writer 和训练用 Reader 通过 Transformers 的 `attn_implementation="flash_attention_2"` 加载基座。训练与评估入口均设置 `mean_resizing=False`，扩展词表时跳过协方差计算。评估时从 checkpoint 加载记忆槽和指令标记的嵌入，只在基座原词表中生成回答。
+基座通过 Transformers 的 `attn_implementation="flash_attention_2"` 加载。训练时 Writer 和 Reader 沿用 v3.1.1 的参数共享方式，共享冻结权重并各自管理梯度检查点。训练与评估入口均设置 `mean_resizing=False`，扩展词表时跳过协方差计算。训练损失和评估生成均只使用基座原词表。
 
 | 资源 | 官方发布 |
 |---|---|

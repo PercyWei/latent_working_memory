@@ -2,6 +2,7 @@
 
 import math
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -83,11 +84,6 @@ def print_trainable_parameters(model):
     )
 
 
-def freeze_model(model):
-    for _, param in model.named_parameters():
-        param.requires_grad = False
-
-
 def adapter_config():
     return LoraConfig(r=512, lora_alpha=32, lora_dropout=0.05, bias="none", task_type="CAUSAL_LM")
 
@@ -110,8 +106,6 @@ class ICAE(torch.nn.Module):
         }
         self.icae = AutoModelForCausalLM.from_pretrained(self.model_name, **load_options)
         self.training = self.model_args.train
-        if self.training:
-            self.decoder = AutoModelForCausalLM.from_pretrained(self.model_name, **load_options)
 
         self.vocab_size = self.icae.config.vocab_size + 1  # [PAD] token
         self.pad_token_id = self.vocab_size - 1
@@ -128,6 +122,15 @@ class ICAE(torch.nn.Module):
 
         resize_options = {} if mean_resizing is None else {"mean_resizing": mean_resizing}
         self.icae.resize_token_embeddings(self.vocab_size_with_mem + 3, **resize_options)
+
+        if self.training:
+            # 先搬到训练设备，再共享冻结参数；两套模块各自管理梯度检查点。
+            self.icae.to(training_args.device)
+            self.icae.tie_weights()
+            self.icae.requires_grad_(False)
+            self.decoder = deepcopy(
+                self.icae, {id(parameter): parameter for parameter in self.icae.parameters()}
+            )
 
         self.dim = self.icae.config.hidden_size
         self.icae = get_peft_model(self.icae, lora_config)
@@ -146,8 +149,6 @@ class ICAE(torch.nn.Module):
             self.init()
 
     def init(self):
-        print("Freezing the decoder...")
-        freeze_model(self.decoder)
         self.decoder.eval()
         print_trainable_parameters(self)
         if self.training_args.restore_from is not None and self.training_args.restore_from != "":
@@ -219,11 +220,13 @@ class ICAE(torch.nn.Module):
             targets = labels[:, 1:]
             supervised = targets.ne(-100) & reader_mask[:, 1:]
             rows, positions = supervised.nonzero(as_tuple=True)
+            # PAD 是首个扩展 ID，Reader 的交叉熵只在原词表上归一化。
+            bias = reader.lm_head.bias
             token_losses = linear_cross_entropy(
                 reader_hidden[rows, positions],
-                reader.lm_head.weight,
+                reader.lm_head.weight[: self.pad_token_id],
                 targets[rows, positions],
-                bias=reader.lm_head.bias,
+                bias=bias[: self.pad_token_id] if bias is not None else None,
                 reduction="none",
                 impl="cce_exact",
             )
