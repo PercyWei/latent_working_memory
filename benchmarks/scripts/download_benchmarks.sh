@@ -44,8 +44,22 @@ data_root="$(expand_user_path "$data_root")"
 
 download_file() {
   local url="$1" destination="$2"
-  curl -fL --retry 3 "$url" -o "$destination.tmp"
-  mv "$destination.tmp" "$destination"
+  local tmp="${destination}.tmp"
+  local status=0
+  if [[ -s "$destination" ]]; then
+    printf '已存在，跳过下载：%s\n' "$destination"
+    return 0
+  fi
+  curl -fL -C - --retry 5 --retry-delay 2 --retry-all-errors "$url" -o "$tmp" || status=$?
+  if [[ $status -eq 33 ]]; then
+    rm -f -- "$tmp"
+    status=0
+    curl -fL --retry 5 --retry-delay 2 --retry-all-errors "$url" -o "$tmp" || status=$?
+  fi
+  if [[ $status -ne 0 ]]; then
+    return "$status"
+  fi
+  mv -- "$tmp" "$destination"
 }
 
 link_benchmark_file() {
@@ -70,9 +84,13 @@ PY
 if [[ $benchmark == all || $benchmark == ruler ]]; then
   ruler_source_dir="$raw_root/ruler-v1-source"
   mkdir -p "$ruler_source_dir"
-  download_file "https://github.com/NVIDIA/RULER/archive/$ruler_revision.tar.gz" "$ruler_source_dir/ruler-source.tar.gz"
-  tar -xzf "$ruler_source_dir/ruler-source.tar.gz" --strip-components=1 -C "$ruler_source_dir"
-  rm -- "$ruler_source_dir/ruler-source.tar.gz"
+  if [[ ! -f "$ruler_source_dir/scripts/synthetic.yaml" ]]; then
+    download_file "https://github.com/NVIDIA/RULER/archive/$ruler_revision.tar.gz" "$ruler_source_dir/ruler-source.tar.gz"
+    tar -xzf "$ruler_source_dir/ruler-source.tar.gz" --strip-components=1 -C "$ruler_source_dir"
+    rm -- "$ruler_source_dir/ruler-source.tar.gz"
+  else
+    printf '已存在，跳过解压：%s\n' "$ruler_source_dir"
+  fi
   # 仅为 NLTK 下载允许使用现有代理，调用方可通过同名环境变量覆盖。
   NLTK_DATA="$raw_root/nltk_data" \
   NLTK_ALLOW_PROXIED_URLOPEN="${NLTK_ALLOW_PROXIED_URLOPEN:-1}" \
@@ -127,10 +145,14 @@ if [[ $benchmark == all || $benchmark == qasper ]]; then
   package=qasper-test-and-evaluator-v0.3.tgz
   file=qasper-test-v0.3.json
   mkdir -p "$qasper_raw_dir"
-  download_file "$qasper_endpoint/$package" "$qasper_raw_dir/$package"
-  tar -xzO -f "$qasper_raw_dir/$package" "$file" > "$qasper_raw_dir/$file.tmp"
-  mv -- "$qasper_raw_dir/$file.tmp" "$qasper_raw_dir/$file"
-  rm -- "$qasper_raw_dir/$package"
+  if [[ ! -s "$qasper_raw_dir/$file" ]]; then
+    download_file "$qasper_endpoint/$package" "$qasper_raw_dir/$package"
+    tar -xzO -f "$qasper_raw_dir/$package" "$file" > "$qasper_raw_dir/$file.tmp"
+    mv -- "$qasper_raw_dir/$file.tmp" "$qasper_raw_dir/$file"
+    rm -- "$qasper_raw_dir/$package"
+  else
+    printf '已存在，跳过下载：%s\n' "$qasper_raw_dir/$file"
+  fi
   link_benchmark_file "$qasper_raw_dir/$file" "$qasper_link_dir"
   printf 'QASPER test 数据已准备：%s/%s（源：%s/%s）\n' "$qasper_link_dir" "$file" "$qasper_raw_dir" "$file"
 fi
