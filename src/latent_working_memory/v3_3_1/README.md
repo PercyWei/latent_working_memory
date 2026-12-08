@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261207 19:26:17 Asia/Shanghai
+最后修订时间：20261207 20:46:32 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -45,7 +45,7 @@
 
 `model.wrapping` 由 `wrap_coarse`、`wrap_fine`、`wrap_memory`（对应 `<|coarse_*|>`、`<|fine_*|>`、`<|mem_*|>`）与 `num_sink_tokens`（派生 `enable_sink = num_sink_tokens > 0`）构成。Stage 0 按配置启用并训练 M4 的粗块和记忆标记。`<|fine_*|>` 与 `ephemeral sink` 从 Stage A 起随 M5 和 Block Attention 使用。Block Attention 对粗块与展开细块分别检查包裹配置，已包裹块的起始标记兼作局部 sink，未包裹的块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。默认模板采用 `wrap_coarse=false`、`wrap_fine=true`、`wrap_memory=true`、`num_sink_tokens=1`，对照组合可设为 `wrap_coarse=true`、`wrap_fine=true`、`wrap_memory=false`。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
 
-压缩指令输入采用三层 `Wrapper × ChatML` 嵌套。外层是 tokenizer 渲染的 ChatML，用户消息中的 `Context:\n` 后放置记忆。启用 `wrap_memory` 时用 `<|mem_*|>` 标记记忆边界，启用块包裹时再以内层 `<|coarse_*|>` 或 `<|fine_*|>` 标记各块。QA 在记忆后接 `\n\nQuestion: ` 与问题，使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）。AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在用户消息内直接以 `\n\n` 拼接非空 `context` 和 `question`。
+压缩指令输入以基座原生 ChatML 角色标记为外层，在 `user` 消息的 `Context:\n` 后插入经 `M4` 包裹的记忆序列（启用 `wrap_memory` 时外包 `<|mem_*|>`，启用块包裹时内包逐块 `<|coarse_*|>` 或 `<|fine_*|>`），再以 `\n\n` 连接任务指令。QA 在记忆后接 `\n\nQuestion: ` 与问题并使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）；AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在 `user` 消息内直接以 `\n\n` 拼接非空 `context` 与 `question`。完整序列对照见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md#chatml-组合方式与各阶段序列形态)。
 
 `model.expansion.router_type` 默认使用 `inner_attention`，根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
 

@@ -245,7 +245,15 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app = _app(artifacts)
     assert not app.exception
     lm_charts = _chart_specs(app)
-    assert len(lm_charts) >= 10
+    assert len(lm_charts) == 18
+    assert [spec.get("description") for spec in lm_charts[-12:]] == [
+        title for _, title, _, _ in dashboard.LM_TRENDS
+    ]
+    trend_scope = next(widget for widget in app.selectbox if widget.label == "趋势范围")
+    trend_scope.select("fineweb").run()
+    assert not app.exception
+    trend_scope.select(None).run()
+    assert not app.exception
     quality = next(spec for spec in lm_charts if spec.get("description") == "恢复率与 AE 质量")
     assert {
         layer["encoding"]["y"]["datum"] for layer in quality["layer"]
@@ -274,7 +282,10 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.sidebar.radio[0].set_value("qa").run()
     assert not app.exception
     qa_charts = _chart_specs(app)
-    assert len(qa_charts) == 6
+    assert len(qa_charts) == 9
+    assert [spec.get("description") for spec in qa_charts[-5:]] == [
+        "EM", "F1", "Easy rate", "Confidence", "Margin",
+    ]
     qa_scores = next(spec for spec in qa_charts if spec.get("description") == "问答 EM / F1")
     qa_bar = next(layer["encoding"] for layer in qa_scores["layer"] if layer["mark"] == "bar")
     assert qa_bar["color"]["scale"] == lm_bar["color"]["scale"]

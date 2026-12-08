@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261207 19:26:17 Asia/Shanghai
+最后修订时间：20261208 11:48:39 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -87,11 +87,11 @@ data/
 | :--- | :--- | :--- |
 | Stage 0（训练与在线验证） | `data/v3-3-1/{train,dev}/lm.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.3（Stage 0）` |
 | Stage 0（独立 LM 评估） | `data/v3-3-1/test/lm.jsonl` | `3.4（独立 LM 测试集）` |
-| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/multihop-gold-dev/qa.jsonl` 或 `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.3（扩长多跳 QA 数据）` 或 `3.4（MuSiQue-dev-ext 扩长评测集）` |
+| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.4（MuSiQue-dev-ext 扩长评测集）` |
 | Stage A（训练与在线验证） | 复用 `{train,dev}/lm.jsonl`，新增 `{train,dev}/instruct.jsonl`、`multihop-gold-train/qa.jsonl` 与 `multihop-gold-dev/qa.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
 | Stage B / B-Explicit / Stage C | 复用 `{train,dev}/{lm,instruct}.jsonl`，换用按 Stage A checkpoint 分级的 `<variant>/{train,dev}/qa_sa.jsonl`（E-CoT 分支另存 `ecot/{train,dev}/qa_sa.jsonl`） | `4.3（难度分级）` |
 | 无标注 / 去标签消融（可选） | `data/v3-3-1/loo.jsonl`（替代 `multihop-gold-train/qa.jsonl` 作为难度分级输入） | `3.3（可选：Pure-LOO）` |
-| Stage A–C 正式评测 | `data/benchmarks/{musique,longmemeval,locomo}/`、`data/v3-3-1/musique-dev-ext/qa.jsonl` | `3.4（公共 Benchmark 与 MuSiQue-dev-ext）` |
+| Stage A–C 独立正式评估 | `data/v3-3-1/test/lm.jsonl`、`data/v3-3-1/musique-dev-ext/qa.jsonl`、`data/benchmarks/{musique,longmemeval,locomo}/` | `3.4（独立 LM 测试集、公共 Benchmark 与 MuSiQue-dev-ext）` |
 
 ### 3.1 下载基座模型与训练原始语料
 
@@ -265,12 +265,12 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_lm.s
 
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
   --checkpoint artifacts/v3-3-1/gist_cr8_stage0_20261204 \
-  --data data/v3-3-1/multihop-gold-dev/qa.jsonl
+  --data data/v3-3-1/musique-dev-ext/qa.jsonl
 ```
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。`summary.json` 标记 `read_mode` 为 `causal`，每题保存一条生成结果。QA 输入为 `qa.jsonl` 时默认使用所在目录名，比如 `multihop-gold-dev` 或 `musique-dev-ext`，其他文件使用不含扩展名的文件名。将 `--data` 改为 `data/v3-3-1/musique-dev-ext/qa.jsonl` 即可运行 MuSiQue 扩长评测。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。`summary.json` 标记 `read_mode` 为 `causal`，每题保存一条生成结果。QA 输入为 `qa.jsonl` 时默认使用所在目录名，如 `musique-dev-ext`，其他文件使用不含扩展名的文件名。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 

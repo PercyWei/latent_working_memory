@@ -47,17 +47,28 @@ LM_GEOMETRY = (
 LM_SOURCE_METRICS = {
     "ntp_recovery": "NTP 恢复率",
     "ntp_loss": "NTP 损失（NLL）",
+    "ae_loss": "AE 损失（NLL）",
     "ae_token_acc": "AE 词元准确率",
     "ae_gen_rouge_l": "ROUGE-L",
+    "ae_gen_token_f1": "Token F1",
+    "ae_gen_number_recall": "Number Recall",
     "coarse_effective_rank": "有效秩",
     "inter_chunk_cos": "块间余弦相似度",
 }
-LM_TRENDS = {
-    "stage0_loss": "Stage 0 损失（NLL）",
-    "ntp_recovery": LM_QUALITY["ntp_recovery"],
-    "ae_token_acc": LM_QUALITY["ae_token_acc"],
-    "coarse_effective_rank": LM_SOURCE_METRICS["coarse_effective_rank"],
-}
+LM_TRENDS = (
+    ("stage0_loss", "Stage 0 损失（NLL）", False, ()),
+    ("ntp_recovery", LM_QUALITY["ntp_recovery"], True, (0, 1)),
+    ("ntp_loss", "NTP 损失（NLL）", False, ()),
+    ("ae_loss", "AE 损失（NLL）", False, ()),
+    ("ae_token_acc", LM_QUALITY["ae_token_acc"], True, ()),
+    ("ae_gen_rouge_l", LM_QUALITY["ae_gen_rouge_l"], True, ()),
+    ("ae_gen_token_f1", LM_QUALITY["ae_gen_token_f1"], True, ()),
+    ("ae_gen_number_recall", LM_QUALITY["ae_gen_number_recall"], True, ()),
+    ("coarse_effective_rank", LM_SOURCE_METRICS["coarse_effective_rank"], False, ()),
+    ("inter_chunk_cos", LM_SOURCE_METRICS["inter_chunk_cos"], False, ()),
+    ("intra_chunk_cos", "块内余弦相似度", False, ()),
+    ("coarse_to_embed_norm_ratio", "粗向量 / 词嵌入范数比", False, (1,)),
+)
 QA_SCORES = {"em": "EM", "f1": "F1"}
 QA_DIAGNOSTICS = {"easy_rate": "Easy rate", "confidence": "Confidence", "margin": "Margin"}
 
@@ -316,15 +327,28 @@ def _trend_chart(title, rows, colors, percent=False, references=()):
     if not rows:
         st.caption("当前范围暂无可绘制的指标。")
         return
-    render_vega_chart(rows, interactive_line_chart_spec(
-        x={"field": "step", "type": "quantitative", "title": "Checkpoint step",
-           "scale": {"zero": False}, "axis": {"format": "d", "tickMinStep": 1}},
-        y=_y_encoding(rows, percent),
-        colors=colors,
-        series_field="run",
-        tooltip=_metric_tooltip(percent),
-        y_references=references,
-    ))
+    render_vega_chart(rows, {
+        **interactive_line_chart_spec(
+            x={"field": "step", "type": "quantitative", "title": "Checkpoint step",
+               "scale": {"zero": False}, "axis": {"format": "d", "tickMinStep": 1}},
+            y=_y_encoding(rows, percent),
+            colors=colors,
+            series_field="run",
+            tooltip=_metric_tooltip(percent),
+            y_references=references,
+        ),
+        "description": title,
+    })
+
+
+def _trend_source(sources, key):
+    if len(sources) <= 1:
+        return None
+    return st.selectbox(
+        "趋势范围", [None, *sources],
+        format_func=lambda value: "overall" if value is None else value,
+        key=key,
+    )
 
 
 def _render_lm_charts(entries, colors, history):
@@ -348,11 +372,14 @@ def _render_lm_charts(entries, colors, history):
 
     if history:
         st.subheader("多步数趋势")
-        columns = [column for _ in range(2) for column in st.columns(2)]
-        for column, (metric, title) in zip(columns, LM_TRENDS.items(), strict=True):
-            with column:
-                _trend_chart(title, _metric_points(history, {metric: title}), colors,
-                             percent=metric in LM_QUALITY, references=(0, 1) if metric == "ntp_recovery" else ())
+        trend_source = _trend_source(_sources(history), f"lm-trend-source:{entries[0]['output_id']}")
+        for start in range(0, len(LM_TRENDS), 2):
+            for column, (metric, title, percent, references) in zip(
+                st.columns(2), LM_TRENDS[start : start + 2], strict=False
+            ):
+                with column:
+                    rows = _metric_points(history, {metric: title}, source=trend_source)
+                    _trend_chart(title, rows, colors, percent=percent, references=references)
 
 
 def _render_qa_charts(entries, colors, history):
@@ -371,9 +398,12 @@ def _render_qa_charts(entries, colors, history):
 
     if history:
         st.subheader("多步数趋势")
-        for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
-            with column:
-                _trend_chart(label, _metric_points(history, {metric: label}), colors, percent=True)
+        trend_source = _trend_source(_sources(history), f"qa-trend-source:{entries[0]['output_id']}")
+        for metrics in (QA_SCORES, QA_DIAGNOSTICS):
+            for column, (metric, label) in zip(st.columns(len(metrics)), metrics.items(), strict=True):
+                with column:
+                    rows = _metric_points(history, {metric: label}, source=trend_source)
+                    _trend_chart(label, rows, colors, percent=True)
 
 
 def _render_statistics(entries):
