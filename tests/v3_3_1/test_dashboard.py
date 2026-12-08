@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -238,29 +239,60 @@ def _rendered_text(app):
 
 
 def _chart_specs(app):
-    return [json.loads(chart.proto.spec) for chart in app.get("vega_lite_chart")]
+    specs = []
+    for chart in app.get("vega_lite_chart"):
+        spec = json.loads(chart.proto.spec)
+        spec["datasets"] = {
+            dataset.name: open_stream(dataset.data.data).read_all().to_pylist()
+            for dataset in chart.proto.datasets
+        }
+        specs.append(spec)
+    return specs
+
+
+def _bordered_containers(app):
+    return [
+        element for element in app
+        if element.type == "flex_container" and element.proto.flex_container.border is True
+    ]
+
+
+def _chart_data(spec):
+    return next(iter(spec["datasets"].values()))
 
 
 def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app = _app(artifacts)
     assert not app.exception
     lm_charts = _chart_specs(app)
-    assert len(lm_charts) == 18
-    assert [spec.get("description") for spec in lm_charts[-12:]] == [
+    assert len(lm_charts) == 12
+    assert [spec["description"] for spec in lm_charts] == [
         title for _, title, _, _ in dashboard.LM_TRENDS
     ]
-    trend_scope = next(widget for widget in app.selectbox if widget.label == "趋势范围")
-    trend_scope.select("fineweb").run()
+    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in lm_charts)
+    lm_scale = lm_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"]
+    lm_headings = ["质量与损失", "写入几何", "汇总统计", "逐样本 AE 重构与指标对照"]
+    assert [h.value for h in app.subheader] == lm_headings
+    assert len(_bordered_containers(app)) == 4
+    assert any(caption.value == "用于汇总统计与逐样本对照" for caption in app.sidebar.caption)
+
+    quality_source = "lm-quality-source:lm_test"
+    geometry_source = "lm-geometry-source:lm_test"
+    app.selectbox(quality_source).select("fineweb").run()
     assert not app.exception
-    trend_scope.select(None).run()
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == (
+        [{"fineweb"}] * 8 + [{"Overall"}] * 4
+    )
+    app.selectbox(geometry_source).select("wikipedia").run()
     assert not app.exception
-    quality = next(spec for spec in lm_charts if spec.get("description") == "恢复率与 AE 质量")
-    assert {
-        layer["encoding"]["y"]["datum"] for layer in quality["layer"]
-        if isinstance(mark := layer["mark"], dict) and mark["type"] == "rule"
-    } == {0, 1}
-    lm_bar = next(layer["encoding"] for layer in quality["layer"] if layer["mark"] == "bar")
-    assert lm_bar["y"]["scale"]["domain"] == [0, 1.25]
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == (
+        [{"fineweb"}] * 8 + [{"wikipedia"}] * 4
+    )
+    app.selectbox(quality_source).select(None)
+    app.selectbox(geometry_source).select(None)
+    app.run()
+    assert not app.exception
+
     step = next(widget for widget in app.sidebar.selectbox if widget.label.startswith("run2"))
     assert step.options == ["100", "900"]
     assert step.value == 900
@@ -271,6 +303,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert {"ntp_delta_vs_raw", "ntp_ppl", "ae_gen_len_ratio", "backbone_embed_norm"} <= set(
         summary.columns
     )
+    assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
     lm_text = _rendered_text(app)
     assert "参考原文" in lm_text
     assert "AE sample reconstructed by run2." in lm_text
@@ -279,22 +312,75 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
         widget for widget in app.checkbox if widget.label == "仅看含 AE 生成样例"
     ).value
 
+    lm_run2 = "run:lm:lm_test:run2"
+    app.sidebar.checkbox(lm_run2).uncheck().run()
+    assert not app.exception
+    lm_single_charts = _chart_specs(app)
+    assert len(lm_single_charts) == 5
+    assert [spec["description"] for spec in lm_single_charts] == [
+        "恢复率与 AE 质量", "损失对比（NLL，越低越好）", "有效秩", "余弦相似度", "粗向量 / 词嵌入范数比",
+    ]
+    assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in lm_single_charts)
+    assert len(app.sidebar.selectbox) == 0
+    assert [h.value for h in app.subheader] == lm_headings
+    assert len(_bordered_containers(app)) == 4
+    quality = lm_single_charts[0]
+    assert {
+        layer["encoding"]["y"]["datum"] for layer in quality["layer"]
+        if isinstance(mark := layer["mark"], dict) and mark["type"] == "rule"
+    } == {0, 1}
+    lm_bar = next(layer["encoding"] for layer in quality["layer"] if layer["mark"] == "bar")
+    assert lm_bar["y"]["scale"]["domain"] == [0, 1.25]
+
+    app.selectbox(quality_source).select("fineweb").run()
+    assert not app.exception
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == (
+        [{"fineweb"}] * 2 + [{"Overall"}] * 3
+    )
+    app.selectbox(geometry_source).select("wikipedia").run()
+    assert not app.exception
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == (
+        [{"fineweb"}] * 2 + [{"wikipedia"}] * 3
+    )
+    app.selectbox(quality_source).select(None)
+    app.selectbox(geometry_source).select(None)
+    app.sidebar.checkbox(lm_run2).check().run()
+    assert not app.exception
+
     app.sidebar.radio[0].set_value("qa").run()
     assert not app.exception
     qa_charts = _chart_specs(app)
-    assert len(qa_charts) == 9
-    assert [spec.get("description") for spec in qa_charts[-5:]] == [
+    assert len(qa_charts) == 5
+    assert [spec["description"] for spec in qa_charts] == [
         "EM", "F1", "Easy rate", "Confidence", "Margin",
     ]
-    qa_scores = next(spec for spec in qa_charts if spec.get("description") == "问答 EM / F1")
-    qa_bar = next(layer["encoding"] for layer in qa_scores["layer"] if layer["mark"] == "bar")
-    assert qa_bar["color"]["scale"] == lm_bar["color"]["scale"]
-    assert any(spec.get("description") == "粗读诊断" for spec in qa_charts)
-    for metric in ("EM", "F1"):
-        source_chart = next(spec for spec in qa_charts if spec.get("description") == metric)
-        encoding = next(layer["encoding"] for layer in source_chart["layer"] if layer["mark"] == "bar")
-        assert encoding["x"]["sort"] == ["Overall", "2wiki", "hotpotqa", "musique"]
-        assert encoding["color"]["scale"] == qa_bar["color"]["scale"]
+    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in qa_charts)
+    assert [h.value for h in app.subheader] == ["问答质量与诊断", "汇总统计", "逐题回答合并对照"]
+    assert len(_bordered_containers(app)) == 3
+    assert any(caption.value == "用于汇总统计与逐题对照" for caption in app.sidebar.caption)
+    qa_source = "qa-metrics-source:multihop-gold-dev"
+    app.selectbox(qa_source).select("musique").run()
+    assert not app.exception
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 5
+    app.selectbox(qa_source).select(None).run()
+    assert not app.exception
+    assert qa_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"] == lm_scale
+
+    qa_run2 = "run:qa:multihop-gold-dev:run2"
+    app.sidebar.checkbox(qa_run2).uncheck().run()
+    assert not app.exception
+    qa_filtered_charts = _chart_specs(app)
+    assert len(qa_filtered_charts) == 2
+    qa_bar_headings = ["问答 EM / F1", "粗读诊断"]
+    assert [spec["description"] for spec in qa_filtered_charts] == qa_bar_headings
+    assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in qa_filtered_charts)
+    app.selectbox(qa_source).select("musique").run()
+    assert not app.exception
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 2
+    app.selectbox(qa_source).select(None)
+    app.sidebar.checkbox(qa_run2).check().run()
+    assert not app.exception
+
     assert QA_METRICS.keys() <= set(app.dataframe[0].value.columns)
     details = app.dataframe[1].value
     assert list(details.columns) == ["run", "step", "EM", "F1", "confidence", "margin", "easy"]
@@ -315,7 +401,15 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     output = next(widget for widget in app.sidebar.selectbox if "musique-dev-ext" in widget.options)
     output.select("musique-dev-ext").run()
     assert not app.exception
-    assert len(app.get("vega_lite_chart")) == 2
+    qa_single_charts = _chart_specs(app)
+    assert len(qa_single_charts) == 2
+    assert [spec["description"] for spec in qa_single_charts] == qa_bar_headings
+    assert len(_bordered_containers(app)) == 3
+    assert all(widget.label != "查看范围" for widget in app.selectbox)
+    qa_bar = next(
+        layer["encoding"] for layer in qa_single_charts[0]["layer"] if layer["mark"] == "bar"
+    )
+    assert qa_bar["color"]["scale"] == lm_scale
     assert len(app.sidebar.selectbox) == 1
     assert "Where was the answer found?" in _rendered_text(app)
     assert any("details.jsonl" in block.value and "run10" in block.value for block in app.info)

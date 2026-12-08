@@ -44,18 +44,7 @@ LM_GEOMETRY = (
     ("余弦相似度", {"inter_chunk_cos": "块间", "intra_chunk_cos": "块内"}, ()),
     ("粗向量 / 词嵌入范数比", {"coarse_to_embed_norm_ratio": "范数比"}, (1,)),
 )
-LM_SOURCE_METRICS = {
-    "ntp_recovery": "NTP 恢复率",
-    "ntp_loss": "NTP 损失（NLL）",
-    "ae_loss": "AE 损失（NLL）",
-    "ae_token_acc": "AE 词元准确率",
-    "ae_gen_rouge_l": "ROUGE-L",
-    "ae_gen_token_f1": "Token F1",
-    "ae_gen_number_recall": "Number Recall",
-    "coarse_effective_rank": "有效秩",
-    "inter_chunk_cos": "块间余弦相似度",
-}
-LM_TRENDS = (
+LM_QUALITY_LOSS_TRENDS = (
     ("stage0_loss", "Stage 0 损失（NLL）", False, ()),
     ("ntp_recovery", LM_QUALITY["ntp_recovery"], True, (0, 1)),
     ("ntp_loss", "NTP 损失（NLL）", False, ()),
@@ -64,11 +53,14 @@ LM_TRENDS = (
     ("ae_gen_rouge_l", LM_QUALITY["ae_gen_rouge_l"], True, ()),
     ("ae_gen_token_f1", LM_QUALITY["ae_gen_token_f1"], True, ()),
     ("ae_gen_number_recall", LM_QUALITY["ae_gen_number_recall"], True, ()),
-    ("coarse_effective_rank", LM_SOURCE_METRICS["coarse_effective_rank"], False, ()),
-    ("inter_chunk_cos", LM_SOURCE_METRICS["inter_chunk_cos"], False, ()),
-    ("intra_chunk_cos", "块内余弦相似度", False, ()),
-    ("coarse_to_embed_norm_ratio", "粗向量 / 词嵌入范数比", False, (1,)),
 )
+LM_GEOMETRY_TRENDS = (
+    ("coarse_effective_rank", "有效秩", False, ()),
+    ("coarse_to_embed_norm_ratio", "粗向量 / 词嵌入范数比", False, (1,)),
+    ("inter_chunk_cos", "块间余弦相似度", False, ()),
+    ("intra_chunk_cos", "块内余弦相似度", False, ()),
+)
+LM_TRENDS = (*LM_QUALITY_LOSS_TRENDS, *LM_GEOMETRY_TRENDS)
 QA_SCORES = {"em": "EM", "f1": "F1"}
 QA_DIAGNOSTICS = {"easy_rate": "Easy rate", "confidence": "Confidence", "margin": "Margin"}
 
@@ -256,15 +248,6 @@ def _metric_points(entries, metrics, source=None):
     return rows
 
 
-def _source_metric_points(entries, metric, sources):
-    return [
-        row for source in (None, *sources)
-        for row in _metric_points(
-            entries, {metric: "Overall" if source is None else source}, source=source,
-        )
-    ]
-
-
 def _y_encoding(rows, percent):
     encoding = {"field": "value", "type": "quantitative", "title": None}
     if percent:
@@ -341,91 +324,89 @@ def _trend_chart(title, rows, colors, percent=False, references=()):
     })
 
 
-def _trend_source(sources, key):
+def _source_scope(sources, key, label="查看范围"):
     if len(sources) <= 1:
         return None
     return st.selectbox(
-        "趋势范围", [None, *sources],
+        label, [None, *sources],
         format_func=lambda value: "overall" if value is None else value,
         key=key,
     )
 
 
+def _render_trend_grid(history, specs, colors, *, source=None, columns=2):
+    for start in range(0, len(specs), columns):
+        for column, (metric, title, percent, references) in zip(
+            st.columns(columns), specs[start : start + columns], strict=False
+        ):
+            with column:
+                rows = _metric_points(history, {metric: title}, source=source)
+                _trend_chart(title, rows, colors, percent=percent, references=references)
+
+
 def _render_lm_charts(entries, colors, history):
-    _bar_chart("恢复率与 AE 质量", _metric_points(entries, LM_QUALITY), colors, LM_QUALITY.values(),
-               percent=True, references=(0, 1))
-    _bar_chart("损失对比（NLL，越低越好）", _metric_points(entries, LM_LOSSES), colors, LM_LOSSES.values())
-    st.subheader("写入几何")
-    for column, (title, metrics, references) in zip(st.columns(3), LM_GEOMETRY, strict=True):
-        with column:
-            _bar_chart(title, _metric_points(entries, metrics), colors, metrics.values(),
-                       references=references, height=165)
+    sources = _sources(history or entries)
+    output_id = entries[0]["output_id"]
+    with st.container(border=True):
+        st.subheader("质量与损失")
+        source = _source_scope(sources, f"lm-quality-source:{output_id}")
+        if history:
+            _render_trend_grid(history, LM_QUALITY_LOSS_TRENDS, colors, source=source)
+        else:
+            _bar_chart("恢复率与 AE 质量", _metric_points(entries, LM_QUALITY, source=source),
+                       colors, LM_QUALITY.values(), percent=True, references=(0, 1))
+            _bar_chart("损失对比（NLL，越低越好）", _metric_points(entries, LM_LOSSES, source=source),
+                       colors, LM_LOSSES.values())
 
-    sources = _sources(entries)
-    if len(sources) > 1:
-        st.subheader("分来源对比")
-        metric = st.selectbox("来源对比指标", list(LM_SOURCE_METRICS), format_func=LM_SOURCE_METRICS.__getitem__)
-        categories = ["Overall", *sources]
-        rows = _source_metric_points(entries, metric, sources)
-        _bar_chart(LM_SOURCE_METRICS[metric], rows, colors, categories, percent=metric in LM_QUALITY,
-                   references=(0, 1) if metric == "ntp_recovery" else ())
-
-    if history:
-        st.subheader("多步数趋势")
-        trend_source = _trend_source(_sources(history), f"lm-trend-source:{entries[0]['output_id']}")
-        for start in range(0, len(LM_TRENDS), 2):
-            for column, (metric, title, percent, references) in zip(
-                st.columns(2), LM_TRENDS[start : start + 2], strict=False
-            ):
+    with st.container(border=True):
+        st.subheader("写入几何")
+        source = _source_scope(sources, f"lm-geometry-source:{output_id}")
+        if history:
+            _render_trend_grid(history, LM_GEOMETRY_TRENDS, colors, source=source)
+        else:
+            for column, (title, metrics, references) in zip(st.columns(3), LM_GEOMETRY, strict=True):
                 with column:
-                    rows = _metric_points(history, {metric: title}, source=trend_source)
-                    _trend_chart(title, rows, colors, percent=percent, references=references)
+                    _bar_chart(title, _metric_points(entries, metrics, source=source), colors, metrics.values(),
+                               references=references, height=165)
 
 
 def _render_qa_charts(entries, colors, history):
-    _bar_chart("问答 EM / F1", _metric_points(entries, QA_SCORES), colors, QA_SCORES.values(), percent=True)
-    _bar_chart("粗读诊断", _metric_points(entries, QA_DIAGNOSTICS),
-               colors, QA_DIAGNOSTICS.values(), percent=True)
-
-    sources = _sources(entries)
-    if len(sources) > 1:
-        st.subheader("分来源对比")
-        categories = ["Overall", *sources]
-        for column, (metric, label) in zip(st.columns(2), QA_SCORES.items(), strict=True):
-            with column:
-                rows = _source_metric_points(entries, metric, sources)
-                _bar_chart(label, rows, colors, categories, percent=True)
-
-    if history:
-        st.subheader("多步数趋势")
-        trend_source = _trend_source(_sources(history), f"qa-trend-source:{entries[0]['output_id']}")
-        for metrics in (QA_SCORES, QA_DIAGNOSTICS):
-            for column, (metric, label) in zip(st.columns(len(metrics)), metrics.items(), strict=True):
-                with column:
-                    rows = _metric_points(history, {metric: label}, source=trend_source)
-                    _trend_chart(label, rows, colors, percent=True)
+    sources = _sources(history or entries)
+    output_id = entries[0]["output_id"]
+    with st.container(border=True):
+        st.subheader("问答质量与诊断")
+        source = _source_scope(sources, f"qa-metrics-source:{output_id}")
+        if history:
+            for metrics in (QA_SCORES, QA_DIAGNOSTICS):
+                for column, (metric, label) in zip(st.columns(len(metrics)), metrics.items(), strict=True):
+                    with column:
+                        _trend_chart(label, _metric_points(history, {metric: label}, source=source),
+                                     colors, percent=True)
+        else:
+            _bar_chart("问答 EM / F1", _metric_points(entries, QA_SCORES, source=source),
+                       colors, QA_SCORES.values(), percent=True)
+            _bar_chart("粗读诊断", _metric_points(entries, QA_DIAGNOSTICS, source=source),
+                       colors, QA_DIAGNOSTICS.values(), percent=True)
 
 
 def _render_statistics(entries):
-    st.subheader("汇总统计")
-    source = st.selectbox(
-        "查看范围", [None, *_sources(entries)],
-        format_func=lambda value: "overall" if value is None else value,
-    )
-    rows = []
-    for entry in entries:
-        rows.append({
-            "run": entry["run_name"], "step": entry["step"],
-            **_encoding_settings(entry["summary"]["config"]), **_stats(entry, source),
-        })
-    st.dataframe(rows, hide_index=True)
-
-    with st.expander("评估配置与目录"):
+    with st.container(border=True):
+        st.subheader("汇总统计")
+        source = _source_scope(_sources(entries), f"stats-source:{entries[0]['task']}:{entries[0]['output_id']}")
+        rows = []
         for entry in entries:
-            summary = entry["summary"]
-            st.markdown(f"**{entry['run_name']} · step {entry['step']}**")
-            st.text(str(entry["directory"]))
-            st.json({key: summary[key] for key in ("checkpoint", "config", "inputs")}, expanded=False)
+            rows.append({
+                "run": entry["run_name"], "step": entry["step"],
+                **_encoding_settings(entry["summary"]["config"]), **_stats(entry, source),
+            })
+        st.dataframe(rows, hide_index=True)
+
+        with st.expander("评估配置与目录"):
+            for entry in entries:
+                summary = entry["summary"]
+                st.markdown(f"**{entry['run_name']} · step {entry['step']}**")
+                st.text(str(entry["directory"]))
+                st.json({key: summary[key] for key in ("checkpoint", "config", "inputs")}, expanded=False)
 
 
 def _group_details(entries):
@@ -462,90 +443,91 @@ def _show_references(title, texts_by_run):
 
 
 def render_lm_samples(entries):
-    st.subheader("逐样本 AE 重构与指标对照")
-    groups = _group_details(entries)
-    if not groups:
-        return
-    scope = entries[0]["output_id"]
-    first_run = entries[0]["run_name"]
-    references = {key: rows.get(first_run, next(iter(rows.values()))) for key, rows in groups.items()}
-    source_col, search_col, sort_col = st.columns([1, 2, 2])
-    source = source_col.selectbox(
-        "样本来源", [None, *sorted({key[0] for key in groups})],
-        format_func=lambda value: value if value is not None else "全部",
-        key=f"lm-sample-source:{scope}",
-    )
-    query = search_col.text_input("搜索样本 ID 或标题", key=f"lm-sample-query:{scope}").strip().casefold()
-    order = sort_col.selectbox(
-        "样本排序", ["index", "ae_gen_rouge_l", "ntp_recovery"],
-        format_func=lambda value: value if value == "index" else f"首个 run 的 {value}（降序）",
-        key=f"lm-sample-order:{scope}",
-    )
-    generated = {
-        key for key, rows in groups.items() if any("ae_prediction" in row for row in rows.values())
-    }
-    only_generated = bool(generated) and st.checkbox(
-        "仅看含 AE 生成样例", value=True, key=f"lm-sample-generated:{scope}",
-    )
-    candidates = [
-        key for key, row in references.items()
-        if (source is None or key[0] == source)
-        and (not only_generated or key in generated)
-        and (query in str(key[1]).casefold() or query in (row.get("title") or "").casefold())
-    ]
-    candidates.sort(key=lambda key: (references[key]["index"], key))
-    if order != "index":
-        # 未评该样本或指标为空的记录排在有数值的记录之后。
-        scores = {key: groups[key].get(first_run, {}).get(order) for key in candidates}
-        candidates.sort(key=lambda key: float("-inf") if scores[key] is None else scores[key], reverse=True)
-    if not candidates:
-        st.info("当前筛选条件下没有样本。")
-        return
-    sample = st.selectbox(
-        "样本", candidates,
-        format_func=lambda key: f'{references[key]["index"]} · {key[0]} · {key[1]}'
-        + (f' · {references[key]["title"]}' if references[key].get("title") else ""),
-        key=f"lm-sample:{scope}",
-    )
-    selected = groups[sample]
-    row = references[sample]
-    st.text(f'index {row["index"]} · {row["source"]} · {row["id"]}')
-    if row.get("title"):
-        st.text(row["title"])
-
-    generation_metrics = {
-        "ae_gen_rouge_l": "ROUGE-L", "ae_gen_token_f1": "Token F1",
-        "ae_gen_number_recall": "Number Recall", "ae_gen_len_ratio": "Len Ratio",
-    }
-    metadata = {"index", "id", "source", "title", "ae_reference", "ae_prediction"}
-    st.dataframe([
-        {
-            "run": run, "step": entry["step"],
-            **{key: value for key, value in selected[run].items()
-               if key not in metadata and key not in generation_metrics},
+    with st.container(border=True):
+        st.subheader("逐样本 AE 重构与指标对照")
+        groups = _group_details(entries)
+        if not groups:
+            return
+        scope = entries[0]["output_id"]
+        first_run = entries[0]["run_name"]
+        references = {key: rows.get(first_run, next(iter(rows.values()))) for key, rows in groups.items()}
+        source_col, search_col, sort_col = st.columns([1, 2, 2])
+        source = source_col.selectbox(
+            "样本来源", [None, *sorted({key[0] for key in groups})],
+            format_func=lambda value: value if value is not None else "全部",
+            key=f"lm-sample-source:{scope}",
+        )
+        query = search_col.text_input("搜索样本 ID 或标题", key=f"lm-sample-query:{scope}").strip().casefold()
+        order = sort_col.selectbox(
+            "样本排序", ["index", "ae_gen_rouge_l", "ntp_recovery"],
+            format_func=lambda value: value if value == "index" else f"首个 run 的 {value}（降序）",
+            key=f"lm-sample-order:{scope}",
+        )
+        generated = {
+            key for key, rows in groups.items() if any("ae_prediction" in row for row in rows.values())
         }
-        for entry in entries if (run := entry["run_name"]) in selected
-    ], hide_index=True)
-    if sample not in generated:
-        return
+        only_generated = bool(generated) and st.checkbox(
+            "仅看含 AE 生成样例", value=True, key=f"lm-sample-generated:{scope}",
+        )
+        candidates = [
+            key for key, row in references.items()
+            if (source is None or key[0] == source)
+            and (not only_generated or key in generated)
+            and (query in str(key[1]).casefold() or query in (row.get("title") or "").casefold())
+        ]
+        candidates.sort(key=lambda key: (references[key]["index"], key))
+        if order != "index":
+            # 未评该样本或指标为空的记录排在有数值的记录之后。
+            scores = {key: groups[key].get(first_run, {}).get(order) for key in candidates}
+            candidates.sort(key=lambda key: float("-inf") if scores[key] is None else scores[key], reverse=True)
+        if not candidates:
+            st.info("当前筛选条件下没有样本。")
+            return
+        sample = st.selectbox(
+            "样本", candidates,
+            format_func=lambda key: f'{references[key]["index"]} · {key[0]} · {key[1]}'
+            + (f' · {references[key]["title"]}' if references[key].get("title") else ""),
+            key=f"lm-sample:{scope}",
+        )
+        selected = groups[sample]
+        row = references[sample]
+        st.text(f'index {row["index"]} · {row["source"]} · {row["id"]}')
+        if row.get("title"):
+            st.text(row["title"])
 
-    _show_references("参考原文", {
-        run: row["ae_reference"] for run, row in selected.items() if "ae_reference" in row
-    })
-    st.markdown("**AE 重构输出**")
-    for entry in entries:
-        run = entry["run_name"]
-        row = selected.get(run, {})
-        st.caption(run)
-        if "ae_prediction" not in row:
-            st.text("该 run 没有此样本的 AE 生成结果。")
-            continue
-        st.code(row["ae_prediction"] or "（空输出）", language=None, wrap_lines=True)
-        values = []
-        for metric, label in generation_metrics.items():
-            value = row.get(metric)
-            values.append(f"{label} {value:.3f}" if value is not None else f"{label} —")
-        st.caption(" · ".join(values))
+        generation_metrics = {
+            "ae_gen_rouge_l": "ROUGE-L", "ae_gen_token_f1": "Token F1",
+            "ae_gen_number_recall": "Number Recall", "ae_gen_len_ratio": "Len Ratio",
+        }
+        metadata = {"index", "id", "source", "title", "ae_reference", "ae_prediction"}
+        st.dataframe([
+            {
+                "run": run, "step": entry["step"],
+                **{key: value for key, value in selected[run].items()
+                   if key not in metadata and key not in generation_metrics},
+            }
+            for entry in entries if (run := entry["run_name"]) in selected
+        ], hide_index=True)
+        if sample not in generated:
+            return
+
+        _show_references("参考原文", {
+            run: row["ae_reference"] for run, row in selected.items() if "ae_reference" in row
+        })
+        st.markdown("**AE 重构输出**")
+        for entry in entries:
+            run = entry["run_name"]
+            row = selected.get(run, {})
+            st.caption(run)
+            if "ae_prediction" not in row:
+                st.text("该 run 没有此样本的 AE 生成结果。")
+                continue
+            st.code(row["ae_prediction"] or "（空输出）", language=None, wrap_lines=True)
+            values = []
+            for metric, label in generation_metrics.items():
+                value = row.get(metric)
+                values.append(f"{label} {value:.3f}" if value is not None else f"{label} —")
+            st.caption(" · ".join(values))
 
 
 def _qa_status_matches(rows, status):
@@ -559,59 +541,60 @@ def _qa_status_matches(rows, status):
 
 
 def render_qa_samples(entries):
-    st.subheader("逐题回答合并对照")
-    groups = _group_details(entries)
-    if not groups:
-        return
-    scope = entries[0]["output_id"]
-    references = {key: next(iter(rows.values())) for key, rows in groups.items()}
-    source_col, status_col, query_col = st.columns([1, 2, 2])
-    source = source_col.selectbox(
-        "题目来源", [None, *sorted({key[0] for key in groups})],
-        format_func=lambda value: value if value is not None else "全部",
-        key=f"qa-sample-source:{scope}",
-    )
-    status = status_col.selectbox(
-        "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
-        help="答错指至少一个预测的 EM 为 0。分歧指不同 run 的预测文本或 EM 有差异。",
-        key=f"qa-sample-status:{scope}",
-    )
-    query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
-    candidates = [
-        key for key, row in references.items()
-        if (source is None or key[0] == source)
-        and query in row["question"].casefold()
-        and _qa_status_matches(groups[key], status)
-    ]
-    candidates.sort(key=lambda key: (references[key]["index"], key))
-    if not candidates:
-        st.info("当前筛选条件下没有题目。")
-        return
-    sample = st.selectbox(
-        "题目", candidates,
-        format_func=lambda key: f'{key[0]} · {key[1]} · {references[key]["question"]}',
-        key=f"qa-sample:{scope}",
-    )
-    selected = groups[sample]
-    st.text(references[sample]["question"])
-    _show_references("参考答案", {
-        run: "\n".join(row["references"]) for run, row in selected.items()
-    })
-    table = []
-    for entry in entries:
-        run = entry["run_name"]
-        st.caption(run)
-        if run not in selected:
-            st.text("该 run 没有此题的回答记录。")
-            continue
-        answer = selected[run]
-        st.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
-        table.append({
-            "run": run, "step": entry["step"], "EM": answer["em"], "F1": answer["f1"],
-            "confidence": answer.get("confidence"), "margin": answer.get("margin"),
-            "easy": answer.get("easy"),
+    with st.container(border=True):
+        st.subheader("逐题回答合并对照")
+        groups = _group_details(entries)
+        if not groups:
+            return
+        scope = entries[0]["output_id"]
+        references = {key: next(iter(rows.values())) for key, rows in groups.items()}
+        source_col, status_col, query_col = st.columns([1, 2, 2])
+        source = source_col.selectbox(
+            "题目来源", [None, *sorted({key[0] for key in groups})],
+            format_func=lambda value: value if value is not None else "全部",
+            key=f"qa-sample-source:{scope}",
+        )
+        status = status_col.selectbox(
+            "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
+            help="答错指至少一个预测的 EM 为 0。分歧指不同 run 的预测文本或 EM 有差异。",
+            key=f"qa-sample-status:{scope}",
+        )
+        query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
+        candidates = [
+            key for key, row in references.items()
+            if (source is None or key[0] == source)
+            and query in row["question"].casefold()
+            and _qa_status_matches(groups[key], status)
+        ]
+        candidates.sort(key=lambda key: (references[key]["index"], key))
+        if not candidates:
+            st.info("当前筛选条件下没有题目。")
+            return
+        sample = st.selectbox(
+            "题目", candidates,
+            format_func=lambda key: f'{key[0]} · {key[1]} · {references[key]["question"]}',
+            key=f"qa-sample:{scope}",
+        )
+        selected = groups[sample]
+        st.text(references[sample]["question"])
+        _show_references("参考答案", {
+            run: "\n".join(row["references"]) for run, row in selected.items()
         })
-    st.dataframe(table, hide_index=True)
+        table = []
+        for entry in entries:
+            run = entry["run_name"]
+            st.caption(run)
+            if run not in selected:
+                st.text("该 run 没有此题的回答记录。")
+                continue
+            answer = selected[run]
+            st.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
+            table.append({
+                "run": run, "step": entry["step"], "EM": answer["em"], "F1": answer["f1"],
+                "confidence": answer.get("confidence"), "margin": answer.get("margin"),
+                "easy": answer.get("easy"),
+            })
+        st.dataframe(table, hide_index=True)
 
 
 def main(argv=None):
@@ -668,6 +651,7 @@ def main(argv=None):
     multiple_steps = any(len(by_step) > 1 for by_step in selected.values())
     if multiple_steps:
         st.sidebar.header("对比步数")
+        st.sidebar.caption("用于汇总统计与逐样本对照" if task == "lm" else "用于汇总统计与逐题对照")
     current = []
     for name, by_step in selected.items():
         steps = sorted(by_step)
