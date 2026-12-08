@@ -1,0 +1,693 @@
+from contextlib import nullcontext
+from dataclasses import replace
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from peft import LoraConfig, get_peft_model
+from torch.nn import functional as F
+from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
+
+from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
+from latent_working_memory.v3_3.exploration import REGIONS, score_subset
+from latent_working_memory.v3_3.exploration.build_subset import assemble_sessions
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention import basis, run, summarize
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention.interventions import (
+    PRESETS,
+    OnlineKVIntervention,
+    apply_l0_intervention,
+    default_groups,
+    scope_layers,
+)
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention.probe import (
+    decode_with_diagnostics,
+    prefill_with_intervention,
+)
+from latent_working_memory.v3_3.exploration.probe import decode, prefill
+from test_exp3_soft_token_geometry import TinyGeometryBackend, strict_json
+from test_probe import REGION_SPANS, tiny_model
+
+
+SOFT = torch.arange(2, 9)
+EVIDENCE = torch.tensor([2, 3, 6])
+DISTRACTORS = torch.tensor([4, 5, 7, 8])
+
+
+def make_basis(lm):
+    n_layers = len(lm.model.layers)
+    h_kv, d = lm.config.num_key_value_heads, lm.model.layers[0].self_attn.head_dim
+    generator = torch.Generator().manual_seed(734)
+    k_mean = torch.randn(n_layers, h_kv, d, generator=generator, dtype=torch.float64) * 0.08
+    v_mean = torch.randn(n_layers, h_kv, d, generator=generator, dtype=torch.float64)
+    v_mean[:, 0] = 0
+    u = torch.linalg.qr(torch.randn(n_layers, h_kv, d, d, generator=generator)).Q[..., :4]
+    return {
+        "h0_mean": torch.zeros(lm.config.hidden_size, dtype=torch.float64),
+        "h0_mean_norm": 2.0,
+        "h0_slot_template": None,
+        "k_mean": k_mean,
+        "k_top4": u.double(),
+        "v_mean": v_mean,
+    }
+
+
+def manual_forward(lm, inputs, soft, spec, fold):
+    """Independent full causal pass with no cache, forward hooks or diagnostic helpers."""
+    hidden = inputs
+    positions = torch.arange(len(inputs))
+    rotary = lm.model.rotary_emb(inputs[None], positions[None])
+    distance = positions[:, None] - positions
+    states = []
+    for index, layer in enumerate(lm.model.layers):
+        attn = layer.self_attn
+        x = layer.input_layernorm(hidden)
+        shape = (len(x), -1, attn.head_dim)
+        q, k, v = [projection(x).view(shape) for projection in (attn.q_proj, attn.k_proj, attn.v_proj)]
+        if lm.config.model_type == "qwen3":
+            q, k = attn.q_norm(q), attn.k_norm(k)
+        k, v = k.transpose(0, 1).contiguous(), v.transpose(0, 1).contiguous()
+
+        if spec.k_mode != "none":
+            center = fold["k_mean"][index].float()[:, None]
+            shift = center
+            if spec.k_mode == "top4":
+                axes = fold["k_top4"][index].float()
+                shift = shift + ((k[:, soft] - center) @ axes) @ axes.mT
+            k[:, soft] = k[:, soft] - spec.lambda_k * shift
+
+        if spec.v_mode != "none":
+            axis = F.normalize(fold["v_mean"][index].float(), dim=-1)[..., None]
+            vectors = v[:, soft]
+            v[:, soft] = vectors - spec.lambda_v * (vectors @ axis) @ axis.mT
+
+        query, keys = apply_rotary_pos_emb(q.transpose(0, 1)[None], k[None], *rotary)
+        groups = attn.num_key_value_groups
+        scores = query[0] @ keys[0].repeat_interleave(groups, 0).mT * attn.scaling
+        masked = distance < 0
+        window = getattr(attn, "sliding_window", lm.config.sliding_window)
+        if window is not None:
+            masked = masked | (distance >= window)
+        scores = scores.masked_fill(masked, -torch.inf)
+        weights = scores.softmax(-1)
+        attended = weights @ v.repeat_interleave(groups, 0)
+        projected = attn.o_proj(attended.transpose(0, 1).flatten(1))
+        residual = hidden + projected
+        output = residual + layer.mlp(layer.post_attention_layernorm(residual))
+        states.append({
+            "input": hidden, "output": output, "k_pre": k, "k": keys[0], "v": v,
+            "weights": weights, "scores": scores, "attended": attended, "projected": projected,
+        })
+        hidden = output
+    return states, lm.get_output_embeddings()(lm.model.norm(hidden[-1]))
+
+
+def assert_layer_diagnostics(actual, telemetry, reference, prefix):
+    weights = reference["weights"][:, -1].mean(0)
+    for name, spans in REGION_SPANS.items():
+        mass = sum(weights[start:end].sum().item() for start, end in spans)
+        assert actual[name] == pytest.approx(mass, abs=1e-6)
+
+    pre = reference["attended"][:, -1].norm(dim=-1).mean()
+    post = reference["projected"][-1].norm()
+    assert actual["pre_o_norm"] == pytest.approx(pre.item(), abs=1e-6)
+    assert actual["post_o_norm"] == pytest.approx(post.item(), abs=1e-6)
+    query_states = reference["input"][len(prefix):]
+    units = F.normalize(query_states, dim=-1)
+    intra = (units @ units.mT)[~torch.eye(len(units), dtype=torch.bool)].mean()
+    assert actual["q_norm"] == pytest.approx(query_states.norm(dim=-1).mean().item())
+    assert actual["q_intra_cosine"] == pytest.approx(intra.item(), abs=1e-6)
+
+    hidden = reference["input"][SOFT].double()
+    cosine = F.cosine_similarity(hidden, prefix[SOFT].double(), dim=-1)
+    delta = (reference["output"][SOFT].double() - hidden).norm(dim=-1) / hidden.norm(dim=-1)
+    assert telemetry["soft_cos_to_l0"] == pytest.approx(cosine.mean().item(), abs=1e-6)
+    assert telemetry["soft_rel_layer_delta"] == pytest.approx(delta.mean().item(), abs=1e-6)
+    assert telemetry["soft_residual_norm"] == pytest.approx(hidden.norm(dim=-1).mean().item())
+    for name, positions in (("soft", SOFT), ("evidence", EVIDENCE), ("distractor", DISTRACTORS)):
+        value = reference["v"][:, positions].double()
+        ratio = value.mean(1).norm(dim=-1) / value.norm(dim=-1).mean(1)
+        assert actual[f"r_bias_{name}"] == pytest.approx(ratio.mean().item())
+        if name == "soft":
+            continue
+        short = name[:2]
+        assert telemetry[f"{short}_cos_to_l0"] == pytest.approx(cosine[positions - 2].mean().item())
+        lse = reference["scores"][:, -1, positions].logsumexp(-1).mean().item()
+        observed = actual[f"{short}_eff_per_token_logit"]
+        if math.isfinite(lse):
+            assert observed == pytest.approx(lse - math.log(len(positions)), abs=1e-6)
+        else:
+            assert observed is None
+
+
+@pytest.mark.parametrize("kind,group", [("mistral", "A1_norm_scale"), ("qwen3", "B4_norm_scale")])
+@torch.inference_mode()
+def test_rms_pre_norm_preserves_l0_kv_while_scale_changes_deeper_residual(kind, group):
+    lm = tiny_model(kind)
+    prefix = torch.randn(9, lm.config.hidden_size) * 4
+    fold = make_basis(lm)
+    fold["h0_mean_norm"] = prefix[SOFT].norm(dim=-1).mean().item()
+    target = fold["h0_mean_norm"] / 8
+    spec = replace(PRESETS[group], norm_target=target)
+    adjusted, metadata = apply_l0_intervention(prefix, SOFT, spec, fold, 1.0)
+    assert metadata == pytest.approx({
+        "l0_norm_scale": 0.125, "l0_target_norm": target,
+        "l0_soft_norm_before": fold["h0_mean_norm"], "l0_soft_norm_after": target,
+    })
+    assert torch.equal(adjusted[:2], prefix[:2])
+    assert torch.equal(adjusted[SOFT], prefix[SOFT] / 8)
+    raw_cache, raw = prefill_with_intervention(
+        lm, prefix, REGION_SPANS, PRESETS["A0_baseline"], fold, chunk_size=3,
+    )
+    cache, telemetry = prefill_with_intervention(
+        lm, adjusted, REGION_SPANS, spec, fold, chunk_size=3,
+    )
+    for actual, expected in zip(cache[0], raw_cache[0], strict=True):
+        torch.testing.assert_close(actual, expected, atol=4e-6, rtol=2e-5)
+    assert telemetry[1]["soft_cos_to_l0"] < raw[1]["soft_cos_to_l0"] - 2e-5
+
+
+@pytest.mark.parametrize("period", [None, 3], ids=["sdcc", "icae"])
+def test_residual_plus_static_exactly_reconstructs_original_soft_inputs(period):
+    prefix = torch.arange(36, dtype=torch.float32).view(9, 4)
+    original = prefix.clone()
+    mean = torch.tensor([0.0, 1.0, -2.0, 3.0], dtype=torch.float64)
+    template = None if period is None else torch.stack([mean + i for i in range(period)])
+    fold = {"h0_mean": mean, "h0_slot_template": template}
+    residual, static = [
+        apply_l0_intervention(prefix, SOFT, PRESETS[name], fold, 1.0, period)[0]
+        for name in ("A2_residual", "A2_static")
+    ]
+    expected = mean.expand(7, -1) if period is None else template[torch.arange(7) % period]
+    assert torch.equal(static[SOFT], expected)
+    assert torch.equal(residual[SOFT] + static[SOFT], prefix[SOFT])
+    assert torch.equal(residual[:2], prefix[:2])
+    assert torch.equal(static[:2], prefix[:2])
+    assert torch.equal(prefix, original)
+
+
+@pytest.mark.parametrize("kind", ["mistral", "qwen3"])
+@pytest.mark.parametrize("disabled", [False, True], ids=["active", "disabled"])
+@pytest.mark.parametrize("mode,strength", [("v", 1.0), ("v", 0.5), ("mean", 1.0), ("top4", 0.5)])
+@torch.inference_mode()
+def test_chunked_online_debias_matches_independent_forward(kind, disabled, mode, strength):
+    lm = tiny_model(kind, window=5 if kind == "mistral" else None)
+    decoder = get_peft_model(lm, LoraConfig(
+        r=3, lora_alpha=7, target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "down_proj"],
+        task_type="CAUSAL_LM", init_lora_weights=False,
+    )).eval()
+    inputs = torch.randn(12, lm.config.hidden_size)
+    prefix, suffix = inputs[:9], inputs[9:]
+    fold = make_basis(lm)
+    baseline = PRESETS["B0_baseline"]
+    spec = (replace(PRESETS["B1_v_all"], lambda_v=strength) if mode == "v"
+            else replace(PRESETS["B2_k_l0_6"], k_mode=mode, lambda_k=strength))
+    with decoder.disable_adapter() if disabled else nullcontext():
+        raw, _ = manual_forward(lm, inputs, SOFT, baseline, fold)
+        expected, logits = manual_forward(lm, inputs, SOFT, spec, fold)
+
+        attention_chunks = []
+        layer_inputs = []
+
+        def capture_attention(_, args, output):
+            weights = output[1][0]
+            attention_chunks.append(F.pad(weights, (0, len(prefix) - weights.shape[-1])))
+
+        def capture_hidden(_, args, kwargs):
+            layer_inputs.append((args[0] if args else kwargs["hidden_states"])[0])
+
+        attention = lm.model.layers[0].self_attn
+        handle = attention.register_forward_hook(capture_attention)
+        hidden_handle = lm.model.layers[1].register_forward_pre_hook(capture_hidden, with_kwargs=True)
+        try:
+            cache, telemetry = prefill_with_intervention(
+                decoder, prefix, REGION_SPANS, spec, fold, chunk_size=3,
+            )
+        finally:
+            handle.remove()
+            hidden_handle.remove()
+        observed_hidden = torch.cat(layer_inputs)
+        observed_weights = torch.cat(attention_chunks, dim=-2)
+        if mode == "v":
+            torch.testing.assert_close(observed_weights, raw[0]["weights"][:, :9, :9])
+            torch.testing.assert_close(cache[0][0][0], raw[0]["k"][:, :9])
+            assert not torch.allclose(cache[0][1][0], raw[0]["v"][:, :9])
+        else:
+            torch.testing.assert_close(cache[0][1][0], raw[0]["v"][:, :9])
+            assert not torch.allclose(cache[0][0][0], raw[0]["k"][:, :9])
+        torch.testing.assert_close(observed_weights, expected[0]["weights"][:, :9, :9])
+        torch.testing.assert_close(observed_hidden, expected[1]["input"][:9])
+        assert not torch.allclose(observed_hidden, raw[1]["input"][:9])
+
+        result = decode_with_diagnostics(
+            decoder, prefix, suffix, REGION_SPANS, 0, 1, spec=spec, fold_basis=fold,
+            vocab_mean_norm=1.0, capture_q_hidden=True, chunk_size=3,
+        )
+
+    torch.testing.assert_close(result.first_logits, logits)
+    for index, row in enumerate(expected):
+        keys, values = cache[index]
+        torch.testing.assert_close(keys[0], row["k"][:, :9])
+        torch.testing.assert_close(values[0], row["v"][:, :9])
+        torch.testing.assert_close(result.q_hidden_states[index], row["input"][9:])
+        assert_layer_diagnostics(result.layers[index], telemetry[index], row, prefix)
+
+
+def test_hook_context_removes_handles_after_exception():
+    lm = tiny_model("qwen3")
+    spec = PRESETS["B3_kv_all"].resolve_for_method("sdcc")
+    attn = lm.model.layers[0].self_attn
+    with pytest.raises(RuntimeError, match="stop prefill"):
+        with OnlineKVIntervention(lm, SOFT, spec, make_basis(lm)) as online:
+            online.set_chunk(2, 4)
+            assert attn.k_norm._forward_hooks and attn.v_proj._forward_hooks
+            assert not attn.k_proj._forward_hooks
+            raise RuntimeError("stop prefill")
+    for layer in lm.model.layers:
+        assert not layer.self_attn.k_norm._forward_hooks
+        assert not layer.self_attn.v_proj._forward_hooks
+
+
+@pytest.mark.parametrize("kind,window", [("mistral", None), ("mistral", 5), ("qwen3", None)])
+def test_baseline_matches_shared_decode_bit_for_bit(kind, window):
+    lm = tiny_model(kind, window=window)
+    inputs = torch.randn(12, lm.config.hidden_size)
+    prefix, suffix = inputs[:9], inputs[9:]
+    cache = prefill(lm, prefix, chunk_size=3)
+    raw = decode(lm, prefix, suffix, REGION_SPANS, 7, 4, vocab_size=31, gamma=0.0, prefix_cache=cache)
+    actual = decode_with_diagnostics(
+        lm, prefix, suffix, REGION_SPANS, 7, 4, spec=PRESETS["A0_baseline"],
+        fold_basis=make_basis(lm), vocab_mean_norm=1.0, vocab_size=31, chunk_size=3,
+    )
+    assert actual.token_ids == raw.token_ids
+    assert actual.delta_eos == raw.delta_eos
+    assert actual.stop_reason == raw.stop_reason
+    assert torch.equal(actual.first_logits, raw.first_logits)
+    for left, right in zip(actual.layers, raw.layers, strict=True):
+        assert [left[name] for name in REGIONS] == [right[name] for name in REGIONS]
+
+
+def test_regions_cannot_affect_the_joint_intervention():
+    lm = tiny_model("qwen3")
+    inputs = torch.randn(12, lm.config.hidden_size)
+    fold = make_basis(lm)
+    fold["h0_slot_template"] = inputs[:3].double()
+    spec = replace(PRESETS["B3_kv_all"].resolve_for_method("icae"), l0_mode="l0_residual")
+    repartitioned = {**REGION_SPANS, "evidence_soft": [(2, 9)], "distractor_soft": []}
+    results = [
+        decode_with_diagnostics(
+            lm, inputs[:9], inputs[9:], regions, 7, 3, spec=spec, fold_basis=fold,
+            vocab_mean_norm=1.0, slot_period=3, capture_q_hidden=True, chunk_size=3,
+        )
+        for regions in (REGION_SPANS, repartitioned)
+    ]
+    a, b = results
+    assert a.token_ids == b.token_ids
+    assert a.delta_eos == b.delta_eos
+    assert torch.equal(a.first_logits, b.first_logits)
+    for i, (left, right) in enumerate(zip(a.layers, b.layers, strict=True)):
+        assert torch.equal(a.q_hidden_states[i], b.q_hidden_states[i])
+        for field in ("soft_cos_to_l0", "soft_residual_norm", "soft_rel_layer_delta", "r_bias_soft"):
+            assert left[field] == right[field]
+        assert left["distractor_soft"] > 0 and right["distractor_soft"] == 0
+
+
+class TinyInterventionBackend(TinyGeometryBackend):
+    def __init__(self, method):
+        super().__init__(method)
+        self.eos_id = 3
+        self.model = SimpleNamespace(mem_size=4)
+        self.tokenizer = self.Tokenizer()
+
+    class Tokenizer:
+        def decode(self, token_ids, skip_special_tokens):
+            assert token_ids and skip_special_tokens
+            return "April"
+
+
+@pytest.fixture
+def subset_fixture(tmp_path):
+    answerable, guards = ["q0", "q1", "q2", "q3"], ["g0_abs", "g1_abs"]
+    sessions = {
+        "q0": ["core 0", "shared answers", "with guard 1", "kept distractor", "with later answer"],
+        "q1": ["with guard 0", "shared answers", "kept distractor"],
+        "q2": ["core 2", "distractor 2"],
+        "q3": ["with later answer", "distractor 3"],
+        "g0_abs": ["guard core", "with guard 0"],
+        "g1_abs": ["with guard 1", "guard distractor"],
+    }
+    subset = {"answerable": {"tiny-icae": answerable, "tiny-sdcc": answerable},
+              "guards": guards, "questions": {}}
+    oracle, full = [], []
+    for index, (qid, contents) in enumerate(sessions.items()):
+        turns = [[{"role": "assistant" if (qid, j) == ("q1", 2) else "user", "content": text}]
+                 for j, text in enumerate(contents)]
+        dates = [f"2026/04/{index + j + 1:02d}" for j in range(len(turns))]
+        category = "single-session-user"
+        row = {
+            "question_id": qid, "question": f"When did {qid} happen?", "question_type": category,
+            "answer": "April", "question_date": "2026/05/20",
+        }
+        subset["questions"][qid] = {
+            "core": [0], "distractors": list(range(1, len(turns))), "question_type": category,
+        }
+        oracle.append(dict(row, haystack_sessions=turns[:1], haystack_dates=["2026/04/01"]))
+        full.append(dict(row, haystack_sessions=turns, haystack_dates=dates))
+    (tmp_path / "subset.json").write_text(json.dumps(subset), encoding="utf-8")
+    for name, records in (("oracle", oracle), ("s_cleaned", full)):
+        (tmp_path / f"longmemeval_{name}.json").write_text(json.dumps(records), encoding="utf-8")
+    return subset
+
+
+def fixture_assembler(directory, subset):
+    oracle, full = [
+        {sample.id: sample for sample in load_longmemeval(split, directory)}
+        for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
+    ]
+
+    def assemble(qid, k):
+        return assemble_sessions(oracle[qid], full[qid], subset["questions"][qid], k)
+
+    return assemble
+
+
+def assert_covariance_basis(fold, name, index, expected):
+    mean = fold[f"{name}_mean"][index]
+    u = fold[f"{name}_top4"][index]
+    torch.testing.assert_close(mean, expected.mean(dim=1), atol=5e-7, rtol=0)
+    assert mean.dtype == u.dtype == torch.float64
+    torch.testing.assert_close(u.mT @ u, torch.eye(4, dtype=u.dtype).expand_as(u.mT @ u))
+    centered = expected - expected.mean(dim=1, keepdim=True)
+    covariance = centered.mT @ centered / centered.shape[1]
+    actual = (u.mT @ covariance @ u).diagonal(dim1=-2, dim2=-1)
+    values = torch.linalg.eigvalsh(covariance)[:, -4:].flip(-1)
+    torch.testing.assert_close(actual, values, atol=5e-7, rtol=0)
+
+
+@pytest.mark.parametrize("method", ["icae", "sdcc"])
+@torch.inference_mode()
+def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path, subset_fixture):
+    assemble = fixture_assembler(tmp_path, subset_fixture)
+    backend = TinyInterventionBackend(method)
+    checkpoint = f"tiny-{method}"
+    compression = "cr4" if method == "icae" else "dynamic"
+    bundle = basis.fit_basis(
+        backend, subset_fixture, assemble, method, "tiny", checkpoint, compression, "s",
+        basis_max_questions=1, chunk_size=4,
+    )
+    assert bundle["format_version"] == 1
+    assert bundle["summary"]["answerable_folds"] == [["q0", "q2"], ["q1", "q3"]]
+    assert bundle["summary"]["guard_folds"] == [["g0_abs"], ["g1_abs"]]
+    assert bundle["summary"]["fit_ids"] == [["q0"], ["q1"]]
+    assert bundle["summary"]["fold_soft_token_counts"] == [6, 3]
+    assert len(bundle["summary"]["overlap_hashes"]) == 4
+    assert len(backend.encoded) == 2
+    assert bundle["question_to_fold"] == {
+        "q0": 0, "q2": 0, "g0_abs": 0, "q1": 1, "q3": 1, "g1_abs": 1,
+    }
+    complete, fold_map, _ = basis.basis_split(subset_fixture, checkpoint, assemble)
+    assert complete["fit_ids"] == [["q0", "q2"], ["q1", "q3"]]
+    assert complete["overlap_hashes"] == bundle["summary"]["overlap_hashes"]
+    assert fold_map == bundle["question_to_fold"]
+    for qid, eval_fold in fold_map.items():
+        assert basis.basis_for_question(bundle, qid) is bundle["folds"][1 - eval_fold]
+
+    folds = bundle["folds"]
+    for qid, fold, allowed_positions in (
+        ("q0", folds[0], [2, 3, 4, 11, 12, 13]),
+        ("q1", folds[1], [8, 9, 10]),
+    ):
+        item, order = assemble(qid, "all")
+        texts = {i: format_history(replace(item, sessions=(s,)))
+                 for i, s in zip(order, item.sessions, strict=True)}
+        history = backend.encode(texts, order, {0}, {}, None)
+        prefix, _, _ = backend.prepare(history, format_question(item), 0)
+        selected = prefix[allowed_positions].double()
+        assert fold["h0_mean"].dtype == torch.float64
+        torch.testing.assert_close(fold["h0_mean"], selected.mean(0))
+        assert fold["h0_mean_norm"] == pytest.approx(selected.norm(dim=-1).mean().item())
+        if method == "icae":
+            assert bundle["slot_period"] == 4
+            expected = torch.cat((selected.view(-1, 3, selected.shape[-1]).mean(0),
+                                  selected.mean(0, keepdim=True)))
+            torch.testing.assert_close(fold["h0_slot_template"], expected)
+        else:
+            assert bundle["slot_period"] is None and fold["h0_slot_template"] is None
+
+        reference, _ = manual_forward(backend.decoder, prefix, (), PRESETS["A0_baseline"], {})
+        for layer, row in enumerate(reference):
+            assert_covariance_basis(fold, "k", layer, row["k_pre"][:, allowed_positions].double())
+            assert_covariance_basis(fold, "v", layer, row["v"][:, allowed_positions].double())
+
+    embed = backend.decoder.get_input_embeddings().weight[:backend.vocab_size]
+    assert bundle["vocab_mean_norm"] == pytest.approx(embed.float().norm(dim=-1).mean().item())
+    stability = bundle["summary"]["stability"]
+    assert stability["h0_mean"] == pytest.approx(
+        F.cosine_similarity(folds[0]["h0_mean"], folds[1]["h0_mean"], dim=0).item(),
+    )
+    for key in ("k_mean", "v_mean"):
+        layer_scores = F.cosine_similarity(folds[0][key], folds[1][key], dim=-1).mean(-1)
+        assert stability[key]["per_layer"] == pytest.approx(layer_scores.tolist())
+        assert stability[key]["mean"] == pytest.approx(layer_scores.mean().item())
+
+    path = tmp_path / "basis" / "basis.pt"
+    basis.save_basis(path, bundle)
+    weights_only = torch.load(path, map_location="cpu", weights_only=True)
+    loaded = basis.load_basis(path)
+    assert loaded["question_to_fold"] == weights_only["question_to_fold"] == fold_map
+    for left, right in zip(loaded["folds"], folds, strict=True):
+        for key, value in left.items():
+            if isinstance(value, torch.Tensor):
+                assert value.device.type == "cpu" and torch.equal(value, right[key])
+            else:
+                assert value == right[key]
+    summary_json = strict_json(path.with_name("basis_summary.json").read_text(encoding="utf-8"))
+    assert summary_json["fold_soft_token_counts"] == [6, 3]
+    metadata = basis.basis_metadata(backend, method, "tiny", checkpoint, compression, "s")
+    basis.validate_basis_bundle(loaded, **metadata)
+    for field, value in {"format_version": 1, **metadata}.items():
+        other = value + 1 if isinstance(value, int) else f"{value}-different"
+        with pytest.raises(ValueError, match=field):
+            basis.validate_basis_bundle({**loaded, field: other}, **metadata)
+
+
+def test_empty_fit_and_single_answerable_fold_are_rejected(tmp_path, subset_fixture):
+    backend = TinyInterventionBackend("sdcc")
+    all_questions = fixture_assembler(tmp_path, subset_fixture)
+    with pytest.raises(ValueError, match="at least two"):
+        basis.split_two_folds(["q0"], [], {"q0": []})
+    with pytest.raises(ValueError, match="fold 0.*non-overlap"):
+        basis.fit_basis(
+            backend, subset_fixture, lambda qid, k: all_questions("q0", k),
+            "sdcc", "tiny", "tiny-sdcc", "dynamic", "s", basis_max_questions=1,
+        )
+
+
+def test_preset_registry_and_layer_scopes():
+    module_a = {
+        "A0_baseline", "A1_norm_scale", "A2_residual", "A2_static", "A3_v_l0_6", "A3_v_all",
+        "A3_k_l0", "A3_k_l0_6", "A3_kv_l0_6", "A3_kv_all",
+    }
+    module_b = {
+        "B0_baseline", "B1_v_l0_6", "B1_v_all", "B2_k_l0", "B2_k_l0_6",
+        "B2_k_l0_mean_only", "B2_k_l0_6_mean_only", "B3_kv_l0_6", "B3_kv_all", "B4_norm_scale",
+    }
+    assert {name for name, spec in PRESETS.items() if spec.module == "a"} == module_a
+    assert {name for name, spec in PRESETS.items() if spec.module == "b"} == module_b
+    assert set(default_groups("b", "icae")) == module_b - {"B2_k_l0_6_mean_only"}
+    assert set(default_groups("b", "sdcc")) == module_b - {
+        "B2_k_l0_6_mean_only", "B2_k_l0_mean_only", "B4_norm_scale",
+    }
+    assert PRESETS["B2_k_l0"].resolve_for_method("icae").k_mode == "top4"
+    assert PRESETS["B2_k_l0"].resolve_for_method("sdcc").k_mode == "mean"
+    assert PRESETS["B2_k_l0_mean_only"].resolve_for_method("icae").k_mode == "mean"
+    assert scope_layers("none", 9) == frozenset()
+    assert scope_layers("l0", 9) == frozenset({0})
+    assert scope_layers("l0_6", 9) == frozenset(range(7))
+    assert scope_layers("l0_6", 2) == frozenset(range(2))
+    assert scope_layers("all", 9) == frozenset(range(9))
+    assert replace(PRESETS["B3_kv_all"], lambda_v=0.5, lambda_k=0.3).condition_name() == (
+        "B3_kv_all_lv0.5_lk0.3"
+    )
+    assert replace(PRESETS["B4_norm_scale"], norm_target=2.0).condition_name() == "B4_norm_scale_nt2"
+
+
+def read_json(path):
+    return strict_json(path.read_text(encoding="utf-8"))
+
+
+def read_jsonl(path):
+    return [strict_json(row) for row in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset_fixture, monkeypatch):
+    backend = TinyInterventionBackend("sdcc")
+    monkeypatch.setattr(run, "load_backend", lambda *_: backend)
+    output = tmp_path / "output"
+    common = [
+        "--method", "sdcc", "--model-path", "models/tiny", "--checkpoint", "checkpoints/tiny-sdcc",
+        "--output-root", str(output), "--manifest", str(tmp_path / "subset.json"),
+        "--benchmark-data", str(tmp_path), "--chunk-size", "4", "--max-new-tokens", "2",
+    ]
+    root = output / "longmemeval" / "sdcc" / "tiny-sdcc" / "dynamic_s"
+    run.main([*common, "--phase", "basis", "--max-questions", "1", "--basis-max-questions", "1"])
+    basis_path = root / "basis" / "basis.pt"
+    bundle = basis.load_basis(basis_path)
+    assert set(bundle["question_to_fold"]) == set(subset_fixture["questions"])
+    assert read_json(basis_path.with_name("basis_summary.json"))["fit_ids"] == [["q0"], ["q1"]]
+
+    groups_a = ["A0_baseline", "A1_norm_scale", "A2_residual", "A2_static"]
+    run.main([
+        *common, "--phase", "module_a", "--run-tag", "a", "--max-questions", "1", "--groups", *groups_a,
+    ])
+    plan_a = read_json(root / "a" / "plan.json")
+    assert set(plan_a["conditions"]) == set(groups_a)
+    assert plan_a["question_ids"] == ["q0"]
+    for group in groups_a:
+        path = root / "a" / group
+        assert read_json(path / "condition.json")["k"] == 0
+        record, = read_jsonl(path / "records.jsonl")
+        assert record["regions"]["distractor_soft"] == []
+
+    calls = []
+    actual_probe = run.decode_with_diagnostics
+
+    def capture_probe(decoder, prefix, suffix, regions, eos_id, budget, **kwargs):
+        result = actual_probe(decoder, prefix, suffix, regions, eos_id, budget, **kwargs)
+        calls.append((regions, budget, kwargs, result))
+        return result
+
+    monkeypatch.setattr(run, "decode_with_diagnostics", capture_probe)
+    args_b = [
+        *common, "--phase", "module_b", "--run-tag", "b", "--max-questions", "1", "--include-guard",
+        "--groups", "B0_baseline", "B1_v_l0_6", "--lambda-v", "0.5", "1.0",
+    ]
+    run.main(args_b)
+    run_b = root / "b"
+    plan_b = read_json(run_b / "plan.json")
+    groups_b = {"B0_baseline", "B1_v_l0_6_lv0.5", "B1_v_l0_6"}
+    ids = ["q0", *subset_fixture["guards"]]
+    assert plan_b["question_ids"] == ids
+    assert set(plan_b["conditions"]) == groups_b
+    assert len(calls) == len(ids) * (1 + len(groups_b))
+    for reference, first, second, third in zip(
+        calls[::4], calls[1::4], calls[2::4], calls[3::4], strict=True,
+    ):
+        regions, budget, options, result = reference
+        assert regions["distractor_soft"] == [] and budget == 0 and options["capture_q_hidden"]
+        assert result.token_ids == [] and result.q_hidden_states.dtype == torch.float32
+        assert result.first_logits is None and result.delta_eos is None
+        assert result.q_hidden_states.device.type == "cpu"
+        for regions, budget, options, result_b in (first, second, third):
+            assert regions["distractor_soft"] and budget == 2
+            assert options["baseline_q_hidden"] is result.q_hidden_states
+            for layer in result_b.layers:
+                for field in ("q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_k0"):
+                    assert layer[field] is not None
+            assert result_b.layers[0]["q_norm_ratio_vs_k0"] == 1.0
+
+    records_b = {}
+    for group in groups_b:
+        path = run_b / group
+        info = read_json(path / "condition.json")
+        assert (info["benchmark"], info["clock"], info["k"]) == ("longmemeval", "s", "all")
+        records = read_jsonl(path / "records.jsonl")
+        records_b[group] = records
+        assert [row["question_id"] for row in records] == ids
+        assert len(records[0]["layers"]) == 9
+        assert read_jsonl(path / "predictions.jsonl") == [
+            {"question_id": row["question_id"], "hypothesis": row["hypothesis"]} for row in records
+        ]
+
+    resumed = run_b / "B1_v_l0_6_lv0.5"
+    records_path = resumed / "records.jsonl"
+    complete = records_path.read_bytes()
+    records_path.write_bytes(b"\n".join(complete.splitlines()[:-1]) + b'\n{"question_id":')
+    (resumed / "predictions.jsonl").unlink()
+    (run_b / "done.json").unlink()
+    calls.clear()
+    run.main([*args_b, "--resume"])
+    assert len(calls) == 2 and calls[0][1] == 0 and calls[1][2]["spec"].lambda_v == 0.5
+    assert records_path.read_bytes() == complete
+    assert read_json(run_b / "done.json")["records"] == 9
+    for group, expected in records_b.items():
+        assert read_jsonl(run_b / group / "records.jsonl") == expected
+    assert [row["question_id"] for row in read_jsonl(resumed / "predictions.jsonl")] == ids
+
+    with pytest.raises(ValueError, match="settings differ"):
+        run.main([*args_b, "--max-questions", "2", "--resume"])
+
+    for group, correct_guard in (("B0_baseline", True), ("B1_v_l0_6_lv0.5", False)):
+        def judge(sample, hypothesis, expected_guard=correct_guard):
+            assert hypothesis == "April"
+            return {"model": score_subset.JUDGE_MODEL, "label": ("_abs" in sample.id) == expected_guard}
+
+        monkeypatch.setattr(score_subset, "judge_answer", judge)
+        score_subset.score_subset(run_b / group / "predictions.jsonl", tmp_path, concurrency=1)
+
+    (resumed / "judge_summary.json").unlink()
+    unfinished = root / "unfinished"
+    unfinished.mkdir()
+    (unfinished / "plan.json").write_text("{}", encoding="utf-8")
+    summarize.main(["--root", str(output)])
+    summary = read_json(output / "report" / "summary.json")
+    assert len(summary["conditions"]) == 7
+    assert len(summary["runs"]) == 2 and len(summary["bases"]) == 1
+    relative = run_b.relative_to(output)
+    base = summary["conditions"][str(relative / "B0_baseline")]
+    assert base["judge_overall_acc"] == pytest.approx(2 / 3)
+    assert base["judge_answerable_acc"] == 0.0 and base["judge_guard_acc"] == 1.0
+    candidate = summary["conditions"][str(relative / "B1_v_l0_6_lv0.5")]
+    assert candidate["judge_overall_acc"] == pytest.approx(1 / 3)
+    assert candidate["judge_answerable_acc"] == 1.0 and candidate["judge_guard_acc"] == 0.0
+    assert set(candidate["layer_slices"]) == {"L0", "L1", "L2", "L4–L6", "L6", "L7", "L8+"}
+    evaluated = [row["layers"] for row in records_b["B1_v_l0_6_lv0.5"]]
+    assert candidate["layer_slices"]["L4–L6"]["q_norm"] == pytest.approx(
+        sum(row[i]["q_norm"] for row in evaluated for i in (4, 5, 6)) / 9,
+    )
+    assert candidate["l7_over_l6_q_norm"] == pytest.approx(
+        sum(row[7]["q_norm"] / row[6]["q_norm"] for row in evaluated) / 3,
+    )
+    paired = next(row for row in summary["paired"] if row["condition"] == str(relative / resumed.name))
+    assert paired["baseline"] == str(relative / "B0_baseline")
+    assert paired["pairs"] == paired["judge_pairs"] == 3
+    assert paired["judge_overall_acc"] == pytest.approx(-1 / 3)
+    assert paired["judge_answerable_acc"] == 1.0 and paired["judge_guard_acc"] == -1.0
+    report = (output / "report" / "report.md").read_text(encoding="utf-8")
+    assert "B1_v_l0_6_lv0.5" in report and "B0_baseline" in report
+    assert all(term not in report for term in ("\u69fd", "\u8bcd\u5143"))
+
+    run.main([
+        *common, "--phase", "all", "--run-tag", "all", "--max-questions", "1",
+        "--clock", "oracle", "--basis-max-questions", "1", "--groups", "A0_baseline", "B0_baseline",
+    ])
+    oracle_root = root.with_name("dynamic_oracle")
+    assert basis.load_basis(oracle_root / "basis" / "basis.pt")["clock"] == "oracle"
+    combined = read_json(oracle_root / "all" / "done.json")
+    assert (combined["records"], combined["conditions"], combined["questions"]) == (2, 2, 1)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--ratio", "0"],
+    ["--lambda-v", "1.1"],
+    ["--lambda-k", "nan"],
+    ["--norm-target", "inf"],
+    ["--groups", "B0_baseline"],
+])
+def test_cli_rejects_invalid_options(extra):
+    with pytest.raises(SystemExit) as error:
+        run.main([
+            "--phase", "module_a", "--method", "sdcc", "--model-path", "tiny", "--checkpoint", "tiny",
+            *extra,
+        ])
+    assert error.value.code == 2
+
+
+def test_experiment_sources_avoid_forbidden_terms():
+    source = Path(basis.__file__).parent
+    for path in [Path(__file__), *source.rglob("*.py"), *source.rglob("*.md")]:
+        contents = path.read_text(encoding="utf-8")
+        for term in ("\u69fd", "\u8bcd\u5143"):
+            assert term not in contents, path

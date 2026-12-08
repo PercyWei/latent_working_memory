@@ -42,13 +42,16 @@ def _lm(decoder):
 
 
 @torch.inference_mode()
-def prefill(decoder, prefix, chunk_size=4096):
+def prefill(decoder, prefix, chunk_size=4096, before_chunk=None):
     """按块预填长前缀以控制 40GB 卡峰值显存；因果掩码下与整段预填等价。"""
     lm = _lm(decoder)
     cache = DynamicCache()
     for start in range(0, len(prefix), chunk_size):
+        end = min(start + chunk_size, len(prefix))
+        if before_chunk is not None:
+            before_chunk(start, end)
         cache = lm.model(
-            inputs_embeds=prefix[None, start:start + chunk_size],
+            inputs_embeds=prefix[None, start:end],
             past_key_values=cache,
             use_cache=True,
             return_dict=True,
@@ -89,7 +92,7 @@ def _working_cache(cache, capacity, soft, start_layer, demean):
     return buffers
 
 
-def _read(lm, hidden, offset, cache, region_masks, soft, bias, start_layer, collect):
+def _read(lm, hidden, offset, cache, region_masks, soft, bias, start_layer, collect, observe=None):
     # 只构造 [短查询数, 有效 KV 长度] 的因果掩码，保留绝对 RoPE 位置。
     end = offset + len(hidden)
     positions = torch.arange(offset, end, device=hidden.device)
@@ -118,7 +121,11 @@ def _read(lm, hidden, offset, cache, region_masks, soft, bias, start_layer, coll
             scores -= bias[:end]
         window = getattr(attn, "sliding_window", lm.config.sliding_window)
         mask = future if window is None else future | (key_positions <= positions[:, None] - window)
-        weights = scores.masked_fill_(mask, -math.inf).softmax(dim=-1)
+        scores.masked_fill_(mask, -math.inf)
+        if observe is not None:
+            observe(index, hidden, scores[:, -1], values[:, :end])
+        weights = scores.softmax(dim=-1)
+        del scores
         grouped = weights.to(values.dtype).view(values.size(0), -1, end)
         heads_out = torch.bmm(grouped, values[:, :end]).view(heads, len(x), attn.head_dim)
         projected = attn.o_proj(heads_out.transpose(0, 1).reshape(len(x), -1))
@@ -131,6 +138,7 @@ def _read(lm, hidden, offset, cache, region_masks, soft, bias, start_layer, coll
                     value_bias_ratio(values.index_select(1, soft)),
                 )),
             )))
+        del weights, grouped
         hidden = hidden + projected
         hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
 
@@ -151,6 +159,21 @@ def _layer_records(metrics):
             layer=index, pre_o_norm=pre, post_o_norm=post, r_bias=bias,
         ))
     return records
+
+
+def _greedy(lm, hidden, offset, cache, eos_id, max_new_tokens, vocab_size, bias=None, start_layer=0):
+    head = lm.get_output_embeddings()
+    first = head(hidden)[0, :vocab_size]
+    first_logits = first.float().cpu()
+    token = first.argmax().item()
+    token_ids = [token]
+    while token != eos_id and len(token_ids) < max_new_tokens:
+        embeds = lm.get_input_embeddings()(torch.tensor([token], device=hidden.device))
+        hidden, _ = _read(lm, embeds, offset + len(token_ids) - 1, cache,
+                          None, None, bias, start_layer, False)
+        token = head(hidden)[0, :vocab_size].argmax().item()
+        token_ids.append(token)
+    return token_ids, "eos" if token == eos_id else "max_new_tokens", first_logits
 
 
 @torch.inference_mode()
@@ -186,19 +209,11 @@ def decode(decoder, prefix, suffix, regions, eos_id, max_new_tokens, vocab_size=
     hidden, metrics = _read(
         lm, suffix, len(prefix), cache, region_masks, soft, bias, start_layer, collect_metrics,
     )
-    first = lm.get_output_embeddings()(hidden)[0, :vocab_size]
-    first_logits = first.float().cpu()
     hidden_state = hidden[0].float().cpu() if collect_metrics else None
-    token = first.argmax().item()
-    token_ids = [token]
-    while token != eos_id and len(token_ids) < max_new_tokens:
-        embeds = lm.get_input_embeddings()(torch.tensor([token], device=prefix.device))
-        hidden, _ = _read(lm, embeds, len(ids) + len(token_ids) - 1, cache,
-                          region_masks, soft, bias, start_layer, False)
-        logits = lm.get_output_embeddings()(hidden)[0, :vocab_size]
-        token = logits.argmax().item()
-        token_ids.append(token)
+    token_ids, stop_reason, first_logits = _greedy(
+        lm, hidden, len(ids), cache, eos_id, max_new_tokens, vocab_size, bias, start_layer,
+    )
     return ProbeResult(
-        token_ids, "eos" if token == eos_id else "max_new_tokens", eos_margin(first_logits, eos_id),
+        token_ids, stop_reason, eos_margin(first_logits, eos_id),
         first_logits, hidden_state, _layer_records(metrics) if collect_metrics else [],
     )
