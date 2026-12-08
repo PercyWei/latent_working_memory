@@ -266,6 +266,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert not app.exception
     lm_charts = _chart_specs(app)
     assert len(lm_charts) == 12
+    assert lm_charts[0]["description"] == "总损失（NLL）"
     assert [spec["description"] for spec in lm_charts] == [
         title for _, title, _, _ in dashboard.LM_TRENDS
     ]
@@ -274,7 +275,10 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     lm_headings = ["质量与损失", "写入几何", "汇总统计", "逐样本 AE 重构与指标对照"]
     assert [h.value for h in app.subheader] == lm_headings
     assert len(_bordered_containers(app)) == 4
-    assert any(caption.value == "用于汇总统计与逐样本对照" for caption in app.sidebar.caption)
+    assert len(app.sidebar.selectbox) == 0
+    assert {element.value for element in [*app.sidebar.header, *app.sidebar.caption]}.isdisjoint(
+        {"对比步数", "用于汇总统计与逐样本对照"}
+    )
 
     quality_source = "lm-quality-source:lm_test"
     geometry_source = "lm-geometry-source:lm_test"
@@ -293,16 +297,22 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.run()
     assert not app.exception
 
-    step = next(widget for widget in app.sidebar.selectbox if widget.label.startswith("run2"))
-    assert step.options == ["100", "900"]
-    assert step.value == 900
-    step.select(100).run()
+    lm_stats_step = "stats-step:lm:lm_test:run2"
+    lm_samples_step = "lm-samples-step:lm_test:run2"
+    for key in (lm_stats_step, lm_samples_step):
+        step = app.selectbox(key)
+        assert step.options == ["100", "900"]
+        assert step.value == 900
+    app.selectbox(lm_stats_step).select(100).run()
     assert not app.exception
     summary = app.dataframe[0].value.set_index("run")
     assert summary["step"].to_dict() == {"run2": 100, "run10": 300}
     assert {"ntp_delta_vs_raw", "ntp_ppl", "ae_gen_len_ratio", "backbone_embed_norm"} <= set(
         summary.columns
     )
+    assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 900, "run10": 300}
+    app.selectbox(lm_samples_step).select(100).run()
+    assert not app.exception
     assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
     lm_text = _rendered_text(app)
     assert "参考原文" in lm_text
@@ -322,6 +332,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     ]
     assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in lm_single_charts)
     assert len(app.sidebar.selectbox) == 0
+    assert all("checkpoint step" not in widget.label for widget in app.selectbox)
     assert [h.value for h in app.subheader] == lm_headings
     assert len(_bordered_containers(app)) == 4
     quality = lm_single_charts[0]
@@ -331,6 +342,10 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     } == {0, 1}
     lm_bar = next(layer["encoding"] for layer in quality["layer"] if layer["mark"] == "bar")
     assert lm_bar["y"]["scale"]["domain"] == [0, 1.25]
+    loss_bar = next(
+        layer["encoding"] for layer in lm_single_charts[1]["layer"] if layer["mark"] == "bar"
+    )
+    assert loss_bar["x"]["sort"] == ["总损失", "NTP", "NTP Raw", "NTP No Ctx", "AE"]
 
     app.selectbox(quality_source).select("fineweb").run()
     assert not app.exception
@@ -357,7 +372,10 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in qa_charts)
     assert [h.value for h in app.subheader] == ["问答质量与诊断", "汇总统计", "逐题回答合并对照"]
     assert len(_bordered_containers(app)) == 3
-    assert any(caption.value == "用于汇总统计与逐题对照" for caption in app.sidebar.caption)
+    assert len(app.sidebar.selectbox) == 1
+    assert {element.value for element in [*app.sidebar.header, *app.sidebar.caption]}.isdisjoint(
+        {"对比步数", "用于汇总统计与逐题对照"}
+    )
     qa_source = "qa-metrics-source:multihop-gold-dev"
     app.selectbox(qa_source).select("musique").run()
     assert not app.exception
@@ -381,6 +399,13 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.sidebar.checkbox(qa_run2).check().run()
     assert not app.exception
 
+    app.selectbox("stats-step:qa:multihop-gold-dev:run2").select(100).run()
+    assert not app.exception
+    assert app.dataframe[0].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
+    assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 900, "run10": 300}
+    app.selectbox("qa-samples-step:qa:multihop-gold-dev:run2").select(100).run()
+    assert not app.exception
+    assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
     assert QA_METRICS.keys() <= set(app.dataframe[0].value.columns)
     details = app.dataframe[1].value
     assert list(details.columns) == ["run", "step", "EM", "F1", "confidence", "margin", "easy"]
@@ -406,6 +431,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert [spec["description"] for spec in qa_single_charts] == qa_bar_headings
     assert len(_bordered_containers(app)) == 3
     assert all(widget.label != "查看范围" for widget in app.selectbox)
+    assert all("checkpoint step" not in widget.label for widget in app.selectbox)
     qa_bar = next(
         layer["encoding"] for layer in qa_single_charts[0]["layer"] if layer["mark"] == "bar"
     )

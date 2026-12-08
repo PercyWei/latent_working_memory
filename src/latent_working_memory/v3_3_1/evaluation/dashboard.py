@@ -33,7 +33,7 @@ LM_QUALITY = {
     "ae_gen_number_recall": "Number Recall",
 }
 LM_LOSSES = {
-    "stage0_loss": "Stage 0",
+    "stage0_loss": "总损失",
     "ntp_loss": "NTP",
     "ntp_raw_loss": "NTP Raw",
     "ntp_no_ctx_loss": "NTP No Ctx",
@@ -45,7 +45,7 @@ LM_GEOMETRY = (
     ("粗向量 / 词嵌入范数比", {"coarse_to_embed_norm_ratio": "范数比"}, (1,)),
 )
 LM_QUALITY_LOSS_TRENDS = (
-    ("stage0_loss", "Stage 0 损失（NLL）", False, ()),
+    ("stage0_loss", "总损失（NLL）", False, ()),
     ("ntp_recovery", LM_QUALITY["ntp_recovery"], True, (0, 1)),
     ("ntp_loss", "NTP 损失（NLL）", False, ()),
     ("ae_loss", "AE 损失（NLL）", False, ()),
@@ -389,10 +389,31 @@ def _render_qa_charts(entries, colors, history):
                        colors, QA_DIAGNOSTICS.values(), percent=True)
 
 
-def _render_statistics(entries):
+def _select_entries_by_step(runs, *, key_prefix):
+    multi_runs = [name for name, by_step in runs.items() if len(by_step) > 1]
+    chosen_steps = {}
+    for start in range(0, len(multi_runs), 2):
+        batch = multi_runs[start : start + 2]
+        containers = [st] if len(batch) == 1 else st.columns(len(batch))
+        for container, name in zip(containers, batch, strict=True):
+            steps = sorted(runs[name])
+            chosen_steps[name] = container.selectbox(
+                f"{name} · checkpoint step",
+                steps,
+                index=len(steps) - 1,
+                key=f"{key_prefix}:{name}",
+            )
+    return [
+        by_step[chosen_steps[name]] if name in chosen_steps else by_step[max(by_step)]
+        for name, by_step in runs.items()
+    ]
+
+
+def _render_statistics(runs, *, task, output_id):
     with st.container(border=True):
         st.subheader("汇总统计")
-        source = _source_scope(_sources(entries), f"stats-source:{entries[0]['task']}:{entries[0]['output_id']}")
+        entries = _select_entries_by_step(runs, key_prefix=f"stats-step:{task}:{output_id}")
+        source = _source_scope(_sources(entries), f"stats-source:{task}:{output_id}")
         rows = []
         for entry in entries:
             rows.append({
@@ -442,13 +463,14 @@ def _show_references(title, texts_by_run):
         st.code(text, language=None, wrap_lines=True)
 
 
-def render_lm_samples(entries):
+def render_lm_samples(runs, *, output_id):
     with st.container(border=True):
         st.subheader("逐样本 AE 重构与指标对照")
+        entries = _select_entries_by_step(runs, key_prefix=f"lm-samples-step:{output_id}")
         groups = _group_details(entries)
         if not groups:
             return
-        scope = entries[0]["output_id"]
+        scope = output_id
         first_run = entries[0]["run_name"]
         references = {key: rows.get(first_run, next(iter(rows.values()))) for key, rows in groups.items()}
         source_col, search_col, sort_col = st.columns([1, 2, 2])
@@ -540,13 +562,14 @@ def _qa_status_matches(rows, status):
     return len({(row["prediction"], row["em"]) for row in rows.values()}) > 1
 
 
-def render_qa_samples(entries):
+def render_qa_samples(runs, *, output_id):
     with st.container(border=True):
         st.subheader("逐题回答合并对照")
+        entries = _select_entries_by_step(runs, key_prefix=f"qa-samples-step:qa:{output_id}")
         groups = _group_details(entries)
         if not groups:
             return
-        scope = entries[0]["output_id"]
+        scope = output_id
         references = {key: next(iter(rows.values())) for key, rows in groups.items()}
         source_col, status_col, query_col = st.columns([1, 2, 2])
         source = source_col.selectbox(
@@ -649,30 +672,18 @@ def main(argv=None):
         return
 
     multiple_steps = any(len(by_step) > 1 for by_step in selected.values())
-    if multiple_steps:
-        st.sidebar.header("对比步数")
-        st.sidebar.caption("用于汇总统计与逐样本对照" if task == "lm" else "用于汇总统计与逐题对照")
-    current = []
-    for name, by_step in selected.items():
-        steps = sorted(by_step)
-        step = steps[-1]
-        if len(steps) > 1:
-            step = st.sidebar.selectbox(
-                f"{name} · checkpoint step", steps, index=len(steps) - 1,
-                key=f"step:{task}:{output_id}:{name}",
-            )
-        current.append(by_step[step])
+    latest = [by_step[max(by_step)] for by_step in selected.values()]
     history = [entry for by_step in selected.values() for entry in by_step.values()] if multiple_steps else []
     colors = {name: run_color(run_indices[name]) for name in selected}
     if task == "lm":
-        _render_lm_charts(current, colors, history)
+        _render_lm_charts(latest, colors, history)
     else:
-        _render_qa_charts(current, colors, history)
-    _render_statistics(current)
+        _render_qa_charts(latest, colors, history)
+    _render_statistics(selected, task=task, output_id=output_id)
     if task == "lm":
-        render_lm_samples(current)
+        render_lm_samples(selected, output_id=output_id)
     else:
-        render_qa_samples(current)
+        render_qa_samples(selected, output_id=output_id)
 
 
 if __name__ == "__main__":
