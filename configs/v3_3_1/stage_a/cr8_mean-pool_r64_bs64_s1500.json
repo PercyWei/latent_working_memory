@@ -1,0 +1,128 @@
+{
+  "stage": "stage_a",
+  "seed": 42,
+  "model_name_or_path": "~/models/Qwen3-4B-Instruct-2507",
+  "model": {
+    "encoding": {
+      "max_chunk_tokens": 512,
+      "min_chunk_tokens": 448,
+      "num_coarse_tokens": 64,
+      "mask_type": "chunk_independent",
+      "pooling_type": "mean_pool"
+    },
+    "wrapping": {
+      "wrap_coarse": false,
+      "wrap_fine": true,
+      "wrap_memory": true,
+      "num_sink_tokens": 1
+    },
+    "expansion": {
+      "num_latent_tokens": 2,
+      "router_type": "inner_attention",
+      "router_layers": null,
+      "latent_readout": "last_token",
+      "latent_update": "overwrite",
+      "max_rounds": 3,
+      "halt_threshold": 0.5,
+      "cum_prob_threshold": 0.8,
+      "max_expand_per_round": 3,
+      "max_total_expanded": 6,
+      "min_ecr": 0.0
+    },
+    "lora": {
+      "encoder": {
+        "rank": 64,
+        "alpha": 128,
+        "dropout": 0.0
+      },
+      "decoder": {
+        "rank": 64,
+        "alpha": 128,
+        "dropout": 0.05
+      },
+      "target_modules": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj"
+      ]
+    }
+  },
+  "compute": {
+    "dtype": "bfloat16",
+    "attention_implementation": "flash_attention_2",
+    "gradient_checkpointing": true,
+    "encode_batch_size": 8,
+    "max_cached_expanded": 8
+  },
+  "training": {
+    "run": {
+      "output_root": "artifacts/v3-3-1",
+      "run_id": null,
+      "init_checkpoint": null
+    },
+    "data": {
+      "lm_path": "data/v3-3-1/train/lm.jsonl",
+      "qa_path": "data/v3-3-1/multihop-gold-train/qa.jsonl",
+      "instruct_path": "data/v3-3-1/train/instruct.jsonl",
+      "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
+      "dev_qa_path": "data/v3-3-1/multihop-gold-dev/qa.jsonl",
+      "dev_instruct_path": "data/v3-3-1/dev/instruct.jsonl",
+      "dispersion_ratio": 0.9,
+      "length_curriculum": [
+        4096,
+        16384,
+        32768
+      ],
+      "max_train_samples": null,
+      "max_dev_samples": 150
+    },
+    "objective": {
+      "qa_ratio": 0.6,
+      "zero_expand_ratio": 0.25,
+      "instruct_ratio": 0.15
+    },
+    "loop": {
+      "total_steps": 1500,
+      "micro_batch_size": 1,
+      "gradient_accumulation_steps": 32,
+      "dev_every": 150,
+      "save_every": 300,
+      "save_total_limit": 5
+    },
+    "optimizer": {
+      "wrapping_lr": 0.0002,
+      "decoder_lora_lr": 0.0001,
+      "weight_decay": 0.01,
+      "beta1": 0.9,
+      "beta2": 0.95,
+      "adam_epsilon": 1e-08,
+      "gradient_clip": 1.0
+    },
+    "scheduler": {
+      "warmup_ratio": 0.05,
+      "warmup_steps": null,
+      "min_lr_ratio": 0.1
+    },
+    "dev": {
+      "max_new_tokens": 32
+    },
+    "swanlab": {
+      "tracking": true,
+      "project": "latent-working-memory-v3.3",
+      "group": null,
+      "tags": [
+        "cr:8",
+        "pooling:mean-pool",
+        "lora:r64",
+        "bs:64",
+        "steps:1500",
+        "data:96k",
+        "stage:a"
+      ]
+    }
+  }
+}

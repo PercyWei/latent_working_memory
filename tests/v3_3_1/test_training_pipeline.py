@@ -480,7 +480,9 @@ def test_stage0_variant_templates_round_trip():
 def test_stage_a_variant_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1/stage_a").glob("*.json"))
     assert {path.stem for path in paths} == {
+        "cr8_gist_r64_bs64_s1500",
         "cr8_gist_r64_s4000",
+        "cr8_mean-pool_r64_bs64_s1500",
         "cr8_mean-pool_r64_s4000",
     }
     for path in paths:
@@ -494,11 +496,19 @@ def test_stage_a_variant_templates_round_trip():
         assert config.training.data.max_dev_samples == 150
         assert config.training.data.qa_path == "data/v3-3-1/multihop-gold-train/qa.jsonl"
         assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-dev/qa.jsonl"
-        base_stem = path.stem.removesuffix("_s4000")
+        base_stem = path.stem.removesuffix("_bs64_s1500").removesuffix("_s4000")
         for suffix in ("s5000", "bs64_s1250"):
             stage0_path = Path("configs/v3_3_1/stage0") / f"{base_stem}_{suffix}.json"
             stage0_config = load_config(stage0_path)
             assert replace(stage0_config.model, lora=config.model.lora) == config.model
+        if path.stem.endswith("_bs64_s1500"):
+            assert config.training.loop.gradient_accumulation_steps == 32
+            assert config.training.loop.total_steps == 1500
+            assert config.training.loop.dev_every == 150
+            assert config.training.loop.save_every == 300
+            assert config.training.loop.save_total_limit == 5
+            assert config.training.optimizer.wrapping_lr == 0.0002
+            assert config.training.optimizer.decoder_lora_lr == 0.0001
 
 
 @pytest.mark.parametrize("width,minimum", [(512, 448), (32, 28), (16, 14), (1, 1)])
