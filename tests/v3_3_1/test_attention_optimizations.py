@@ -1,10 +1,14 @@
+from unittest.mock import patch
+
 import pytest
 import torch
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3Model
 
 from latent_working_memory.v3_3_1.attention import (
     forward_decoder_layers,
+    prefill_units,
     prepare_context_kv,
     suffix_forward,
 )
@@ -62,6 +66,36 @@ def test_checkpointed_decoder_layers_match_qwen3(decoder, backend):
     torch.testing.assert_close(
         torch.autograd.grad(actual, inputs, signal), torch.autograd.grad(expected, inputs, signal)
     )
+
+
+def test_partial_checkpointing_matches_full_checkpointing(decoder):
+    embeds = torch.randn(1, 5, decoder.config.hidden_size, requires_grad=True)
+    suffix = torch.randn(1, 3, decoder.config.hidden_size, requires_grad=True)
+    parameters = tuple(decoder.layers.parameters())
+    results = []
+    for keep_layers in (0, 1):
+        options = {"use_checkpoint": True, "checkpoint_keep_layers": keep_layers}
+        checkpointed_layers = len(decoder.layers) - keep_layers
+        with patch("latent_working_memory.v3_3_1.attention.checkpoint", wraps=checkpoint) as spy:
+            hidden = forward_decoder_layers(decoder, embeds, **options)
+            assert spy.call_count == checkpointed_layers
+            units = prefill_units(decoder, [embeds[0, :2], embeds[0, 2:]], **options)
+            assert spy.call_count == 2 * checkpointed_layers
+            decoded, slices = suffix_forward(
+                decoder, units, suffix, (1,), torch.tensor([0, 2]), torch.tensor([1, 3]), **options
+            )
+            assert spy.call_count == 3 * checkpointed_layers
+
+        cache_loss = sum(t.square().sum() for unit in units for pair in unit for t in pair)
+        suffix_loss = decoded.sum() + slices[1].square().sum()
+        gradients = (
+            torch.autograd.grad(hidden.sum(), (embeds, *parameters)),
+            torch.autograd.grad(cache_loss, (embeds, *parameters), retain_graph=True, allow_unused=True),
+            torch.autograd.grad(suffix_loss, (embeds, suffix, *parameters)),
+        )
+        results.append((hidden, units, decoded, slices, gradients))
+
+    torch.testing.assert_close(results[0], results[1])
 
 
 @pytest.mark.parametrize(

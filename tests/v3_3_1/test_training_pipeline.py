@@ -502,6 +502,7 @@ def test_stage_a_variant_templates_round_trip():
             stage0_config = load_config(stage0_path)
             assert replace(stage0_config.model, lora=config.model.lora) == config.model
         if path.stem.endswith("_bs64_s1500"):
+            assert config.compute.encode_batch_size == 32
             assert config.training.loop.gradient_accumulation_steps == 32
             assert config.training.loop.total_steps == 1500
             assert config.training.loop.dev_every == 150

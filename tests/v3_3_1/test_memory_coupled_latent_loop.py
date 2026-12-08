@@ -445,6 +445,35 @@ def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_typ
             assert results[side][3] == {side: both[side]}
 
 
+@pytest.mark.parametrize("expanded", ((0, 2), (0, 1, 2, 3)), ids=("partial", "all"))
+def test_stage_a_skips_expanded_coarse_chunks(monkeypatch, expanded):
+    model = tiny_model("stage_a", wrapping=WrappingConfig(wrap_coarse=True), decoder_dropout=0.0)
+    sample = {**tiny_sample(), "expanded": expanded}
+    chunks = sample["chunks"]
+    params = model.module_parameters()
+    trained = params["m4"] + params["m5"]
+    memory = model.prefill_memory(chunks, sample["system_ids"])
+    expected = model.forward_stage_a(sample, memory=memory)
+    expected_grads = torch.autograd.grad(expected, trained, allow_unused=True)
+    assert any(g is not None and g.norm() > 0 for g in expected_grads[:len(params["m4"])])
+    assert any(g is not None and g.norm() > 0 for g in expected_grads[len(params["m4"]):])
+
+    encode_chunks = model.encode_chunks
+    calls = []
+
+    def track_encode(chunks, chunk_indices=None):
+        calls.append(tuple(range(len(chunks)) if chunk_indices is None else chunk_indices))
+        return encode_chunks(chunks, chunk_indices)
+
+    monkeypatch.setattr(model, "encode_chunks", track_encode)
+    actual = model.forward_stage_a(sample)
+    actual_grads = torch.autograd.grad(actual, trained, allow_unused=True)
+    unexpanded = tuple(j for j in range(len(chunks)) if j not in expanded)
+    assert calls == ([unexpanded] if unexpanded else [])
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=3e-4, atol=3e-6)
+
+
 def test_long_general_instruct_checkpointing_parity():
     model = tiny_model(
         "stage_a", compute=ComputeConfig(dtype="float32", attention_implementation="eager")

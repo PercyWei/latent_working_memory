@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import accumulate, chain, islice
 import random
@@ -54,7 +54,7 @@ from .training.samples import ntp_span_indices
 class ContextMemory:
     token_ids: tuple[Tensor, ...]
     system_kv: list[UnitKV]
-    coarse_kv: list[UnitKV]
+    coarse_kv: Sequence[UnitKV | None]
     coarse: Tensor | None
     id_lengths: tuple[int, ...]
     explicit: bool
@@ -75,6 +75,7 @@ _ACTION = re.compile(
     re.DOTALL,
 )
 _BLOCK_PREFILL_STAGE_ERROR = "Block Attention prefill requires stage_a or later; stage0 uses causal generation"
+_STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS = 28_000
 
 
 class MemoryCoupledLatentLoopModel(nn.Module):
@@ -331,6 +332,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def _embed(self, ids):
         return self.decoder.embed_tokens(self._ids(ids))
 
+    def _checkpoint_keep_layers(self, total_tokens: int) -> int:
+        if self.config.stage != "stage_a" or total_tokens <= 0:
+            return 0
+        return min(len(self.decoder.layers), _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS // total_tokens)
+
     def encode_chunks(self, chunks, chunk_indices=None):
         encoding, compute = self.config.model.encoding, self.config.compute
         if not chunks or any(len(c.token_ids) > encoding.max_chunk_tokens for c in chunks):
@@ -344,43 +350,49 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("chunk_indices must be nonempty, strictly increasing, and in range")
         self._activate("encoder")
         gist = self.m2.weight if isinstance(self.m2, GistCompressor) else None
+        encoder_trainable = (
+            self._adapter_grad["encoder"]
+            or (gist is not None and gist.requires_grad)
+            or any(p.requires_grad for p in self.m3.parameters())
+        )
         use_ckpt = compute.checkpoint_encoder and torch.is_grad_enabled() and (
             self._adapter_grad["encoder"] or (gist is not None and gist.requires_grad)
         )
-        if encoding.mask_type == "chunk_contextualized":
-            raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
-            encoded = contextualized_encode(
-                self.decoder, raw, indices, gist, use_ckpt,
-                step_context=lambda index=None: self._adapter_scope("encoder", index),
-            )
-            if gist is not None:
-                return self.m3(encoded)
-            return self.m3(torch.stack([self.m2(h) for h in encoded]))
-        selected = [chunks[j] for j in indices]
         width = compute.encode_batch_size
         dropout = self.config.model.lora.encoder.dropout
         if self.training and self._adapter_grad["encoder"] and dropout:
             width = 1
-        elif not torch.is_grad_enabled():
+        elif not torch.is_grad_enabled() and not self.training:
             width = max(width, 64)
-        result = []
-        for start in range(0, len(selected), width):
-            inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
-            if gist is not None:
-                inputs = [torch.cat((x, gist.to(x.dtype))) for x in inputs]
-            padded = pad_sequence(inputs, batch_first=True)
-            if use_ckpt:
-                hidden = forward_decoder_layers(
-                    self.decoder, padded, use_checkpoint=True,
+        with nullcontext() if encoder_trainable else torch.no_grad():
+            if encoding.mask_type == "chunk_contextualized":
+                raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
+                encoded = contextualized_encode(
+                    self.decoder, raw, indices, gist, use_ckpt,
                     step_context=lambda index=None: self._adapter_scope("encoder", index),
                 )
-            else:
-                hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
-            pooled = torch.stack(
-                [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
-            )
-            result.append(self.m3(pooled))
-        return torch.cat(result)
+                if gist is not None:
+                    return self.m3(encoded)
+                return self.m3(torch.stack([self.m2(h) for h in encoded]))
+            selected = [chunks[j] for j in indices]
+            result = []
+            for start in range(0, len(selected), width):
+                inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
+                if gist is not None:
+                    inputs = [torch.cat((x, gist.to(x.dtype))) for x in inputs]
+                padded = pad_sequence(inputs, batch_first=True)
+                if use_ckpt:
+                    hidden = forward_decoder_layers(
+                        self.decoder, padded, use_checkpoint=True,
+                        step_context=lambda index=None: self._adapter_scope("encoder", index),
+                    )
+                else:
+                    hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
+                pooled = torch.stack(
+                    [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
+                )
+                result.append(self.m3(pooled))
+            return torch.cat(result)
 
     def encode_chunks_batch(self, chunk_groups: Sequence[Sequence[Chunk]]) -> list[Tensor]:
         if (
@@ -394,18 +406,34 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return list(self.encode_chunks(list(chain.from_iterable(chunk_groups))).split(sizes))
         return [self.encode_chunks(group) for group in chunk_groups]
 
-    def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False):
+    def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False, skip_chunks=()):
         if self.config.stage == "stage0":
             raise ValueError(_BLOCK_PREFILL_STAGE_ERROR)
-        if coarse is None:
-            coarse = self.encode_chunks(chunks)
-        expected_shape = (
-            len(chunks),
-            self.config.model.encoding.num_coarse_tokens,
-            self.decoder.config.hidden_size,
-        )
-        if not chunks or coarse.shape != expected_shape:
-            raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
+        if not chunks:
+            raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
+        skip = set(skip_chunks)
+        if any(j < 0 or j >= len(chunks) for j in skip):
+            raise ValueError("skip_chunks index out of range")
+        similarity = isinstance(self.m8, SimilarityRouter)
+        unexpanded = None
+        if skip and coarse is None and not explicit and not similarity:
+            unexpanded = [j for j in range(len(chunks)) if j not in skip]
+            if not unexpanded and any(
+                len(c.token_ids) > self.config.model.encoding.max_chunk_tokens for c in chunks
+            ):
+                raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
+            slots = self.encode_chunks(chunks, unexpanded) if unexpanded else ()
+        else:
+            if coarse is None:
+                coarse = self.encode_chunks(chunks)
+            expected_shape = (
+                len(chunks),
+                self.config.model.encoding.num_coarse_tokens,
+                self.decoder.config.hidden_size,
+            )
+            if coarse.shape != expected_shape:
+                raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
+            slots = coarse
         self._activate("decoder")
         labels = [()] * len(chunks)
         if explicit:
@@ -415,17 +443,28 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 self.tokenizer.encode(f"[{j + 1}]", add_special_tokens=False)
                 for j in range(len(chunks))
             ]
-        units = []
-        for c, label in zip(coarse, labels, strict=True):
-            if label:
-                c = torch.cat((self._embed(label), c))
-            units.append(self.m4.coarse(c))
+            slots = [
+                torch.cat((self._embed(label), c)) if label else c
+                for c, label in zip(slots, labels, strict=True)
+            ]
+        units = [self.m4.coarse(c) for c in slots]
         use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
-        coarse_kv = prefill_units(
-            self.decoder, units, [self.m4.coarse_drop_prefix] * len(chunks),
-            use_checkpoint=use_ckpt,
-            step_context=lambda index=None: self._adapter_scope("decoder", index),
-        )
+        coarse_kv: Sequence[UnitKV | None] = []
+        if units:
+            coarse_kv = prefill_units(
+                self.decoder, units, [self.m4.coarse_drop_prefix] * len(units),
+                use_checkpoint=use_ckpt,
+                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                checkpoint_keep_layers=(
+                    self._checkpoint_keep_layers(len(units) * max(len(u) for u in units))
+                    if use_ckpt else 0
+                ),
+            )
+        if unexpanded is not None:
+            scattered: list[UnitKV | None] = [None] * len(chunks)
+            for j, kv in zip(unexpanded, coarse_kv, strict=True):
+                scattered[j] = kv
+            coarse_kv = tuple(scattered)
         system = self._embed(system_ids)
         if self.m4.wrap_memory:
             system = torch.cat((system, self.m4.mem_start))
@@ -436,7 +475,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
             ),
             coarse_kv,
-            coarse if isinstance(self.m8, SimilarityRouter) else None,
+            coarse if similarity else None,
             tuple(map(len, labels)),
             explicit,
         )
@@ -454,6 +493,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
             use_checkpoint=use_ckpt,
             step_context=lambda index=None: self._adapter_scope("decoder", index),
+            checkpoint_keep_layers=(
+                self._checkpoint_keep_layers(len(raw) * max((len(u) for u in raw), default=0))
+                if use_ckpt else 0
+            ),
         )
         memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
         units = list(memory.system_kv)
@@ -814,6 +857,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=lambda index=None: self._adapter_scope("decoder", index),
+            checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix)),
         )
         return self.lm_head(h[0, -len(targets) :])
 
@@ -833,6 +877,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             h = forward_decoder_layers(
                 self.decoder, self._embed(ids)[None], use_checkpoint=True,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
+                checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids)),
             )
         else:
             h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
@@ -930,13 +975,20 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def forward_stage_a(self, sample, coarse=None, memory=None):
         if sample["kind"] == "general_instruct":
             return self._native(sample)
-        if memory is None:
-            memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
-        else:
-            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         expanded = set(sample.get("expanded", sample.get("evidence", ())))
         if sample["kind"] == "zero_expand_reg":
             expanded.clear()
+        if memory is None:
+            skip = (
+                expanded
+                if (coarse is None and expanded and self.config.model.encoding.mask_type == "chunk_independent")
+                else ()
+            )
+            memory = self.prefill_memory(
+                sample["chunks"], sample.get("system_ids", ()), coarse, skip_chunks=skip,
+            )
+        else:
+            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         return self._answer(
             memory, expanded, self._question(sample["question_ids"]), sample["answer_ids"]
         )

@@ -39,7 +39,11 @@ def _finish_layer(layer, hidden, attended):
 
 
 def forward_decoder_layers(
-    decoder, inputs_embeds, use_checkpoint=False, step_context=_null_step_context
+    decoder,
+    inputs_embeds,
+    use_checkpoint=False,
+    step_context=_null_step_context,
+    checkpoint_keep_layers: int = 0,
 ):
     """无缓存因果前向，逐层重算时恢复对应 adapter。"""
     hidden = inputs_embeds
@@ -50,6 +54,7 @@ def forward_decoder_layers(
     mask = None
     if decoder.config._attn_implementation == "eager":
         mask = hidden.new_full((length, length), -torch.inf).triu(1)[None, None]
+    ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
 
         def step(h, layer=layer, index=index):
@@ -62,12 +67,21 @@ def forward_decoder_layers(
                     position_embeddings=position_embeddings,
                 )
 
-        hidden = checkpoint(step, hidden, use_reentrant=False) if use_checkpoint else step(hidden)
+        hidden = (
+            checkpoint(step, hidden, use_reentrant=False)
+            if use_checkpoint and index < ckpt_until
+            else step(hidden)
+        )
     return decoder.norm(hidden)
 
 
 def prefill_units(
-    decoder, units, drop_prefix=None, use_checkpoint=False, step_context=_null_step_context
+    decoder,
+    units,
+    drop_prefix=None,
+    use_checkpoint=False,
+    step_context=_null_step_context,
+    checkpoint_keep_layers: int = 0,
 ) -> list[UnitKV]:
     """独立因果批预填。右侧 padding 不可被真实位置读取，ephemeral sink 前缀在局部前向后丢弃。"""
     if not units:
@@ -88,6 +102,7 @@ def prefill_units(
         mask = hidden.new_full((hidden.size(1), hidden.size(1)), -torch.inf).triu(1)[None, None]
     caches = [[] for _ in units]
     copy_cache = not torch.is_grad_enabled()
+    ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
         last = index + 1 == len(decoder.layers)
 
@@ -110,7 +125,9 @@ def prefill_units(
                 return _finish_layer(layer, h, attended), k_pre, v
 
         hidden, k_pre, v = (
-            checkpoint(layer_step, hidden, use_reentrant=False) if use_checkpoint else layer_step(hidden)
+            checkpoint(layer_step, hidden, use_reentrant=False)
+            if use_checkpoint and index < ckpt_until
+            else layer_step(hidden)
         )
         for row, (start, end) in enumerate(spans):
             key = k_pre[row : row + 1, :, start:end]
@@ -148,6 +165,7 @@ def suffix_forward(
     rotated_kv=None,
     use_checkpoint=False,
     step_context=_null_step_context,
+    checkpoint_keep_layers: int = 0,
 ):
     """短后缀读取共享上下文。列偏置只作用于 context，路由概率保留完整分母。"""
     hidden = suffix.to(decoder.embed_tokens.weight.dtype)
@@ -179,6 +197,7 @@ def suffix_forward(
             # 带上下文的 SDPA 需要右下对齐掩码。
             mask = ~future[None, None]
     slices = {}
+    ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
         route = index in router_layers
 
@@ -224,7 +243,11 @@ def suffix_forward(
                 next_hidden = _finish_layer(layer, h, attended)
                 return (next_hidden, router_slice) if route else next_hidden
 
-        out = checkpoint(step, hidden, use_reentrant=False) if use_checkpoint else step(hidden)
+        out = (
+            checkpoint(step, hidden, use_reentrant=False)
+            if use_checkpoint and index < ckpt_until
+            else step(hidden)
+        )
         if route:
             hidden, slices[index] = out
         else:
