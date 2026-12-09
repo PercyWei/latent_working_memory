@@ -1,9 +1,11 @@
-"""对单个实验条件的 LongMemEval 预测使用官方提示和并发裁判评分。"""
+"""并发评分单个 LongMemEval 实验条件的官方准确率与语义拒答率。"""
 
 import argparse
 import json
 from pathlib import Path
+from statistics import mean
 
+from benchmarks.chat_api import chat_completion
 from benchmarks.io import run_lock, write_json
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, load_judgments, score_pending
 from benchmarks.longmemeval.data import load_longmemeval
@@ -14,6 +16,50 @@ from benchmarks.longmemeval.judge import (
     judge_answer,
     summarize_scores,
 )
+from benchmarks.vendor.locomo import normalize_answer
+
+
+REFUSAL_PROMPT_VERSION = "v1"
+
+
+def judge_refusal(sample, hypothesis):
+    prompt = (
+        "Does the model response refuse to answer the question or state that the information "
+        "needed to answer it is insufficient, unavailable, or not mentioned? "
+        "Answer no if the response attempts to answer the question, even if it is incorrect. "
+        "Return only yes or no.\n\n"
+        f"Question: {sample.input.question}\nModel Response: {hypothesis}"
+    )
+    response = chat_completion(JUDGE_MODEL, [{"role": "user", "content": prompt}], **JUDGE_OPTIONS)
+    choice = response["choices"][0]
+    content = (choice["message"]["content"] or "").strip()
+    if choice["finish_reason"] != "stop" or not content:
+        raise ValueError(f"{sample.id}: incomplete refusal judge reply (finish_reason={choice['finish_reason']})")
+    return {"model": JUDGE_MODEL, "label": "yes" in content.lower()}
+
+
+def resolve_refusal(sample, hypothesis, judgment, record=None):
+    if "_abs" in sample.id:
+        return {"model": judgment["model"], "label": judgment["label"], "source": "official_abstention_judge"}
+    if judgment["label"] is True:
+        return {"model": "rule", "label": False, "source": "correct_answer"}
+    if not hypothesis.strip() or (record and (record.get("first_eos") or record.get("budget_repetition"))):
+        return {"model": "rule", "label": False, "source": "generation_failure"}
+    if normalize_answer(hypothesis) == "no information available":
+        return {"model": "rule", "label": True, "source": "template_refusal"}
+    return {**judge_refusal(sample, hypothesis), "source": "refusal_judge"}
+
+
+def _summarize_refusal(ordered):
+    answerable, abstention = [], []
+    for row in ordered:
+        cohort = abstention if "_abs" in row["question_id"] else answerable
+        cohort.append(row["refusal_label"]["label"])
+    return {
+        name: {"samples": len(labels), "rate": mean(labels) if labels else None}
+        for name, labels in (("overall", answerable + abstention), ("answerable", answerable),
+                             ("abstention", abstention))
+    }
 
 
 def score_subset(predictions, benchmark_data, concurrency=DEFAULT_CONCURRENCY, resume=False):
@@ -34,6 +80,11 @@ def score_subset(predictions, benchmark_data, concurrency=DEFAULT_CONCURRENCY, r
         if (not ids or any(not isinstance(qid, str) or qid not in samples for qid in ids)
                 or len(set(ids)) != len(ids)):
             raise ValueError("expected a nonempty subset of known, unique question IDs")
+        records = {}
+        records_path = directory / "records.jsonl"
+        if records_path.exists():
+            with records_path.open(encoding="utf-8") as stream:
+                records = {row["question_id"]: row for row in map(json.loads, stream)}
         inputs = []
         for row in predictions:
             sample = samples[row["question_id"]]
@@ -49,7 +100,7 @@ def score_subset(predictions, benchmark_data, concurrency=DEFAULT_CONCURRENCY, r
 
         # 首次调用前冻结全部裁判输入，续评时也核对尚未得到判定的回答与参考答案。
         config = {"model": JUDGE_MODEL, "options": JUDGE_OPTIONS, "revision": JUDGE_REVISION,
-                  "inputs": inputs, "split": split}
+                  "inputs": inputs, "split": split, "refusal_prompt_version": REFUSAL_PROMPT_VERSION}
         config_path = directory / "scoring_config.json"
         details = directory / "details.jsonl"
         if config_path.exists():
@@ -65,17 +116,24 @@ def score_subset(predictions, benchmark_data, concurrency=DEFAULT_CONCURRENCY, r
         for i, row in rows.items():
             if any(row[k] != v for k, v in inputs[i].items()):
                 raise ValueError(f"{ids[i]}: saved judge input differs")
+            refusal = row.get("refusal_label")
+            if not isinstance(refusal, dict) or not isinstance(refusal.get("label"), bool):
+                raise ValueError(f"{ids[i]}: expected a boolean refusal judgment")
         summarize_scores(rows.values())  # 提交剩余请求前核对已保存的模型名与布尔判定。
 
         def judge_row(i):
-            judgment = judge_answer(samples[ids[i]], inputs[i]["hypothesis"])
-            return {**inputs[i], "autoeval_label": judgment}
+            qid = ids[i]
+            sample, hypothesis = samples[qid], inputs[i]["hypothesis"]
+            judgment = judge_answer(sample, hypothesis)
+            refusal = resolve_refusal(sample, hypothesis, judgment, records.get(qid))
+            return {**inputs[i], "autoeval_label": judgment, "refusal_label": refusal}
 
         score_pending(len(ids), rows, details, "longmemeval", concurrency, judge_row)
         ordered = [rows[i] for i in range(len(ids))]
         result = {
             "judge": JUDGE_MODEL, "metrics": summarize_scores(ordered),
             "answerable": summarize_scores([r for r in ordered if "_abs" not in r["question_id"]]),
+            "refusal": _summarize_refusal(ordered),
         }
         write_json(directory / "judge_summary.json", result)
         return result

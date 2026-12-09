@@ -14,7 +14,7 @@ from ..probe import _lm
 @dataclass(frozen=True)
 class InterventionSpec:
     name: str
-    module: str
+    distractors: int | str
     l0_mode: str = "none"
     v_mode: str = "none"
     v_scope: str = "none"
@@ -45,41 +45,41 @@ def scope_layers(scope, num_layers):
                             "all": num_layers}[scope]))
 
 
-def _kv(name, module, v="none", k="none", k_mode="auto"):
-    return InterventionSpec(name, module, v_mode="mean" if v != "none" else "none", v_scope=v,
+def _kv(name, distractors, v="none", k="none", k_mode="auto"):
+    return InterventionSpec(name, distractors, v_mode="mean" if v != "none" else "none", v_scope=v,
                             k_mode=k_mode if k != "none" else "none", k_scope=k)
 
 
 PRESETS = {spec.name: spec for spec in (
-    InterventionSpec("A0_baseline", "a"),
-    InterventionSpec("A1_norm_scale", "a", l0_mode="norm_scale"),
-    InterventionSpec("A2_residual", "a", l0_mode="l0_residual"),
-    InterventionSpec("A2_static", "a", l0_mode="l0_static"),
-    _kv("A3_v_l0_6", "a", v="l0_6"),
-    _kv("A3_v_all", "a", v="all"),
-    _kv("A3_k_l0", "a", k="l0"),
-    _kv("A3_k_l0_6", "a", k="l0_6"),
-    _kv("A3_kv_l0_6", "a", v="l0_6", k="l0_6"),
-    _kv("A3_kv_all", "a", v="all", k="all"),
-    InterventionSpec("B0_baseline", "b"),
-    _kv("B1_v_l0_6", "b", v="l0_6"),
-    _kv("B1_v_all", "b", v="all"),
-    _kv("B2_k_l0", "b", k="l0"),
-    _kv("B2_k_l0_6", "b", k="l0_6"),
-    _kv("B2_k_l0_mean_only", "b", k="l0", k_mode="mean"),
-    _kv("B2_k_l0_6_mean_only", "b", k="l0_6", k_mode="mean"),
-    _kv("B3_kv_l0_6", "b", v="l0_6", k="l0_6"),
-    _kv("B3_kv_all", "b", v="all", k="all"),
-    InterventionSpec("B4_norm_scale", "b", l0_mode="norm_scale"),
+    InterventionSpec("d0_baseline", 0),
+    InterventionSpec("d0_norm_scale", 0, l0_mode="norm_scale"),
+    InterventionSpec("d0_residual", 0, l0_mode="l0_residual"),
+    InterventionSpec("d0_static", 0, l0_mode="l0_static"),
+    _kv("d0_v_l0_6", 0, v="l0_6"),
+    _kv("d0_v_all", 0, v="all"),
+    _kv("d0_k_l0", 0, k="l0"),
+    _kv("d0_k_l0_6", 0, k="l0_6"),
+    _kv("d0_kv_l0_6", 0, v="l0_6", k="l0_6"),
+    _kv("d0_kv_all", 0, v="all", k="all"),
+    InterventionSpec("dall_baseline", "all"),
+    _kv("dall_v_l0_6", "all", v="l0_6"),
+    _kv("dall_v_all", "all", v="all"),
+    _kv("dall_k_l0", "all", k="l0"),
+    _kv("dall_k_l0_6", "all", k="l0_6"),
+    _kv("dall_k_l0_mean_only", "all", k="l0", k_mode="mean"),
+    _kv("dall_k_l0_6_mean_only", "all", k="l0_6", k_mode="mean"),
+    _kv("dall_kv_l0_6", "all", v="l0_6", k="l0_6"),
+    _kv("dall_kv_all", "all", v="all", k="all"),
+    InterventionSpec("dall_norm_scale", "all", l0_mode="norm_scale"),
 )}
 
 
-def default_groups(module, method):
-    excluded = {"B2_k_l0_6_mean_only"}
+def default_groups(distractors, method):
+    excluded = {"dall_k_l0_6_mean_only"}
     if method == "sdcc":
-        excluded.update(("B2_k_l0_mean_only", "B4_norm_scale"))
+        excluded.update(("dall_k_l0_mean_only", "dall_norm_scale"))
     return [name for name, spec in PRESETS.items()
-            if spec.module == module and name not in excluded]
+            if spec.distractors == distractors and name not in excluded]
 
 
 def apply_l0_intervention(prefix, soft_positions, spec, fold_basis, vocab_mean_norm,

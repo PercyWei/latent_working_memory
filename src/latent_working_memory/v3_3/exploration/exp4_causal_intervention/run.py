@@ -33,17 +33,17 @@ from .interventions import PRESETS, default_groups
 from .probe import decode_with_diagnostics
 
 
-PHASE_MODULES = {"basis": (), "module_a": ("a",), "module_b": ("b",), "all": ("a", "b")}
+PHASE_DISTRACTORS = {"basis": (), "d0": (0,), "dall": ("all",), "all": (0, "all")}
 
 
 def _conditions(args, settings):
-    modules = PHASE_MODULES[args.phase]
+    levels = PHASE_DISTRACTORS[args.phase]
     groups = args.groups
     if groups is None:
-        groups = [name for module in modules for name in default_groups(module, args.method)]
+        groups = [name for distractors in levels for name in default_groups(distractors, args.method)]
     specs = {}
     for name in groups:
-        if name not in PRESETS or PRESETS[name].module not in modules:
+        if name not in PRESETS or PRESETS[name].distractors not in levels:
             raise ValueError(f"{name}: group is unavailable in phase {args.phase}")
         base = PRESETS[name].resolve_for_method(args.method)
         lambdas_v = args.lambda_v if base.v_mode != "none" else [1.0]
@@ -56,8 +56,7 @@ def _conditions(args, settings):
                 raise ValueError(f"duplicate condition name: {condition_name}")
             specs[condition_name] = spec
     metadata = {
-        name: {**settings, **asdict(spec), "condition_name": name,
-               "k": 0 if spec.module == "a" else "all"}
+        name: {**settings, **asdict(spec), "condition_name": name}
         for name, spec in specs.items()
     }
     return specs, metadata
@@ -68,7 +67,7 @@ def _load_or_fit_basis(args, path, backend, subset, assemble, settings):
     if not phase_fits and not path.is_file():
         raise FileNotFoundError(f"{path}: run --phase basis first")
     path.parent.mkdir(parents=True, exist_ok=True)
-    keys = ("method", "model", "checkpoint", "compression", "clock")
+    keys = ("method", "model", "checkpoint", "compression", "source")
     identity = {key: settings[key] for key in keys}
     with run_lock(path.parent):
         if phase_fits and (args.overwrite_basis or not path.exists()):
@@ -154,18 +153,18 @@ def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference
                 chunk_size=args.chunk_size,
             )
 
-    needs_b = any(spec.module == "b" for spec in specs.values())
-    for k, module in ((0, "a"), ("all", "b")):
-        groups = {name: spec for name, spec in specs.items() if spec.module == module}
-        if not groups and not (k == 0 and needs_b):
+    needs_dall = any(spec.distractors == "all" for spec in specs.values())
+    for distractors in PHASE_DISTRACTORS["all"]:
+        groups = {name: spec for name, spec in specs.items() if spec.distractors == distractors}
+        if not groups and not (distractors == 0 and needs_dall):
             continue
-        item, order = assemble(qid, k)
+        item, order = assemble(qid, distractors)
         history, prefix, suffix, regions = prepare_question(
             backend, item, order, core, blocks, args.ratio, args.max_new_tokens,
         )
         context = history.metadata
         del history
-        if k == "all" or not needs_b:
+        if distractors == "all" or not needs_dall:
             blocks.clear()
         for name, spec in groups.items():
             result = read(prefix, suffix, regions, spec, args.max_new_tokens)
@@ -178,9 +177,9 @@ def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference
                 "token_ids": result.token_ids, "delta_eos": result.delta_eos,
                 "layers": result.layers, "l0_metadata": result.l0_metadata,
             }
-        if k == 0 and needs_b:
+        if distractors == 0 and needs_dall:
             baseline_q_hidden = read(
-                prefix, suffix, regions, PRESETS["A0_baseline"], 0, True,
+                prefix, suffix, regions, PRESETS["d0_baseline"], 0, True,
             ).q_hidden_states
         del prefix, suffix
 
@@ -226,7 +225,7 @@ def run(args):
     settings = {
         "benchmark": "longmemeval", "method": args.method, "checkpoint": checkpoint,
         "model": model_name(args.model_path), "compression": compression,
-        "ratio": args.ratio, "clock": args.clock,
+        "ratio": args.ratio, "source": args.source,
     }
     specs, conditions = _conditions(args, settings)
     subset = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -241,13 +240,15 @@ def run(args):
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
     )
 
-    def assemble(qid, k):
-        return assemble_sessions(oracle[qid], full[qid], subset["questions"][qid], k, clock=args.clock)
+    def assemble(qid, distractors):
+        return assemble_sessions(
+            oracle[qid], full[qid], subset["questions"][qid], distractors, source=args.source,
+        )
 
-    root = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.clock}"
+    root = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
     basis_path = (args.basis_path or root / "basis" / "basis.pt").expanduser().resolve()
     directory = root / (args.run_tag or args.phase)
-    print(f"LongMemEval {args.clock} | {args.method}/{checkpoint}/{compression} | {args.phase}", flush=True)
+    print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | {args.phase}", flush=True)
     print(f"清单 {args.manifest} | 数据 {args.benchmark_data} | 静态基 {basis_path}", flush=True)
     if specs:
         print(f"输出 {directory} | {len(ids)} 题 × {len(specs)} 条件", flush=True)
@@ -268,14 +269,14 @@ def run(args):
             "dtype": str(backend.decoder.get_input_embeddings().weight.dtype).removeprefix("torch."),
             "prefix_attention": backend.decoder.config._attn_implementation, "autocast": False,
         }
-        samples = full if args.clock == "s" else oracle
+        samples = full if args.source == "s" else oracle
         _run_conditions(args, backend, bundle, subset, assemble, samples, directory, plan, specs, started)
     return directory
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--phase", required=True, choices=PHASE_MODULES)
+    parser.add_argument("--phase", required=True, choices=PHASE_DISTRACTORS)
     parser.add_argument("--method", required=True, choices=("icae", "sdcc"))
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path)
@@ -283,7 +284,7 @@ def main(argv=None):
     parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
-    parser.add_argument("--clock", choices=("s", "oracle"), default="s")
+    parser.add_argument("--source", choices=("s", "oracle"), default="s")
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--basis-path", type=Path)
@@ -294,7 +295,7 @@ def main(argv=None):
     parser.add_argument("--lambda-k", nargs="+", type=float, default=[1.0])
     parser.add_argument("--norm-target", type=float)
     parser.add_argument("--max-questions", type=int)
-    parser.add_argument("--include-guard", action="store_true")
+    parser.add_argument("--include-guard", action="store_true", help="纳入清单中的应拒答题")
     parser.add_argument("--run-tag")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
@@ -320,7 +321,7 @@ def main(argv=None):
         if args.run_tag == "basis":
             parser.error("--run-tag basis is reserved for the static basis")
     if args.groups and any(
-        group not in PRESETS or PRESETS[group].module not in PHASE_MODULES[args.phase]
+        group not in PRESETS or PRESETS[group].distractors not in PHASE_DISTRACTORS[args.phase]
         for group in args.groups
     ):
         parser.error("--groups must belong to the selected phase")

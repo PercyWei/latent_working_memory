@@ -24,6 +24,7 @@ from latent_working_memory.v3_3.exploration.exp4_causal_intervention import (
     summarize,
 )
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention.interventions import PRESETS
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention.summarize import _display_text
 
 
 VIEWS = (
@@ -32,7 +33,7 @@ VIEWS = (
     "逐层动力学曲线",
     "逐题诊断与生成对照",
 )
-MODULE_LABELS = {"a": "module_a (k=0)", "b": "module_b (k=all)"}
+DISTRACTOR_LABELS = {0: "D=0 (d0)", "all": "D=all (dall)"}
 PRESET_ORDER = {name: index for index, name in enumerate(PRESETS)}
 FAMILY_STYLES = {
     "baseline": (0.00, 0.40, (1, 0)),
@@ -45,16 +46,20 @@ FAMILY_STYLES = {
 JUDGE_LABELS = {
     "judge_overall_acc": "总准确率",
     "judge_answerable_acc": "可答题准确率",
-    "judge_guard_acc": "护栏准确率",
+    "judge_abstention_acc": "应拒答题准确率",
+}
+REFUSAL_LABELS = {
+    "refusal_answerable_rate": "可答题拒答率",
+    "refusal_abstention_rate": "应拒答题拒答率",
+}
+FAILURE_LABELS = {
+    "first_eos": "首步 EOS",
+    "budget_repetition": "预算内复读",
 }
 GENERATION_LABELS = {
-    "generated_tokens": "生成长度",
-    "first_eos": "首步 EOS",
-    "distinct_trigram_ratio": "三元组多样性",
-    "budget_repetition": "预算内复读",
-    "token_f1": "Token F1",
-    "template_refusal": "模板拒答",
+    **FAILURE_LABELS,
     "delta_eos": "EOS margin",
+    "generated_tokens": "生成长度",
 }
 LAYER_LABELS = {
     **{key: f"{label}注意力占比" for key, label in REGION_LABELS.items()},
@@ -67,7 +72,7 @@ LAYER_LABELS = {
     "q_intra_cosine": "Q 内部余弦",
     "q_drift_cosine_mean": "Q 平均漂移余弦",
     "q_drift_cosine_last": "Q 末位漂移余弦",
-    "q_norm_ratio_vs_k0": "相对 k=0 的 Q 模长比",
+    "q_norm_ratio_vs_d0": "相对 D=0 的 Q 模长比",
     "ev_eff_per_token_logit": "证据区逐 token 有效 logit",
     "di_eff_per_token_logit": "干扰区逐 token 有效 logit",
     "ev_minus_di_eff": "证据−干扰有效 logit (Δeff)",
@@ -77,8 +82,6 @@ LAYER_LABELS = {
     "ev_cos_to_l0": "证据区 L0 余弦",
     "di_cos_to_l0": "干扰区 L0 余弦",
 }
-GENERATION_RATES = ("token_f1", "first_eos", "budget_repetition", "template_refusal",
-                    "distinct_trigram_ratio")
 Q_JUMP = "L7/L6 Q 模长比"
 NO_POINTS = "当前筛选下暂无有效数据点。"
 
@@ -88,9 +91,10 @@ JUDGE_FLIPS = {
     (True, True): "均对",
     (False, False): "均错",
 }
-JUDGE_VERDICTS = {True: "对", False: "错", None: "待裁判"}
+JUDGE_VERDICTS = {True: "对", False: "错", None: "待判定"}
+REFUSAL_VERDICTS = {True: "是", False: "否", None: "待判定"}
 DIAGNOSTIC_LAYER_FIELDS = (
-    "q_norm", "q_norm_ratio_vs_k0", "q_drift_cosine_last", "soft_cos_to_l0", "r_bias_soft",
+    "q_norm", "q_norm_ratio_vs_d0", "q_drift_cosine_last", "soft_cos_to_l0", "r_bias_soft",
     "evidence_soft", "distractor_soft", "ev_minus_di_eff",
 )
 
@@ -158,8 +162,8 @@ def _layer_means(records):
     return [{**summarize._means(layers[index]), "layer": index} for index in sorted(layers)]
 
 
-def _baseline_id(condition_id, module):
-    return str(Path(condition_id).with_name(f"{module.upper()}0_baseline"))
+def _baseline_id(condition_id, distractors):
+    return str(Path(condition_id).with_name(summarize._baseline_name(distractors)))
 
 
 def _load_run(root, run, directories, paths, include_incomplete, summary, raw, hidden_style_entries):
@@ -201,7 +205,14 @@ def _load_run(root, run, directories, paths, include_incomplete, summary, raw, h
             raise ValueError(f"{directory}: condition or question IDs differ from the plan")
         observations[key] = {qid: summarize._observation(row) for qid, row in records.items()}
         stats, judgments[key] = summarize._judgments(directory, expected if expected is not None else records)
-        raw[key] = {qid: {**row, "judge_label": judgments[key].get(qid)} for qid, row in records.items()}
+        raw[key] = {
+            qid: {
+                **row,
+                "judge_label": judgments[key]["judge"].get(qid),
+                "refusal_label": judgments[key]["refusal"].get(qid),
+            }
+            for qid, row in records.items()
+        }
         summary["conditions"][key] = {
             "condition": condition,
             "samples": len(records),
@@ -215,15 +226,15 @@ def _load_run(root, run, directories, paths, include_incomplete, summary, raw, h
 
     for key, values in observations.items():
         condition = summary["conditions"][key]["condition"]
-        baseline = _baseline_id(key, condition["module"])
+        baseline = _baseline_id(key, condition["distractors"])
         if key != baseline and baseline in observations:
             pair = summarize._compare(
                 key, baseline, values, observations[baseline], judgments[key], judgments[baseline],
             )
-            pair["judge_deltas"] = {
-                qid: int(label) - int(judgments[baseline][qid])
-                for qid, label in judgments[key].items() if qid in judgments[baseline]
-            }
+            baseline_labels = judgments[baseline]["judge"]
+            pair["judge_deltas"] = {qid: int(label) - int(baseline_labels[qid])
+                                    for qid, label in judgments[key]["judge"].items()
+                                    if qid in baseline_labels}
             summary["paired"].append(pair)
 
 
@@ -304,7 +315,7 @@ def _family(preset):
 
 def _model_label(condition):
     return (f"{condition['method'].upper()} · {condition['model']} · {condition['checkpoint']}"
-            f" ({condition['compression']}) · {condition['clock']}")
+            f" ({condition['compression']}) · {condition['source']}")
 
 
 def _unique_labels(labels):
@@ -321,18 +332,18 @@ def _unique_labels(labels):
 
 def _compact_model_labels(entries):
     conditions = {_model_label(entry["condition"]): entry["condition"] for entry in entries}
-    multiple_clocks = len({condition["clock"] for condition in conditions.values()}) > 1
+    multiple_sources = len({condition["source"] for condition in conditions.values()}) > 1
     labels = {}
     for key, condition in conditions.items():
         checkpoint = condition["checkpoint"]
         name = checkpoint if len(checkpoint) <= 32 else condition["model"]
         label = f"{condition['method'].upper()} · {name} ({condition['compression']})"
-        labels[key] = f"{label} · {condition['clock']}" if multiple_clocks else label
+        labels[key] = _display_text(f"{label} · {condition['source']}" if multiple_sources else label)
     return _unique_labels(labels)
 
 
 def _run_label(entry):
-    return f"{_model_label(entry['condition'])} · {entry['run_tag']}"
+    return _display_text(f"{_model_label(entry['condition'])} · {entry['run_tag']}")
 
 
 def _run_choices(entries):
@@ -351,7 +362,7 @@ def _chart_labels(entries, model_labels):
         if multiple_tags:
             parts.append(entry["run_tag"])
         parts.append(condition["condition_name"])
-        labels[entry["id"]] = " · ".join(parts)
+        labels[entry["id"]] = _display_text(" · ".join(parts))
     return _unique_labels(labels)
 
 
@@ -392,11 +403,11 @@ def _default_run_tags(entries):
     def priority(tag):
         return (
             tag not in complete,
-            tag != "module-b-full-80-20",
-            not tag.startswith("module-b-full"),
-            tag != "module-b-screen-20",
-            not tag.startswith("module-b"),
-            not tag.startswith("module-a"),
+            tag != "dall-full-80-20",
+            not tag.startswith("dall-full"),
+            tag != "dall-screen-20",
+            not tag.startswith("dall"),
+            not tag.startswith("d0"),
             tag,
         )
 
@@ -405,22 +416,23 @@ def _default_run_tags(entries):
 
 def _select_conditions(entries):
     models = list(dict.fromkeys(_model_label(entry["condition"]) for entry in entries))
-    models = st.sidebar.multiselect("模型与压缩设置", models, default=models)
+    models = st.sidebar.multiselect("模型与压缩设置", models, default=models, format_func=_display_text)
     entries = [entry for entry in entries if _model_label(entry["condition"]) in models]
 
     tags = sorted({entry["run_tag"] for entry in entries})
-    tags = st.sidebar.multiselect("评估运行 run-tag", tags, default=_default_run_tags(entries))
+    tags = st.sidebar.multiselect("评估运行 run-tag", tags, default=_default_run_tags(entries),
+                                  format_func=_display_text)
     entries = [entry for entry in entries if entry["run_tag"] in tags]
 
-    present = {entry["condition"]["module"] for entry in entries}
-    modules = [module for module in MODULE_LABELS if module in present]
-    modules = st.sidebar.multiselect("模块", modules, default=modules,
-                                     format_func=MODULE_LABELS.__getitem__)
-    entries = [entry for entry in entries if entry["condition"]["module"] in modules]
+    present = {entry["condition"]["distractors"] for entry in entries}
+    distractors = [value for value in DISTRACTOR_LABELS if value in present]
+    distractors = st.sidebar.multiselect("干扰会话", distractors, default=distractors,
+                                         format_func=DISTRACTOR_LABELS.__getitem__)
+    entries = [entry for entry in entries if entry["condition"]["distractors"] in distractors]
 
     entries.sort(key=lambda entry: (_condition_order(entry["condition"]), entry["id"]))
     names = list(dict.fromkeys(entry["condition"]["condition_name"] for entry in entries))
-    names = st.sidebar.multiselect("干预条件", names, default=names)
+    names = st.sidebar.multiselect("干预条件", names, default=names, format_func=_display_text)
     return [entry for entry in entries if entry["condition"]["condition_name"] in names], len(models)
 
 
@@ -430,10 +442,10 @@ def _slice_value(entry, slice_name, key):
 
 def _condition_columns(entry):
     return {
-        "模型与压缩设置": _model_label(entry["condition"]),
-        "运行": entry["run_tag"],
-        "模块": MODULE_LABELS[entry["condition"]["module"]],
-        "条件": entry["condition"]["condition_name"],
+        "模型与压缩设置": _display_text(_model_label(entry["condition"])),
+        "运行": _display_text(entry["run_tag"]),
+        "干扰会话": DISTRACTOR_LABELS[entry["condition"]["distractors"]],
+        "条件": _display_text(entry["condition"]["condition_name"]),
     }
 
 
@@ -467,7 +479,7 @@ def _render_bases(bases):
         return
     st.dataframe([
         {
-            "缓存摘要": path,
+            "缓存摘要": _display_text(path),
             "Fold 0 / 1 软 token 数": " / ".join(map(str, row["fold_soft_token_counts"])),
             "重叠会话": len(row["overlap_hashes"]),
             "L0 均值余弦": row["stability"]["h0_mean"],
@@ -479,12 +491,12 @@ def _render_bases(bases):
     ], hide_index=True)
 
 
-def _judged_metrics(row, count_key):
-    return {label: row[field] if row[count_key] else None for field, label in JUDGE_LABELS.items()}
+def _score_metrics(row, labels):
+    return {label: row[field] for field, label in labels.items()}
 
 
-def _generation_metrics(row):
-    return {GENERATION_LABELS[field]: row["generation"].get(field) for field in GENERATION_RATES}
+def _failure_metrics(row):
+    return {label: row["generation"].get(field) for field, label in FAILURE_LABELS.items()}
 
 
 def _bar_groups(entries, split_models):
@@ -507,7 +519,7 @@ def _render_overview(entries, bases, styles, split_models):
             "进度": (f"{entry['done_count']}/{entry['expected_count']} · "
                    f"{'已完成' if entry['complete'] else '进行中'}"),
             "裁判题数": entry["judge_samples"],
-            **_judged_metrics(entry, "judge_samples"),
+            **_score_metrics(entry, JUDGE_LABELS | REFUSAL_LABELS),
             **{label: entry["generation"].get(field) for field, label in GENERATION_LABELS.items()},
             Q_JUMP: entry["l7_over_l6_q_norm"],
             "L1 Q 漂移余弦": _slice_value(entry, "L1", "q_drift_cosine_last"),
@@ -522,10 +534,12 @@ def _render_overview(entries, bases, styles, split_models):
     for model, group in _bar_groups(entries, split_models):
         if model is not None:
             st.subheader(model)
-        _bars("官方裁判准确率", [(entry, _judged_metrics(entry, "judge_samples")) for entry in group],
+        _bars("官方裁判准确率", [(entry, _score_metrics(entry, JUDGE_LABELS)) for entry in group],
               styles, JUDGE_LABELS.values(), pct=True, domain=[0, 1])
-        _bars("生成失败行为", [(entry, _generation_metrics(entry)) for entry in group],
-              styles, [GENERATION_LABELS[field] for field in GENERATION_RATES], pct=True, domain=[0, 1])
+        _bars("语义拒答率", [(entry, _score_metrics(entry, REFUSAL_LABELS)) for entry in group],
+              styles, REFUSAL_LABELS.values(), pct=True, domain=[0, 1])
+        _bars("生成失败行为", [(entry, _failure_metrics(entry)) for entry in group],
+              styles, FAILURE_LABELS.values(), pct=True, domain=[0, 1])
         _bars(Q_JUMP, [(entry, {Q_JUMP: entry["l7_over_l6_q_norm"]}) for entry in group],
               styles, (Q_JUMP,), reference=1)
 
@@ -537,14 +551,15 @@ def _render_paired(entries, paired, styles, split_models):
     if not pairs:
         st.info("当前筛选下暂无同题配对差，需要同一运行内的干预条件与基线都有记录。")
         return
-    st.caption("各差值按干预值减去同运行的基线值计算，裁判差仅统计两侧均已判定的题目。")
+    st.caption("各差值按同运行内的同题干预值减基线值计算。准确率差和拒答率差统计两侧均已评分的题目。")
     st.dataframe([
         {
             **_condition_columns(selected[pair["condition"]]),
-            "基线": Path(pair["baseline"]).name,
+            "基线": _display_text(Path(pair["baseline"]).name),
             "配对题数": pair["pairs"],
             "裁判配对数": pair["judge_pairs"],
-            **{f"Δ {label}": value for label, value in _judged_metrics(pair, "judge_pairs").items()},
+            **{f"Δ {label}": value
+               for label, value in _score_metrics(pair, JUDGE_LABELS | REFUSAL_LABELS).items()},
             **{f"Δ {label}": pair["generation"].get(field)
                for field, label in GENERATION_LABELS.items()},
             f"Δ {Q_JUMP}": pair["l7_over_l6_q_norm"],
@@ -561,10 +576,12 @@ def _render_paired(entries, paired, styles, split_models):
         if model is not None:
             st.subheader(model)
         by_entry = [(entry, by_condition[entry["id"]]) for entry in group]
-        _bars("Δ 裁判准确率", [(entry, _judged_metrics(pair, "judge_pairs")) for entry, pair in by_entry],
+        _bars("Δ 官方裁判准确率", [(entry, _score_metrics(pair, JUDGE_LABELS)) for entry, pair in by_entry],
               styles, JUDGE_LABELS.values(), pct=True, reference=0)
-        _bars("Δ 生成行为", [(entry, _generation_metrics(pair)) for entry, pair in by_entry],
-              styles, [GENERATION_LABELS[field] for field in GENERATION_RATES], pct=True, reference=0)
+        _bars("Δ 语义拒答率", [(entry, _score_metrics(pair, REFUSAL_LABELS)) for entry, pair in by_entry],
+              styles, REFUSAL_LABELS.values(), pct=True, reference=0)
+        _bars("Δ 生成失败行为", [(entry, _failure_metrics(pair)) for entry, pair in by_entry],
+              styles, FAILURE_LABELS.values(), pct=True, reference=0)
         _bars("Δ 动力学指标", [(entry, {label: _slice_value(pair, layer_slice, field)})
                              for entry, pair in by_entry],
               styles, (label,), pct=field in REGION_LABELS, reference=0)
@@ -636,7 +653,7 @@ def _render_dynamics(entries, styles):
         log = st.checkbox("Q 模长使用对数纵轴")
         _layer_chart(entries, styles, layer_range, "q_norm", log=log)
     with right:
-        _layer_chart(entries, styles, layer_range, "q_norm_ratio_vs_k0", reference=1)
+        _layer_chart(entries, styles, layer_range, "q_norm_ratio_vs_d0", reference=1)
 
     left, right = st.columns(2)
     with left:
@@ -665,7 +682,7 @@ def _diagnostic_metrics(row, layer):
     selected = next((item for item in row["layers"] if item["layer"] == layer), {})
     return {
         **{label: row.get(field) for field, label in GENERATION_LABELS.items()},
-        "停止原因": row.get("stop_reason"),
+        "停止原因": _display_text(row["stop_reason"]),
         **{LAYER_LABELS[field]: selected.get(field) for field in DIAGNOSTIC_LAYER_FIELDS},
     }
 
@@ -674,7 +691,7 @@ def _question_comparison(conditions, records, qid, layer, defaults):
     st.subheader("单题生成对照")
     chosen = st.multiselect(
         "对照条件", list(conditions), default=defaults,
-        format_func=lambda key: conditions[key]["condition"]["condition_name"],
+        format_func=lambda key: _display_text(conditions[key]["condition"]["condition_name"]),
     )
     if not chosen:
         st.info("请选择至少一个对照条件。")
@@ -684,16 +701,17 @@ def _question_comparison(conditions, records, qid, layer, defaults):
         group = chosen[start:start + 3]
         for column, key in zip(st.columns(len(group)), group, strict=True):
             with column:
-                st.markdown(f"**{conditions[key]['condition']['condition_name']}**")
+                st.markdown(f"**{_display_text(conditions[key]['condition']['condition_name'])}**")
                 row = records[key].get(qid)
                 if row is None:
                     st.info("该条件暂无此题记录。")
                     continue
                 st.caption(f"裁判判定 · {JUDGE_VERDICTS[row.get('judge_label')]}")
+                st.caption(f"语义拒答 · {REFUSAL_VERDICTS[row.get('refusal_label')]}")
                 st.markdown("**生成回答**")
-                st.text(row["hypothesis"] or "（空回答）")
+                st.text(_display_text(row["hypothesis"]) or "（空回答）")
                 st.markdown("**参考答案**")
-                st.text(row["reference"])
+                st.text(_display_text(row["reference"]))
                 values = _diagnostic_metrics(row, layer)
                 st.dataframe(
                     [
@@ -717,19 +735,19 @@ def _render_diagnostics(data, selected_conditions):
     conditions = {entry["id"]: entry for entry in selected_conditions if entry["run_id"] == run}
     records = data["records_by_condition"]
     targets = [key for key, entry in conditions.items()
-               if entry["condition"]["name"] not in ("A0_baseline", "B0_baseline")]
+               if key != _baseline_id(key, entry["condition"]["distractors"])]
 
     queue_col, target_col, flip_col = st.columns(3)
     with queue_col:
-        queue = st.selectbox("队列", ("全部", "可答题", "护栏题"))
+        queue = st.selectbox("队列", ("全部", "可答题", "应拒答题"))
     with target_col:
         target = st.selectbox(
             "目标干预条件", targets, disabled=not targets,
-            format_func=lambda key: conditions[key]["condition"]["condition_name"],
+            format_func=lambda key: _display_text(conditions[key]["condition"]["condition_name"]),
         )
     baseline = None
     if target is not None:
-        baseline = _baseline_id(target, conditions[target]["condition"]["module"])
+        baseline = _baseline_id(target, conditions[target]["condition"]["distractors"])
         if baseline in data["conditions"] and baseline not in conditions:
             conditions[baseline] = data["conditions"][baseline]
         st.caption(f"同运行基线 · {Path(baseline).name}")
@@ -739,7 +757,7 @@ def _render_diagnostics(data, selected_conditions):
     records = {key: records.get(key, {}) for key in conditions}
     qids = sorted({
         qid for rows in records.values() for qid in rows
-        if queue == "全部" or ("_abs" in qid) == (queue == "护栏题")
+        if queue == "全部" or ("_abs" in qid) == (queue == "应拒答题")
     })
     flips = _judge_flips(qids, records.get(baseline, {}), records.get(target, {}))
     with flip_col:
@@ -762,15 +780,16 @@ def _render_diagnostics(data, selected_conditions):
     st.subheader("逐题指标")
     st.dataframe([
         {
-            "题目": qid,
-            "条件": conditions[key]["condition"]["condition_name"],
-            "裁判": JUDGE_VERDICTS[row.get("judge_label")],
+            "题目": _display_text(qid),
+            "条件": _display_text(conditions[key]["condition"]["condition_name"]),
+            "裁判判定": JUDGE_VERDICTS[row.get("judge_label")],
+            "语义拒答": REFUSAL_VERDICTS[row.get("refusal_label")],
             "裁判翻转": flips.get(qid) if key == target else None,
             **_diagnostic_metrics(row, layer),
         }
         for qid in qids for key, rows in records.items() if (row := rows.get(qid)) is not None
     ], hide_index=True, width="stretch")
-    qid = st.selectbox("题目 question_id", qids)
+    qid = st.selectbox("题目 question_id", qids, format_func=_display_text)
     defaults = [key for key in conditions if key in (baseline, target) and qid in records[key]]
     if not defaults:
         defaults = [next(key for key, rows in records.items() if qid in rows)]
@@ -793,7 +812,7 @@ def main(argv=None):
     complete = sum(info["done"] is not None for info in data["runs"].values())
     judged = sum(bool(entry["judge_samples"]) for entry in entries)
     st.sidebar.caption(
-        f"产物路径：`{root}`  \n"
+        f"产物路径：`{_display_text(root)}`  \n"
         f"数据源：**{mode}**  \n"
         f"已完成 **{complete}** 个运行，未完成 **{len(data['incomplete_runs'])}** 个运行  \n"
         f"已加载 **{len(entries)}** 个条件，其中 **{judged}** 个已有裁判结果"

@@ -142,7 +142,7 @@ def assert_layer_diagnostics(actual, telemetry, reference, prefix):
             assert observed is None
 
 
-@pytest.mark.parametrize("kind,group", [("mistral", "A1_norm_scale"), ("qwen3", "B4_norm_scale")])
+@pytest.mark.parametrize("kind,group", [("mistral", "d0_norm_scale"), ("qwen3", "dall_norm_scale")])
 @torch.inference_mode()
 def test_rms_pre_norm_preserves_l0_kv_while_scale_changes_deeper_residual(kind, group):
     lm = tiny_model(kind)
@@ -159,7 +159,7 @@ def test_rms_pre_norm_preserves_l0_kv_while_scale_changes_deeper_residual(kind, 
     assert torch.equal(adjusted[:2], prefix[:2])
     assert torch.equal(adjusted[SOFT], prefix[SOFT] / 8)
     raw_cache, raw = prefill_with_intervention(
-        lm, prefix, REGION_SPANS, PRESETS["A0_baseline"], fold, chunk_size=3,
+        lm, prefix, REGION_SPANS, PRESETS["d0_baseline"], fold, chunk_size=3,
     )
     cache, telemetry = prefill_with_intervention(
         lm, adjusted, REGION_SPANS, spec, fold, chunk_size=3,
@@ -178,7 +178,7 @@ def test_residual_plus_static_exactly_reconstructs_original_soft_inputs(period):
     fold = {"h0_mean": mean, "h0_slot_template": template}
     residual, static = [
         apply_l0_intervention(prefix, SOFT, PRESETS[name], fold, 1.0, period)[0]
-        for name in ("A2_residual", "A2_static")
+        for name in ("d0_residual", "d0_static")
     ]
     expected = mean.expand(7, -1) if period is None else template[torch.arange(7) % period]
     assert torch.equal(static[SOFT], expected)
@@ -201,9 +201,9 @@ def test_chunked_online_debias_matches_independent_forward(kind, disabled, mode,
     inputs = torch.randn(12, lm.config.hidden_size)
     prefix, suffix = inputs[:9], inputs[9:]
     fold = make_basis(lm)
-    baseline = PRESETS["B0_baseline"]
-    spec = (replace(PRESETS["B1_v_all"], lambda_v=strength) if mode == "v"
-            else replace(PRESETS["B2_k_l0_6"], k_mode=mode, lambda_k=strength))
+    baseline = PRESETS["dall_baseline"]
+    spec = (replace(PRESETS["dall_v_all"], lambda_v=strength) if mode == "v"
+            else replace(PRESETS["dall_k_l0_6"], k_mode=mode, lambda_k=strength))
     with decoder.disable_adapter() if disabled else nullcontext():
         raw, _ = manual_forward(lm, inputs, SOFT, baseline, fold)
         expected, logits = manual_forward(lm, inputs, SOFT, spec, fold)
@@ -257,7 +257,7 @@ def test_chunked_online_debias_matches_independent_forward(kind, disabled, mode,
 
 def test_hook_context_removes_handles_after_exception():
     lm = tiny_model("qwen3")
-    spec = PRESETS["B3_kv_all"].resolve_for_method("sdcc")
+    spec = PRESETS["dall_kv_all"].resolve_for_method("sdcc")
     attn = lm.model.layers[0].self_attn
     with pytest.raises(RuntimeError, match="stop prefill"):
         with OnlineKVIntervention(lm, SOFT, spec, make_basis(lm)) as online:
@@ -278,7 +278,7 @@ def test_baseline_matches_shared_decode_bit_for_bit(kind, window):
     cache = prefill(lm, prefix, chunk_size=3)
     raw = decode(lm, prefix, suffix, REGION_SPANS, 7, 4, vocab_size=31, gamma=0.0, prefix_cache=cache)
     actual = decode_with_diagnostics(
-        lm, prefix, suffix, REGION_SPANS, 7, 4, spec=PRESETS["A0_baseline"],
+        lm, prefix, suffix, REGION_SPANS, 7, 4, spec=PRESETS["d0_baseline"],
         fold_basis=make_basis(lm), vocab_mean_norm=1.0, vocab_size=31, chunk_size=3,
     )
     assert actual.token_ids == raw.token_ids
@@ -294,7 +294,7 @@ def test_regions_cannot_affect_the_joint_intervention():
     inputs = torch.randn(12, lm.config.hidden_size)
     fold = make_basis(lm)
     fold["h0_slot_template"] = inputs[:3].double()
-    spec = replace(PRESETS["B3_kv_all"].resolve_for_method("icae"), l0_mode="l0_residual")
+    spec = replace(PRESETS["dall_kv_all"].resolve_for_method("icae"), l0_mode="l0_residual")
     repartitioned = {**REGION_SPANS, "evidence_soft": [(2, 9)], "distractor_soft": []}
     results = [
         decode_with_diagnostics(
@@ -367,8 +367,8 @@ def fixture_assembler(directory, subset):
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
     ]
 
-    def assemble(qid, k):
-        return assemble_sessions(oracle[qid], full[qid], subset["questions"][qid], k)
+    def assemble(qid, distractors):
+        return assemble_sessions(oracle[qid], full[qid], subset["questions"][qid], distractors, source="s")
 
     return assemble
 
@@ -436,7 +436,7 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
         else:
             assert bundle["slot_period"] is None and fold["h0_slot_template"] is None
 
-        reference, _ = manual_forward(backend.decoder, prefix, (), PRESETS["A0_baseline"], {})
+        reference, _ = manual_forward(backend.decoder, prefix, (), PRESETS["d0_baseline"], {})
         for layer, row in enumerate(reference):
             assert_covariance_basis(fold, "k", layer, row["k_pre"][:, allowed_positions].double())
             assert_covariance_basis(fold, "v", layer, row["v"][:, allowed_positions].double())
@@ -466,6 +466,8 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
     summary_json = strict_json(path.with_name("basis_summary.json").read_text(encoding="utf-8"))
     assert summary_json["fold_soft_token_counts"] == [6, 3]
     metadata = basis.basis_metadata(backend, method, "tiny", checkpoint, compression, "s")
+    assert metadata["source"] == summary_json["source"] == "s"
+    assert all("clock" not in row for row in (loaded, metadata, summary_json))
     basis.validate_basis_bundle(loaded, **metadata)
     for field, value in {"format_version": 1, **metadata}.items():
         other = value + 1 if isinstance(value, int) else f"{value}-different"
@@ -480,38 +482,39 @@ def test_empty_fit_and_single_answerable_fold_are_rejected(tmp_path, subset_fixt
         basis.split_two_folds(["q0"], [], {"q0": []})
     with pytest.raises(ValueError, match="fold 0.*non-overlap"):
         basis.fit_basis(
-            backend, subset_fixture, lambda qid, k: all_questions("q0", k),
+            backend, subset_fixture, lambda qid, distractors: all_questions("q0", distractors),
             "sdcc", "tiny", "tiny-sdcc", "dynamic", "s", basis_max_questions=1,
         )
 
 
 def test_preset_registry_and_layer_scopes():
-    module_a = {
-        "A0_baseline", "A1_norm_scale", "A2_residual", "A2_static", "A3_v_l0_6", "A3_v_all",
-        "A3_k_l0", "A3_k_l0_6", "A3_kv_l0_6", "A3_kv_all",
+    d0 = {
+        "d0_baseline", "d0_norm_scale", "d0_residual", "d0_static", "d0_v_l0_6", "d0_v_all",
+        "d0_k_l0", "d0_k_l0_6", "d0_kv_l0_6", "d0_kv_all",
     }
-    module_b = {
-        "B0_baseline", "B1_v_l0_6", "B1_v_all", "B2_k_l0", "B2_k_l0_6",
-        "B2_k_l0_mean_only", "B2_k_l0_6_mean_only", "B3_kv_l0_6", "B3_kv_all", "B4_norm_scale",
+    dall = {
+        "dall_baseline", "dall_v_l0_6", "dall_v_all", "dall_k_l0", "dall_k_l0_6",
+        "dall_k_l0_mean_only", "dall_k_l0_6_mean_only", "dall_kv_l0_6", "dall_kv_all", "dall_norm_scale",
     }
-    assert {name for name, spec in PRESETS.items() if spec.module == "a"} == module_a
-    assert {name for name, spec in PRESETS.items() if spec.module == "b"} == module_b
-    assert set(default_groups("b", "icae")) == module_b - {"B2_k_l0_6_mean_only"}
-    assert set(default_groups("b", "sdcc")) == module_b - {
-        "B2_k_l0_6_mean_only", "B2_k_l0_mean_only", "B4_norm_scale",
+    assert {name for name, spec in PRESETS.items() if spec.distractors == 0} == d0
+    assert {name for name, spec in PRESETS.items() if spec.distractors == "all"} == dall
+    assert set(default_groups(0, "sdcc")) == d0
+    assert set(default_groups("all", "icae")) == dall - {"dall_k_l0_6_mean_only"}
+    assert set(default_groups("all", "sdcc")) == dall - {
+        "dall_k_l0_6_mean_only", "dall_k_l0_mean_only", "dall_norm_scale",
     }
-    assert PRESETS["B2_k_l0"].resolve_for_method("icae").k_mode == "top4"
-    assert PRESETS["B2_k_l0"].resolve_for_method("sdcc").k_mode == "mean"
-    assert PRESETS["B2_k_l0_mean_only"].resolve_for_method("icae").k_mode == "mean"
+    assert PRESETS["dall_k_l0"].resolve_for_method("icae").k_mode == "top4"
+    assert PRESETS["dall_k_l0"].resolve_for_method("sdcc").k_mode == "mean"
+    assert PRESETS["dall_k_l0_mean_only"].resolve_for_method("icae").k_mode == "mean"
     assert scope_layers("none", 9) == frozenset()
     assert scope_layers("l0", 9) == frozenset({0})
     assert scope_layers("l0_6", 9) == frozenset(range(7))
     assert scope_layers("l0_6", 2) == frozenset(range(2))
     assert scope_layers("all", 9) == frozenset(range(9))
-    assert replace(PRESETS["B3_kv_all"], lambda_v=0.5, lambda_k=0.3).condition_name() == (
-        "B3_kv_all_lv0.5_lk0.3"
+    assert replace(PRESETS["dall_kv_all"], lambda_v=0.5, lambda_k=0.3).condition_name() == (
+        "dall_kv_all_lv0.5_lk0.3"
     )
-    assert replace(PRESETS["B4_norm_scale"], norm_target=2.0).condition_name() == "B4_norm_scale_nt2"
+    assert replace(PRESETS["dall_norm_scale"], norm_target=2.0).condition_name() == "dall_norm_scale_nt2"
 
 
 def read_json(path):
@@ -522,7 +525,7 @@ def read_jsonl(path):
     return [strict_json(row) for row in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset_fixture, monkeypatch):
+def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, subset_fixture, monkeypatch):
     backend = TinyInterventionBackend("sdcc")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
     output = tmp_path / "output"
@@ -538,16 +541,19 @@ def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset
     assert set(bundle["question_to_fold"]) == set(subset_fixture["questions"])
     assert read_json(basis_path.with_name("basis_summary.json"))["fit_ids"] == [["q0"], ["q1"]]
 
-    groups_a = ["A0_baseline", "A1_norm_scale", "A2_residual", "A2_static"]
+    groups_d0 = ["d0_baseline", "d0_norm_scale", "d0_residual", "d0_static"]
     run.main([
-        *common, "--phase", "module_a", "--run-tag", "a", "--max-questions", "1", "--groups", *groups_a,
+        *common, "--phase", "d0", "--max-questions", "1", "--groups", *groups_d0,
     ])
-    plan_a = read_json(root / "a" / "plan.json")
-    assert set(plan_a["conditions"]) == set(groups_a)
-    assert plan_a["question_ids"] == ["q0"]
-    for group in groups_a:
-        path = root / "a" / group
-        assert read_json(path / "condition.json")["k"] == 0
+    plan_d0 = read_json(root / "d0" / "plan.json")
+    assert (plan_d0["phase"], plan_d0["source"]) == ("d0", "s")
+    assert set(plan_d0["conditions"]) == set(groups_d0)
+    assert plan_d0["question_ids"] == ["q0"]
+    for group in groups_d0:
+        path = root / "d0" / group
+        info = read_json(path / "condition.json")
+        assert info["distractors"] == 0
+        assert not {"clock", "k", "module"} & info.keys()
         record, = read_jsonl(path / "records.jsonl")
         assert record["regions"]["distractor_soft"] == []
 
@@ -560,18 +566,19 @@ def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset
         return result
 
     monkeypatch.setattr(run, "decode_with_diagnostics", capture_probe)
-    args_b = [
-        *common, "--phase", "module_b", "--run-tag", "b", "--max-questions", "1", "--include-guard",
-        "--groups", "B0_baseline", "B1_v_l0_6", "--lambda-v", "0.5", "1.0",
+    args_dall = [
+        *common, "--phase", "dall", "--max-questions", "1", "--include-guard",
+        "--groups", "dall_baseline", "dall_v_l0_6", "--lambda-v", "0.5", "1.0",
     ]
-    run.main(args_b)
-    run_b = root / "b"
-    plan_b = read_json(run_b / "plan.json")
-    groups_b = {"B0_baseline", "B1_v_l0_6_lv0.5", "B1_v_l0_6"}
+    run.main(args_dall)
+    run_dall = root / "dall"
+    plan_dall = read_json(run_dall / "plan.json")
+    assert (plan_dall["phase"], plan_dall["source"]) == ("dall", "s")
+    groups_dall = {"dall_baseline", "dall_v_l0_6_lv0.5", "dall_v_l0_6"}
     ids = ["q0", *subset_fixture["guards"]]
-    assert plan_b["question_ids"] == ids
-    assert set(plan_b["conditions"]) == groups_b
-    assert len(calls) == len(ids) * (1 + len(groups_b))
+    assert plan_dall["question_ids"] == ids
+    assert set(plan_dall["conditions"]) == groups_dall
+    assert len(calls) == len(ids) * (1 + len(groups_dall))
     for reference, first, second, third in zip(
         calls[::4], calls[1::4], calls[2::4], calls[3::4], strict=True,
     ):
@@ -580,93 +587,129 @@ def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset
         assert result.token_ids == [] and result.q_hidden_states.dtype == torch.float32
         assert result.first_logits is None and result.delta_eos is None
         assert result.q_hidden_states.device.type == "cpu"
-        for regions, budget, options, result_b in (first, second, third):
+        for regions, budget, options, result_dall in (first, second, third):
             assert regions["distractor_soft"] and budget == 2
             assert options["baseline_q_hidden"] is result.q_hidden_states
-            for layer in result_b.layers:
-                for field in ("q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_k0"):
+            for layer in result_dall.layers:
+                for field in ("q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_d0"):
                     assert layer[field] is not None
-            assert result_b.layers[0]["q_norm_ratio_vs_k0"] == 1.0
+            assert result_dall.layers[0]["q_norm_ratio_vs_d0"] == 1.0
 
-    records_b = {}
-    for group in groups_b:
-        path = run_b / group
+    records_dall = {}
+    for group in groups_dall:
+        path = run_dall / group
         info = read_json(path / "condition.json")
-        assert (info["benchmark"], info["clock"], info["k"]) == ("longmemeval", "s", "all")
+        assert (info["benchmark"], info["source"], info["distractors"]) == ("longmemeval", "s", "all")
+        assert not {"clock", "k", "module"} & info.keys()
         records = read_jsonl(path / "records.jsonl")
-        records_b[group] = records
+        records_dall[group] = records
         assert [row["question_id"] for row in records] == ids
         assert len(records[0]["layers"]) == 9
         assert read_jsonl(path / "predictions.jsonl") == [
             {"question_id": row["question_id"], "hypothesis": row["hypothesis"]} for row in records
         ]
 
-    resumed = run_b / "B1_v_l0_6_lv0.5"
+    resumed = run_dall / "dall_v_l0_6_lv0.5"
     records_path = resumed / "records.jsonl"
     complete = records_path.read_bytes()
     records_path.write_bytes(b"\n".join(complete.splitlines()[:-1]) + b'\n{"question_id":')
     (resumed / "predictions.jsonl").unlink()
-    (run_b / "done.json").unlink()
+    (run_dall / "done.json").unlink()
     calls.clear()
-    run.main([*args_b, "--resume"])
+    run.main([*args_dall, "--resume"])
     assert len(calls) == 2 and calls[0][1] == 0 and calls[1][2]["spec"].lambda_v == 0.5
     assert records_path.read_bytes() == complete
-    assert read_json(run_b / "done.json")["records"] == 9
-    for group, expected in records_b.items():
-        assert read_jsonl(run_b / group / "records.jsonl") == expected
+    assert read_json(run_dall / "done.json")["records"] == 9
+    for group, expected in records_dall.items():
+        assert read_jsonl(run_dall / group / "records.jsonl") == expected
     assert [row["question_id"] for row in read_jsonl(resumed / "predictions.jsonl")] == ids
 
     with pytest.raises(ValueError, match="settings differ"):
-        run.main([*args_b, "--max-questions", "2", "--resume"])
+        run.main([*args_dall, "--max-questions", "2", "--resume"])
 
-    for group, correct_guard in (("B0_baseline", True), ("B1_v_l0_6_lv0.5", False)):
-        def judge(sample, hypothesis, expected_guard=correct_guard):
+    def semantic_refusal(sample, hypothesis):
+        assert (sample.id, hypothesis) == ("q0", "April")
+        return {"model": score_subset.JUDGE_MODEL, "label": True}
+
+    monkeypatch.setattr(score_subset, "judge_refusal", semantic_refusal)
+    for group, correct_abstention in (("dall_baseline", True), ("dall_v_l0_6_lv0.5", False)):
+        def judge(sample, hypothesis, expected_abstention=correct_abstention):
             assert hypothesis == "April"
-            return {"model": score_subset.JUDGE_MODEL, "label": ("_abs" in sample.id) == expected_guard}
+            return {
+                "model": score_subset.JUDGE_MODEL,
+                "label": ("_abs" in sample.id) == expected_abstention,
+            }
 
         monkeypatch.setattr(score_subset, "judge_answer", judge)
-        score_subset.score_subset(run_b / group / "predictions.jsonl", tmp_path, concurrency=1)
+        score_subset.score_subset(run_dall / group / "predictions.jsonl", tmp_path, concurrency=1)
 
-    (resumed / "judge_summary.json").unlink()
-    unfinished = root / "unfinished"
+    result_path = resumed / "judge_summary.json"
+    saved = read_json(result_path)
+    saved["refusal"]["overall"]["rate"] = 1.0
+    result_path.write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(ValueError, match="summary differs from details.jsonl"):
+        summarize._judgments(resumed, set(ids))
+    result_path.unlink()
+    unfinished = root / "unfinished-\u69fd-\u8bcd\u5143"
     unfinished.mkdir()
     (unfinished / "plan.json").write_text("{}", encoding="utf-8")
     summarize.main(["--root", str(output)])
     summary = read_json(output / "report" / "summary.json")
     assert len(summary["conditions"]) == 7
     assert len(summary["runs"]) == 2 and len(summary["bases"]) == 1
-    relative = run_b.relative_to(output)
-    base = summary["conditions"][str(relative / "B0_baseline")]
+    relative = run_dall.relative_to(output)
+    base = summary["conditions"][str(relative / "dall_baseline")]
+    assert base["judge_samples"] == base["refusal_samples"] == 3
     assert base["judge_overall_acc"] == pytest.approx(2 / 3)
-    assert base["judge_answerable_acc"] == 0.0 and base["judge_guard_acc"] == 1.0
-    candidate = summary["conditions"][str(relative / "B1_v_l0_6_lv0.5")]
+    assert base["judge_answerable_acc"] == 0.0 and base["judge_abstention_acc"] == 1.0
+    assert all(base[field] == 1.0 for field in summarize.REFUSAL_FIELDS)
+    candidate = summary["conditions"][str(relative / "dall_v_l0_6_lv0.5")]
+    assert candidate["judge_samples"] == candidate["refusal_samples"] == 3
     assert candidate["judge_overall_acc"] == pytest.approx(1 / 3)
-    assert candidate["judge_answerable_acc"] == 1.0 and candidate["judge_guard_acc"] == 0.0
+    assert candidate["judge_answerable_acc"] == 1.0 and candidate["judge_abstention_acc"] == 0.0
+    assert all(candidate[field] == 0.0 for field in summarize.REFUSAL_FIELDS)
+    assert set(candidate["generation"]) == {"generated_tokens", "first_eos", "budget_repetition", "delta_eos"}
     assert set(candidate["layer_slices"]) == {"L0", "L1", "L2", "L4–L6", "L6", "L7", "L8+"}
-    evaluated = [row["layers"] for row in records_b["B1_v_l0_6_lv0.5"]]
+    evaluated = [row["layers"] for row in records_dall["dall_v_l0_6_lv0.5"]]
     assert candidate["layer_slices"]["L4–L6"]["q_norm"] == pytest.approx(
         sum(row[i]["q_norm"] for row in evaluated for i in (4, 5, 6)) / 9,
     )
     assert candidate["l7_over_l6_q_norm"] == pytest.approx(
         sum(row[7]["q_norm"] / row[6]["q_norm"] for row in evaluated) / 3,
     )
+    assert candidate["layer_slices"]["L0"]["q_norm_ratio_vs_d0"] == 1.0
+    d0_pair = next(row for row in summary["paired"] if Path(row["condition"]).parent.name == "d0")
+    assert Path(d0_pair["baseline"]).name == "d0_baseline"
+    assert d0_pair["judge_pairs"] == d0_pair["refusal_pairs"] == 0
     paired = next(row for row in summary["paired"] if row["condition"] == str(relative / resumed.name))
-    assert paired["baseline"] == str(relative / "B0_baseline")
-    assert paired["pairs"] == paired["judge_pairs"] == 3
+    assert paired["baseline"] == str(relative / "dall_baseline")
+    assert paired["pairs"] == paired["judge_pairs"] == paired["refusal_pairs"] == 3
     assert paired["judge_overall_acc"] == pytest.approx(-1 / 3)
-    assert paired["judge_answerable_acc"] == 1.0 and paired["judge_guard_acc"] == -1.0
+    assert paired["judge_answerable_acc"] == 1.0 and paired["judge_abstention_acc"] == -1.0
+    assert all(paired[field] == -1.0 for field in summarize.REFUSAL_FIELDS)
     report = (output / "report" / "report.md").read_text(encoding="utf-8")
-    assert "B1_v_l0_6_lv0.5" in report and "B0_baseline" in report
-    assert all(term not in report for term in ("\u69fd", "\u8bcd\u5143"))
+    assert "dall_v_l0_6_lv0.5" in report and "dall_baseline" in report
+    assert "unfinished-slot-token" in report
+    assert all(term in report for term in ("应拒答题准确率", "可答题拒答率", "应拒答题拒答率"))
+    assert all(term not in report for term in ("Token F1", "\u62a4\u680f", "\u69fd", "\u8bcd\u5143"))
 
     run.main([
-        *common, "--phase", "all", "--run-tag", "all", "--max-questions", "1",
-        "--clock", "oracle", "--basis-max-questions", "1", "--groups", "A0_baseline", "B0_baseline",
+        *common, "--phase", "all", "--max-questions", "1",
+        "--source", "oracle", "--basis-max-questions", "1", "--groups", "d0_baseline", "dall_baseline",
     ])
     oracle_root = root.with_name("dynamic_oracle")
-    assert basis.load_basis(oracle_root / "basis" / "basis.pt")["clock"] == "oracle"
+    assert basis.load_basis(oracle_root / "basis" / "basis.pt")["source"] == "oracle"
     combined = read_json(oracle_root / "all" / "done.json")
     assert (combined["records"], combined["conditions"], combined["questions"]) == (2, 2, 1)
+
+
+@pytest.mark.parametrize("field, kind", [("autoeval_label", "judge"), ("refusal_label", "refusal")])
+def test_summary_rejects_non_boolean_labels(tmp_path, field, kind):
+    row = {"question_id": "q0", "autoeval_label": {"label": True}, "refusal_label": {"label": False}}
+    row[field]["label"] = 1
+    (tmp_path / "details.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=f"boolean {kind} labels"):
+        summarize._judgments(tmp_path, {"q0"})
 
 
 @pytest.mark.parametrize("extra", [
@@ -674,12 +717,12 @@ def test_cli_basis_module_a_module_b_resume_scoring_and_summary(tmp_path, subset
     ["--lambda-v", "1.1"],
     ["--lambda-k", "nan"],
     ["--norm-target", "inf"],
-    ["--groups", "B0_baseline"],
+    ["--groups", "dall_baseline"],
 ])
 def test_cli_rejects_invalid_options(extra):
     with pytest.raises(SystemExit) as error:
         run.main([
-            "--phase", "module_a", "--method", "sdcc", "--model-path", "tiny", "--checkpoint", "tiny",
+            "--phase", "d0", "--method", "sdcc", "--model-path", "tiny", "--checkpoint", "tiny",
             *extra,
         ])
     assert error.value.code == 2

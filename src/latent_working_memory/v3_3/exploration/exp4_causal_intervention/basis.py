@@ -31,7 +31,7 @@ def split_two_folds(answerable_ids, guard_ids, session_hashes_by_qid):
         qid: fold for fold in range(2) for qid in answerable_folds[fold] + guard_folds[fold]
     }
     if len(question_to_fold) != len(answerable_ids) + len(guard_ids):
-        raise ValueError("answerable and guard question IDs must be unique")
+        raise ValueError("可答题和应拒答题的 ID 必须唯一")
     fold_hashes = [set(), set()]
     for qid, fold in question_to_fold.items():
         fold_hashes[fold].update(session_hashes_by_qid[qid])
@@ -45,7 +45,7 @@ def basis_split(subset, checkpoint, assemble, basis_max_questions=None):
     answerable_ids, guard_ids = subset["answerable"][checkpoint], subset["guards"]
     for qids in (answerable_ids, guard_ids):
         if not isinstance(qids, list):
-            raise ValueError("expected lists of answerable and guard question IDs")
+            raise ValueError("可答题和应拒答题的 ID 必须分别使用列表")
     session_hashes_by_qid = {}
     fingerprint = sha1()
     for qid in answerable_ids + guard_ids:
@@ -81,11 +81,11 @@ def prepare_question(backend, item, order, core, cache, ratio, max_new_tokens):
     return history, *backend.prepare(history, format_question(item), max_new_tokens)
 
 
-def basis_metadata(backend, method, model, checkpoint, compression, clock):
+def basis_metadata(backend, method, model, checkpoint, compression, source):
     lm = _lm(backend.decoder)
     return {
         "method": method, "model": model, "checkpoint": checkpoint,
-        "compression": compression, "clock": clock,
+        "compression": compression, "source": source,
         "num_layers": len(lm.model.layers),
         "num_kv_heads": lm.config.num_key_value_heads,
         "head_dim": lm.model.layers[0].self_attn.head_dim,
@@ -176,12 +176,12 @@ def _stability(first, second):
 
 
 @torch.inference_mode()
-def fit_basis(backend, subset, assemble, method, model, checkpoint, compression, clock,
+def fit_basis(backend, subset, assemble, method, model, checkpoint, compression, source,
               ratio=None, basis_max_questions=None, chunk_size=8192):
     """仅拟合每个训练折允许使用的 soft token，所有会话区域共用一组统计量。"""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
-    metadata = basis_metadata(backend, method, model, checkpoint, compression, clock)
+    metadata = basis_metadata(backend, method, model, checkpoint, compression, source)
     summary, question_to_fold, hashes_by_qid = basis_split(
         subset, checkpoint, assemble, basis_max_questions,
     )
@@ -217,11 +217,11 @@ def load_basis(path):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
-def validate_basis_bundle(bundle, *, method, model, checkpoint, compression, clock,
+def validate_basis_bundle(bundle, *, method, model, checkpoint, compression, source,
                           num_layers, num_kv_heads, head_dim, hidden_size):
     expected = {
         "format_version": 1, "method": method, "model": model, "checkpoint": checkpoint,
-        "compression": compression, "clock": clock, "num_layers": num_layers,
+        "compression": compression, "source": source, "num_layers": num_layers,
         "num_kv_heads": num_kv_heads, "head_dim": head_dim, "hidden_size": hidden_size,
     }
     for field, value in expected.items():

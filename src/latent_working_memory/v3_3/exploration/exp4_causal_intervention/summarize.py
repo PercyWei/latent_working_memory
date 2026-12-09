@@ -14,10 +14,9 @@ from benchmarks.io import run_lock, write_json
 from . import EXPERIMENT_ARTIFACT_ROOT
 
 
-GENERATION_FIELDS = (
-    "generated_tokens", "first_eos", "distinct_trigram_ratio", "budget_repetition",
-    "token_f1", "template_refusal", "delta_eos",
-)
+GENERATION_FIELDS = ("generated_tokens", "first_eos", "budget_repetition", "delta_eos")
+JUDGE_FIELDS = ("judge_overall_acc", "judge_answerable_acc", "judge_abstention_acc")
+REFUSAL_FIELDS = ("refusal_overall_rate", "refusal_answerable_rate", "refusal_abstention_rate")
 LAYER_SLICES = {
     "L0": (0,), "L1": (1,), "L2": (2,), "L4–L6": (4, 5, 6), "L6": (6,), "L7": (7,), "L8+": (),
 }
@@ -79,32 +78,50 @@ def _aggregate(observations):
     }
 
 
+def _cohort_means(labels):
+    return (
+        _mean(labels.values()),
+        _mean(label for qid, label in labels.items() if "_abs" not in qid),
+        _mean(label for qid, label in labels.items() if "_abs" in qid),
+    )
+
+
 def _judgments(directory, ids):
     details = directory / "details.jsonl"
-    scores = {
-        qid: row["autoeval_label"]["label"]
-        for qid, row in _rows_by_id(details, ids).items()
-    } if details.is_file() else {}
-    if any(type(label) is not bool for label in scores.values()):
-        raise ValueError(f"{details}: expected boolean judge labels")
+    has_details = details.is_file()
+    rows = _rows_by_id(details, ids) if has_details else {}
+    judgments = {
+        kind: {qid: row[field]["label"] for qid, row in rows.items()}
+        for kind, field in (("judge", "autoeval_label"), ("refusal", "refusal_label"))
+    }
+    for kind, labels in judgments.items():
+        if any(type(label) is not bool for label in labels.values()):
+            raise ValueError(f"{details}: expected boolean {kind} labels")
+
+    stats = {
+        "judge_samples": len(rows), "refusal_samples": len(rows),
+        **dict(zip(JUDGE_FIELDS, _cohort_means(judgments["judge"]), strict=True)),
+        **dict(zip(REFUSAL_FIELDS, _cohort_means(judgments["refusal"]), strict=True)),
+    }
     path = directory / "judge_summary.json"
     if path.is_file():
         summary = _read_json(path)
         metrics = summary["metrics"]
-        stats = {
+        refusal = summary["refusal"]
+        saved = {
             "judge_samples": metrics["samples"],
             "judge_overall_acc": metrics["score"],
             "judge_answerable_acc": summary["answerable"]["score"],
-            "judge_guard_acc": metrics["abstention"]["score"],
+            "judge_abstention_acc": metrics["abstention"]["score"],
+            "refusal_samples": refusal["overall"]["samples"],
+            "refusal_overall_rate": refusal["overall"]["rate"],
+            "refusal_answerable_rate": refusal["answerable"]["rate"],
+            "refusal_abstention_rate": refusal["abstention"]["rate"],
         }
-    else:
-        stats = {
-            "judge_samples": len(scores),
-            "judge_overall_acc": _mean(scores.values()),
-            "judge_answerable_acc": _mean(label for qid, label in scores.items() if "_abs" not in qid),
-            "judge_guard_acc": _mean(label for qid, label in scores.items() if "_abs" in qid),
-        }
-    return stats, scores
+        if has_details and saved != stats:
+            raise ValueError(f"{path}: summary differs from {details.name}")
+        stats = saved
+    return stats, judgments
 
 
 def _subtract(a, b):
@@ -129,18 +146,23 @@ def _compare(name, baseline, current, control, judgments, baseline_judgments):
     differences = [
         _paired_delta(current[qid], control[qid]) for qid in current if qid in control
     ]
-    judge_deltas = {
-        qid: int(label) - int(baseline_judgments[qid])
-        for qid, label in judgments.items() if qid in baseline_judgments
-    }
-    return {
+    result = {
         "condition": name, "baseline": baseline, "pairs": len(differences),
         **_aggregate(differences),
-        "judge_pairs": len(judge_deltas),
-        "judge_overall_acc": _mean(judge_deltas.values()),
-        "judge_answerable_acc": _mean(v for qid, v in judge_deltas.items() if "_abs" not in qid),
-        "judge_guard_acc": _mean(v for qid, v in judge_deltas.items() if "_abs" in qid),
     }
+    for kind, fields in (("judge", JUDGE_FIELDS), ("refusal", REFUSAL_FIELDS)):
+        baseline_labels = baseline_judgments[kind]
+        deltas = {
+            qid: int(label) - int(baseline_labels[qid])
+            for qid, label in judgments[kind].items() if qid in baseline_labels
+        }
+        result[f"{kind}_pairs"] = len(deltas)
+        result.update(zip(fields, _cohort_means(deltas), strict=True))
+    return result
+
+
+def _baseline_name(distractors):
+    return "d0_baseline" if distractors == 0 else "dall_baseline"
 
 
 def _summarize_run(root, path, summary):
@@ -181,7 +203,7 @@ def _summarize_run(root, path, summary):
         }
 
     for name, condition in conditions.items():
-        baseline = f"{condition['module'].upper()}0_baseline"
+        baseline = _baseline_name(condition["distractors"])
         if name != baseline and baseline in observations:
             summary["paired"].append(_compare(
                 str(Path(label) / name), str(Path(label) / baseline),
@@ -191,6 +213,10 @@ def _summarize_run(root, path, summary):
 
 def _fmt(value):
     return "—" if value is None else f"{value:.4g}"
+
+
+def _display_text(value):
+    return str(value).replace("\u69fd", "slot").replace("\u8bcd\u5143", "token")
 
 
 def _table(headers, rows):
@@ -222,13 +248,14 @@ def _report(summary):
         results = [
             result for path, result in summary["conditions"].items() if str(Path(path).parent) == run
         ]
-        gen_fields = ("generated_tokens", "token_f1", "first_eos", "budget_repetition", "delta_eos")
-        judge_fields = ("judge_overall_acc", "judge_answerable_acc", "judge_guard_acc")
+        score_headers = ["总准确率", "可答题准确率", "应拒答题准确率", "可答题拒答率", "应拒答题拒答率"]
+        score_fields = (*JUDGE_FIELDS, *REFUSAL_FIELDS[1:])
+        gen_headers = ["首步 EOS", "预算内复读", "EOS margin", "生成长度"]
+        gen_fields = ("first_eos", "budget_repetition", "delta_eos", "generated_tokens")
         lines.extend(_table(
-            ["条件", "生成长度", "Token F1", "首步 EOS", "预算内复读", "EOS margin",
-             "裁判样本数", "总准确率", "可答题准确率", "护栏准确率", "L7/L6 Q 模长比"],
-            ([row["condition"]["condition_name"], *(_fmt(row["generation"][k]) for k in gen_fields),
-              str(row["judge_samples"]), *(_fmt(row[k]) for k in judge_fields),
+            ["条件", *score_headers, *gen_headers, "L7/L6 Q 模长比"],
+            ([row["condition"]["condition_name"], *(_fmt(row[k]) for k in score_fields),
+              *(_fmt(row["generation"][k]) for k in gen_fields),
               _fmt(row["l7_over_l6_q_norm"])] for row in results),
         ))
         lines.extend(("", "### 层切片"))
@@ -246,12 +273,12 @@ def _report(summary):
         if pairs:
             lines.extend(("", "### 相对基线的同题配对差"))
             lines.extend(_table(
-                ["条件", "基线", "配对题数", "Δ Token F1", "Δ 首步 EOS", "Δ 预算内复读",
-                 "Δ EOS margin", "裁判配对数", "Δ 总准确率", "Δ 可答准确率", "Δ 护栏准确率",
-                 "Δ L7/L6 Q 模长比"],
+                ["条件", "基线", "配对题数", "裁判配对数", "拒答配对数",
+                 *(f"Δ {header}" for header in (*score_headers, *gen_headers, "L7/L6 Q 模长比"))],
                 ([Path(row["condition"]).name, Path(row["baseline"]).name, str(row["pairs"]),
-                  *(_fmt(row["generation"][k]) for k in gen_fields[1:]), str(row["judge_pairs"]),
-                  *(_fmt(row[k]) for k in judge_fields), _fmt(row["l7_over_l6_q_norm"])] for row in pairs),
+                  str(row["judge_pairs"]), str(row["refusal_pairs"]),
+                  *(_fmt(row[k]) for k in score_fields), *(_fmt(row["generation"][k]) for k in gen_fields),
+                  _fmt(row["l7_over_l6_q_norm"])] for row in pairs),
             ))
             delta_fields = ("evidence_soft", "distractor_soft", "r_bias_soft", "ev_minus_di_eff",
                             "q_norm", "q_drift_cosine_last", "soft_cos_to_l0")
@@ -264,7 +291,7 @@ def _report(summary):
     if summary["incomplete_runs"]:
         lines.extend(("", "## 未完成的运行", ""))
         lines.extend(f"- `{name}`" for name in summary["incomplete_runs"])
-    return "\n".join(lines) + "\n"
+    return _display_text("\n".join(lines)) + "\n"
 
 
 def _write_report(path, body, now):

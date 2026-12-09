@@ -131,6 +131,7 @@ def _read_first_step(lm, suffix, offset, cache, ids, soft, residuals, baseline_q
 def decode_with_diagnostics(decoder, prefix, suffix, regions, eos_id, max_new_tokens, *, spec,
                             fold_basis, vocab_mean_norm, slot_period=None, vocab_size=None,
                             baseline_q_hidden=None, capture_q_hidden=False, chunk_size=8192):
+    """记录逐层读出，有 D=0 基准时计算相对 Q 模长比。"""
     lm = _lm(decoder)
     if lm.config.model_type not in {"mistral", "qwen3"} or lm.training:
         raise ValueError("probe requires a Mistral or Qwen3 decoder in evaluation mode")
