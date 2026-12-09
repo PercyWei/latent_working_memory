@@ -242,7 +242,8 @@ def _load_records(root, paths, include_incomplete, summary, raw, hidden_style_en
     directories_by_run = defaultdict(set)
     for path in paths:
         if path.name in ("plan.json", "done.json"):
-            directories_by_run[path.parent]
+            if path.parent not in directories_by_run:
+                directories_by_run[path.parent] = set()
         elif path.name == "condition.json" and path.parent != root:
             directories_by_run[path.parent.parent].add(path.parent)
     for run, directories in sorted(directories_by_run.items()):
@@ -457,17 +458,19 @@ def _bars(title, groups, styles, labels, pct=False, domain=None, reference=None)
         st.info(NO_POINTS)
         return
     series = _label_chart_rows(rows, [entry for entry, _ in groups])
-    y = {"field": "值", "type": "quantitative", "title": title}
+    y = {"field": "值", "type": "quantitative", "title": None}
     if pct:
         y["axis"] = {"format": ".0%"}
     if domain is not None:
         y["scale"] = {"domain": domain}
     spec = interactive_bar_chart_spec(
-        x={"field": "指标", "type": "nominal", "sort": list(labels), "axis": {"labelAngle": 0}},
+        x={"field": "指标", "type": "nominal", "sort": list(labels),
+           "axis": {"labelAngle": 0, "title": None}},
         y=y, colors={label: styles[key][0] for key, label in series.items()},
         tooltip=[{"field": "指标"}, {"field": "序列"},
                  {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
         y_references=() if reference is None else (reference,),
+        description=title,
     )
     render_vega_chart(rows, spec)
 

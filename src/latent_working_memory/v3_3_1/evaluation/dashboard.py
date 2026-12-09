@@ -11,9 +11,11 @@ import re
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    grouped_bar_x_encoding,
     interactive_line_chart_spec,
     reference_rule_layer,
     render_vega_chart,
+    zero_bar_indicator_layers,
 )
 
 
@@ -277,11 +279,19 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
         return
     domain = list(colors)
     position = {
-        "x": {"field": "category", "type": "nominal", "sort": list(categories),
-              "axis": {"title": None, "labelAngle": 0}},
+        "x": grouped_bar_x_encoding({
+            "field": "category", "type": "nominal", "sort": list(categories),
+            "axis": {"title": None, "labelAngle": 0},
+        }),
         "xOffset": {"field": "run", "type": "nominal", "sort": domain},
         "y": _y_encoding(rows, percent),
     }
+    color = {
+        "field": "run", "type": "nominal",
+        "scale": {"domain": domain, "range": list(colors.values())},
+        "legend": {"orient": "top", "title": None, "values": domain, "labelLimit": 0},
+    }
+    tooltip = _metric_tooltip(percent)
     render_vega_chart(rows, {
         "description": title,
         "height": height,
@@ -290,18 +300,18 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
             *[reference_rule_layer("y", value) for value in references],
             {"mark": "bar", "encoding": {
                 **position,
-                "color": {
-                    "field": "run", "type": "nominal",
-                    "scale": {"domain": domain, "range": list(colors.values())},
-                    "legend": {"orient": "top", "title": None, "values": domain, "labelLimit": 0},
-                },
-                "tooltip": _metric_tooltip(percent),
+                "color": color,
+                "tooltip": tooltip,
             }},
+            *zero_bar_indicator_layers(
+                position["x"], position["xOffset"], "value", color, show_label=False, tooltip=tooltip,
+            ),
             {"mark": {"type": "text", "dy": -7, "fontSize": 11}, "encoding": {
                 **position,
                 "text": {"field": "value", "type": "quantitative", "format": ".1%" if percent else ".3g"},
             }},
         ],
+        "resolve": {"legend": {"color": "independent"}},
     })
 
 

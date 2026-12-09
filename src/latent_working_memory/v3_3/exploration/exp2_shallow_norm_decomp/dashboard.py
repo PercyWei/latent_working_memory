@@ -11,10 +11,12 @@ from statistics import fmean
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    grouped_bar_x_encoding,
     interactive_line_chart_spec,
     reference_rule_layer,
     render_vega_chart,
     stamp_vega_spec as stamp_vega_spec,
+    zero_bar_indicator_layers,
 )
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
@@ -284,19 +286,32 @@ def _grouped_bar(data, colors, x_order, y_title=None, reference=None):
     if not data:
         st.info(NO_POINTS)
         return
+    x = grouped_bar_x_encoding({
+        "field": "区域", "type": "nominal", "sort": x_order,
+        "axis": {"labelAngle": 0, "title": None},
+    })
+    x_offset = {"field": "序列", "type": "nominal", "sort": list(colors)}
+    color = _color_encoding(colors)
+    tooltip = [
+        {"field": "区域"}, {"field": "序列"},
+        {"field": "值", "type": "quantitative", "format": ".4g"},
+    ]
     bar = {
         "mark": "bar",
         "encoding": {
-            "x": {"field": "区域", "type": "nominal", "sort": x_order, "axis": {"labelAngle": 0}},
-            "xOffset": {"field": "序列", "type": "nominal", "sort": list(colors)},
+            "x": x,
+            "xOffset": x_offset,
             "y": {"field": "值", "type": "quantitative", "title": y_title},
-            "color": _color_encoding(colors),
-            "tooltip": [{"field": "区域"}, {"field": "序列"},
-                        {"field": "值", "type": "quantitative", "format": ".4g"}],
+            "color": color,
+            "tooltip": tooltip,
         },
     }
-    spec = {"layer": [_reference_line("y", reference), bar]} if reference is not None else bar
-    _render_vega(data, {"height": 260, **spec})
+    layers = [_reference_line("y", reference)] if reference is not None else []
+    layers.append(bar)
+    layers.extend(zero_bar_indicator_layers(x, x_offset, "值", color, tooltip=tooltip))
+    _render_vega(data, {
+        "height": 260, "layer": layers, "resolve": {"legend": {"color": "independent"}},
+    })
 
 
 def _checkpoint_key(c):

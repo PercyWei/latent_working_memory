@@ -8,6 +8,7 @@ import streamlit as st
 from benchmarks.comparison_dashboard import run_comparison
 from benchmarks.dashboard_data import load_details
 from benchmarks.longmemeval.data import QUESTION_TYPES
+from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
 
 
 SETTINGS = {"longmemeval_s_cleaned": "S", "longmemeval_oracle": "Oracle"}
@@ -94,20 +95,27 @@ def show_scores(runs, colors=None, show_chart=True):
                  "题型宏平均": metrics["task_averaged_accuracy"]}
         table.append(entry)
     if show_chart:
+        x = grouped_bar_x_encoding({"field": "指标", "type": "nominal", "sort": list(scores),
+                                    "axis": {"title": None, "labelAngle": 0}})
+        x_offset = {"field": "运行", "type": "nominal", "sort": list(palette)}
+        color = {"field": "运行", "type": "nominal", "legend": {"values": list(palette)},
+                 "scale": {"domain": list(palette), "range": list(palette.values())}}
+        tooltip = [{"field": key} for key in ("运行", "设置", "指标")] + [
+            {"field": "准确率", "type": "quantitative", "format": ".2%"},
+        ]
         st.vega_lite_chart(chart, {
-            "mark": "bar",
-            "encoding": {
-                "x": {"field": "指标", "type": "nominal", "sort": list(scores),
-                      "axis": {"labelAngle": 0}},
-                "xOffset": {"field": "运行", "sort": list(palette)},
-                "y": {"field": "准确率", "type": "quantitative", "scale": {"domain": [0, 1]},
-                      "axis": {"format": ".0%"}},
-                "color": {"field": "运行", "type": "nominal",
-                          "legend": {"values": list(palette)},
-                          "scale": {"domain": list(palette), "range": list(palette.values())}},
-                "tooltip": [{"field": key} for key in ("运行", "设置", "指标")] +
-                           [{"field": "准确率", "type": "quantitative", "format": ".2%"}],
-            },
+            "resolve": {"legend": {"color": "independent"}},
+            "layer": [
+                {"mark": "bar", "encoding": {
+                    "x": x,
+                    "xOffset": x_offset,
+                    "y": {"field": "准确率", "type": "quantitative", "title": None,
+                          "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
+                    "color": color,
+                    "tooltip": tooltip,
+                }},
+                *zero_bar_indicator_layers(x, x_offset, "准确率", color, tooltip=tooltip),
+            ],
         }, width="stretch")
     st.subheader("准确率统计")
     st.dataframe(table, hide_index=True, column_config={

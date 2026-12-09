@@ -7,7 +7,12 @@ from pathlib import Path
 
 import streamlit as st
 
-from latent_working_memory.dashboard_charts import interactive_line_chart_spec, render_vega_chart
+from latent_working_memory.dashboard_charts import (
+    grouped_bar_x_encoding,
+    interactive_line_chart_spec,
+    render_vega_chart,
+    zero_bar_indicator_layers,
+)
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     _hex,
@@ -177,18 +182,33 @@ def _bars(title, rows, colors, x):
         st.info(NO_POINTS)
         return
     domain = [name for name in colors if any(row["序列"] == name for row in rows)]
+    x_enc = grouped_bar_x_encoding({
+        "field": x, "type": "nominal", "sort": None,
+        "axis": {"labelAngle": 0, "title": None},
+    })
+    x_offset = {"field": "序列", "type": "nominal", "sort": domain}
+    color = {
+        "field": "序列", "type": "nominal",
+        "legend": {"orient": "top", "title": None, "labelLimit": 0},
+        "scale": {"domain": domain, "range": [colors[name] for name in domain]},
+    }
+    tooltip = [
+        {"field": x}, {"field": "序列"},
+        {"field": "值", "type": "quantitative", "format": ".3g"},
+    ]
     render_vega_chart(rows, {
-        "height": 260, "mark": "bar",
-        "encoding": {
-            "x": {"field": x, "type": "nominal", "sort": None, "axis": {"labelAngle": 0}},
-            "xOffset": {"field": "序列", "type": "nominal", "sort": domain},
-            "y": {"field": "值", "type": "quantitative", "title": title, "axis": {"format": ".0%"}},
-            "color": {"field": "序列", "type": "nominal",
-                      "legend": {"orient": "top", "title": None, "labelLimit": 0},
-                      "scale": {"domain": domain, "range": [colors[name] for name in domain]}},
-            "tooltip": [{"field": x}, {"field": "序列"},
-                        {"field": "值", "type": "quantitative", "format": ".3g"}],
-        },
+        "height": 260,
+        "layer": [
+            {"mark": "bar", "encoding": {
+                "x": x_enc,
+                "xOffset": x_offset,
+                "y": {"field": "值", "type": "quantitative", "title": None, "axis": {"format": ".0%"}},
+                "color": color,
+                "tooltip": tooltip,
+            }},
+            *zero_bar_indicator_layers(x_enc, x_offset, "值", color, tooltip=tooltip),
+        ],
+        "resolve": {"legend": {"color": "independent"}},
     })
 
 

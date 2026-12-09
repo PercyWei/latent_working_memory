@@ -1,8 +1,10 @@
 from argparse import Namespace
 from contextlib import nullcontext
+from importlib import resources
 import json
 from pathlib import Path
 
+import jsonschema
 import pytest
 import torch
 import torch.nn.functional as F
@@ -614,6 +616,8 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
     assert len(models.value) == len(models.options) == len(checkpoints)
     assert all(any(checkpoint in label for label in models.options) for checkpoint in checkpoints)
     forbidden = (chr(0x69FD), chr(0x8BCD) + chr(0x5143))
+    resource = resources.files("altair.vegalite.v6.schema").joinpath("vega-lite-schema.json")
+    schema = json.loads(resource.read_text(encoding="utf-8"))
     for view in dashboard.VIEWS:
         app.sidebar.radio[0].set_value(view).run()
         assert not app.exception
@@ -621,10 +625,24 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
         assert charts
         specs = [json.loads(chart.proto.spec) for chart in charts]
         curves = {}
+        bar_fields = set()
         for chart, spec in zip(charts, specs, strict=True):
             if "layer" not in spec:
                 continue
-            plot, legend = spec["layer"]
+            layers = spec["layer"]
+            if layers[0].get("mark") == "bar":
+                jsonschema.validate(spec, schema)
+                bar, zero_cap, zero_label = layers
+                encoding = bar["encoding"]
+                bar_fields.add(encoding["x"]["field"])
+                assert encoding["x"]["axis"]["bandPosition"] == -0.125
+                assert encoding["x"]["axis"]["tickExtra"] is False
+                assert encoding["x"]["axis"]["title"] is None
+                assert encoding["y"]["title"] is None
+                assert zero_cap["mark"]["yOffset"] == -3
+                assert zero_label["mark"]["text"] == "0"
+                continue
+            plot, legend = layers
             encoding = plot["layer"][-1]["encoding"]
             assert plot["layer"][-1]["mark"]["type"] == "line"
             series = encoding["color"]["scale"]["domain"]
@@ -656,9 +674,10 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
                     c["method"], c["checkpoint"], c["compression"], c["variant"],
                 )
                 assert dash["range"][index] == dashboard.DASHES[c["variant"]]
+        if view == dashboard.VIEWS[2]:
+            assert bar_fields == {"频带"}
         if view == dashboard.VIEWS[-1]:
-            assert any(spec.get("mark") == "bar" and spec["encoding"]["x"]["field"] == "KV 头"
-                       for spec in specs)
+            assert bar_fields == {"KV 头"}
             assert sorted(app.dataframe[0].value["题目"]) == questions
             detail = next(box for box in app.selectbox if box.label == "逐头条件")
             assert all(any(checkpoint in label for label in detail.options) for checkpoint in checkpoints)

@@ -15,6 +15,7 @@ from benchmarks.dashboard_data import (
 )
 from benchmarks.qasper.data import SPLIT_FILES
 from benchmarks.vendor.qasper import ANSWER_TYPES
+from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
 
 
 TASK_LABELS = {f"qasper/{split}": f"QASPER · {split}" for split in SPLIT_FILES}
@@ -82,23 +83,25 @@ def show_scores(runs, show_chart=True):
                        "Answer F1": scores[f"{ANSWER_TYPE_LABELS[kind]} F1"]} for kind in ANSWER_TYPES)
     if show_chart:
         st.subheader("Answer F1 对比")
+        x = grouped_bar_x_encoding({"field": "指标", "type": "nominal", "sort": list(scores),
+                                    "axis": {"title": None, "labelAngle": 0}})
+        x_offset = {"field": "运行", "type": "nominal", "sort": labels}
+        color = {"field": "运行", "type": "nominal", "scale": {"domain": labels, "scheme": "tableau20"},
+                 "legend": {"orient": "top", "direction": "vertical", "title": None,
+                            "values": labels, "labelLimit": 0}}
         st.vega_lite_chart(chart, {
+            "resolve": {"legend": {"color": "independent"}},
             "encoding": {
-                "x": {"field": "指标", "type": "nominal", "sort": list(scores),
-                      "axis": {"title": None, "labelAngle": 0}},
-                "xOffset": {"field": "运行", "type": "nominal", "sort": labels},
-                "y": {"field": "Answer F1", "type": "quantitative", "scale": {"domain": [0, 1]},
+                "x": x,
+                "xOffset": x_offset,
+                "y": {"field": "Answer F1", "type": "quantitative", "title": None, "scale": {"domain": [0, 1]},
                       "axis": {"format": ".0%"}},
                 "tooltip": [{"field": "运行"}, {"field": "指标"},
                             {"field": "Answer F1", "type": "quantitative", "format": ".2%"}],
             },
             "layer": [
-                {"mark": "bar", "encoding": {
-                    "color": {"field": "运行", "type": "nominal",
-                              "scale": {"domain": labels, "scheme": "tableau20"},
-                              "legend": {"orient": "top", "direction": "vertical", "title": None,
-                                         "values": labels, "labelLimit": 0}},
-                }},
+                {"mark": "bar", "encoding": {"color": color}},
+                *zero_bar_indicator_layers(x, x_offset, "Answer F1", color, show_label=False),
                 {"mark": {"type": "text", "dy": -7, "fontSize": 11},
                  "encoding": {"text": {"field": "Answer F1", "type": "quantitative", "format": ".1%"}}},
             ],

@@ -7,6 +7,7 @@ import streamlit as st
 from benchmarks.data import LOCOMO_CATEGORIES, LOCOMO_COMMIT
 from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart
 from benchmarks.dashboard_data import load_details, load_judge_results, show_judge_answer, show_judge_statistics
+from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
 
 
 def load_run(label, directory):
@@ -84,22 +85,28 @@ def show_comparison(runs, all_labels, colors=None, show_chart=True):
         color_scale = {"domain": all_labels, "scheme": "tableau20"} if colors is None else {
             "domain": all_labels, "range": [colors[label] for label in all_labels],
         }
+        x = grouped_bar_x_encoding({"field": "评估范围", "type": "nominal", "sort": scopes,
+                                    "axis": {"title": None, "labelAngle": 0}})
+        x_offset = {"field": "运行", "type": "nominal", "sort": all_labels}
+        color = {"field": "运行", "type": "nominal", "legend": {"values": all_labels}, "scale": color_scale}
+        tooltip = [
+            {"field": "运行", "type": "nominal"},
+            {"field": "评估范围", "type": "nominal"},
+            {"field": "F1 (%)", "type": "quantitative", "format": ".2f"},
+        ]
         st.vega_lite_chart(chart, {
-            "mark": "bar",
-            "encoding": {
-                "x": {"field": "评估范围", "type": "nominal", "sort": scopes,
-                      "axis": {"labelAngle": 0}},
-                "xOffset": {"field": "运行", "type": "nominal", "sort": all_labels},
-                "y": {"field": "F1 (%)", "type": "quantitative", "scale": {"domain": [0, 100]}},
-                "color": {"field": "运行", "type": "nominal",
-                          "legend": {"values": all_labels},
-                          "scale": color_scale},
-                "tooltip": [
-                    {"field": "运行", "type": "nominal"},
-                    {"field": "评估范围", "type": "nominal"},
-                    {"field": "F1 (%)", "type": "quantitative", "format": ".2f"},
-                ],
-            },
+            "resolve": {"legend": {"color": "independent"}},
+            "layer": [
+                {"mark": "bar", "encoding": {
+                    "x": x,
+                    "xOffset": x_offset,
+                    "y": {"field": "F1 (%)", "type": "quantitative", "title": None,
+                          "scale": {"domain": [0, 100]}},
+                    "color": color,
+                    "tooltip": tooltip,
+                }},
+                *zero_bar_indicator_layers(x, x_offset, "F1 (%)", color, tooltip=tooltip),
+            ],
             "height": 360,
         }, width="stretch")
     st.dataframe(table, hide_index=True, column_config={

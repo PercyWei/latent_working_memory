@@ -11,9 +11,11 @@ import streamlit as st
 
 from benchmarks.longmemeval.data import QUESTION_TYPES
 from latent_working_memory.dashboard_charts import (
+    grouped_bar_x_encoding,
     interactive_line_chart_spec,
     render_vega_chart,
     stamp_vega_spec as stamp_vega_spec,
+    zero_bar_indicator_layers,
 )
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import (
@@ -295,21 +297,29 @@ def _grouped_bar(
     if not data:
         st.info("当前筛选下暂无有效数据点。")
         return
-    y_enc = {"field": y_field, "type": "quantitative"}
+    x = grouped_bar_x_encoding({
+        "field": x_field,
+        "type": "nominal",
+        "sort": x_sort,
+        "axis": {"labelAngle": 0, "title": None},
+    })
+    x_offset = {"field": "序列", "type": "nominal", "sort": color_domain}
+    y_enc = {"field": y_field, "type": "quantitative", "title": None}
     if pct:
         y_enc["scale"] = {"domain": [0, 1]}
         y_enc["axis"] = {"format": ".0%"}
+    color = {
+        "field": "序列",
+        "type": "nominal",
+        "scale": {"domain": color_domain, "range": color_range},
+        "legend": {"orient": "top", "title": None, "values": color_domain, "labelLimit": 0},
+    }
     _render_vega(
         data,
         {
             "encoding": {
-                "x": {
-                    "field": x_field,
-                    "type": "nominal",
-                    "sort": x_sort,
-                    "axis": {"labelAngle": 0, "title": None},
-                },
-                "xOffset": {"field": "序列", "type": "nominal", "sort": color_domain},
+                "x": x,
+                "xOffset": x_offset,
                 "y": y_enc,
                 "tooltip": [
                     {"field": "序列"},
@@ -318,22 +328,8 @@ def _grouped_bar(
                 ],
             },
             "layer": [
-                {
-                    "mark": "bar",
-                    "encoding": {
-                        "color": {
-                            "field": "序列",
-                            "type": "nominal",
-                            "scale": {"domain": color_domain, "range": color_range},
-                            "legend": {
-                                "orient": "top",
-                                "title": None,
-                                "values": color_domain,
-                                "labelLimit": 0,
-                            },
-                        }
-                    },
-                },
+                {"mark": "bar", "encoding": {"color": color}},
+                *zero_bar_indicator_layers(x, x_offset, y_field, color, show_label=False),
                 {
                     "mark": {"type": "text", "dy": -7, "fontSize": 11},
                     "encoding": {
@@ -346,6 +342,7 @@ def _grouped_bar(
                 },
             ],
             "height": height,
+            "resolve": {"legend": {"color": "independent"}},
         },
     )
 

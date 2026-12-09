@@ -1,3 +1,4 @@
+import ast
 from dataclasses import asdict, replace
 import json
 import os
@@ -346,7 +347,7 @@ def _bars(charts):
     }
     for spec, rows in charts:
         plot, legend = spec["layer"]
-        *references, bar = plot["layer"]
+        *references, bar, cap, zero_label = plot["layer"]
         assert bar["mark"] == {"type": "bar"}
         assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
         assert [param["name"] for param in legend["layer"][-1]["params"]] == [
@@ -366,10 +367,27 @@ def _bars(charts):
         assert len(domain) == len(set(domain))
         assert set(domain) == {row[field] for row in rows}
         assert all(layer["mark"]["type"] == "rule" for layer in references)
+        x = encoding["x"]
         y = encoding["y"]
-        title = y["title"]
+        title = spec["description"]
+        assert y["title"] is None
+        assert x["axis"]["title"] is None
+        assert x["axis"]["bandPosition"] == -0.125
+        assert x["axis"]["tickExtra"] is False
+        assert x["axis"]["gridOpacity"] == {
+            "condition": {"test": "datum.index === 0", "value": 0},
+            "value": 1,
+        }
+        assert cap["mark"] == {"type": "bar", "yOffset": -3, "y2Offset": 0}
+        assert cap["encoding"]["y2"] == {"datum": 0}
+        assert zero_label["mark"]["type"] == "text" and zero_label["mark"]["text"] == "0"
+        assert "legend_hover" in encoding["opacity"]["condition"]["test"]
+        for layer in (cap, zero_label):
+            assert layer["transform"] == [*bar["transform"], {"filter": 'datum["值"] === 0'}]
+            for channel in ("color", "xOffset", "opacity", "tooltip"):
+                assert layer["encoding"][channel] == encoding[channel]
         if labels := percent_bars.get(title.removeprefix("Δ ")):
-            assert encoding["x"]["sort"] == list(labels)
+            assert x["sort"] == list(labels)
             assert {row["指标"] for row in rows} == set(labels)
             assert y["axis"]["format"] == ".0%"
             if not title.startswith("Δ "):
@@ -624,3 +642,18 @@ def test_dashboard_script_and_sources():
     for path in paths:
         content = path.read_text(encoding="utf-8")
         assert all(word not in content for word in FORBIDDEN), path.name
+
+
+def test_dashboard_has_no_bare_expressions_for_streamlit_magic():
+    tree = ast.parse(Path(dashboard.__file__).read_text(encoding="utf-8"))
+    docstrings = {
+        node.body[0] for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_docstring(node) is not None
+    }
+    unexpected = [
+        (node.lineno, ast.unparse(node)) for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and node not in docstrings
+        and not isinstance(node.value, (ast.Call, ast.Yield, ast.YieldFrom))
+    ]
+    assert not unexpected

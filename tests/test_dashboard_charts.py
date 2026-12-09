@@ -1,6 +1,7 @@
 """验证共享图表的 Vega-Lite 规范、数据标识与交互图例。"""
 
 import json
+from copy import deepcopy
 from importlib.resources import files
 
 import jsonschema
@@ -8,10 +9,13 @@ import pytest
 
 from latent_working_memory.dashboard_charts import (
     _est_text_px,
+    _legend_layout,
     _wrap_label,
+    grouped_bar_x_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     stamp_vega_spec,
+    zero_bar_indicator_layers,
 )
 
 
@@ -201,6 +205,7 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
         x=x, y=Y, colors=colors, series_field=series_field, dim_opacity=0.2
     )
     assert spec["height"] == 260
+    assert "description" not in spec
     for key in ("autosize", "resolve", "config"):
         assert spec[key] == line_spec[key]
 
@@ -223,14 +228,23 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
     assert hitbox == line_legend["layer"][-1]
     assert [param["name"] for param in hitbox["params"]] == ["legend_hover", "legend_hidden"]
 
-    zero, half, bar = plot["layer"]
+    zero, half, bar, cap, zero_label = plot["layer"]
     for rule, value in ((zero, 0), (half, 0.5)):
         assert rule["mark"]["type"] == "rule"
         assert rule["encoding"] == {"y": {"datum": value, "type": "quantitative"}}
     assert bar["mark"] == {"type": "bar"}
     assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     encoding = bar["encoding"]
-    assert encoding["x"] == x
+    assert encoding["x"] == grouped_bar_x_encoding(x)
+    axis = encoding["x"]["axis"]
+    assert axis["bandPosition"] == -0.125
+    assert axis["tickExtra"] is False
+    assert axis["grid"] is True
+    assert axis["gridDash"] == [4, 4]
+    assert axis["gridOpacity"] == {
+        "condition": {"test": "datum.index === 0", "value": 0},
+        "value": 1,
+    }
     assert encoding["y"] == Y
     assert encoding["xOffset"] == {"field": series_field, "type": "nominal", "sort": list(colors)}
     assert encoding["color"] == {
@@ -242,6 +256,114 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
     assert encoding["opacity"] == line_plot["layer"][-1]["encoding"]["opacity"]
     assert encoding["opacity"]["value"] == 0.2
     assert encoding["tooltip"] == tooltip
+    assert cap["mark"] == {"type": "bar", "yOffset": -3, "y2Offset": 0}
+    assert cap["encoding"]["y2"] == {"datum": 0}
+    assert zero_label["mark"]["type"] == "text"
+    assert zero_label["mark"]["text"] == "0"
+    for layer in (cap, zero_label):
+        assert layer["transform"] == [*bar["transform"], {"filter": 'datum["score"] === 0'}]
+        assert layer["encoding"]["x"] == x
+        for channel in ("xOffset", "y", "color", "opacity", "tooltip"):
+            assert layer["encoding"][channel] == encoding[channel]
+        assert layer["encoding"]["color"]["legend"] is None
+        assert "legend_hover" in layer["encoding"]["opacity"]["condition"]["test"]
+
+
+def test_interactive_bar_chart_preserves_description_and_supports_constant_y(vega_lite_schema):
+    description = "分组柱状图"
+    spec = interactive_bar_chart_spec(
+        x={**X, "type": "nominal"},
+        y={"datum": 1},
+        colors={"A": "#228833"},
+        description=description,
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+    assert spec["description"] == description
+    assert [layer["mark"] for layer in spec["layer"][0]["layer"]] == [{"type": "bar"}]
+
+
+@pytest.mark.parametrize("axis_type", ["nominal", "ordinal"])
+def test_grouped_bar_x_encoding_preserves_overrides(axis_type, vega_lite_schema):
+    x = {
+        "field": "metric",
+        "type": axis_type,
+        "sort": ["first", "second"],
+        "axis": {"title": None, "labelAngle": 0, "gridColor": "#888888"},
+        "scale": {"paddingInner": 0.3},
+    }
+    original = deepcopy(x)
+    encoding = grouped_bar_x_encoding(x)
+    jsonschema.validate(
+        {"data": {"values": []}, "mark": "bar", "encoding": {"x": encoding, "y": Y}},
+        vega_lite_schema,
+    )
+    assert x == original
+    assert encoding["field"] == x["field"]
+    assert encoding["type"] == axis_type
+    assert encoding["sort"] == x["sort"]
+    assert encoding["scale"] == {"paddingInner": 0.3, "paddingOuter": 0.1}
+    assert encoding["axis"] == {
+        "grid": True,
+        "bandPosition": pytest.approx(-3 / 14),
+        "tickExtra": False,
+        "ticks": False,
+        "gridDash": [4, 4],
+        "gridColor": "#888888",
+        "gridOpacity": {
+            "condition": {"test": "datum.index === 0", "value": 0},
+            "value": 1,
+        },
+        "title": None,
+        "labelAngle": 0,
+    }
+
+
+def test_grouped_bar_x_encoding_leaves_quantitative_axis_intact(vega_lite_schema):
+    x = {**X, "axis": {"grid": False}}
+    encoding = grouped_bar_x_encoding(x)
+    jsonschema.validate(
+        {"data": {"values": []}, "mark": "bar", "encoding": {"x": encoding, "y": Y}},
+        vega_lite_schema,
+    )
+    assert encoding == x
+    assert encoding is not x
+
+
+@pytest.mark.parametrize("show_label", [True, False])
+def test_zero_bar_indicator_layers(show_label, vega_lite_schema):
+    x = {"field": "metric", "type": "nominal", "sort": ["first"], "axis": {"title": None}}
+    x_offset = {"field": "series", "type": "nominal"}
+    y_field = '值 "raw"'
+    color = {**x_offset, "scale": {"domain": ["A"], "range": ["#228833"]}, "legend": {"title": None}}
+    options = (
+        {"opacity": {"value": 0.3}, "tooltip": [{"field": y_field, "type": "quantitative"}]}
+        if show_label else {}
+    )
+    extra = [{"filter": "datum.visible"}] if show_label else []
+    layers = zero_bar_indicator_layers(
+        x, x_offset, y_field, color, show_label=show_label, extra_transforms=extra, **options
+    )
+    jsonschema.validate({"layer": layers}, vega_lite_schema)
+    assert len(layers) == 1 + show_label
+    assert x["axis"] == {"title": None}
+    assert color["legend"] == {"title": None}
+    expected_encoding = {
+        "x": {"field": "metric", "type": "nominal", "sort": ["first"]},
+        "xOffset": x_offset,
+        "y": {"field": y_field, "type": "quantitative"},
+        "color": {**color, "legend": None},
+        **options,
+    }
+    assert layers[0]["mark"] == {"type": "bar", "yOffset": -3, "y2Offset": 0}
+    assert layers[0]["encoding"] == {**expected_encoding, "y2": {"datum": 0}}
+    if show_label:
+        assert layers[1]["mark"] == {
+            "type": "text", "text": "0", "dy": -5, "fontSize": 9,
+            "baseline": "bottom", "align": "center",
+        }
+        assert layers[1]["encoding"] == expected_encoding
+    for layer in layers:
+        assert layer["transform"] == [*extra, {"filter": 'datum["值 \\"raw\\""] === 0'}]
 
 
 @pytest.mark.parametrize(
@@ -262,6 +384,26 @@ def test_wrap_label_avoids_empty_continuation_lines():
     assert [line.rstrip() for line in lines] == ["alpha", "beta", "gamma"]
     assert all(_est_text_px(line) <= 30.5 for line in lines)
     assert _est_text_px("a·中") == pytest.approx(20.9)
+
+
+@pytest.mark.parametrize("count, bounds", [(9, [(0, 0.25)]), (10, [(0, 0.25), (0.25, 0.5)])])
+def test_partial_last_legend_row_keeps_column_width(count, bounds):
+    _, rows = _legend_layout([f"R{i}" for i in range(count)], max_cols=4, series_field="run")
+    for tier in range(len(rows[0]["_legend_tiers"])):
+        cells = [row["_legend_tiers"][tier] for row in rows]
+        assert [cell["y0"] for cell in cells] == [-80] * 4 + [-56] * 4 + [-32] * (count - 8)
+        assert [(cell["x0"], cell["x1"]) for cell in cells[8:]] == bounds
+
+
+def test_partial_last_legend_row_expands_for_long_label():
+    long_label = "一段很长的中文标签" * 5
+    _, rows = _legend_layout(["A", "B", "C", "D", long_label], max_cols=4, series_field="run")
+    for tier in range(len(rows[0]["_legend_tiers"])):
+        cells = [row["_legend_tiers"][tier] for row in rows]
+        assert cells[3]["x1"] - cells[3]["x0"] == 0.25
+        assert (cells[4]["x0"], cells[4]["x1"]) == (0, 1)
+    assert len(rows[-1]["_legend_tiers"][0]["lines"]) > 1
+    assert rows[-1]["_legend_tiers"][-1]["lines"] == [long_label]
 
 
 @pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])

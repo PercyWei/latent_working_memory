@@ -107,10 +107,19 @@ def _legend_layout(domain: list[str], max_cols: int, series_field: str) -> tuple
     max_y_extent = 0
     for _, budget_px in LEGEND_TIERS:
         cursor = 0
-        for row in _pack_rows(domain, budget_px, max_cols):
-            k = len(row)
-            max_text_px = max(budget_px / k - ITEM_OVERHEAD_PX, 80.0)
-            row_lines = [_wrap_label(label, max_text_px) if k == 1 else [label] for label in row]
+        packed = _pack_rows(domain, budget_px, max_cols)
+        for row_idx, row in enumerate(packed):
+            slot_cols = len(row)
+            if row_idx == len(packed) - 1 and len(packed) > 1:
+                prev_cols = len(packed[-2])
+                if len(row) < prev_cols and all(
+                    _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / prev_cols for label in row
+                ):
+                    slot_cols = prev_cols
+            max_text_px = max(budget_px / slot_cols - ITEM_OVERHEAD_PX, 80.0)
+            row_lines = [
+                _wrap_label(label, max_text_px) if slot_cols == 1 else [label] for label in row
+            ]
             max_lines = max(len(lines) for lines in row_lines)
             box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
             y0, y1 = cursor, cursor + box_h
@@ -119,8 +128,8 @@ def _legend_layout(domain: list[str], max_cols: int, series_field: str) -> tuple
                 per_tier_infos[label].append(
                     {
                         "lines": lines,
-                        "x0": col / k,
-                        "x1": (col + 1) / k,
+                        "x0": col / slot_cols,
+                        "x1": (col + 1) / slot_cols,
                         "y0": y0,
                         "y1": y1,
                         "ys": ys,
@@ -387,6 +396,78 @@ def interactive_line_chart_spec(
     }
 
 
+def grouped_bar_x_encoding(x: dict) -> dict:
+    """为离散指标的柱组添加间距和分隔线。"""
+    if x.get("type") not in ("nominal", "ordinal"):
+        return dict(x)
+    scale = {"paddingInner": 0.2, "paddingOuter": 0.1, **x.get("scale", {})}
+    padding_inner = scale.get("paddingInner", 0.2)
+    # 将分隔线放在当前柱组左侧间隙的中点。
+    band_position = -(padding_inner / 2) / (1 - padding_inner)
+    return {
+        **x,
+        "scale": scale,
+        "axis": {
+            "grid": True,
+            "bandPosition": band_position,
+            "tickExtra": False,
+            "ticks": False,
+            "gridDash": [4, 4],
+            "gridColor": "#cbd5e1",
+            "gridOpacity": {
+                "condition": {"test": "datum.index === 0", "value": 0},
+                "value": 1,
+            },
+            **x.get("axis", {}),
+        },
+    }
+
+
+def zero_bar_indicator_layers(
+    x: dict,
+    x_offset: dict,
+    y_field: str,
+    color: dict,
+    *,
+    show_label: bool = True,
+    opacity: dict | None = None,
+    tooltip: list[dict] | None = None,
+    extra_transforms: Sequence[dict] = (),
+) -> list[dict]:
+    """在零值柱的位置绘制彩色短条，可选择附加数值标签。"""
+    transform = [*extra_transforms, {"filter": f"datum[{json.dumps(y_field, ensure_ascii=False)}] === 0"}]
+    encoding = {
+        "x": {key: value for key, value in x.items() if key in ("field", "type", "sort")},
+        "xOffset": x_offset,
+        "y": {"field": y_field, "type": "quantitative"},
+        "color": {**color, "legend": None},
+    }
+    if opacity is not None:
+        encoding["opacity"] = opacity
+    if tooltip is not None:
+        encoding["tooltip"] = tooltip
+
+    layers = [
+        {
+            "transform": transform,
+            "mark": {"type": "bar", "yOffset": -3, "y2Offset": 0},
+            "encoding": {**encoding, "y2": {"datum": 0}},
+        }
+    ]
+    if show_label:
+        layers.append(
+            {
+                "transform": transform,
+                "mark": {
+                    "type": "text", "text": "0", "dy": -5, "fontSize": 9,
+                    "baseline": "bottom", "align": "center",
+                },
+                "encoding": encoding,
+            }
+        )
+    return layers
+
+
 def interactive_bar_chart_spec(
     *,
     x: dict,
@@ -398,6 +479,7 @@ def interactive_bar_chart_spec(
     dim_opacity: float = 0.12,
     y_references: Sequence[float | int] = (),
     legend_max_cols: int = 4,
+    description: str | None = None,
 ) -> dict:
     """生成带响应式图例的分组柱状图，悬停突出序列，单击切换可见性。"""
     if not colors:
@@ -413,27 +495,38 @@ def interactive_bar_chart_spec(
     legend_group = _interactive_legend_group(
         domain, legend_max_cols, series_field, {"color": color_enc}, {"shape": "square", "size": 70}
     )
+    x_offset = {"field": series_field, "type": "nominal", "sort": domain}
+    opacity = _hover_opacity_expr(series_field, dim_opacity)
+    visible_series = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     bar_encoding = {
-        "x": x,
-        "xOffset": {"field": series_field, "type": "nominal", "sort": domain},
+        "x": grouped_bar_x_encoding(x),
+        "xOffset": x_offset,
         "y": y,
         "color": color_enc,
-        "opacity": _hover_opacity_expr(series_field, dim_opacity),
+        "opacity": opacity,
     }
     if tooltip is not None:
         bar_encoding["tooltip"] = tooltip
     bar_layer = {
-        "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
+        "transform": visible_series,
         "mark": {"type": "bar"},
         "encoding": bar_encoding,
     }
-    plot_group = {
-        "layer": [*(reference_rule_layer("y", value) for value in y_references), bar_layer]
-    }
-    return {
+    plot_layers = [*(reference_rule_layer("y", value) for value in y_references), bar_layer]
+    if (y_field := y.get("field")) is not None:
+        plot_layers.extend(
+            zero_bar_indicator_layers(
+                x, x_offset, y_field, color_enc,
+                opacity=opacity, tooltip=tooltip, extra_transforms=visible_series,
+            )
+        )
+    spec = {
         "height": height,
         "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
         "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
-        "layer": [plot_group, legend_group],
+        "layer": [{"layer": plot_layers}, legend_group],
         "config": {"view": {"stroke": None}},
     }
+    if description is not None:
+        spec["description"] = description
+    return spec
