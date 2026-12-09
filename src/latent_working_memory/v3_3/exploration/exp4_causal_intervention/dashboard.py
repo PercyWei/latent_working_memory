@@ -10,8 +10,8 @@ from pathlib import Path
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    interactive_bar_chart_spec,
     interactive_line_chart_spec,
-    reference_rule_layer,
     render_vega_chart,
 )
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
@@ -162,7 +162,7 @@ def _baseline_id(condition_id, module):
     return str(Path(condition_id).with_name(f"{module.upper()}0_baseline"))
 
 
-def _load_run(root, run, directories, paths, include_incomplete, summary, raw):
+def _load_run(root, run, directories, paths, include_incomplete, summary, raw, hidden_style_entries):
     run_id = str(run.relative_to(root))
     plan_path, done_path = run / "plan.json", run / "done.json"
     plan = summarize._read_json(plan_path) if plan_path in paths else {}
@@ -182,14 +182,18 @@ def _load_run(root, run, directories, paths, include_incomplete, summary, raw):
     summary["runs"][run_id] = {"plan": plan, "done": done if complete else None}
     if not complete:
         summary["incomplete_runs"].append(run_id)
-        if not include_incomplete:
-            return
 
+    visible = complete or include_incomplete
     observations, judgments = {}, {}
     for directory in sorted(directories):
         name, key = directory.name, str(directory.relative_to(root))
         config, record_path = directory / "condition.json", directory / "records.jsonl"
-        condition = summarize._read_json(config) if config in paths else planned[name]
+        condition = (summarize._read_json(config) if config in paths and (visible or name not in planned)
+                     else planned[name])
+        if not visible:
+            # 保留配色占位，跳过进行中的逐题记录。
+            hidden_style_entries.append({"id": key, "condition": condition})
+            continue
         records = _read_records(record_path, expected, complete) if record_path in paths else {}
         if (name in planned and condition != planned[name]) or (
             complete and expected is not None and records.keys() != expected
@@ -223,7 +227,7 @@ def _load_run(root, run, directories, paths, include_incomplete, summary, raw):
             summary["paired"].append(pair)
 
 
-def _load_records(root, paths, include_incomplete, summary, raw):
+def _load_records(root, paths, include_incomplete, summary, raw, hidden_style_entries):
     directories_by_run = defaultdict(set)
     for path in paths:
         if path.name in ("plan.json", "done.json"):
@@ -231,7 +235,7 @@ def _load_records(root, paths, include_incomplete, summary, raw):
         elif path.name == "condition.json" and path.parent != root:
             directories_by_run[path.parent.parent].add(path.parent)
     for run, directories in sorted(directories_by_run.items()):
-        _load_run(root, run, directories, paths, include_incomplete, summary, raw)
+        _load_run(root, run, directories, paths, include_incomplete, summary, raw, hidden_style_entries)
 
     summary["bases"] = {
         str(path.relative_to(root) if path.is_relative_to(root) else path): summarize._read_json(path)
@@ -245,11 +249,12 @@ def _load_dashboard_cached(root, include_incomplete, signature):
     report = _summary_path(root)
     summary = {"runs": {}, "conditions": {}, "paired": [], "incomplete_runs": [], "bases": {}}
     raw = {}
+    hidden_style_entries = []
     if any(path.name == "condition.json" for path in paths) or (
         report not in paths and any(path.name in ("plan.json", "basis_summary.json") for path in paths)
     ):
         source = "records"
-        _load_records(root, paths, include_incomplete, summary, raw)
+        _load_records(root, paths, include_incomplete, summary, raw, hidden_style_entries)
     else:
         source = "summary"
         if report in paths:
@@ -258,10 +263,11 @@ def _load_dashboard_cached(root, include_incomplete, signature):
     root_label = root.name
     if root == report:
         root_label = (root.parent.parent if root.parent.name == "report" else root.parent).name
+    incomplete_runs = set(summary["incomplete_runs"])
     for key, result in summary["conditions"].items():
         run_id = str(Path(key).parent)
         result.update(id=key, run_id=run_id, run_tag=Path(run_id).name or root_label,
-                      done_count=result["samples"])
+                      run_complete=run_id not in incomplete_runs, done_count=result["samples"])
         result.setdefault("complete", True)
         result.setdefault("expected_count", result["samples"])
         result.setdefault("layers", [])
@@ -271,6 +277,7 @@ def _load_dashboard_cached(root, include_incomplete, signature):
         "source": source,
         "has_records": any(raw.values()),
         "entries": list(summary["conditions"].values()),
+        "hidden_style_entries": hidden_style_entries,
         "records_by_condition": raw,
     }
 
@@ -300,6 +307,30 @@ def _model_label(condition):
             f" ({condition['compression']}) · {condition['clock']}")
 
 
+def _unique_labels(labels):
+    counts = Counter(labels.values())
+    for index, key in enumerate(sorted(labels), start=1):
+        label = labels[key]
+        if counts[label] > 1:
+            label = f"[{index}] {label}"
+            while label in counts:
+                label = f"[{index}] {label}"
+            labels[key] = label
+    return labels
+
+
+def _compact_model_labels(entries):
+    conditions = {_model_label(entry["condition"]): entry["condition"] for entry in entries}
+    multiple_clocks = len({condition["clock"] for condition in conditions.values()}) > 1
+    labels = {}
+    for key, condition in conditions.items():
+        checkpoint = condition["checkpoint"]
+        name = checkpoint if len(checkpoint) <= 32 else condition["model"]
+        label = f"{condition['method'].upper()} · {name} ({condition['compression']})"
+        labels[key] = f"{label} · {condition['clock']}" if multiple_clocks else label
+    return _unique_labels(labels)
+
+
 def _run_label(entry):
     return f"{_model_label(entry['condition'])} · {entry['run_tag']}"
 
@@ -308,29 +339,68 @@ def _run_choices(entries):
     return {entry["run_id"]: _run_label(entry) for entry in entries}
 
 
-def _series_label(entry):
-    return f"{_run_label(entry)} · {entry['condition']['condition_name']}"
+def _chart_labels(entries, model_labels):
+    multiple_models = len({_model_label(entry["condition"]) for entry in entries}) > 1
+    multiple_tags = len({entry["run_tag"] for entry in entries}) > 1
+    labels = {}
+    for entry in entries:
+        condition = entry["condition"]
+        parts = []
+        if multiple_models:
+            parts.append(model_labels[_model_label(condition)])
+        if multiple_tags:
+            parts.append(entry["run_tag"])
+        parts.append(condition["condition_name"])
+        labels[entry["id"]] = " · ".join(parts)
+    return _unique_labels(labels)
+
+
+def _label_chart_rows(rows, entries):
+    present = {row["序列"] for row in rows}
+    visible = [entry for entry in entries if entry["id"] in present]
+    labels = _chart_labels(visible, _compact_model_labels(visible))
+    for row in rows:
+        row["序列"] = labels[row["序列"]]
+    return labels
 
 
 def _series_styles(entries):
     styles, used = {}, set()
     for entry in sorted(entries, key=lambda item: (_condition_order(item["condition"]), item["id"])):
         condition = entry["condition"]
-        label = _series_label(entry)
+        key = entry["id"]
         preset = PRESETS[condition["name"]]
         offset, lightness, dash = FAMILY_STYLES[_family(preset)]
         hue = _series_hue(condition["method"], condition["checkpoint"], condition["compression"])
         strength = min(condition["lambda_v"], condition["lambda_k"])
-        shade, saturation, gap = hashlib.sha256(label.encode()).digest()[:3]
+        shade, saturation, gap = hashlib.sha256(key.encode()).digest()[:3]
         color = _hex(hue + offset, lightness + 0.09 * (1 - strength) + 0.08 * shade / 255,
                      saturation=0.61 + 0.14 * saturation / 255)
         if dash != (1, 0):
             dash = (*dash[:-1], dash[-1] + gap % 4)
-        while (color, dash) in used:
-            dash = (*dash[:-1], dash[-1] + 1)
-        styles[label] = color, dash
-        used.add((color, dash))
+        while color in used:
+            color = f"#{(int(color[1:], 16) + 1) % 0x1000000:06x}"
+        styles[key] = color, dash
+        used.add(color)
     return styles
+
+
+def _default_run_tags(entries):
+    tags = {entry["run_tag"] for entry in entries}
+    complete = {entry["run_tag"] for entry in entries if entry["run_complete"]}
+
+    def priority(tag):
+        return (
+            tag not in complete,
+            tag != "module-b-full-80-20",
+            not tag.startswith("module-b-full"),
+            tag != "module-b-screen-20",
+            not tag.startswith("module-b"),
+            not tag.startswith("module-a"),
+            tag,
+        )
+
+    return [min(tags, key=priority)] if tags else []
 
 
 def _select_conditions(entries):
@@ -339,7 +409,7 @@ def _select_conditions(entries):
     entries = [entry for entry in entries if _model_label(entry["condition"]) in models]
 
     tags = sorted({entry["run_tag"] for entry in entries})
-    tags = st.sidebar.multiselect("评估运行 run-tag", tags, default=tags)
+    tags = st.sidebar.multiselect("评估运行 run-tag", tags, default=_default_run_tags(entries))
     entries = [entry for entry in entries if entry["run_tag"] in tags]
 
     present = {entry["condition"]["module"] for entry in entries}
@@ -351,7 +421,7 @@ def _select_conditions(entries):
     entries.sort(key=lambda entry: (_condition_order(entry["condition"]), entry["id"]))
     names = list(dict.fromkeys(entry["condition"]["condition_name"] for entry in entries))
     names = st.sidebar.multiselect("干预条件", names, default=names)
-    return [entry for entry in entries if entry["condition"]["condition_name"] in names]
+    return [entry for entry in entries if entry["condition"]["condition_name"] in names], len(models)
 
 
 def _slice_value(entry, slice_name, key):
@@ -369,36 +439,25 @@ def _condition_columns(entry):
 
 def _bars(title, groups, styles, labels, pct=False, domain=None, reference=None):
     st.markdown(f"**{title}**")
-    rows = [{"指标": metric, "序列": series, "值": value} for series, metrics in groups.items()
+    rows = [{"指标": metric, "序列": entry["id"], "值": value} for entry, metrics in groups
             for metric, value in metrics.items() if value is not None and math.isfinite(value)]
     if not rows:
         st.info(NO_POINTS)
         return
-    present = {row["序列"] for row in rows}
-    series_order = [label for label in styles if label in present]
+    series = _label_chart_rows(rows, [entry for entry, _ in groups])
     y = {"field": "值", "type": "quantitative", "title": title}
     if pct:
         y["axis"] = {"format": ".0%"}
     if domain is not None:
         y["scale"] = {"domain": domain}
-    bar = {
-        "mark": "bar",
-        "encoding": {
-            "x": {"field": "指标", "type": "nominal", "sort": list(labels),
-                  "axis": {"labelAngle": 0}},
-            "xOffset": {"field": "序列", "type": "nominal", "sort": series_order},
-            "y": y,
-            "color": {
-                "field": "序列", "type": "nominal",
-                "legend": {"orient": "top", "title": None, "labelLimit": 0},
-                "scale": {"domain": series_order, "range": [styles[label][0] for label in series_order]},
-            },
-            "tooltip": [{"field": "指标"}, {"field": "序列"},
-                        {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
-        },
-    }
-    spec = bar if reference is None else {"layer": [bar, reference_rule_layer("y", reference)]}
-    render_vega_chart(rows, {"height": 260, **spec})
+    spec = interactive_bar_chart_spec(
+        x={"field": "指标", "type": "nominal", "sort": list(labels), "axis": {"labelAngle": 0}},
+        y=y, colors={label: styles[key][0] for key, label in series.items()},
+        tooltip=[{"field": "指标"}, {"field": "序列"},
+                 {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
+        y_references=() if reference is None else (reference,),
+    )
+    render_vega_chart(rows, spec)
 
 
 def _render_bases(bases):
@@ -428,7 +487,18 @@ def _generation_metrics(row):
     return {GENERATION_LABELS[field]: row["generation"].get(field) for field in GENERATION_RATES}
 
 
-def _render_overview(entries, bases, styles):
+def _bar_groups(entries, split_models):
+    if not split_models:
+        yield None, entries
+        return
+    model_labels = _compact_model_labels(entries)
+    groups = defaultdict(list)
+    for entry in entries:
+        groups[model_labels[_model_label(entry["condition"])]].append(entry)
+    yield from groups.items()
+
+
+def _render_overview(entries, bases, styles, split_models):
     _render_bases(bases)
     st.subheader("条件汇总")
     st.dataframe([
@@ -449,20 +519,18 @@ def _render_overview(entries, bases, styles):
         for entry in entries
     ], hide_index=True)
 
-    by_series = {_series_label(entry): entry for entry in entries}
-    left, right = st.columns(2)
-    with left:
-        _bars("官方裁判准确率", {series: _judged_metrics(entry, "judge_samples")
-                              for series, entry in by_series.items()},
+    for model, group in _bar_groups(entries, split_models):
+        if model is not None:
+            st.subheader(model)
+        _bars("官方裁判准确率", [(entry, _judged_metrics(entry, "judge_samples")) for entry in group],
               styles, JUDGE_LABELS.values(), pct=True, domain=[0, 1])
-    with right:
-        _bars("生成失败行为", {series: _generation_metrics(entry) for series, entry in by_series.items()},
+        _bars("生成失败行为", [(entry, _generation_metrics(entry)) for entry in group],
               styles, [GENERATION_LABELS[field] for field in GENERATION_RATES], pct=True, domain=[0, 1])
-    _bars(Q_JUMP, {series: {Q_JUMP: entry["l7_over_l6_q_norm"]} for series, entry in by_series.items()},
-          styles, (Q_JUMP,), reference=1)
+        _bars(Q_JUMP, [(entry, {Q_JUMP: entry["l7_over_l6_q_norm"]}) for entry in group],
+              styles, (Q_JUMP,), reference=1)
 
 
-def _render_paired(entries, paired, styles):
+def _render_paired(entries, paired, styles, split_models):
     selected = {entry["id"]: entry for entry in entries}
     by_condition = {pair["condition"]: pair for pair in paired}
     pairs = [by_condition[key] for key in selected if key in by_condition]
@@ -484,24 +552,22 @@ def _render_paired(entries, paired, styles):
         for pair in pairs
     ], hide_index=True)
 
-    by_series = {_series_label(selected[pair["condition"]]): pair for pair in pairs}
-    left, right = st.columns(2)
-    with left:
-        _bars("Δ 裁判准确率", {series: _judged_metrics(pair, "judge_pairs")
-                            for series, pair in by_series.items()},
-              styles, JUDGE_LABELS.values(), pct=True, reference=0)
-    with right:
-        _bars("Δ 生成行为", {series: _generation_metrics(pair) for series, pair in by_series.items()},
-              styles, [GENERATION_LABELS[field] for field in GENERATION_RATES], pct=True, reference=0)
-
     left, right = st.columns(2)
     layer_slice = left.selectbox("配对层切片", list(summarize.LAYER_SLICES), index=3)
     field = right.selectbox("配对层指标", list(LAYER_LABELS), index=list(LAYER_LABELS).index("soft_cos_to_l0"),
                             format_func=LAYER_LABELS.__getitem__)
     label = f"{layer_slice} {LAYER_LABELS[field]}"
-    _bars("Δ 动力学指标", {series: {label: _slice_value(pair, layer_slice, field)}
-                         for series, pair in by_series.items()},
-          styles, (label,), pct=field in REGION_LABELS, reference=0)
+    for model, group in _bar_groups([selected[pair["condition"]] for pair in pairs], split_models):
+        if model is not None:
+            st.subheader(model)
+        by_entry = [(entry, by_condition[entry["id"]]) for entry in group]
+        _bars("Δ 裁判准确率", [(entry, _judged_metrics(pair, "judge_pairs")) for entry, pair in by_entry],
+              styles, JUDGE_LABELS.values(), pct=True, reference=0)
+        _bars("Δ 生成行为", [(entry, _generation_metrics(pair)) for entry, pair in by_entry],
+              styles, [GENERATION_LABELS[field] for field in GENERATION_RATES], pct=True, reference=0)
+        _bars("Δ 动力学指标", [(entry, {label: _slice_value(pair, layer_slice, field)})
+                             for entry, pair in by_entry],
+              styles, (label,), pct=field in REGION_LABELS, reference=0)
 
 
 def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, reference=None):
@@ -509,17 +575,15 @@ def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, refe
     st.markdown(f"**{title}**")
     rows = []
     for entry in entries:
-        series = _series_label(entry)
         for layer in entry["layers"]:
             value = layer.get(field)
             if (layer_range[0] <= layer["layer"] <= layer_range[1]
                     and value is not None and math.isfinite(value) and (not log or value > 0)):
-                rows.append({"层": layer["layer"], "序列": series, "值": value})
+                rows.append({"层": layer["layer"], "序列": entry["id"], "值": value})
     if not rows:
         st.info(NO_POINTS)
         return
-    present = {row["序列"] for row in rows}
-    colors = {label: color for label, (color, _) in styles.items() if label in present}
+    series = _label_chart_rows(rows, entries)
     x = {"field": "层", "type": "quantitative", "title": "层号",
          "axis": {"tickMinStep": 1, "format": "d", "labelExpr": "'L' + datum.label"}}
     if layer_range[0] != layer_range[1]:
@@ -530,7 +594,8 @@ def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, refe
         y["scale"]["domain"] = [0, 1]
         y["axis"] = {"format": ".0%"}
     spec = interactive_line_chart_spec(
-        x=x, y=y, colors=colors, dashes={label: styles[label][1] for label in colors},
+        x=x, y=y, colors={label: styles[key][0] for key, label in series.items()},
+        dashes={label: styles[key][1] for key, label in series.items()},
         tooltip=[{"field": "序列"}, {"field": "层", "type": "quantitative"},
                  {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
         y_references=() if reference is None else (reference,),
@@ -742,18 +807,21 @@ def main(argv=None):
         else:
             st.info("当前产物路径下暂无可展示的实验数据。")
         return
-    selected = _select_conditions(entries)
+    selected, model_count = _select_conditions(entries)
+    split_models = False
+    if view in VIEWS[:2] and model_count > 1:
+        split_models = st.radio("图表布局", ("按模型分图", "合并同图"), horizontal=True) == "按模型分图"
     if not selected:
         st.info("当前筛选下暂无可展示的条件。")
         return
     if view == VIEWS[3]:
         _render_diagnostics(data, selected)
         return
-    styles = _series_styles(entries)
+    styles = _series_styles([*entries, *data["hidden_style_entries"]])
     if view == VIEWS[0]:
-        _render_overview(selected, data["bases"], styles)
+        _render_overview(selected, data["bases"], styles, split_models)
     elif view == VIEWS[1]:
-        _render_paired(selected, data["paired"], styles)
+        _render_paired(selected, data["paired"], styles, split_models)
     else:
         _render_dynamics(selected, styles)
 

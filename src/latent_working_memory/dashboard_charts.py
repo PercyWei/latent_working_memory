@@ -146,44 +146,15 @@ def _hidden_opacity(dim: float) -> dict:
     return {"condition": {"param": "legend_hidden", "empty": False, "value": dim}, "value": 1.0}
 
 
-def interactive_line_chart_spec(
-    *,
-    x: dict,
-    y: dict,
-    colors: dict[str, str],
-    series_field: str = "序列",
-    dashes: dict[str, Sequence[int]] | None = None,
-    tooltip: list[dict] | None = None,
-    height: int = 245,
-    stroke_width: float = 2.4,
-    dim_opacity: float = 0.12,
-    x_references: Sequence[float | int] = (),
-    y_references: Sequence[float | int] = (),
-    legend_max_cols: int = 4,
+def _interactive_legend_group(
+    domain: list[str],
+    max_cols: int,
+    series_field: str,
+    series_enc: dict,
+    point_style: dict,
+    rule_mark: dict | None = None,
 ) -> dict:
-    """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
-    if not colors:
-        raise ValueError("colors must be non-empty")
-
-    domain = list(colors)
-    max_y_extent, legend_rows = _legend_layout(domain, legend_max_cols, series_field)
-    color_enc = {
-        "field": series_field,
-        "type": "nominal",
-        "scale": {"domain": domain, "range": list(colors.values())},
-        "legend": None,
-    }
-    series_enc = {"color": color_enc}
-    scale_resolve = {"x": "independent", "y": "independent", "color": "shared"}
-    if dashes is not None:
-        series_enc["strokeDash"] = {
-            "field": series_field,
-            "type": "nominal",
-            "scale": {"domain": domain, "range": [list(dashes[label]) for label in domain]},
-            "legend": None,
-        }
-        scale_resolve["strokeDash"] = "shared"
-
+    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field)
     x_legend = {
         "field": "_legend_x0",
         "type": "quantitative",
@@ -207,8 +178,22 @@ def interactive_line_chart_spec(
     for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
         fallback = f"({tier_expr})" if index > 1 else tier_expr
         tier_expr = f"datum._legend_cw >= {threshold} ? {index} : {fallback}"
-    legend_group = {
-        # 图例使用内联数据，保留折线数据为 Streamlit 的首个命名数据集。
+    rule_layers = []
+    if rule_mark is not None:
+        rule_layers.append(
+            {
+                "mark": rule_mark,
+                "encoding": {
+                    "x": x_legend,
+                    "x2": {"field": "_legend_x0"},
+                    "y": y_swatch,
+                    **series_enc,
+                    "opacity": _hidden_opacity(0.25),
+                },
+            }
+        )
+    return {
+        # 图例使用内联数据，保留绘图数据为 Streamlit 的首个命名数据集。
         "data": {"values": legend_rows},
         "transform": [
             {
@@ -237,34 +222,19 @@ def interactive_line_chart_spec(
                     },
                 },
             },
-            {
-                "mark": {
-                    "type": "rule",
-                    "xOffset": 4,
-                    "x2Offset": 24,
-                    "strokeWidth": stroke_width,
-                    "tooltip": None,
-                },
-                "encoding": {
-                    "x": x_legend,
-                    "x2": {"field": "_legend_x0"},
-                    "y": y_swatch,
-                    **series_enc,
-                    "opacity": _hidden_opacity(0.25),
-                },
-            },
+            *rule_layers,
             {
                 "mark": {
                     "type": "point",
                     "xOffset": 14,
                     "filled": True,
-                    "size": 30,
+                    **point_style,
                     "tooltip": None,
                 },
                 "encoding": {
                     "x": x_legend,
                     "y": y_swatch,
-                    "color": color_enc,
+                    "color": series_enc["color"],
                     "opacity": _hidden_opacity(0.25),
                 },
             },
@@ -324,6 +294,8 @@ def interactive_line_chart_spec(
         ],
     }
 
+
+def _hover_opacity_expr(series_field: str, dim_opacity: float) -> dict:
     field_json = json.dumps(series_field, ensure_ascii=False)
     hover_expr = (
         f"!isDefined(legend_hover) || !isDefined(legend_hover[{field_json}])"
@@ -332,11 +304,65 @@ def interactive_line_chart_spec(
         f" && indexof(legend_hidden[{field_json}], legend_hover[{field_json}][0]) >= 0)"
         f" || indexof(legend_hover[{field_json}], datum[{field_json}]) >= 0"
     )
+    return {"condition": {"test": hover_expr, "value": 1.0}, "value": dim_opacity}
+
+
+def interactive_line_chart_spec(
+    *,
+    x: dict,
+    y: dict,
+    colors: dict[str, str],
+    series_field: str = "序列",
+    dashes: dict[str, Sequence[int]] | None = None,
+    tooltip: list[dict] | None = None,
+    height: int = 245,
+    stroke_width: float = 2.4,
+    dim_opacity: float = 0.12,
+    x_references: Sequence[float | int] = (),
+    y_references: Sequence[float | int] = (),
+    legend_max_cols: int = 4,
+) -> dict:
+    """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
+    if not colors:
+        raise ValueError("colors must be non-empty")
+
+    domain = list(colors)
+    color_enc = {
+        "field": series_field,
+        "type": "nominal",
+        "scale": {"domain": domain, "range": list(colors.values())},
+        "legend": None,
+    }
+    series_enc = {"color": color_enc}
+    scale_resolve = {"x": "independent", "y": "independent", "color": "shared"}
+    if dashes is not None:
+        series_enc["strokeDash"] = {
+            "field": series_field,
+            "type": "nominal",
+            "scale": {"domain": domain, "range": [list(dashes[label]) for label in domain]},
+            "legend": None,
+        }
+        scale_resolve["strokeDash"] = "shared"
+
+    legend_group = _interactive_legend_group(
+        domain,
+        legend_max_cols,
+        series_field,
+        series_enc,
+        {"size": 30},
+        {
+            "type": "rule",
+            "xOffset": 4,
+            "x2Offset": 24,
+            "strokeWidth": stroke_width,
+            "tooltip": None,
+        },
+    )
     line_encoding = {
         "x": x,
         "y": y,
         **series_enc,
-        "opacity": {"condition": {"test": hover_expr, "value": 1.0}, "value": dim_opacity},
+        "opacity": _hover_opacity_expr(series_field, dim_opacity),
     }
     if tooltip is not None:
         line_encoding["tooltip"] = tooltip
@@ -356,6 +382,58 @@ def interactive_line_chart_spec(
         # fit-x 将坐标轴计入 Streamlit 注入的容器宽度。
         "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
         "resolve": {"scale": scale_resolve},
+        "layer": [plot_group, legend_group],
+        "config": {"view": {"stroke": None}},
+    }
+
+
+def interactive_bar_chart_spec(
+    *,
+    x: dict,
+    y: dict,
+    colors: dict[str, str],
+    series_field: str = "序列",
+    tooltip: list[dict] | None = None,
+    height: int = 260,
+    dim_opacity: float = 0.12,
+    y_references: Sequence[float | int] = (),
+    legend_max_cols: int = 4,
+) -> dict:
+    """生成带响应式图例的分组柱状图，悬停突出序列，单击切换可见性。"""
+    if not colors:
+        raise ValueError("colors must be non-empty")
+
+    domain = list(colors)
+    color_enc = {
+        "field": series_field,
+        "type": "nominal",
+        "scale": {"domain": domain, "range": list(colors.values())},
+        "legend": None,
+    }
+    legend_group = _interactive_legend_group(
+        domain, legend_max_cols, series_field, {"color": color_enc}, {"shape": "square", "size": 70}
+    )
+    bar_encoding = {
+        "x": x,
+        "xOffset": {"field": series_field, "type": "nominal", "sort": domain},
+        "y": y,
+        "color": color_enc,
+        "opacity": _hover_opacity_expr(series_field, dim_opacity),
+    }
+    if tooltip is not None:
+        bar_encoding["tooltip"] = tooltip
+    bar_layer = {
+        "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
+        "mark": {"type": "bar"},
+        "encoding": bar_encoding,
+    }
+    plot_group = {
+        "layer": [*(reference_rule_layer("y", value) for value in y_references), bar_layer]
+    }
+    return {
+        "height": height,
+        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
+        "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
         "layer": [plot_group, legend_group],
         "config": {"view": {"stroke": None}},
     }

@@ -49,9 +49,9 @@ def _write_json(path, row):
     path.write_text(_json_line(row), encoding="utf-8")
 
 
-def _condition(spec):
+def _condition(spec, settings=SETTINGS):
     return {
-        **SETTINGS, **asdict(spec.resolve_for_method(SETTINGS["method"])),
+        **settings, **asdict(spec.resolve_for_method(settings["method"])),
         "condition_name": spec.condition_name(), "k": 0 if spec.module == "a" else "all",
     }
 
@@ -90,10 +90,10 @@ def _record(question_id, condition):
     }
 
 
-def _write_run(directory, specs, row_counts=None, judgments=None):
-    conditions = {spec.condition_name(): _condition(spec) for spec in specs}
+def _write_run(directory, specs, row_counts=None, judgments=None, settings=SETTINGS):
+    conditions = {spec.condition_name(): _condition(spec, settings) for spec in specs}
     plan = {
-        **SETTINGS, "phase": f"module_{specs[0].module}", "conditions": conditions,
+        **settings, "phase": f"module_{specs[0].module}", "conditions": conditions,
         "question_ids": QUESTIONS, "basis_path": str(directory.parent / "basis" / "basis.pt"),
     }
     _write_json(directory / "plan.json", plan)
@@ -175,10 +175,57 @@ def test_dashboard_cli_and_series_order():
 
     styles = dashboard._series_styles(entries)
     assert styles == dashboard._series_styles(list(reversed(entries)))
-    assert len(styles) == len(entries) == len({(color, tuple(dash)) for color, dash in styles.values()})
-    for entry in entries:
-        label = dashboard._series_label(entry)
-        assert entry["run_tag"] in label and entry["condition"]["condition_name"] in label
+    assert styles.keys() == {entry["id"] for entry in entries}
+    assert len(styles) == len({(color, tuple(dash)) for color, dash in styles.values()})
+
+
+def test_dashboard_contextual_labels():
+    short = {"id": "short", "run_tag": RUN_SCREEN, "condition": _condition(PRESETS[B_BASE])}
+    other_run = {**short, "id": "other-run", "run_tag": RUN_FULL}
+    long = {**short, "id": "long", "condition": {**short["condition"], "checkpoint": "a" * 33}}
+    model_labels = dashboard._compact_model_labels([short, other_run, long])
+    short_model = "ICAE · tiny-icae (cr4)"
+    long_model = "ICAE · tiny-model (cr4)"
+    assert set(model_labels.values()) == {short_model, long_model}
+    assert dashboard._chart_labels([short], model_labels) == {"short": B_BASE}
+    assert dashboard._chart_labels([short, other_run], model_labels) == {
+        "short": f"{RUN_SCREEN} · {B_BASE}", "other-run": f"{RUN_FULL} · {B_BASE}",
+    }
+    assert dashboard._chart_labels([short, long], model_labels) == {
+        "short": f"{short_model} · {B_BASE}", "long": f"{long_model} · {B_BASE}",
+    }
+    assert dashboard._chart_labels([short, other_run, long], model_labels) == {
+        "short": f"{short_model} · {RUN_SCREEN} · {B_BASE}",
+        "other-run": f"{short_model} · {RUN_FULL} · {B_BASE}",
+        "long": f"{long_model} · {RUN_SCREEN} · {B_BASE}",
+    }
+
+    threshold = {**short, "condition": {**short["condition"], "checkpoint": "a" * 32}}
+    assert list(dashboard._compact_model_labels([threshold]).values()) == [f"ICAE · {'a' * 32} (cr4)"]
+    other_clock = {**long, "condition": {**long["condition"], "clock": "t"}}
+    assert set(dashboard._compact_model_labels([short, other_clock]).values()) == {
+        f"{short_model} · s", f"{long_model} · t",
+    }
+
+    other_long = {**long, "id": "other-long", "condition": {**long["condition"], "checkpoint": "b" * 33}}
+    duplicate = {**long, "id": "duplicate"}
+    entries = [long, other_long, duplicate]
+    model_labels = dashboard._compact_model_labels(entries)
+    assert len(set(model_labels.values())) == 2
+    assert all(long_model in label for label in model_labels.values())
+    labels = dashboard._chart_labels(entries, model_labels)
+    assert labels.keys() == {entry["id"] for entry in entries}
+    assert len(set(labels.values())) == len(entries)
+
+
+def test_dashboard_default_run_tags_prefer_completed_then_priority():
+    priority = (RUN_FULL, "module-b-full-100", RUN_SCREEN, "module-b-other", RUN_A, "alternate")
+    entries = [{"run_id": tag, "run_tag": tag, "run_complete": True} for tag in priority]
+    for index, tag in enumerate(priority):
+        assert dashboard._default_run_tags(entries[index:][::-1]) == [tag]
+    live = {**entries[0], "run_complete": False, "complete": True}
+    assert dashboard._default_run_tags([live, *entries[1:]]) == [priority[1]]
+    assert dashboard._default_run_tags([live]) == [RUN_FULL]
 
 
 def test_dashboard_loads_live_and_completed_records(artifacts):
@@ -216,6 +263,9 @@ def test_dashboard_loads_live_and_completed_records(artifacts):
     done = dashboard.load_dashboard_data(root, include_incomplete=False)
     assert all(row["complete"] for row in done["conditions"].values())
     assert done["conditions"].keys() == summary["conditions"].keys()
+    assert dashboard._series_styles([*done["entries"], *done["hidden_style_entries"]]) == (
+        dashboard._series_styles(data["entries"])
+    )
 
     path = root / live["id"] / "records.jsonl"
     content = path.read_text(encoding="utf-8").rsplit("\n", maxsplit=1)[0] + "\n"
@@ -260,6 +310,33 @@ def _charts(app):
         rows = open_stream(dataset.data.data).read_all().to_pylist()
         assert rows
         yield spec, rows
+
+
+def _bars(charts):
+    for spec, rows in charts:
+        plot, legend = spec["layer"]
+        *references, bar = plot["layer"]
+        assert bar["mark"] == {"type": "bar"}
+        assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
+        assert [param["name"] for param in legend["layer"][-1]["params"]] == [
+            "legend_hover", "legend_hidden",
+        ]
+        assert {
+            "type": "point", "shape": "square", "xOffset": 14, "filled": True,
+            "size": 70, "tooltip": None,
+        } in [layer["mark"] for layer in legend["layer"]]
+        encoding = bar["encoding"]
+        color = encoding["color"]
+        field = color["field"]
+        domain = color["scale"]["domain"]
+        assert color["legend"] is None
+        assert encoding["xOffset"] == {"field": field, "type": "nominal", "sort": domain}
+        assert domain == [row[field] for row in legend["data"]["values"]]
+        assert len(domain) == len(set(domain))
+        assert set(domain) == {row[field] for row in rows}
+        assert all(layer["mark"]["type"] == "rule" for layer in references)
+        yield (encoding["y"]["title"], [layer["encoding"]["y"]["datum"] for layer in references],
+               dict(zip(domain, color["scale"]["range"], strict=True)))
 
 
 def _lines(app):
@@ -309,8 +386,15 @@ def test_dashboard_renders_all_views(artifacts, raw):
     assert views.label == "看板视图" and tuple(views.options) == tuple(dashboard.VIEWS)
     assert len(views.options) == 4
     assert any(widget.label == "显示进行中运行" for widget in app.sidebar.checkbox) == raw
+    tags = _widget(app.sidebar.multiselect, "评估运行 run-tag")
+    assert tags.value == [RUN_SCREEN]
+    assert RUN_A in tags.options and (RUN_FULL in tags.options) == raw
+    assert not any(widget.label == "图表布局" for widget in app.radio)
+    default_styles = {name: style for title, _, styles in _bars(_charts(app))
+                      if title == "生成失败行为" for name, style in styles.items()}
+    assert default_styles.keys() == {B_BASE, B_TARGET, f"{B_TARGET}_lv0.5"}
     if raw:
-        _widget(app.sidebar.checkbox, "显示进行中运行").check().run()
+        tags.set_value([RUN_SCREEN, RUN_FULL]).run()
     for index, view in enumerate(dashboard.VIEWS):
         _widget(app.sidebar.radio, "看板视图").set_value(view).run()
         assert not app.exception
@@ -320,16 +404,32 @@ def test_dashboard_renders_all_views(artifacts, raw):
         if index == 0:
             assert app.dataframe and charts
             assert "L7/L6 Q 模长比" in rendered and "B0_baseline" in rendered and "41" in rendered
+            bars = list(_bars(charts))
+            assert {title: refs for title, refs, _ in bars} == {
+                "官方裁判准确率": [], "生成失败行为": [], dashboard.Q_JUMP: [1],
+            }
+            overview_styles = next(styles for title, _, styles in bars if title == "生成失败行为")
             if raw:
-                series = {value for _, rows in charts for row in rows for value in row.values()
-                          if isinstance(value, str) and B_BASE in value}
-                assert any(RUN_SCREEN in name for name in series)
-                assert any(RUN_FULL in name for name in series)
+                assert overview_styles.keys() == {
+                    *(f"{RUN_SCREEN} · {name}" for name in default_styles),
+                    f"{RUN_FULL} · {B_BASE}", f"{RUN_FULL} · {B_TARGET}",
+                }
+                assert all(overview_styles[f"{RUN_SCREEN} · {name}"] == color
+                           for name, color in default_styles.items())
+            else:
+                assert overview_styles == default_styles
         elif index == 1:
             assert app.dataframe and charts
             assert B_TARGET in rendered and B_BASE in rendered and "Δ 裁判准确率" in rendered
-            assert any(layer.get("encoding", {}).get("y", {}).get("datum") == 0
-                       for spec, _ in charts for layer in spec.get("layer", ()))
+            bars = list(_bars(charts))
+            assert {title: refs for title, refs, _ in bars} == dict.fromkeys(
+                ("Δ 裁判准确率", "Δ 生成行为", "Δ 动力学指标"), [0],
+            )
+            for title, _, styles in bars:
+                if title == "Δ 裁判准确率":
+                    assert styles == {B_TARGET: default_styles[B_TARGET]}
+                else:
+                    assert all(overview_styles[name] == color for name, color in styles.items())
         elif index == 2 and raw:
             lines = list(_lines(app))
             assert len(lines) >= 6
@@ -341,12 +441,18 @@ def test_dashboard_renders_all_views(artifacts, raw):
                 all_styles.update(styles)
             assert any(RUN_FULL in label and B_BASE in label for label in all_styles)
             assert any(RUN_SCREEN in label and B_BASE in label for label in all_styles)
+            assert all(all_styles[name][0] == color for name, color in overview_styles.items())
         elif index == 2:
             assert app.info or app.dataframe or charts
         elif not raw:
             assert any("需要原始逐题记录" in item.value for item in app.info)
+        if index in (0, 1):
+            assert not any(column.get("vega_lite_chart") for column in app.columns)
 
     if raw:
+        (root / SETTINGS_PATH / RUN_FULL / B_TARGET / "records.jsonl").write_text(
+            '{"invalid"\n', encoding="utf-8",
+        )
         _widget(app.sidebar.checkbox, "显示进行中运行").uncheck()
         _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
         _widget(app.sidebar.button, "刷新最新磁盘数据").click().run()
@@ -356,9 +462,42 @@ def test_dashboard_renders_all_views(artifacts, raw):
     assert not app.exception and app.info and not app.get("vega_lite_chart")
 
 
+@pytest.mark.parametrize(("view_index", "title", "condition"), [
+    (0, "生成失败行为", B_BASE), (1, "Δ 生成行为", B_TARGET),
+])
+def test_dashboard_defaults_to_separate_models_and_can_merge(artifacts, view_index, title, condition):
+    root, _, _ = artifacts
+    settings = {**SETTINGS, "checkpoint": "checkpoint-" * 4, "model": "other-model"}
+    second_path = SETTINGS_PATH.parent.parent / settings["checkpoint"] / SETTINGS_PATH.name
+    _write_run(root / second_path / RUN_SCREEN, [PRESETS[B_BASE], PRESETS[B_TARGET]], settings=settings)
+
+    app = _dashboard_app(root)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[view_index]).run()
+    assert not app.exception
+    layout = _widget(app.radio, "图表布局")
+    assert layout.options == ["按模型分图", "合并同图"] and layout.value == "按模型分图"
+    charts = list(_charts(app))
+    assert all(word not in _rendered_text(app, charts) for word in FORBIDDEN)
+    separate = [styles for name, _, styles in _bars(charts) if name == title]
+    assert len(separate) == 2 and all(condition in styles for styles in separate)
+
+    layout.set_value("合并同图").run()
+    assert not app.exception
+    charts = list(_charts(app))
+    assert all(word not in _rendered_text(app, charts) for word in FORBIDDEN)
+    merged, = [styles for name, _, styles in _bars(charts) if name == title]
+    assert len(merged) == sum(map(len, separate))
+    for model in (SETTINGS["checkpoint"], settings["model"]):
+        prefix = f"ICAE · {model} (cr4) · "
+        styles = {name.removeprefix(prefix): color for name, color in merged.items()
+                  if name.startswith(prefix)}
+        assert styles in separate
+
+
 def test_dashboard_paired_judgments_and_question_comparison(artifacts):
     root, _, _ = artifacts
     app = _dashboard_app(root)
+    _widget(app.sidebar.multiselect, "评估运行 run-tag").set_value([RUN_A, RUN_SCREEN])
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
     run = _widget(app.selectbox, "诊断运行")
     run.select(str(SETTINGS_PATH / RUN_SCREEN)).run()
@@ -399,6 +538,7 @@ def test_dashboard_paired_judgments_and_question_comparison(artifacts):
 def test_dashboard_layer_controls_handle_module_a_missing_metrics(artifacts):
     root, _, _ = artifacts
     app = _dashboard_app(root)
+    _widget(app.sidebar.multiselect, "评估运行 run-tag").set_value([RUN_A, RUN_SCREEN])
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
     initial_styles = {label: style for _, styles in _lines(app) for label, style in styles.items()}
     assert _widget(app.slider, "层号范围").value == (0, 9)
@@ -410,7 +550,8 @@ def test_dashboard_layer_controls_handle_module_a_missing_metrics(artifacts):
     assert not app.exception and app.info
     for encoding, styles in _lines(app):
         assert encoding["x"]["scale"]["domain"] == [2, 5]
-        assert all(RUN_A in label and initial_styles[label] == style for label, style in styles.items())
+        assert all(label in (A_BASE, "A1_norm_scale") for label in styles)
+        assert all(initial_styles[f"{RUN_A} · {label}"] == style for label, style in styles.items())
     y_scales = {encoding["y"]["title"]: encoding["y"]["scale"] for encoding, _ in _lines(app)}
     assert y_scales["Q 模长"] == {"type": "log"}
     assert "干扰区 L0 余弦" not in y_scales and "干扰区 V 偏置比" not in y_scales
@@ -420,7 +561,7 @@ def test_dashboard_script_and_sources():
     folder = Path(dashboard.__file__).parent
     script = folder / "scripts" / "dashboard.sh"
     assert script.is_file() and os.access(script, os.X_OK)
-    paths = (folder / "dashboard.py", folder / "README.md", script, Path(__file__))
+    paths = (*folder.rglob("*.py"), *folder.rglob("*.md"), script, Path(__file__))
     for path in paths:
         content = path.read_text(encoding="utf-8")
         assert all(word not in content for word in FORBIDDEN), path.name

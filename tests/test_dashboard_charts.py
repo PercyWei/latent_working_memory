@@ -9,6 +9,7 @@ import pytest
 from latent_working_memory.dashboard_charts import (
     _est_text_px,
     _wrap_label,
+    interactive_bar_chart_spec,
     interactive_line_chart_spec,
     stamp_vega_spec,
 )
@@ -180,6 +181,69 @@ def test_interactive_line_chart_preserves_ordinal_and_log_axes(vega_lite_schema)
     assert encoding["x"] == x and encoding["y"] == y
 
 
+def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
+    x = {**X, "type": "ordinal", "sort": ["all", "8"]}
+    series_field = 'series "name"'
+    colors = {"B": "#4477AA", "A": "#228833"}
+    tooltip = [{"field": series_field, "type": "nominal"}]
+    spec = interactive_bar_chart_spec(
+        x=x,
+        y=Y,
+        colors=colors,
+        series_field=series_field,
+        tooltip=tooltip,
+        y_references=(0, 0.5),
+        dim_opacity=0.2,
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+
+    line_spec = interactive_line_chart_spec(
+        x=x, y=Y, colors=colors, series_field=series_field, dim_opacity=0.2
+    )
+    assert spec["height"] == 260
+    for key in ("autosize", "resolve", "config"):
+        assert spec[key] == line_spec[key]
+
+    plot, legend = spec["layer"]
+    line_plot, line_legend = line_spec["layer"]
+    background, swatch, label, hitbox = legend["layer"]
+    assert [row[series_field] for row in legend["data"]["values"]] == list(colors)
+    assert background == line_legend["layer"][0]
+    assert swatch["mark"] == {
+        "type": "point",
+        "shape": "square",
+        "xOffset": 14,
+        "filled": True,
+        "size": 70,
+        "tooltip": None,
+    }
+    assert swatch["encoding"] == line_legend["layer"][2]["encoding"]
+    assert label == line_legend["layer"][3]
+    assert label["mark"]["xOffset"] == 30
+    assert hitbox == line_legend["layer"][-1]
+    assert [param["name"] for param in hitbox["params"]] == ["legend_hover", "legend_hidden"]
+
+    zero, half, bar = plot["layer"]
+    for rule, value in ((zero, 0), (half, 0.5)):
+        assert rule["mark"]["type"] == "rule"
+        assert rule["encoding"] == {"y": {"datum": value, "type": "quantitative"}}
+    assert bar["mark"] == {"type": "bar"}
+    assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
+    encoding = bar["encoding"]
+    assert encoding["x"] == x
+    assert encoding["y"] == Y
+    assert encoding["xOffset"] == {"field": series_field, "type": "nominal", "sort": list(colors)}
+    assert encoding["color"] == {
+        "field": series_field,
+        "type": "nominal",
+        "scale": {"domain": list(colors), "range": list(colors.values())},
+        "legend": None,
+    }
+    assert encoding["opacity"] == line_plot["layer"][-1]["encoding"]["opacity"]
+    assert encoding["opacity"]["value"] == 0.2
+    assert encoding["tooltip"] == tooltip
+
+
 @pytest.mark.parametrize(
     "label, limit, expected",
     [
@@ -200,7 +264,8 @@ def test_wrap_label_avoids_empty_continuation_lines():
     assert _est_text_px("a·中") == pytest.approx(20.9)
 
 
-def test_interactive_line_chart_reflows_overview_labels_by_width(vega_lite_schema):
+@pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
+def test_interactive_chart_reflows_overview_labels_by_width(chart_spec, vega_lite_schema):
     checkpoint = (
         "ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-"
         "enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
@@ -213,7 +278,7 @@ def test_interactive_line_chart_reflows_overview_labels_by_width(vega_lite_schem
         f"SDCC · {checkpoint} (dynamic) · full": "#CC6677",
         f"SDCC · {checkpoint} (dynamic) · text": "#EE99AA",
     }
-    spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
+    spec = chart_spec(x={**X, "type": "ordinal"}, y=Y, colors=colors)
     jsonschema.validate(spec, vega_lite_schema)
 
     _, legend = spec["layer"]
@@ -282,6 +347,7 @@ def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lit
     assert all(cell["y0"] == -32 for cell in wide)
 
 
-def test_interactive_line_chart_requires_colors():
+@pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
+def test_interactive_chart_requires_colors(chart_spec):
     with pytest.raises(ValueError, match="^colors must be non-empty$"):
-        interactive_line_chart_spec(x=X, y=Y, colors={})
+        chart_spec(x=X, y=Y, colors={})
