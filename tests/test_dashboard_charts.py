@@ -8,6 +8,8 @@ import jsonschema
 import pytest
 
 from latent_working_memory.dashboard_charts import (
+    GROUP_GAP,
+    ROW_GAP,
     _est_text_px,
     _legend_layout,
     _wrap_label,
@@ -487,6 +489,44 @@ def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lit
     assert [cell["x1"] for cell in wide] == pytest.approx([1 / 3, 2 / 3, 1])
     assert [cell["lines"] for cell in wide] == [[label] for label in colors]
     assert all(cell["y0"] == -32 for cell in wide)
+
+
+@pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
+def test_interactive_chart_legend_groups_share_column_width(chart_spec, vega_lite_schema):
+    short_labels = [f"d0 · condition{i}" for i in range(10)]
+    long_labels = [f"dall-full-80-20 · condition_name{i}" for i in range(9)]
+    colors = dict.fromkeys([*short_labels, *long_labels], "#228833")
+    spec = chart_spec(
+        x={**X, "type": "ordinal"},
+        y=Y,
+        colors=colors,
+        legend_groups=(short_labels, (), long_labels),
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+
+    rows = spec["layer"][1]["data"]["values"]
+    assert [row["序列"] for row in rows] == list(colors)
+    tiers = zip(*(row["_legend_tiers"] for row in rows), strict=True)
+    for cols, cells in zip((1, 2, 3, 4), tiers, strict=True):
+        first = cells[: len(short_labels)]
+        second = cells[len(short_labels) :]
+        assert min(cell["y0"] for cell in second) - max(cell["y1"] for cell in first) == GROUP_GAP
+        assert max(cell["y1"] for cell in cells) == -10
+        assert [cell["x1"] - cell["x0"] for cell in cells] == pytest.approx([1 / cols] * len(cells))
+        for group in (first, second):
+            assert [cell["x0"] for cell in group] == [i % cols / cols for i in range(len(group))]
+            for start in range(0, len(group), cols):
+                row = group[start : start + cols]
+                assert all(cell["y0"] == row[0]["y0"] for cell in row)
+                if start:
+                    assert row[0]["y0"] - group[start - 1]["y1"] == ROW_GAP
+
+
+@pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
+@pytest.mark.parametrize("legend_groups", [(("A",),), (("B",), ("A",))], ids=["missing", "reordered"])
+def test_interactive_chart_rejects_invalid_legend_groups(chart_spec, legend_groups):
+    with pytest.raises(ValueError, match="^legend_groups must partition colors in order$"):
+        chart_spec(x=X, y=Y, colors={"A": "#228833", "B": "#4477AA"}, legend_groups=legend_groups)
 
 
 @pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])

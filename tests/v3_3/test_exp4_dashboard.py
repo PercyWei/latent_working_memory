@@ -9,6 +9,7 @@ from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from latent_working_memory.dashboard_charts import LEGEND_TIERS
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention import (
     EXPERIMENT_ARTIFACT_ROOT,
     dashboard,
@@ -315,6 +316,54 @@ def test_dashboard_loads_report_directly_and_as_directory(artifacts):
         for key, row in data["conditions"].items():
             assert not row["layers"]
             assert row["layer_slices"] == summary["conditions"][key]["layer_slices"]
+
+
+@pytest.mark.parametrize("chart_type", ["bar", "line"])
+def test_dashboard_chart_legends_group_interleaved_runs(artifacts, monkeypatch, chart_type):
+    root, _, _ = artifacts
+    data = dashboard.load_dashboard_data(root)
+    screen = [
+        _entry(data, RUN_SCREEN, condition)
+        for condition in (DALL_BASE, f"{DALL_TARGET}_lv0.5", DALL_TARGET)
+    ]
+    full = [_entry(data, RUN_FULL, condition) for condition in (DALL_BASE, DALL_TARGET)]
+    entries = [screen[0], full[0], *screen[1:], full[1]]
+    styles = dashboard._series_styles(entries)
+    charts = []
+    monkeypatch.setattr(dashboard, "render_vega_chart", lambda rows, spec: charts.append(spec))
+
+    if chart_type == "bar":
+        dashboard._bars("Test", [(entry, {"metric": 1}) for entry in entries], styles, ["metric"])
+    else:
+        dashboard._layer_chart(entries, styles, (0, 9), "q_norm")
+
+    spec, = charts
+    plot, legend = spec["layer"]
+    layer = next(layer for layer in plot["layer"] if layer["mark"]["type"] == chart_type)
+    encoding = layer["encoding"]
+    ordered_entries = [*screen, *full]
+    expected = [
+        f"{entry['run_tag']} · {entry['condition']['condition_name']}" for entry in ordered_entries
+    ]
+    assert encoding["color"]["scale"] == {
+        "domain": expected, "range": [styles[entry["id"]][0] for entry in ordered_entries],
+    }
+    if chart_type == "bar":
+        assert encoding["xOffset"]["sort"] == expected
+    else:
+        assert encoding["strokeDash"]["scale"] == {
+            "domain": expected, "range": [list(styles[entry["id"]][1]) for entry in ordered_entries],
+        }
+
+    legend_rows = legend["data"]["values"]
+    for tier in range(len(LEGEND_TIERS)):
+        cells = {row["序列"]: row["_legend_tiers"][tier] for row in legend_rows}
+        assert sorted(cells, key=lambda label: (cells[label]["y0"], cells[label]["x0"])) == expected
+        screen_rows = {cells[label]["y0"] for label in expected[:len(screen)]}
+        full_rows = {cells[label]["y0"] for label in expected[len(screen):]}
+        assert screen_rows.isdisjoint(full_rows)
+        widths = [cell["x1"] - cell["x0"] for cell in cells.values()]
+        assert widths == pytest.approx([widths[0]] * len(widths))
 
 
 def _dashboard_app(input_root):

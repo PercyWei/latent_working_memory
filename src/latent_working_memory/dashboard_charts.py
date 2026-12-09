@@ -11,6 +11,7 @@ import streamlit as st
 LINE_HEIGHT = 14
 ROW_PAD_Y = 4
 ROW_GAP = 2
+GROUP_GAP = 6
 LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
 LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0))
@@ -101,21 +102,59 @@ def _pack_rows(domain: list[str], budget_px: float, max_cols: int) -> list[list[
     return rows
 
 
-def _legend_layout(domain: list[str], max_cols: int, series_field: str) -> tuple[int, list[dict]]:
+def _legend_layout(
+    domain: list[str],
+    max_cols: int,
+    series_field: str,
+    legend_groups: Sequence[Sequence[str]] | None = None,
+) -> tuple[int, list[dict]]:
     max_cols = max(1, max_cols)
+    groups = [domain]
+    if legend_groups is not None:
+        groups = [list(group) for group in legend_groups if group]
+        if [label for group in groups for label in group] != domain:
+            raise ValueError("legend_groups must partition colors in order")
+    if not domain:
+        return LEGEND_GAP - ROW_GAP, []
+
     per_tier_infos = {label: [] for label in domain}
     max_y_extent = 0
     for _, budget_px in LEGEND_TIERS:
+        if len(groups) > 1:
+            cap = min(max_cols, max(len(group) for group in groups))
+            uniform_cols = next(
+                (
+                    cols for cols in range(cap, 0, -1)
+                    if all(
+                        _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / cols
+                        for label in domain
+                    )
+                ),
+                1,
+            )
+            rows = [
+                (group[start : start + uniform_cols], uniform_cols, ROW_GAP if start else GROUP_GAP)
+                for group in groups
+                for start in range(0, len(group), uniform_cols)
+            ]
+        else:
+            packed = _pack_rows(domain, budget_px, max_cols)
+            rows = []
+            for row_idx, row in enumerate(packed):
+                slot_cols = len(row)
+                if row_idx == len(packed) - 1 and len(packed) > 1:
+                    prev_cols = len(packed[-2])
+                    if len(row) < prev_cols and all(
+                        _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / prev_cols
+                        for label in row
+                    ):
+                        slot_cols = prev_cols
+                rows.append((row, slot_cols, ROW_GAP))
+
         cursor = 0
-        packed = _pack_rows(domain, budget_px, max_cols)
-        for row_idx, row in enumerate(packed):
-            slot_cols = len(row)
-            if row_idx == len(packed) - 1 and len(packed) > 1:
-                prev_cols = len(packed[-2])
-                if len(row) < prev_cols and all(
-                    _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / prev_cols for label in row
-                ):
-                    slot_cols = prev_cols
+        for row_idx, (row, slot_cols, gap) in enumerate(rows):
+            if row_idx:
+                cursor += gap
             max_text_px = max(budget_px / slot_cols - ITEM_OVERHEAD_PX, 80.0)
             row_lines = [
                 _wrap_label(label, max_text_px) if slot_cols == 1 else [label] for label in row
@@ -135,9 +174,9 @@ def _legend_layout(domain: list[str], max_cols: int, series_field: str) -> tuple
                         "ys": ys,
                     }
                 )
-            cursor = y1 + ROW_GAP
+            cursor = y1
 
-        shift = cursor - ROW_GAP + LEGEND_GAP
+        shift = cursor + LEGEND_GAP
         max_y_extent = max(max_y_extent, shift)
         for infos in per_tier_infos.values():
             item = infos[-1]
@@ -162,8 +201,9 @@ def _interactive_legend_group(
     series_enc: dict,
     point_style: dict,
     rule_mark: dict | None = None,
+    legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
-    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field)
+    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field, legend_groups)
     x_legend = {
         "field": "_legend_x0",
         "type": "quantitative",
@@ -330,6 +370,7 @@ def interactive_line_chart_spec(
     x_references: Sequence[float | int] = (),
     y_references: Sequence[float | int] = (),
     legend_max_cols: int = 4,
+    legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
     """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
     if not colors:
@@ -366,6 +407,7 @@ def interactive_line_chart_spec(
             "strokeWidth": stroke_width,
             "tooltip": None,
         },
+        legend_groups=legend_groups,
     )
     line_encoding = {
         "x": x,
@@ -480,6 +522,7 @@ def interactive_bar_chart_spec(
     y_references: Sequence[float | int] = (),
     legend_max_cols: int = 4,
     description: str | None = None,
+    legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
     """生成带响应式图例的分组柱状图，悬停突出序列，单击切换可见性。"""
     if not colors:
@@ -493,7 +536,12 @@ def interactive_bar_chart_spec(
         "legend": None,
     }
     legend_group = _interactive_legend_group(
-        domain, legend_max_cols, series_field, {"color": color_enc}, {"shape": "square", "size": 70}
+        domain,
+        legend_max_cols,
+        series_field,
+        {"color": color_enc},
+        {"shape": "square", "size": 70},
+        legend_groups=legend_groups,
     )
     x_offset = {"field": series_field, "type": "nominal", "sort": domain}
     opacity = _hover_opacity_expr(series_field, dim_opacity)

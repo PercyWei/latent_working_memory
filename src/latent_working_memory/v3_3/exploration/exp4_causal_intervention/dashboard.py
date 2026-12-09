@@ -370,10 +370,16 @@ def _chart_labels(entries, model_labels):
 def _label_chart_rows(rows, entries):
     present = {row["序列"] for row in rows}
     visible = [entry for entry in entries if entry["id"] in present]
-    labels = _chart_labels(visible, _compact_model_labels(visible))
+    grouped = defaultdict(list)
+    for entry in visible:
+        grouped[_model_label(entry["condition"]), entry["run_tag"]].append(entry)
+    ordered_visible = [entry for group in grouped.values() for entry in group]
+    labels = _chart_labels(ordered_visible, _compact_model_labels(ordered_visible))
     for row in rows:
         row["序列"] = labels[row["序列"]]
-    return labels
+    ordered_series = {entry["id"]: labels[entry["id"]] for entry in ordered_visible}
+    legend_groups = [[labels[entry["id"]] for entry in group] for group in grouped.values()]
+    return ordered_series, legend_groups
 
 
 def _series_styles(entries):
@@ -457,7 +463,7 @@ def _bars(title, groups, styles, labels, pct=False, domain=None, reference=None)
     if not rows:
         st.info(NO_POINTS)
         return
-    series = _label_chart_rows(rows, [entry for entry, _ in groups])
+    ordered_series, legend_groups = _label_chart_rows(rows, [entry for entry, _ in groups])
     y = {"field": "值", "type": "quantitative", "title": None}
     if pct:
         y["axis"] = {"format": ".0%"}
@@ -466,11 +472,12 @@ def _bars(title, groups, styles, labels, pct=False, domain=None, reference=None)
     spec = interactive_bar_chart_spec(
         x={"field": "指标", "type": "nominal", "sort": list(labels),
            "axis": {"labelAngle": 0, "title": None}},
-        y=y, colors={label: styles[key][0] for key, label in series.items()},
+        y=y, colors={label: styles[key][0] for key, label in ordered_series.items()},
         tooltip=[{"field": "指标"}, {"field": "序列"},
                  {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
         y_references=() if reference is None else (reference,),
         description=title,
+        legend_groups=legend_groups if len(legend_groups) > 1 else None,
     )
     render_vega_chart(rows, spec)
 
@@ -603,7 +610,7 @@ def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, refe
     if not rows:
         st.info(NO_POINTS)
         return
-    series = _label_chart_rows(rows, entries)
+    ordered_series, legend_groups = _label_chart_rows(rows, entries)
     x = {"field": "层", "type": "quantitative", "title": "层号",
          "axis": {"tickMinStep": 1, "format": "d", "labelExpr": "'L' + datum.label"}}
     if layer_range[0] != layer_range[1]:
@@ -614,11 +621,12 @@ def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, refe
         y["scale"]["domain"] = [0, 1]
         y["axis"] = {"format": ".0%"}
     spec = interactive_line_chart_spec(
-        x=x, y=y, colors={label: styles[key][0] for key, label in series.items()},
-        dashes={label: styles[key][1] for key, label in series.items()},
+        x=x, y=y, colors={label: styles[key][0] for key, label in ordered_series.items()},
+        dashes={label: styles[key][1] for key, label in ordered_series.items()},
         tooltip=[{"field": "序列"}, {"field": "层", "type": "quantitative"},
                  {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"}],
         y_references=() if reference is None else (reference,),
+        legend_groups=legend_groups if len(legend_groups) > 1 else None,
     )
     render_vega_chart(rows, spec)
 
