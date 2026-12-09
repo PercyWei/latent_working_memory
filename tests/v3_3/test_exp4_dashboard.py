@@ -1,0 +1,426 @@
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import shutil
+
+from pyarrow.ipc import open_stream
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention import (
+    EXPERIMENT_ARTIFACT_ROOT,
+    dashboard,
+    summarize,
+)
+from latent_working_memory.v3_3.exploration.exp4_causal_intervention.interventions import PRESETS
+
+
+FORBIDDEN = ("\u69fd", "\u8bcd\u5143")
+QUESTIONS = ("q0", "q1", "q2_abs", "q3_abs")
+SETTINGS = {
+    "benchmark": "longmemeval",
+    "method": "icae",
+    "checkpoint": "tiny-icae",
+    "model": "tiny-model",
+    "compression": "cr4",
+    "clock": "s",
+    "ratio": None,
+}
+SETTINGS_PATH = Path("longmemeval", "icae", SETTINGS["checkpoint"], "cr4_s")
+RUN_A = "module-a"
+RUN_SCREEN = "module-b-screen-20"
+RUN_FULL = "module-b-full-80-20"
+A_BASE = "A0_baseline"
+B_BASE = "B0_baseline"
+B_TARGET = "B1_v_l0_6"
+NO_DISTRACTOR = (
+    "r_bias_distractor", "di_eff_per_token_logit", "ev_minus_di_eff", "di_cos_to_l0",
+    "q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_k0",
+)
+
+
+def _json_line(row):
+    return json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def _write_json(path, row):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_json_line(row), encoding="utf-8")
+
+
+def _condition(spec):
+    return {
+        **SETTINGS, **asdict(spec.resolve_for_method(SETTINGS["method"])),
+        "condition_name": spec.condition_name(), "k": 0 if spec.module == "a" else "all",
+    }
+
+
+def _layer(index, k, shift):
+    metrics = {
+        "layer": index, "sink_or_system": 0.1, "evidence_soft": 0.2 + index / 100,
+        "distractor_soft": 0.2 if k else 0.0,
+        "question_suffix": 0.7 - index / 100 - (0.2 if k else 0.0),
+        "pre_o_norm": 2.0, "post_o_norm": 3.0,
+        "r_bias_soft": 0.6, "r_bias_evidence": 0.7, "r_bias_distractor": 0.5,
+        "q_norm": 2 + index + shift, "q_intra_cosine": 0.7,
+        "q_drift_cosine_mean": 0.8, "q_drift_cosine_last": 0.9 - shift / 100,
+        "q_norm_ratio_vs_k0": 1 + shift / 10,
+        "ev_eff_per_token_logit": 1.2 + shift / 10, "di_eff_per_token_logit": 0.8,
+        "ev_minus_di_eff": 0.4 + shift / 10, "soft_cos_to_l0": 1 - index / 30,
+        "soft_rel_layer_delta": 0.15, "soft_residual_norm": 1.0 + shift,
+        "ev_cos_to_l0": 1 - index / 20, "di_cos_to_l0": 1 - index / 10,
+    }
+    return metrics if k else {**metrics, **dict.fromkeys(NO_DISTRACTOR)}
+
+
+def _record(question_id, condition):
+    target = condition["v_mode"] != "none" or condition["l0_mode"] != "none"
+    shift = QUESTIONS.index(question_id) + int(target)
+    return {
+        "question_id": question_id, "hypothesis": f"{condition['condition_name']} 答案 {question_id}",
+        "reference": f"参考 {question_id}", "fold": QUESTIONS.index(question_id) % 2,
+        "context": {}, "session_order": [0], "token_ids": [1, 2], "l0_metadata": {},
+        "regions": {"distractor_soft": [[2, 3]] if condition["k"] else []},
+        "generated_tokens": 2 + shift, "first_eos": False, "distinct_trigram_ratio": 0.75,
+        "budget_repetition": target, "token_f1": 0.75 if target else 0.25,
+        "template_refusal": False, "delta_eos": -2.0 + shift,
+        "stop_reason": "budget" if target else "eos",
+        "layers": [_layer(i, condition["k"], shift) for i in range(10)],
+    }
+
+
+def _write_run(directory, specs, row_counts=None, judgments=None):
+    conditions = {spec.condition_name(): _condition(spec) for spec in specs}
+    plan = {
+        **SETTINGS, "phase": f"module_{specs[0].module}", "conditions": conditions,
+        "question_ids": QUESTIONS, "basis_path": str(directory.parent / "basis" / "basis.pt"),
+    }
+    _write_json(directory / "plan.json", plan)
+    for name, condition in conditions.items():
+        folder = directory / name
+        _write_json(folder / "condition.json", condition)
+        row_count = len(QUESTIONS) if row_counts is None else row_counts[name]
+        rows = [_record(qid, condition) for qid in QUESTIONS[:row_count]]
+        tail = '{"question_id":' if row_counts is not None else ""
+        (folder / "records.jsonl").write_text("".join(map(_json_line, rows)) + tail, encoding="utf-8")
+        if judgments and name in judgments:
+            details = [
+                {"question_id": row["question_id"], "hypothesis": row["hypothesis"],
+                 "autoeval_label": {"model": "gpt-6-luna", "label": label}}
+                for row, label in zip(rows, judgments[name], strict=True)
+            ]
+            (folder / "details.jsonl").write_text("".join(map(_json_line, details)), encoding="utf-8")
+    if row_counts is None:
+        _write_json(directory / "done.json", {
+            "questions": len(QUESTIONS), "conditions": len(conditions),
+            "records": len(QUESTIONS) * len(conditions), "elapsed_seconds": 1.0,
+        })
+
+
+@pytest.fixture
+def artifacts(tmp_path):
+    root = tmp_path / "artifacts"
+    settings_dir = root / SETTINGS_PATH
+    _write_json(settings_dir / "basis" / "basis_summary.json", {
+        **SETTINGS, "fold_soft_token_counts": [41, 44], "overlap_hashes": ["shared"],
+        "stability": {
+            "h0_mean": 0.98, "h0_slot_template": 0.91,
+            "k_mean": {"mean": 0.9}, "v_mean": {"mean": 0.95},
+        },
+    })
+    baseline, target = PRESETS[B_BASE], PRESETS[B_TARGET]
+    _write_run(settings_dir / RUN_A, [PRESETS[A_BASE], PRESETS["A1_norm_scale"]])
+    _write_run(
+        settings_dir / RUN_SCREEN, [target, baseline, replace(target, lambda_v=0.5)],
+        judgments={B_BASE: (False, True, True, False), B_TARGET: (True, False, True, False)},
+    )
+    _write_json(settings_dir / RUN_SCREEN / B_BASE / "judge_summary.json", {
+        "metrics": {"samples": 4, "score": 0.5, "abstention": {"score": 0.5}},
+        "answerable": {"score": 0.5},
+    })
+    _write_run(
+        settings_dir / RUN_FULL, [baseline, target], row_counts={B_BASE: 2, B_TARGET: 1},
+    )
+    summary = summarize.summarize(root)
+    summary_only = tmp_path / "summary-only"
+    summary_path = summary_only / "report" / "summary.json"
+    summary_path.parent.mkdir(parents=True)
+    shutil.copyfile(root / "report" / "summary.json", summary_path)
+    return root, summary_only, summary
+
+
+def _entry(data, run, name):
+    return next(row for row in data["conditions"].values()
+                if row["run_tag"] == run and row["condition"]["condition_name"] == name)
+
+
+def test_dashboard_cli_and_series_order():
+    assert dashboard.parse_args([]).input_root == EXPERIMENT_ARTIFACT_ROOT
+    assert dashboard.parse_args(["--input-root", "report/summary.json"]).input_root == Path(
+        "report/summary.json"
+    )
+    target = PRESETS[B_TARGET]
+    entries = [
+        {"id": f"{run}/{spec.condition_name()}", "run_id": run, "run_tag": run,
+         "condition": _condition(spec)}
+        for run in (RUN_SCREEN, RUN_FULL)
+        for spec in (*PRESETS.values(), replace(target, lambda_v=0.5), replace(target, lambda_v=0.25))
+    ]
+    ordered = sorted(entries, key=lambda entry: dashboard._condition_order(entry["condition"]))
+    expected = list(PRESETS)
+    start = expected.index(B_TARGET)
+    expected[start:start] = [f"{B_TARGET}_lv0.25", f"{B_TARGET}_lv0.5"]
+    assert [row["condition"]["condition_name"] for row in ordered[::2]] == expected
+
+    styles = dashboard._series_styles(entries)
+    assert styles == dashboard._series_styles(list(reversed(entries)))
+    assert len(styles) == len(entries) == len({(color, tuple(dash)) for color, dash in styles.values()})
+    for entry in entries:
+        label = dashboard._series_label(entry)
+        assert entry["run_tag"] in label and entry["condition"]["condition_name"] in label
+
+
+def test_dashboard_loads_live_and_completed_records(artifacts):
+    root, _, summary = artifacts
+    data = dashboard.load_dashboard_data(root)
+    assert data["source"] == "records" and data["has_records"]
+    assert {Path(run).name for run in data["incomplete_runs"]} == {RUN_FULL}
+    assert len(data["conditions"]) == 7 and data["bases"] == summary["bases"]
+    for key, expected in summary["conditions"].items():
+        row = data["conditions"][key]
+        assert {field: row[field] for field in expected} == expected
+        assert row["complete"] and row["done_count"] == row["expected_count"] == len(QUESTIONS)
+        assert [layer["layer"] for layer in row["layers"]] == list(range(10))
+        assert row["layers"][0].keys() == _layer(0, row["condition"]["k"], 0).keys()
+        assert row["layers"][7]["q_norm"] == pytest.approx(
+            sum(record["layers"][7]["q_norm"] for record in
+                data["records_by_condition"][key].values()) / len(QUESTIONS)
+        )
+    a = _entry(data, RUN_A, A_BASE)
+    assert all(layer[field] is None for layer in a["layers"] for field in NO_DISTRACTOR)
+    assert a["judge_samples"] == 0 and a["judge_overall_acc"] is None
+    b = _entry(data, RUN_SCREEN, B_TARGET)
+    records = data["records_by_condition"][b["id"]]
+    assert {qid: row["judge_label"] for qid, row in records.items()} == {
+        "q0": True, "q1": False, "q2_abs": True, "q3_abs": False,
+    }
+    pairs = {row["condition"]: row for row in data["paired"]}
+    for expected in summary["paired"]:
+        assert {field: pairs[expected["condition"]][field] for field in expected} == expected
+    assert pairs[b["id"]]["judge_deltas"] == {"q0": 1, "q1": -1, "q2_abs": 0, "q3_abs": 0}
+    live = _entry(data, RUN_FULL, B_TARGET)
+    assert not live["complete"] and (live["done_count"], live["expected_count"]) == (1, 4)
+    assert set(data["records_by_condition"][live["id"]]) == {"q0"}
+    assert pairs[live["id"]]["pairs"] == 1 and pairs[live["id"]]["judge_pairs"] == 0
+    done = dashboard.load_dashboard_data(root, include_incomplete=False)
+    assert all(row["complete"] for row in done["conditions"].values())
+    assert done["conditions"].keys() == summary["conditions"].keys()
+
+    path = root / live["id"] / "records.jsonl"
+    content = path.read_text(encoding="utf-8").rsplit("\n", maxsplit=1)[0] + "\n"
+    path.write_text(content + _json_line(_record("q1", live["condition"])) + '{"broken"',
+                    encoding="utf-8")
+    updated = dashboard.load_dashboard_data(root)
+    assert updated["conditions"][live["id"]]["done_count"] == 2
+    assert set(updated["records_by_condition"][live["id"]]) == {"q0", "q1"}
+    assert next(row["pairs"] for row in updated["paired"] if row["condition"] == live["id"]) == 2
+
+
+def test_dashboard_loads_report_directly_and_as_directory(artifacts):
+    root, summary_only, summary = artifacts
+    for source in (root / "report" / "summary.json", summary_only, summary_only / "report" / "summary.json"):
+        data = dashboard.load_dashboard_data(source)
+        assert data["source"] == "summary" and not data["has_records"]
+        assert not data["records_by_condition"]
+        assert data["conditions"].keys() == summary["conditions"].keys()
+        assert data["paired"] == summary["paired"] and data["bases"] == summary["bases"]
+        for key, row in data["conditions"].items():
+            assert not row["layers"]
+            assert row["layer_slices"] == summary["conditions"][key]["layer_slices"]
+
+
+def _dashboard_app(input_root):
+    return AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.exp4_causal_intervention.dashboard import main\n"
+        f"main(['--input-root', {str(input_root)!r}])"
+    ).run()
+
+
+def _widget(widgets, label):
+    return next(widget for widget in widgets if widget.label == label)
+
+
+def _charts(app):
+    for chart in app.get("vega_lite_chart"):
+        spec = json.loads(chart.proto.spec)
+        name = spec["data"]["name"]
+        assert name == f"ds_{spec['usermeta']['data_hash']}"
+        dataset = next(data for data in chart.proto.datasets if data.name == name)
+        rows = open_stream(dataset.data.data).read_all().to_pylist()
+        assert rows
+        yield spec, rows
+
+
+def _lines(app):
+    for spec, rows in _charts(app):
+        layers = spec.get("layer", [])
+        if not layers or "layer" not in layers[0]:
+            continue
+        plot, legend = layers
+        line = plot["layer"][-1]
+        assert line["mark"]["type"] == "line"
+        encoding = line["encoding"]
+        color = encoding["color"]["scale"]
+        dash = encoding["strokeDash"]["scale"]
+        assert [param["name"] for param in legend["layer"][-1]["params"]] == [
+            "legend_hover", "legend_hidden",
+        ]
+        field = encoding["color"]["field"]
+        points = [(row[field], row[encoding["x"]["field"]]) for row in rows]
+        assert len(points) == len(set(points))
+        assert color["domain"] == dash["domain"] == [row[field] for row in legend["data"]["values"]]
+        assert len(color["domain"]) == len(set(color["domain"]))
+        assert set(color["domain"]) == {name for name, _ in points}
+        yield encoding, {label: (hex_color, tuple(pattern)) for label, hex_color, pattern in zip(
+            color["domain"], color["range"], dash["range"], strict=True
+        )}
+
+
+def _rendered_text(app, charts=()):
+    return "\n".join([
+        *(str(element.value) for element in app
+          if element.type in {
+              "title", "header", "subheader", "markdown", "caption", "info", "code", "text", "metric",
+          }),
+        *(str((element.label, getattr(element, "options", ())))
+          for element in app if hasattr(element, "label")),
+        *(table.value.to_string(index=False) for table in app.dataframe),
+        *(json.dumps(spec, ensure_ascii=False) + str(rows) for spec, rows in charts),
+    ])
+
+
+@pytest.mark.parametrize("raw", [True, False], ids=["records", "summary"])
+def test_dashboard_renders_all_views(artifacts, raw):
+    root, summary_only, _ = artifacts
+    app = _dashboard_app(root if raw else summary_only)
+    assert not app.exception
+    views = app.sidebar.radio[0]
+    assert views.label == "看板视图" and tuple(views.options) == tuple(dashboard.VIEWS)
+    assert len(views.options) == 4
+    assert any(widget.label == "显示进行中运行" for widget in app.sidebar.checkbox) == raw
+    if raw:
+        _widget(app.sidebar.checkbox, "显示进行中运行").check().run()
+    for index, view in enumerate(dashboard.VIEWS):
+        _widget(app.sidebar.radio, "看板视图").set_value(view).run()
+        assert not app.exception
+        charts = list(_charts(app))
+        rendered = _rendered_text(app, charts)
+        assert all(word not in rendered for word in FORBIDDEN)
+        if index == 0:
+            assert app.dataframe and charts
+            assert "L7/L6 Q 模长比" in rendered and "B0_baseline" in rendered and "41" in rendered
+            if raw:
+                series = {value for _, rows in charts for row in rows for value in row.values()
+                          if isinstance(value, str) and B_BASE in value}
+                assert any(RUN_SCREEN in name for name in series)
+                assert any(RUN_FULL in name for name in series)
+        elif index == 1:
+            assert app.dataframe and charts
+            assert B_TARGET in rendered and B_BASE in rendered and "Δ 裁判准确率" in rendered
+            assert any(layer.get("encoding", {}).get("y", {}).get("datum") == 0
+                       for spec, _ in charts for layer in spec.get("layer", ()))
+        elif index == 2 and raw:
+            lines = list(_lines(app))
+            assert len(lines) >= 6
+            all_styles = {}
+            for _, styles in lines:
+                assert all(all_styles[label] == style for label, style in styles.items()
+                           if label in all_styles)
+                assert len(set(styles.values())) == len(styles)
+                all_styles.update(styles)
+            assert any(RUN_FULL in label and B_BASE in label for label in all_styles)
+            assert any(RUN_SCREEN in label and B_BASE in label for label in all_styles)
+        elif index == 2:
+            assert app.info or app.dataframe or charts
+        elif not raw:
+            assert any("需要原始逐题记录" in item.value for item in app.info)
+
+    if raw:
+        _widget(app.sidebar.checkbox, "显示进行中运行").uncheck()
+        _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
+        _widget(app.sidebar.button, "刷新最新磁盘数据").click().run()
+        assert not app.exception
+        assert RUN_FULL not in _widget(app.sidebar.multiselect, "评估运行 run-tag").options
+    _widget(app.sidebar.multiselect, "模型与压缩设置").set_value([]).run()
+    assert not app.exception and app.info and not app.get("vega_lite_chart")
+
+
+def test_dashboard_paired_judgments_and_question_comparison(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
+    run = _widget(app.selectbox, "诊断运行")
+    run.select(str(SETTINGS_PATH / RUN_SCREEN)).run()
+    target = _widget(app.selectbox, "目标干预条件")
+    target.select(str(SETTINGS_PATH / RUN_SCREEN / B_TARGET)).run()
+    assert not app.exception
+    counts = {metric.label: str(metric.value) for metric in app.metric}
+    assert {name: counts[name] for name in ("翻对", "翻错", "均对", "均错")} == dict.fromkeys(
+        ("翻对", "翻错", "均对", "均错"), "1"
+    )
+    flip = _widget([*app.radio, *app.selectbox], "裁判翻转")
+    flip.set_value("翻对").run()
+    question = _widget(app.selectbox, "题目 question_id")
+    assert question.options == ["q0"]
+    comparison = _widget(app.multiselect, "对照条件")
+    comparison.set_value([str(SETTINGS_PATH / RUN_SCREEN / name) for name in (B_BASE, B_TARGET)])
+    _widget(app.selectbox, "诊断层号").select(5).run()
+    assert not app.exception
+    table = app.dataframe[0].value.set_index("条件")
+    assert table.loc[B_BASE, "Q 模长"] == 7 and table.loc[B_TARGET, "Q 模长"] == 8
+    text = _rendered_text(app)
+    assert f"{B_BASE} 答案 q0" in text and f"{B_TARGET} 答案 q0" in text
+    assert "参考 q0" in text
+    assert all(word not in text for word in FORBIDDEN)
+
+    _widget([*app.radio, *app.selectbox], "裁判翻转").set_value("全部")
+    _widget([*app.radio, *app.selectbox], "队列").set_value("护栏题").run()
+    assert not app.exception
+    assert _widget(app.selectbox, "题目 question_id").options == ["q2_abs", "q3_abs"]
+
+    run = _widget(app.selectbox, "诊断运行")
+    run.select(str(SETTINGS_PATH / RUN_A)).run()
+    _widget([*app.radio, *app.selectbox], "队列").set_value("全部").run()
+    assert not app.exception
+    assert _widget(app.selectbox, "题目 question_id").options == list(QUESTIONS)
+
+
+def test_dashboard_layer_controls_handle_module_a_missing_metrics(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
+    initial_styles = {label: style for _, styles in _lines(app) for label, style in styles.items()}
+    assert _widget(app.slider, "层号范围").value == (0, 9)
+    _widget(app.multiselect, "动力学运行").set_value([str(SETTINGS_PATH / RUN_A)]).run()
+    _widget(app.slider, "层号范围").set_value((2, 5))
+    _widget(app.checkbox, "Q 模长使用对数纵轴").check()
+    _widget(app.selectbox, "软区几何指标").select("di_cos_to_l0")
+    _widget(app.selectbox, "V 偏置区域").select("r_bias_distractor").run()
+    assert not app.exception and app.info
+    for encoding, styles in _lines(app):
+        assert encoding["x"]["scale"]["domain"] == [2, 5]
+        assert all(RUN_A in label and initial_styles[label] == style for label, style in styles.items())
+    y_scales = {encoding["y"]["title"]: encoding["y"]["scale"] for encoding, _ in _lines(app)}
+    assert y_scales["Q 模长"] == {"type": "log"}
+    assert "干扰区 L0 余弦" not in y_scales and "干扰区 V 偏置比" not in y_scales
+
+
+def test_dashboard_script_and_sources():
+    folder = Path(dashboard.__file__).parent
+    script = folder / "scripts" / "dashboard.sh"
+    assert script.is_file() and os.access(script, os.X_OK)
+    paths = (folder / "dashboard.py", folder / "README.md", script, Path(__file__))
+    for path in paths:
+        content = path.read_text(encoding="utf-8")
+        assert all(word not in content for word in FORBIDDEN), path.name

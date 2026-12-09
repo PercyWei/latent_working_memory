@@ -2,7 +2,7 @@
 
 创建时间：20261208 16:24:55 Asia/Shanghai
 
-最后修订时间：20261208 16:26:15 Asia/Shanghai
+最后修订时间：20261209 10:25:13 Asia/Shanghai
 
 在 [LongMemEval 共用子集](../README.md)上干预 ICAE 和 SDCC 的 soft token。模块 A 在 `k=0` 的核心会话上检验输入模长、静态模板和 K/V 去偏对读出的影响。模块 B 在 `k=all` 的完整软前缀上检验相同机制能否改善问题表征、证据区分和答案生成。护栏题（ID 含 `_abs`）用于衡量应拒答场景的表现，其 `k=0` 使用清单指定的核心会话。
 
@@ -123,3 +123,14 @@ done
 ```
 
 `summarize` 在所选根路径下发现已完成的运行，写入 `report/summary.json` 和 `report/report.md`。报告含生成指标、总裁判准确率、可答题和护栏题准确率、L0 / L1 / L2 / L4–L6 / L6 / L7 / L8+ 层切片及 L7/L6 的 Q 模长比。按同一运行内的题目与 `A0_baseline` 或 `B0_baseline` 计算配对差。只有已获得逐题裁判判定的交集参与裁判配对差。
+
+### 本地看板
+
+在仓库根目录运行以下命令。默认读取 `artifacts/v3-3/exploration/exp4_causal_intervention`。通过 `--input-root` 可指定拉回本地的实验产物目录，也可直接打开 `report/summary.json`。逐题生成对照需要原始记录。
+
+```bash
+dashboard=src/latent_working_memory/v3_3/exploration/exp4_causal_intervention/scripts/dashboard.sh
+"$dashboard"
+"$dashboard" --input-root /path/to/exp4_causal_intervention
+"$dashboard" --input-root /path/to/exp4_causal_intervention/report/summary.json
+```
