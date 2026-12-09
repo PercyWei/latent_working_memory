@@ -31,15 +31,14 @@ SETTINGS = {
     "ratio": None,
 }
 SETTINGS_PATH = Path("longmemeval", "icae", SETTINGS["checkpoint"], "cr4_s")
-RUN_D0 = "d0"
+RUN_D0 = "d0-80-20"
 RUN_SCREEN = "dall-screen-20"
-RUN_FULL = "dall-full-80-20"
-D0_BASE = "d0_baseline"
-DALL_BASE = "dall_baseline"
-DALL_TARGET = "dall_v_l0_6"
+RUN_FULL = "dall-80-20"
+BASELINE = "baseline"
+TARGET = "v_l0_6"
 JUDGMENTS = {
-    DALL_BASE: ((False, True), (True, False), (True, True), (False, False)),
-    DALL_TARGET: ((True, False), (False, False), (True, True), (False, False)),
+    BASELINE: ((False, True), (True, False), (True, True), (False, False)),
+    TARGET: ((True, False), (False, False), (True, True), (False, False)),
 }
 ACCURACY_LABELS = ("总准确率", "可答题准确率", "应拒答题准确率")
 REFUSAL_LABELS = ("可答题拒答率", "应拒答题拒答率")
@@ -146,13 +145,13 @@ def artifacts(tmp_path):
             "k_mean": {"mean": 0.9}, "v_mean": {"mean": 0.95},
         },
     })
-    baseline, target = PRESETS[DALL_BASE], PRESETS[DALL_TARGET]
-    _write_run(settings_dir / RUN_D0, [PRESETS[D0_BASE], PRESETS["d0_norm_scale"]])
+    baseline, target = (replace(PRESETS[name], distractors="all") for name in (BASELINE, TARGET))
+    _write_run(settings_dir / RUN_D0, [PRESETS[BASELINE], PRESETS["norm_scale"]])
     _write_run(
         settings_dir / RUN_SCREEN, [target, baseline, replace(target, lambda_v=0.5)],
         judgments=JUDGMENTS,
     )
-    _write_json(settings_dir / RUN_SCREEN / DALL_BASE / "judge_summary.json", {
+    _write_json(settings_dir / RUN_SCREEN / BASELINE / "judge_summary.json", {
         "metrics": {"samples": 4, "score": 0.5, "abstention": {"samples": 2, "score": 0.5}},
         "answerable": {"samples": 2, "score": 0.5},
         "refusal": {
@@ -162,7 +161,7 @@ def artifacts(tmp_path):
         },
     })
     _write_run(
-        settings_dir / RUN_FULL, [baseline, target], row_counts={DALL_BASE: 2, DALL_TARGET: 1},
+        settings_dir / RUN_FULL, [baseline, target], row_counts={BASELINE: 2, TARGET: 1},
     )
     summary = summarize.summarize(root)
     summary_only = tmp_path / "summary-only"
@@ -182,7 +181,7 @@ def test_dashboard_cli_and_series_order():
     assert dashboard.parse_args(["--input-root", "report/summary.json"]).input_root == Path(
         "report/summary.json"
     )
-    target = PRESETS[DALL_TARGET]
+    target = PRESETS[TARGET]
     entries = [
         {"id": f"{run}/{spec.condition_name()}", "run_id": run, "run_tag": run,
          "condition": _condition(spec)}
@@ -191,8 +190,8 @@ def test_dashboard_cli_and_series_order():
     ]
     ordered = sorted(entries, key=lambda entry: dashboard._condition_order(entry["condition"]))
     expected = list(PRESETS)
-    start = expected.index(DALL_TARGET)
-    expected[start:start] = [f"{DALL_TARGET}_lv0.25", f"{DALL_TARGET}_lv0.5"]
+    start = expected.index(TARGET)
+    expected[start:start] = [f"{TARGET}_lv0.25", f"{TARGET}_lv0.5"]
     assert [row["condition"]["condition_name"] for row in ordered[::2]] == expected
 
     styles = dashboard._series_styles(entries)
@@ -202,24 +201,27 @@ def test_dashboard_cli_and_series_order():
 
 
 def test_dashboard_contextual_labels():
-    short = {"id": "short", "run_tag": RUN_SCREEN, "condition": _condition(PRESETS[DALL_BASE])}
-    other_run = {**short, "id": "other-run", "run_tag": RUN_FULL}
+    short = {"id": "short", "run_tag": RUN_D0, "condition": _condition(PRESETS[BASELINE])}
+    other_run = {
+        "id": "other-run", "run_tag": RUN_FULL,
+        "condition": _condition(replace(PRESETS[BASELINE], distractors="all")),
+    }
     long = {**short, "id": "long", "condition": {**short["condition"], "checkpoint": "a" * 33}}
     model_labels = dashboard._compact_model_labels([short, other_run, long])
     short_model = "ICAE · tiny-icae (cr4)"
     long_model = "ICAE · tiny-model (cr4)"
     assert set(model_labels.values()) == {short_model, long_model}
-    assert dashboard._chart_labels([short], model_labels) == {"short": DALL_BASE}
+    assert dashboard._chart_labels([short], model_labels) == {"short": BASELINE}
     assert dashboard._chart_labels([short, other_run], model_labels) == {
-        "short": f"{RUN_SCREEN} · {DALL_BASE}", "other-run": f"{RUN_FULL} · {DALL_BASE}",
+        "short": "d0-80-20 · baseline", "other-run": "dall-80-20 · baseline",
     }
     assert dashboard._chart_labels([short, long], model_labels) == {
-        "short": f"{short_model} · {DALL_BASE}", "long": f"{long_model} · {DALL_BASE}",
+        "short": f"{short_model} · {BASELINE}", "long": f"{long_model} · {BASELINE}",
     }
     assert dashboard._chart_labels([short, other_run, long], model_labels) == {
-        "short": f"{short_model} · {RUN_SCREEN} · {DALL_BASE}",
-        "other-run": f"{short_model} · {RUN_FULL} · {DALL_BASE}",
-        "long": f"{long_model} · {RUN_SCREEN} · {DALL_BASE}",
+        "short": f"{short_model} · {RUN_D0} · {BASELINE}",
+        "other-run": f"{short_model} · {RUN_FULL} · {BASELINE}",
+        "long": f"{long_model} · {RUN_D0} · {BASELINE}",
     }
 
     threshold = {**short, "condition": {**short["condition"], "checkpoint": "a" * 32}}
@@ -241,7 +243,9 @@ def test_dashboard_contextual_labels():
 
 
 def test_dashboard_default_run_tags_prefer_completed_then_priority():
-    priority = (RUN_FULL, "dall-full-100", RUN_SCREEN, "dall-other", RUN_D0, "alternate")
+    priority = (
+        RUN_FULL, "dall-80-10", RUN_SCREEN, "dall-other", RUN_D0, "d0-20", "alternate", "unrelated",
+    )
     entries = [{"run_id": tag, "run_tag": tag, "run_complete": True} for tag in priority]
     for index, tag in enumerate(priority):
         assert dashboard._default_run_tags(entries[index:][::-1]) == [tag]
@@ -266,10 +270,10 @@ def test_dashboard_loads_live_and_completed_records(artifacts):
             sum(record["layers"][7]["q_norm"] for record in
                 data["records_by_condition"][key].values()) / len(QUESTIONS)
         )
-    a = _entry(data, RUN_D0, D0_BASE)
+    a = _entry(data, RUN_D0, BASELINE)
     assert all(layer[field] is None for layer in a["layers"] for field in NO_DISTRACTOR)
     assert a["judge_samples"] == 0 and a["judge_overall_acc"] is None
-    b = _entry(data, RUN_SCREEN, DALL_TARGET)
+    b = _entry(data, RUN_SCREEN, TARGET)
     records = data["records_by_condition"][b["id"]]
     assert {qid: row["judge_label"] for qid, row in records.items()} == {
         "q0": True, "q1": False, "q2_abs": True, "q3_abs": False,
@@ -282,12 +286,16 @@ def test_dashboard_loads_live_and_completed_records(artifacts):
     pairs = {row["condition"]: row for row in data["paired"]}
     for expected in summary["paired"]:
         assert {field: pairs[expected["condition"]][field] for field in expected} == expected
+    d0_target = _entry(data, RUN_D0, "norm_scale")
+    assert pairs[d0_target["id"]]["baseline"] == a["id"]
+    assert pairs[b["id"]]["baseline"] == _entry(data, RUN_SCREEN, BASELINE)["id"]
     assert pairs[b["id"]]["judge_deltas"] == {"q0": 1, "q1": -1, "q2_abs": 0, "q3_abs": 0}
     assert pairs[b["id"]]["refusal_answerable_rate"] == -0.5
-    live = _entry(data, RUN_FULL, DALL_TARGET)
+    live = _entry(data, RUN_FULL, TARGET)
     assert not live["complete"] and (live["done_count"], live["expected_count"]) == (1, 4)
     assert set(data["records_by_condition"][live["id"]]) == {"q0"}
     assert pairs[live["id"]]["pairs"] == 1 and pairs[live["id"]]["judge_pairs"] == 0
+    assert pairs[live["id"]]["baseline"] == _entry(data, RUN_FULL, BASELINE)["id"]
     done = dashboard.load_dashboard_data(root, include_incomplete=False)
     assert all(row["complete"] for row in done["conditions"].values())
     assert done["conditions"].keys() == summary["conditions"].keys()
@@ -322,12 +330,13 @@ def test_dashboard_loads_report_directly_and_as_directory(artifacts):
 def test_dashboard_chart_legends_group_interleaved_runs(artifacts, monkeypatch, chart_type):
     root, _, _ = artifacts
     data = dashboard.load_dashboard_data(root)
+    d0 = [_entry(data, RUN_D0, condition) for condition in (BASELINE, "norm_scale")]
     screen = [
         _entry(data, RUN_SCREEN, condition)
-        for condition in (DALL_BASE, f"{DALL_TARGET}_lv0.5", DALL_TARGET)
+        for condition in (BASELINE, f"{TARGET}_lv0.5", TARGET)
     ]
-    full = [_entry(data, RUN_FULL, condition) for condition in (DALL_BASE, DALL_TARGET)]
-    entries = [screen[0], full[0], *screen[1:], full[1]]
+    full = [_entry(data, RUN_FULL, condition) for condition in (BASELINE, TARGET)]
+    entries = [d0[0], screen[0], full[0], *screen[1:], d0[1], full[1]]
     styles = dashboard._series_styles(entries)
     charts = []
     monkeypatch.setattr(dashboard, "render_vega_chart", lambda rows, spec: charts.append(spec))
@@ -341,10 +350,11 @@ def test_dashboard_chart_legends_group_interleaved_runs(artifacts, monkeypatch, 
     plot, legend = spec["layer"]
     layer = next(layer for layer in plot["layer"] if layer["mark"]["type"] == chart_type)
     encoding = layer["encoding"]
-    ordered_entries = [*screen, *full]
+    ordered_entries = [*d0, *screen, *full]
     expected = [
         f"{entry['run_tag']} · {entry['condition']['condition_name']}" for entry in ordered_entries
     ]
+    assert {"d0-80-20 · baseline", "dall-80-20 · baseline"} <= set(expected)
     assert encoding["color"]["scale"] == {
         "domain": expected, "range": [styles[entry["id"]][0] for entry in ordered_entries],
     }
@@ -359,9 +369,11 @@ def test_dashboard_chart_legends_group_interleaved_runs(artifacts, monkeypatch, 
     for tier in range(len(LEGEND_TIERS)):
         cells = {row["序列"]: row["_legend_tiers"][tier] for row in legend_rows}
         assert sorted(cells, key=lambda label: (cells[label]["y0"], cells[label]["x0"])) == expected
-        screen_rows = {cells[label]["y0"] for label in expected[:len(screen)]}
-        full_rows = {cells[label]["y0"] for label in expected[len(screen):]}
-        assert screen_rows.isdisjoint(full_rows)
+        rows_by_tag = [
+            {cells[label]["y0"] for label in expected if label.startswith(f"{tag} · ")}
+            for tag in (RUN_D0, RUN_SCREEN, RUN_FULL)
+        ]
+        assert len(set.union(*rows_by_tag)) == sum(map(len, rows_by_tag))
         widths = [cell["x1"] - cell["x0"] for cell in cells.values()]
         assert widths == pytest.approx([widths[0]] * len(widths))
 
@@ -501,7 +513,7 @@ def test_dashboard_renders_all_views(artifacts, raw):
     assert not any(widget.label == "图表布局" for widget in app.radio)
     default_styles = {name: style for title, _, styles in _bars(_charts(app))
                       if title == "生成失败行为" for name, style in styles.items()}
-    assert default_styles.keys() == {DALL_BASE, DALL_TARGET, f"{DALL_TARGET}_lv0.5"}
+    assert default_styles.keys() == {BASELINE, TARGET, f"{TARGET}_lv0.5"}
     if raw:
         tags.set_value([RUN_SCREEN, RUN_FULL]).run()
     for index, view in enumerate(dashboard.VIEWS):
@@ -512,7 +524,7 @@ def test_dashboard_renders_all_views(artifacts, raw):
         assert all(word not in rendered for word in FORBIDDEN_RENDERED)
         if index == 0:
             assert app.dataframe and charts
-            assert "L7/L6 Q 模长比" in rendered and "dall_baseline" in rendered and "41" in rendered
+            assert "L7/L6 Q 模长比" in rendered and BASELINE in rendered and "41" in rendered
             assert set((
                 *ACCURACY_LABELS, *REFUSAL_LABELS, *FAILURE_LABELS, "EOS margin", "生成长度",
                 "L7/L6 Q 模长比", "L1 Q 漂移余弦", "L4–L6 软区 L0 余弦", "L7 证据占比",
@@ -526,7 +538,7 @@ def test_dashboard_renders_all_views(artifacts, raw):
             if raw:
                 assert overview_styles.keys() == {
                     *(f"{RUN_SCREEN} · {name}" for name in default_styles),
-                    f"{RUN_FULL} · {DALL_BASE}", f"{RUN_FULL} · {DALL_TARGET}",
+                    f"{RUN_FULL} · {BASELINE}", f"{RUN_FULL} · {TARGET}",
                 }
                 assert all(overview_styles[f"{RUN_SCREEN} · {name}"] == color
                            for name, color in default_styles.items())
@@ -534,14 +546,14 @@ def test_dashboard_renders_all_views(artifacts, raw):
                 assert overview_styles == default_styles
         elif index == 1:
             assert app.dataframe and charts
-            assert DALL_TARGET in rendered and DALL_BASE in rendered and "Δ 官方裁判准确率" in rendered
+            assert TARGET in rendered and BASELINE in rendered and "Δ 官方裁判准确率" in rendered
             bars = list(_bars(charts))
             assert [(title, refs) for title, refs, _ in bars] == [(title, [0]) for title in (
                 "Δ 官方裁判准确率", "Δ 语义拒答率", "Δ 生成失败行为", "Δ 动力学指标",
             )]
             for title, _, styles in bars:
                 if title in ("Δ 官方裁判准确率", "Δ 语义拒答率"):
-                    assert styles == {DALL_TARGET: default_styles[DALL_TARGET]}
+                    assert styles == {TARGET: default_styles[TARGET]}
                 else:
                     assert all(overview_styles[name] == color for name, color in styles.items())
         elif index == 2 and raw:
@@ -554,8 +566,8 @@ def test_dashboard_renders_all_views(artifacts, raw):
                            if label in all_styles)
                 assert len(set(styles.values())) == len(styles)
                 all_styles.update(styles)
-            assert any(RUN_FULL in label and DALL_BASE in label for label in all_styles)
-            assert any(RUN_SCREEN in label and DALL_BASE in label for label in all_styles)
+            assert any(RUN_FULL in label and BASELINE in label for label in all_styles)
+            assert any(RUN_SCREEN in label and BASELINE in label for label in all_styles)
             assert all(all_styles[name][0] == color for name, color in overview_styles.items())
         elif index == 2:
             assert app.info or app.dataframe or charts
@@ -565,7 +577,7 @@ def test_dashboard_renders_all_views(artifacts, raw):
             assert not any(column.get("vega_lite_chart") for column in app.columns)
 
     if raw:
-        (root / SETTINGS_PATH / RUN_FULL / DALL_TARGET / "records.jsonl").write_text(
+        (root / SETTINGS_PATH / RUN_FULL / TARGET / "records.jsonl").write_text(
             '{"invalid"\n', encoding="utf-8",
         )
         _widget(app.sidebar.checkbox, "显示进行中运行").uncheck()
@@ -578,14 +590,14 @@ def test_dashboard_renders_all_views(artifacts, raw):
 
 
 @pytest.mark.parametrize(("view_index", "title", "condition"), [
-    (0, "生成失败行为", DALL_BASE), (1, "Δ 生成失败行为", DALL_TARGET),
+    (0, "生成失败行为", BASELINE), (1, "Δ 生成失败行为", TARGET),
 ])
 def test_dashboard_defaults_to_separate_models_and_can_merge(artifacts, view_index, title, condition):
     root, _, _ = artifacts
     settings = {**SETTINGS, "checkpoint": "checkpoint-" * 4, "model": "other-model"}
     second_path = SETTINGS_PATH.parent.parent / settings["checkpoint"] / SETTINGS_PATH.name
-    _write_run(root / second_path / RUN_SCREEN, [PRESETS[DALL_BASE], PRESETS[DALL_TARGET]],
-               judgments=JUDGMENTS, settings=settings)
+    specs = [replace(PRESETS[name], distractors="all") for name in (BASELINE, TARGET)]
+    _write_run(root / second_path / RUN_SCREEN, specs, judgments=JUDGMENTS, settings=settings)
 
     app = _dashboard_app(root)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[view_index]).run()
@@ -621,7 +633,7 @@ def test_dashboard_paired_judgments_and_question_comparison(artifacts):
     run = _widget(app.selectbox, "诊断运行")
     run.select(str(SETTINGS_PATH / RUN_SCREEN)).run()
     target = _widget(app.selectbox, "目标干预条件")
-    target.select(str(SETTINGS_PATH / RUN_SCREEN / DALL_TARGET)).run()
+    target.select(str(SETTINGS_PATH / RUN_SCREEN / TARGET)).run()
     assert not app.exception
     counts = {metric.label: str(metric.value) for metric in app.metric}
     assert {name: counts[name] for name in ("翻对", "翻错", "均对", "均错")} == dict.fromkeys(
@@ -632,15 +644,15 @@ def test_dashboard_paired_judgments_and_question_comparison(artifacts):
     question = _widget(app.selectbox, "题目 question_id")
     assert question.options == ["q0"]
     comparison = _widget(app.multiselect, "对照条件")
-    comparison.set_value([str(SETTINGS_PATH / RUN_SCREEN / name) for name in (DALL_BASE, DALL_TARGET)])
+    comparison.set_value([str(SETTINGS_PATH / RUN_SCREEN / name) for name in (BASELINE, TARGET)])
     _widget(app.selectbox, "诊断层号").select(5).run()
     assert not app.exception
     table = app.dataframe[0].value.set_index("条件")
-    assert table.loc[DALL_BASE, "Q 模长"] == 7 and table.loc[DALL_TARGET, "Q 模长"] == 8
-    assert table["裁判判定"].to_dict() == {DALL_BASE: "错", DALL_TARGET: "对", f"{DALL_TARGET}_lv0.5": "待判定"}
-    assert table["语义拒答"].to_dict() == {DALL_BASE: "是", DALL_TARGET: "否", f"{DALL_TARGET}_lv0.5": "待判定"}
+    assert table.loc[BASELINE, "Q 模长"] == 7 and table.loc[TARGET, "Q 模长"] == 8
+    assert table["裁判判定"].to_dict() == {BASELINE: "错", TARGET: "对", f"{TARGET}_lv0.5": "待判定"}
+    assert table["语义拒答"].to_dict() == {BASELINE: "是", TARGET: "否", f"{TARGET}_lv0.5": "待判定"}
     text = _rendered_text(app)
-    assert f"{DALL_BASE} 答案 q0 slot" in text and f"{DALL_TARGET} 答案 q0 slot" in text
+    assert f"{BASELINE} 答案 q0 slot" in text and f"{TARGET} 答案 q0 slot" in text
     assert "参考 q0 token" in text
     assert {"裁判判定 · 错", "裁判判定 · 对", "语义拒答 · 是", "语义拒答 · 否"} <= {
         item.value for item in app.caption
@@ -679,7 +691,7 @@ def test_dashboard_layer_controls_handle_d0_missing_metrics(artifacts):
     assert not app.exception and app.info
     for encoding, styles in _lines(app):
         assert encoding["x"]["scale"]["domain"] == [2, 5]
-        assert all(label in (D0_BASE, "d0_norm_scale") for label in styles)
+        assert all(label in (BASELINE, "norm_scale") for label in styles)
         assert all(initial_styles[f"{RUN_D0} · {label}"] == style for label, style in styles.items())
     y_scales = {encoding["y"]["title"]: encoding["y"]["scale"] for encoding, _ in _lines(app)}
     assert y_scales["Q 模长"] == {"type": "log"}

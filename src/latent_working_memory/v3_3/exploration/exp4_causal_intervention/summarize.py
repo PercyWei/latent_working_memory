@@ -14,6 +14,7 @@ from benchmarks.io import run_lock, write_json
 from . import EXPERIMENT_ARTIFACT_ROOT
 
 
+BASELINE_NAME = "baseline"
 GENERATION_FIELDS = ("generated_tokens", "first_eos", "budget_repetition", "delta_eos")
 JUDGE_FIELDS = ("judge_overall_acc", "judge_answerable_acc", "judge_abstention_acc")
 REFUSAL_FIELDS = ("refusal_overall_rate", "refusal_answerable_rate", "refusal_abstention_rate")
@@ -161,10 +162,6 @@ def _compare(name, baseline, current, control, judgments, baseline_judgments):
     return result
 
 
-def _baseline_name(distractors):
-    return "d0_baseline" if distractors == 0 else "dall_baseline"
-
-
 def _summarize_run(root, path, summary):
     run = path.parent
     label = str(run.relative_to(root))
@@ -202,12 +199,15 @@ def _summarize_run(root, path, summary):
             **stats,
         }
 
-    for name, condition in conditions.items():
-        baseline = _baseline_name(condition["distractors"])
-        if name != baseline and baseline in observations:
+    if BASELINE_NAME not in observations:
+        return
+    baseline_id = str(Path(label) / BASELINE_NAME)
+    for name in conditions:
+        if name != BASELINE_NAME:
             summary["paired"].append(_compare(
-                str(Path(label) / name), str(Path(label) / baseline),
-                observations[name], observations[baseline], judgments[name], judgments[baseline],
+                str(Path(label) / name), baseline_id,
+                observations[name], observations[BASELINE_NAME],
+                judgments[name], judgments[BASELINE_NAME],
             ))
 
 

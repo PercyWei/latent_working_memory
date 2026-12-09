@@ -518,8 +518,8 @@ def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lit
 
 @pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
 def test_interactive_chart_legend_groups_share_column_width(chart_spec, vega_lite_schema):
-    short_labels = [f"d0 · condition{i}" for i in range(10)]
-    long_labels = [f"dall-full-80-20 · condition_name{i}" for i in range(9)]
+    short_labels = [f"d0-80-20 · condition{i}" for i in range(10)]
+    long_labels = [f"dall-80-20 · condition_name{i}" for i in range(9)]
     colors = dict.fromkeys([*short_labels, *long_labels], "#228833")
     spec = chart_spec(
         x={**X, "type": "ordinal"},

@@ -2,7 +2,7 @@
 
 创建时间：20261208 16:24:55 Asia/Shanghai
 
-最后修订时间：20261209 15:27:07 Asia/Shanghai
+最后修订时间：20261209 19:25:00 Asia/Shanghai
 
 在 LongMemEval 共用子集上干预 ICAE 和 SDCC 的 soft token。`source` 指定核心会话的数据来源，可选 `s` 或 `oracle`。干扰会话数 $D$ 由 `distractors` 记录。`D=0`（`d0`）组在核心会话上检验输入模长、静态模板和 K/V 去偏对读出的影响。`D=all`（`dall`）组在包含全部干扰会话的软前缀上检验这些机制对问题表征、证据区分和答案生成的影响。应拒答题的 ID 含 `_abs`，其 `D=0` 输入使用清单指定的核心会话。[LongMemEval 共用子集](../README.md)
 
@@ -20,33 +20,22 @@
 
 V 去偏逐 head 去除沿静态均值单位方向的投影，去除比例为 `--lambda-v`。K 去偏在 RoPE 前处理，Mistral 使用 `k_proj` 的输出，Qwen3 使用 `k_norm` 的输出。K 均值模式按 `--lambda-k` 减去均值。Top-4 模式同时减去以均值为中心的 K 在拟合子空间上的投影。默认自动模式为 ICAE Top-4、SDCC 均值。K/V 干预发生在原生分块预填，以处理后的注意力输出驱动后续层。
 
-| `D=0` 条件（`d0_*`） | L0 输入 | V 去偏层 | K 去偏层 |
-|---|---|---|---|
-| `d0_baseline` | 原始 | — | — |
-| `d0_norm_scale` | 模长缩放 | — | — |
-| `d0_residual` | 输入减模板 | — | — |
-| `d0_static` | 模板 | — | — |
-| `d0_v_l0_6` | 原始 | L0–L6 | — |
-| `d0_v_all` | 原始 | 全层 | — |
-| `d0_k_l0` | 原始 | — | L0 |
-| `d0_k_l0_6` | 原始 | — | L0–L6 |
-| `d0_kv_l0_6` | 原始 | L0–L6 | L0–L6 |
-| `d0_kv_all` | 原始 | 全层 | 全层 |
+| 条件 | L0 输入 | V 去偏层 | K 去偏层与模式 | `D=0` 默认 | `D=all` 默认 |
+|---|---|---|---|---|---|
+| `baseline` | 原始 | — | — | ICAE、SDCC | ICAE、SDCC |
+| `norm_scale` | 模长缩放 | — | — | ICAE、SDCC | ICAE |
+| `residual` | 输入减模板 | — | — | ICAE、SDCC | — |
+| `static` | 模板 | — | — | ICAE、SDCC | — |
+| `v_l0_6` | 原始 | L0–L6 | — | ICAE、SDCC | ICAE、SDCC |
+| `v_all` | 原始 | 全层 | — | ICAE、SDCC | ICAE、SDCC |
+| `k_l0` | 原始 | — | L0 自动 | ICAE、SDCC | ICAE、SDCC |
+| `k_l0_6` | 原始 | — | L0–L6 自动 | ICAE、SDCC | ICAE、SDCC |
+| `k_l0_mean_only` | 原始 | — | L0 均值 | — | ICAE |
+| `k_l0_6_mean_only` | 原始 | — | L0–L6 均值 | — | — |
+| `kv_l0_6` | 原始 | L0–L6 | L0–L6 自动 | ICAE、SDCC | ICAE、SDCC |
+| `kv_all` | 原始 | 全层 | 全层自动 | ICAE、SDCC | ICAE、SDCC |
 
-| `D=all` 条件（`dall_*`） | L0 输入 | V 去偏层 | K 去偏层与模式 | 默认后端 |
-|---|---|---|---|---|
-| `dall_baseline` | 原始 | — | — | ICAE、SDCC |
-| `dall_v_l0_6` | 原始 | L0–L6 | — | ICAE、SDCC |
-| `dall_v_all` | 原始 | 全层 | — | ICAE、SDCC |
-| `dall_k_l0` | 原始 | — | L0 自动 | ICAE、SDCC |
-| `dall_k_l0_6` | 原始 | — | L0–L6 自动 | ICAE、SDCC |
-| `dall_k_l0_mean_only` | 原始 | — | L0 均值 | ICAE |
-| `dall_k_l0_6_mean_only` | 原始 | — | L0–L6 均值 | 显式选择 |
-| `dall_kv_l0_6` | 原始 | L0–L6 | L0–L6 自动 | ICAE、SDCC |
-| `dall_kv_all` | 原始 | 全层 | 全层自动 | ICAE、SDCC |
-| `dall_norm_scale` | 模长缩放 | — | — | ICAE |
-
-`D=0` 默认运行全表。两组干扰档位都可用 `--groups` 指定表内子集。对含相应去偏操作的分组，传入多个 `--lambda-v` 或 `--lambda-k` 值会展开强度组合。条件名用 `_lv`、`_lk`、`_nt` 记录偏离默认值的配置。保留对应的基线组可在同一运行内计算配对差。
+两组干扰档位都可用 `--groups` 显式选择表内任意条件。对含相应去偏操作的分组，传入多个 `--lambda-v` 或 `--lambda-k` 值会展开强度组合。条件名用 `_lv`、`_lk`、`_nt` 记录偏离默认值的配置。保留同一运行的 `baseline` 可计算配对差。
 
 ## 遥测与生成
 
@@ -93,17 +82,17 @@ run_exp4() {
 # 全量拟合静态基，供后续运行复用
 run_exp4 --phase basis
 
-# D=0 无干扰读出，80 道可答题
-run_exp4 --phase d0 --run-tag d0
+# D=0 无干扰读出，80 道可答题和 20 道应拒答题
+run_exp4 --phase d0 --run-tag d0-80-20 --include-guard
 
 # D=all 初筛，清单前 20 道可答题
 run_exp4 --phase dall --run-tag dall-screen-20 --max-questions 20 --lambda-v 0.5 1.0
 
 # D=all 全量，80 道可答题和 20 道应拒答题
-run_exp4 --phase dall --run-tag dall-full-80-20 --include-guard
+run_exp4 --phase dall --run-tag dall-80-20 --include-guard
 ```
 
-`--phase all` 在同一运行下依次处理 `D=0` 和 `D=all`，并在需要时先拟合静态基。单独运行时先准备静态基。各运行的默认标签为 `d0`、`dall` 或 `all`。中断后用原命令追加 `--resume`，运行会验证计划、跳过已有逐题结果并重建完整的评分输入。可用 `--basis-path` 显式指定静态基文件，或在 `basis` / `all` 阶段用 `--overwrite-basis` 重新拟合。SDCC 默认使用动态压缩，`--ratio` 可指定固定保留比例。
+`--phase` 可选 `basis`、`d0` 或 `dall`。先通过 `basis` 拟合静态基，再分别运行 `d0` 和 `dall`。未指定 `--run-tag` 时，评估运行使用阶段名作为默认标签。中断后用原命令追加 `--resume`，运行会验证计划、跳过已有逐题结果并重建完整的评分输入。可用 `--basis-path` 显式指定静态基文件。在 `basis` 阶段可用 `--overwrite-basis` 重新拟合，该选项与 `--resume` 互斥。SDCC 默认使用动态压缩，`--ratio` 可指定固定保留比例。
 
 默认路径为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。静态基位于 `basis/`，各运行位于 `<run-tag>/`，内含 `plan.json` 与完成标记 `done.json`。每个条件单独保存 `condition.json`、`records.jsonl` 与 `predictions.jsonl`。
 
@@ -121,7 +110,7 @@ done
 .venv/bin/python -m "$pkg.summarize" --root "$out"
 ```
 
-`summarize` 汇总已完成的运行，写入 `report/summary.json` 和 `report/report.md`。报告展示官方裁判的总准确率、可答题准确率和应拒答题准确率，以及可答题拒答率、应拒答题拒答率、生成行为、关键层切片与 L7/L6 Q 模长比。配对差使用同一运行的 `d0_baseline` 或 `dall_baseline`，评分差按双方均已有逐题判定的题目计算。
+`summarize` 汇总已完成的运行，写入 `report/summary.json` 和 `report/report.md`。报告展示官方裁判的总准确率、可答题准确率和应拒答题准确率，以及可答题拒答率、应拒答题拒答率、生成行为、关键层切片与 L7/L6 Q 模长比。配对差使用同一运行的 `baseline`，评分差按双方均已有逐题判定的题目计算。
 
 ### 本地看板
 

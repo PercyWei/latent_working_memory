@@ -33,19 +33,20 @@ from .interventions import PRESETS, default_groups
 from .probe import decode_with_diagnostics
 
 
-PHASE_DISTRACTORS = {"basis": (), "d0": (0,), "dall": ("all",), "all": (0, "all")}
+PHASE_DISTRACTORS = {"basis": (), "d0": (0,), "dall": ("all",)}
 
 
 def _conditions(args, settings):
     levels = PHASE_DISTRACTORS[args.phase]
+    if not levels:
+        return {}, {}
+    (distractors,) = levels
     groups = args.groups
     if groups is None:
-        groups = [name for distractors in levels for name in default_groups(distractors, args.method)]
+        groups = default_groups(distractors, args.method)
     specs = {}
     for name in groups:
-        if name not in PRESETS or PRESETS[name].distractors not in levels:
-            raise ValueError(f"{name}: group is unavailable in phase {args.phase}")
-        base = PRESETS[name].resolve_for_method(args.method)
+        base = replace(PRESETS[name].resolve_for_method(args.method), distractors=distractors)
         lambdas_v = args.lambda_v if base.v_mode != "none" else [1.0]
         lambdas_k = args.lambda_k if base.k_mode != "none" else [1.0]
         target = args.norm_target if base.l0_mode == "norm_scale" else None
@@ -63,7 +64,7 @@ def _conditions(args, settings):
 
 
 def _load_or_fit_basis(args, path, backend, subset, assemble, settings):
-    phase_fits = args.phase in {"basis", "all"}
+    phase_fits = args.phase == "basis"
     if not phase_fits and not path.is_file():
         raise FileNotFoundError(f"{path}: run --phase basis first")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,7 +155,7 @@ def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference
             )
 
     needs_dall = any(spec.distractors == "all" for spec in specs.values())
-    for distractors in PHASE_DISTRACTORS["all"]:
+    for distractors in (0, "all"):
         groups = {name: spec for name, spec in specs.items() if spec.distractors == distractors}
         if not groups and not (distractors == 0 and needs_dall):
             continue
@@ -179,7 +180,7 @@ def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference
             }
         if distractors == 0 and needs_dall:
             baseline_q_hidden = read(
-                prefix, suffix, regions, PRESETS["d0_baseline"], 0, True,
+                prefix, suffix, regions, PRESETS["baseline"], 0, True,
             ).q_hidden_states
         del prefix, suffix
 
@@ -311,8 +312,8 @@ def main(argv=None):
             parser.error(f"--{option.replace('_', '-')} must contain distinct values in (0, 1]")
     if args.norm_target is not None and (not math.isfinite(args.norm_target) or args.norm_target <= 0):
         parser.error("--norm-target must be finite and positive")
-    if args.overwrite_basis and (args.phase not in {"basis", "all"} or args.resume):
-        parser.error("--overwrite-basis requires basis or all and cannot be combined with --resume")
+    if args.overwrite_basis and (args.phase != "basis" or args.resume):
+        parser.error("--overwrite-basis requires basis and cannot be combined with --resume")
     if args.run_tag is not None:
         try:
             validate_name(args.run_tag)
@@ -320,11 +321,8 @@ def main(argv=None):
             parser.error(str(exc))
         if args.run_tag == "basis":
             parser.error("--run-tag basis is reserved for the static basis")
-    if args.groups and any(
-        group not in PRESETS or PRESETS[group].distractors not in PHASE_DISTRACTORS[args.phase]
-        for group in args.groups
-    ):
-        parser.error("--groups must belong to the selected phase")
+    if args.groups and (args.phase == "basis" or any(group not in PRESETS for group in args.groups)):
+        parser.error("--groups requires d0 or dall and valid intervention names")
     if args.groups and len(set(args.groups)) != len(args.groups):
         parser.error("--groups must be distinct")
     return run(args)

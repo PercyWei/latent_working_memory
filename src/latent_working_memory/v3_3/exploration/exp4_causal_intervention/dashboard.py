@@ -162,8 +162,8 @@ def _layer_means(records):
     return [{**summarize._means(layers[index]), "layer": index} for index in sorted(layers)]
 
 
-def _baseline_id(condition_id, distractors):
-    return str(Path(condition_id).with_name(summarize._baseline_name(distractors)))
+def _baseline_id(condition_id):
+    return str(Path(condition_id).with_name(summarize.BASELINE_NAME))
 
 
 def _load_run(root, run, directories, paths, include_incomplete, summary, raw, hidden_style_entries):
@@ -225,8 +225,7 @@ def _load_run(root, run, directories, paths, include_incomplete, summary, raw, h
         }
 
     for key, values in observations.items():
-        condition = summary["conditions"][key]["condition"]
-        baseline = _baseline_id(key, condition["distractors"])
+        baseline = _baseline_id(key)
         if key != baseline and baseline in observations:
             pair = summarize._compare(
                 key, baseline, values, observations[baseline], judgments[key], judgments[baseline],
@@ -410,10 +409,11 @@ def _default_run_tags(entries):
     def priority(tag):
         return (
             tag not in complete,
-            tag != "dall-full-80-20",
-            not tag.startswith("dall-full"),
+            tag != "dall-80-20",
+            not tag.startswith("dall-80"),
             tag != "dall-screen-20",
             not tag.startswith("dall"),
+            tag != "d0-80-20",
             not tag.startswith("d0"),
             tag,
         )
@@ -745,8 +745,7 @@ def _render_diagnostics(data, selected_conditions):
     run = st.selectbox("诊断运行", list(runs), format_func=runs.__getitem__)
     conditions = {entry["id"]: entry for entry in selected_conditions if entry["run_id"] == run}
     records = data["records_by_condition"]
-    targets = [key for key, entry in conditions.items()
-               if key != _baseline_id(key, entry["condition"]["distractors"])]
+    targets = [key for key in conditions if key != _baseline_id(key)]
 
     queue_col, target_col, flip_col = st.columns(3)
     with queue_col:
@@ -758,7 +757,7 @@ def _render_diagnostics(data, selected_conditions):
         )
     baseline = None
     if target is not None:
-        baseline = _baseline_id(target, conditions[target]["condition"]["distractors"])
+        baseline = _baseline_id(target)
         if baseline in data["conditions"] and baseline not in conditions:
             conditions[baseline] = data["conditions"][baseline]
         st.caption(f"同运行基线 · {Path(baseline).name}")
