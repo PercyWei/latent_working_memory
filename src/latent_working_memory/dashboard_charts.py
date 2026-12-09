@@ -1,6 +1,7 @@
 """Streamlit 看板共用的 Vega-Lite 图表与交互图例。"""
 
 from collections.abc import Sequence
+from contextlib import contextmanager
 import hashlib
 import json
 import unicodedata
@@ -35,6 +36,17 @@ def stamp_vega_spec(data, spec) -> dict:
 def render_vega_chart(data, spec) -> None:
     """以容器宽度渲染 Vega-Lite 图表。"""
     st.vega_lite_chart(stamp_vega_spec(data, spec), width="stretch")
+
+
+@contextmanager
+def dashboard_section(title: str | None = None, *, caption: str | None = None):
+    """为看板功能板块提供统一的带边框容器与可选标题、说明。"""
+    with st.container(border=True):
+        if title:
+            st.subheader(title)
+        if caption:
+            st.caption(caption)
+        yield
 
 
 def reference_rule_layer(

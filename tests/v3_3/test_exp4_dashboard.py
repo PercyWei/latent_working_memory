@@ -389,6 +389,13 @@ def _widget(widgets, label):
     return next(widget for widget in widgets if widget.label == label)
 
 
+def _bordered_containers(app):
+    return [
+        element for element in app
+        if element.type == "flex_container" and element.proto.flex_container.border is True
+    ]
+
+
 def _charts(app):
     for chart in app.get("vega_lite_chart"):
         spec = json.loads(chart.proto.spec)
@@ -523,13 +530,17 @@ def test_dashboard_renders_all_views(artifacts, raw):
         rendered = _rendered_text(app, charts)
         assert all(word not in rendered for word in FORBIDDEN_RENDERED)
         if index == 0:
-            assert app.dataframe and charts
+            bases, summary, comparison = _bordered_containers(app)
+            assert [section.subheader[0].value for section in (bases, summary, comparison)] == [
+                "静态基稳定性", "条件汇总", "核心指标对比",
+            ]
+            assert bases.dataframe and len(comparison.get("vega_lite_chart")) == 4
             assert "L7/L6 Q 模长比" in rendered and BASELINE in rendered and "41" in rendered
             assert set((
-                *ACCURACY_LABELS, *REFUSAL_LABELS, *FAILURE_LABELS, "EOS margin", "生成长度",
+                *ACCURACY_LABELS, *REFUSAL_LABELS, *FAILURE_LABELS, "干扰会话", "EOS margin", "生成长度",
                 "L7/L6 Q 模长比", "L1 Q 漂移余弦", "L4–L6 软区 L0 余弦", "L7 证据占比",
                 "L8+ 证据占比", "L8+ Δeff",
-            )).issubset(app.dataframe[1].value.columns)
+            )).issubset(summary.dataframe[0].value.columns)
             bars = list(_bars(charts))
             assert [(title, refs) for title, refs, _ in bars] == [
                 ("官方裁判准确率", []), ("语义拒答率", []), ("生成失败行为", []), (dashboard.Q_JUMP, [1]),
@@ -545,7 +556,15 @@ def test_dashboard_renders_all_views(artifacts, raw):
             else:
                 assert overview_styles == default_styles
         elif index == 1:
-            assert app.dataframe and charts
+            summary, settings, comparison = _bordered_containers(app)
+            assert [section.subheader[0].value for section in (summary, settings, comparison)] == [
+                "同题配对差汇总", "配对层指标设置", "配对差对比",
+            ]
+            assert summary.caption[0].value == (
+                "各差值按同运行内的同题干预值减基线值计算。准确率差和拒答率差统计两侧均已评分的题目。"
+            )
+            assert summary.dataframe and len(comparison.get("vega_lite_chart")) == 4
+            assert [widget.label for widget in settings.selectbox] == ["配对层切片", "配对层指标"]
             assert TARGET in rendered and BASELINE in rendered and "Δ 官方裁判准确率" in rendered
             bars = list(_bars(charts))
             assert [(title, refs) for title, refs, _ in bars] == [(title, [0]) for title in (
@@ -557,6 +576,15 @@ def test_dashboard_renders_all_views(artifacts, raw):
                 else:
                     assert all(overview_styles[name] == color for name, color in styles.items())
         elif index == 2 and raw:
+            controls, geometry, query, attention = _bordered_containers(app)
+            assert [section.subheader[0].value for section in (controls, geometry, query, attention)] == [
+                "动力学范围", "软区表征与 V 偏置", "Q 模长与漂移", "注意力分配与证据区分",
+            ]
+            assert controls.multiselect[0].label == "动力学运行" and controls.slider[0].label == "层号范围"
+            for section in (geometry, query, attention):
+                assert [len(column.get("vega_lite_chart")) for column in section.columns] == [1, 1]
+            assert query.selectbox[0].label == "Q 方向指标" and len(query.get("vega_lite_chart")) == 3
+            assert not any(column.selectbox for column in query.columns)
             lines = list(_lines(app))
             assert len(lines) >= 6
             assert "相对 D=0 的 Q 模长比" in {encoding["y"]["title"] for encoding, _ in lines}
@@ -607,6 +635,13 @@ def test_dashboard_defaults_to_separate_models_and_can_merge(artifacts, view_ind
     charts = list(_charts(app))
     assert all(word not in _rendered_text(app, charts) for word in FORBIDDEN_RENDERED)
     assert len(charts) == 8
+    sections = _bordered_containers(app)
+    assert len(sections) == 4
+    assert {section.subheader[0].value for section in sections[2:]} == {
+        f"ICAE · {model} (cr4)" for model in (SETTINGS["checkpoint"], settings["model"])
+    }
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 0, 4, 4]
+    assert not any(column.get("vega_lite_chart") for column in app.columns)
     separate = [styles for name, _, styles in _bars(charts) if name == title]
     assert len(separate) == 2 and all(condition in styles for styles in separate)
 
@@ -629,7 +664,7 @@ def test_dashboard_paired_judgments_and_question_comparison(artifacts):
     app = _dashboard_app(root)
     _widget(app.sidebar.multiselect, "评估运行 run-tag").set_value([RUN_D0, RUN_SCREEN])
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
-    assert _widget(app.sidebar.multiselect, "干扰会话").options == ["D=0 (d0)", "D=all (dall)"]
+    assert all(widget.label != "干扰会话" for widget in app.sidebar.multiselect)
     run = _widget(app.selectbox, "诊断运行")
     run.select(str(SETTINGS_PATH / RUN_SCREEN)).run()
     target = _widget(app.selectbox, "目标干预条件")
@@ -647,7 +682,20 @@ def test_dashboard_paired_judgments_and_question_comparison(artifacts):
     comparison.set_value([str(SETTINGS_PATH / RUN_SCREEN / name) for name in (BASELINE, TARGET)])
     _widget(app.selectbox, "诊断层号").select(5).run()
     assert not app.exception
-    table = app.dataframe[0].value.set_index("条件")
+    filters, metrics, generation, *cards = _bordered_containers(app)
+    assert [item.value for item in app.subheader] == ["诊断筛选与裁判翻转", "逐题指标", "单题生成对照"]
+    assert [section.subheader[0].value for section in (filters, metrics, generation)] == [
+        item.value for item in app.subheader
+    ]
+    assert {widget.label for widget in filters.selectbox} == {"诊断运行", "队列", "目标干预条件", "裁判翻转"}
+    assert filters.caption[0].value == f"同运行基线 · {BASELINE}" and len(filters.metric) == 4
+    assert metrics.selectbox[0].label == "诊断层号"
+    assert generation.selectbox[0].label == "题目 question_id" and generation.multiselect[0].label == "对照条件"
+    assert len(generation.columns) == len(cards) == 2
+    for column, card, condition in zip(generation.columns, cards, (BASELINE, TARGET), strict=True):
+        assert _bordered_containers(column) == [card]
+        assert card.markdown[0].value == f"**{condition}**" and card.dataframe
+    table = metrics.dataframe[0].value.set_index("条件")
     assert table.loc[BASELINE, "Q 模长"] == 7 and table.loc[TARGET, "Q 模长"] == 8
     assert table["裁判判定"].to_dict() == {BASELINE: "错", TARGET: "对", f"{TARGET}_lv0.5": "待判定"}
     assert table["语义拒答"].to_dict() == {BASELINE: "是", TARGET: "否", f"{TARGET}_lv0.5": "待判定"}

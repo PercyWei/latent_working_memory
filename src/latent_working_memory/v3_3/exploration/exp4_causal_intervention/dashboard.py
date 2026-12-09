@@ -10,6 +10,7 @@ from pathlib import Path
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    dashboard_section,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     render_vega_chart,
@@ -431,12 +432,6 @@ def _select_conditions(entries):
                                   format_func=_display_text)
     entries = [entry for entry in entries if entry["run_tag"] in tags]
 
-    present = {entry["condition"]["distractors"] for entry in entries}
-    distractors = [value for value in DISTRACTOR_LABELS if value in present]
-    distractors = st.sidebar.multiselect("干扰会话", distractors, default=distractors,
-                                         format_func=DISTRACTOR_LABELS.__getitem__)
-    entries = [entry for entry in entries if entry["condition"]["distractors"] in distractors]
-
     entries.sort(key=lambda entry: (_condition_order(entry["condition"]), entry["id"]))
     names = list(dict.fromkeys(entry["condition"]["condition_name"] for entry in entries))
     names = st.sidebar.multiselect("干预条件", names, default=names, format_func=_display_text)
@@ -483,22 +478,22 @@ def _bars(title, groups, styles, labels, pct=False, domain=None, reference=None)
 
 
 def _render_bases(bases):
-    st.subheader("静态基稳定性")
-    if not bases:
-        st.info("当前产物中暂无静态基摘要。")
-        return
-    st.dataframe([
-        {
-            "缓存摘要": _display_text(path),
-            "Fold 0 / 1 软 token 数": " / ".join(map(str, row["fold_soft_token_counts"])),
-            "重叠会话": len(row["overlap_hashes"]),
-            "L0 均值余弦": row["stability"]["h0_mean"],
-            "K 均值余弦": row["stability"]["k_mean"]["mean"],
-            "V 均值余弦": row["stability"]["v_mean"]["mean"],
-            "位置模板余弦": row["stability"]["h0_slot_template"],
-        }
-        for path, row in bases.items()
-    ], hide_index=True)
+    with dashboard_section("静态基稳定性"):
+        if not bases:
+            st.info("当前产物中暂无静态基摘要。")
+            return
+        st.dataframe([
+            {
+                "缓存摘要": _display_text(path),
+                "Fold 0 / 1 软 token 数": " / ".join(map(str, row["fold_soft_token_counts"])),
+                "重叠会话": len(row["overlap_hashes"]),
+                "L0 均值余弦": row["stability"]["h0_mean"],
+                "K 均值余弦": row["stability"]["k_mean"]["mean"],
+                "V 均值余弦": row["stability"]["v_mean"]["mean"],
+                "位置模板余弦": row["stability"]["h0_slot_template"],
+            }
+            for path, row in bases.items()
+        ], hide_index=True)
 
 
 def _score_metrics(row, labels):
@@ -522,36 +517,35 @@ def _bar_groups(entries, split_models):
 
 def _render_overview(entries, bases, styles, split_models):
     _render_bases(bases)
-    st.subheader("条件汇总")
-    st.dataframe([
-        {
-            **_condition_columns(entry),
-            "进度": (f"{entry['done_count']}/{entry['expected_count']} · "
-                   f"{'已完成' if entry['complete'] else '进行中'}"),
-            "裁判题数": entry["judge_samples"],
-            **_score_metrics(entry, JUDGE_LABELS | REFUSAL_LABELS),
-            **{label: entry["generation"].get(field) for field, label in GENERATION_LABELS.items()},
-            Q_JUMP: entry["l7_over_l6_q_norm"],
-            "L1 Q 漂移余弦": _slice_value(entry, "L1", "q_drift_cosine_last"),
-            "L4–L6 软区 L0 余弦": _slice_value(entry, "L4–L6", "soft_cos_to_l0"),
-            "L7 证据占比": _slice_value(entry, "L7", "evidence_soft"),
-            "L8+ 证据占比": _slice_value(entry, "L8+", "evidence_soft"),
-            "L8+ Δeff": _slice_value(entry, "L8+", "ev_minus_di_eff"),
-        }
-        for entry in entries
-    ], hide_index=True)
+    with dashboard_section("条件汇总"):
+        st.dataframe([
+            {
+                **_condition_columns(entry),
+                "进度": (f"{entry['done_count']}/{entry['expected_count']} · "
+                       f"{'已完成' if entry['complete'] else '进行中'}"),
+                "裁判题数": entry["judge_samples"],
+                **_score_metrics(entry, JUDGE_LABELS | REFUSAL_LABELS),
+                **{label: entry["generation"].get(field) for field, label in GENERATION_LABELS.items()},
+                Q_JUMP: entry["l7_over_l6_q_norm"],
+                "L1 Q 漂移余弦": _slice_value(entry, "L1", "q_drift_cosine_last"),
+                "L4–L6 软区 L0 余弦": _slice_value(entry, "L4–L6", "soft_cos_to_l0"),
+                "L7 证据占比": _slice_value(entry, "L7", "evidence_soft"),
+                "L8+ 证据占比": _slice_value(entry, "L8+", "evidence_soft"),
+                "L8+ Δeff": _slice_value(entry, "L8+", "ev_minus_di_eff"),
+            }
+            for entry in entries
+        ], hide_index=True)
 
     for model, group in _bar_groups(entries, split_models):
-        if model is not None:
-            st.subheader(model)
-        _bars("官方裁判准确率", [(entry, _score_metrics(entry, JUDGE_LABELS)) for entry in group],
-              styles, JUDGE_LABELS.values(), pct=True, domain=[0, 1])
-        _bars("语义拒答率", [(entry, _score_metrics(entry, REFUSAL_LABELS)) for entry in group],
-              styles, REFUSAL_LABELS.values(), pct=True, domain=[0, 1])
-        _bars("生成失败行为", [(entry, _failure_metrics(entry)) for entry in group],
-              styles, FAILURE_LABELS.values(), pct=True, domain=[0, 1])
-        _bars(Q_JUMP, [(entry, {Q_JUMP: entry["l7_over_l6_q_norm"]}) for entry in group],
-              styles, (Q_JUMP,), reference=1)
+        with dashboard_section(model or "核心指标对比"):
+            _bars("官方裁判准确率", [(entry, _score_metrics(entry, JUDGE_LABELS)) for entry in group],
+                  styles, JUDGE_LABELS.values(), pct=True, domain=[0, 1])
+            _bars("语义拒答率", [(entry, _score_metrics(entry, REFUSAL_LABELS)) for entry in group],
+                  styles, REFUSAL_LABELS.values(), pct=True, domain=[0, 1])
+            _bars("生成失败行为", [(entry, _failure_metrics(entry)) for entry in group],
+                  styles, FAILURE_LABELS.values(), pct=True, domain=[0, 1])
+            _bars(Q_JUMP, [(entry, {Q_JUMP: entry["l7_over_l6_q_norm"]}) for entry in group],
+                  styles, (Q_JUMP,), reference=1)
 
 
 def _render_paired(entries, paired, styles, split_models):
@@ -561,40 +555,45 @@ def _render_paired(entries, paired, styles, split_models):
     if not pairs:
         st.info("当前筛选下暂无同题配对差，需要同一运行内的干预条件与基线都有记录。")
         return
-    st.caption("各差值按同运行内的同题干预值减基线值计算。准确率差和拒答率差统计两侧均已评分的题目。")
-    st.dataframe([
-        {
-            **_condition_columns(selected[pair["condition"]]),
-            "基线": _display_text(Path(pair["baseline"]).name),
-            "配对题数": pair["pairs"],
-            "裁判配对数": pair["judge_pairs"],
-            **{f"Δ {label}": value
-               for label, value in _score_metrics(pair, JUDGE_LABELS | REFUSAL_LABELS).items()},
-            **{f"Δ {label}": pair["generation"].get(field)
-               for field, label in GENERATION_LABELS.items()},
-            f"Δ {Q_JUMP}": pair["l7_over_l6_q_norm"],
-        }
-        for pair in pairs
-    ], hide_index=True)
+    with dashboard_section(
+        "同题配对差汇总",
+        caption="各差值按同运行内的同题干预值减基线值计算。准确率差和拒答率差统计两侧均已评分的题目。",
+    ):
+        st.dataframe([
+            {
+                **_condition_columns(selected[pair["condition"]]),
+                "基线": _display_text(Path(pair["baseline"]).name),
+                "配对题数": pair["pairs"],
+                "裁判配对数": pair["judge_pairs"],
+                **{f"Δ {label}": value
+                   for label, value in _score_metrics(pair, JUDGE_LABELS | REFUSAL_LABELS).items()},
+                **{f"Δ {label}": pair["generation"].get(field)
+                   for field, label in GENERATION_LABELS.items()},
+                f"Δ {Q_JUMP}": pair["l7_over_l6_q_norm"],
+            }
+            for pair in pairs
+        ], hide_index=True)
 
-    left, right = st.columns(2)
-    layer_slice = left.selectbox("配对层切片", list(summarize.LAYER_SLICES), index=3)
-    field = right.selectbox("配对层指标", list(LAYER_LABELS), index=list(LAYER_LABELS).index("soft_cos_to_l0"),
-                            format_func=LAYER_LABELS.__getitem__)
+    with dashboard_section("配对层指标设置"):
+        left, right = st.columns(2)
+        layer_slice = left.selectbox("配对层切片", list(summarize.LAYER_SLICES), index=3)
+        field = right.selectbox(
+            "配对层指标", list(LAYER_LABELS), index=list(LAYER_LABELS).index("soft_cos_to_l0"),
+            format_func=LAYER_LABELS.__getitem__,
+        )
     label = f"{layer_slice} {LAYER_LABELS[field]}"
     for model, group in _bar_groups([selected[pair["condition"]] for pair in pairs], split_models):
-        if model is not None:
-            st.subheader(model)
-        by_entry = [(entry, by_condition[entry["id"]]) for entry in group]
-        _bars("Δ 官方裁判准确率", [(entry, _score_metrics(pair, JUDGE_LABELS)) for entry, pair in by_entry],
-              styles, JUDGE_LABELS.values(), pct=True, reference=0)
-        _bars("Δ 语义拒答率", [(entry, _score_metrics(pair, REFUSAL_LABELS)) for entry, pair in by_entry],
-              styles, REFUSAL_LABELS.values(), pct=True, reference=0)
-        _bars("Δ 生成失败行为", [(entry, _failure_metrics(pair)) for entry, pair in by_entry],
-              styles, FAILURE_LABELS.values(), pct=True, reference=0)
-        _bars("Δ 动力学指标", [(entry, {label: _slice_value(pair, layer_slice, field)})
-                             for entry, pair in by_entry],
-              styles, (label,), pct=field in REGION_LABELS, reference=0)
+        with dashboard_section(model or "配对差对比"):
+            by_entry = [(entry, by_condition[entry["id"]]) for entry in group]
+            _bars("Δ 官方裁判准确率", [(entry, _score_metrics(pair, JUDGE_LABELS)) for entry, pair in by_entry],
+                  styles, JUDGE_LABELS.values(), pct=True, reference=0)
+            _bars("Δ 语义拒答率", [(entry, _score_metrics(pair, REFUSAL_LABELS)) for entry, pair in by_entry],
+                  styles, REFUSAL_LABELS.values(), pct=True, reference=0)
+            _bars("Δ 生成失败行为", [(entry, _failure_metrics(pair)) for entry, pair in by_entry],
+                  styles, FAILURE_LABELS.values(), pct=True, reference=0)
+            _bars("Δ 动力学指标", [(entry, {label: _slice_value(pair, layer_slice, field)})
+                                 for entry, pair in by_entry],
+                  styles, (label,), pct=field in REGION_LABELS, reference=0)
 
 
 def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, reference=None):
@@ -632,52 +631,56 @@ def _layer_chart(entries, styles, layer_range, field, pct=False, log=False, refe
 
 
 def _render_dynamics(entries, styles):
-    runs = _run_choices(entries)
-    selected = st.multiselect("动力学运行", list(runs), default=list(runs), format_func=runs.__getitem__)
-    entries = [entry for entry in entries if entry["run_id"] in selected]
-    if not entries:
-        st.info("请选择至少一个运行以查看动力学曲线。")
-        return
-    layers = [layer["layer"] for entry in entries for layer in entry["layers"]]
-    if not layers:
-        st.info("当前筛选暂无逐层记录。传入含 records.jsonl 的目录可查看完整逐层曲线。")
-        return
-    layer_range = min(layers), max(layers)
-    if layer_range[0] < layer_range[1]:
-        layer_range = st.slider("层号范围", *layer_range, value=layer_range)
-    else:
-        st.caption(f"层号范围：L{layer_range[0]}")
+    with dashboard_section("动力学范围"):
+        runs = _run_choices(entries)
+        selected = st.multiselect("动力学运行", list(runs), default=list(runs), format_func=runs.__getitem__)
+        entries = [entry for entry in entries if entry["run_id"] in selected]
+        if not entries:
+            st.info("请选择至少一个运行以查看动力学曲线。")
+            return
+        layers = [layer["layer"] for entry in entries for layer in entry["layers"]]
+        if not layers:
+            st.info("当前筛选暂无逐层记录。传入含 records.jsonl 的目录可查看完整逐层曲线。")
+            return
+        layer_range = min(layers), max(layers)
+        if layer_range[0] < layer_range[1]:
+            layer_range = st.slider("层号范围", *layer_range, value=layer_range)
+        else:
+            st.caption(f"层号范围：L{layer_range[0]}")
 
-    left, right = st.columns(2)
-    with left:
-        field = st.selectbox("软区几何指标", ("soft_cos_to_l0", "ev_cos_to_l0", "di_cos_to_l0",
-                                             "soft_rel_layer_delta", "soft_residual_norm"),
-                             format_func=LAYER_LABELS.__getitem__)
-        _layer_chart(entries, styles, layer_range, field)
-    with right:
-        field = st.selectbox("V 偏置区域", ("r_bias_soft", "r_bias_evidence", "r_bias_distractor"),
-                             format_func=LAYER_LABELS.__getitem__)
-        _layer_chart(entries, styles, layer_range, field, pct=True)
+    with dashboard_section("软区表征与 V 偏置"):
+        left, right = st.columns(2)
+        with left:
+            field = st.selectbox("软区几何指标", ("soft_cos_to_l0", "ev_cos_to_l0", "di_cos_to_l0",
+                                                 "soft_rel_layer_delta", "soft_residual_norm"),
+                                 format_func=LAYER_LABELS.__getitem__)
+            _layer_chart(entries, styles, layer_range, field)
+        with right:
+            field = st.selectbox("V 偏置区域", ("r_bias_soft", "r_bias_evidence", "r_bias_distractor"),
+                                 format_func=LAYER_LABELS.__getitem__)
+            _layer_chart(entries, styles, layer_range, field, pct=True)
 
-    left, right = st.columns(2)
-    with left:
-        log = st.checkbox("Q 模长使用对数纵轴")
-        _layer_chart(entries, styles, layer_range, "q_norm", log=log)
-    with right:
-        _layer_chart(entries, styles, layer_range, "q_norm_ratio_vs_d0", reference=1)
-
-    left, right = st.columns(2)
-    with left:
+    with dashboard_section("Q 模长与漂移"):
+        left, right = st.columns(2)
+        with left:
+            log = st.checkbox("Q 模长使用对数纵轴")
+            _layer_chart(entries, styles, layer_range, "q_norm", log=log)
+        with right:
+            _layer_chart(entries, styles, layer_range, "q_norm_ratio_vs_d0", reference=1)
         field = st.selectbox("Q 方向指标", ("q_drift_cosine_last", "q_drift_cosine_mean", "q_intra_cosine"),
                              format_func=LAYER_LABELS.__getitem__)
         _layer_chart(entries, styles, layer_range, field,
                      reference=None if field == "q_intra_cosine" else 1)
-    with right:
-        region = st.selectbox("注意力区域",
-                              ("evidence_soft", "distractor_soft", "question_suffix", "sink_or_system"),
-                              format_func=REGION_LABELS.__getitem__)
-        _layer_chart(entries, styles, layer_range, region, pct=True)
-    _layer_chart(entries, styles, layer_range, "ev_minus_di_eff", reference=0)
+
+    with dashboard_section("注意力分配与证据区分"):
+        left, right = st.columns(2)
+        with left:
+            region = st.selectbox("注意力区域",
+                                  ("evidence_soft", "distractor_soft", "question_suffix", "sink_or_system"),
+                                  format_func=REGION_LABELS.__getitem__)
+            _layer_chart(entries, styles, layer_range, region, pct=True)
+        with right:
+            _layer_chart(entries, styles, layer_range, "ev_minus_di_eff", reference=0)
 
 
 def _judge_flips(qids, baseline, target):
@@ -699,7 +702,6 @@ def _diagnostic_metrics(row, layer):
 
 
 def _question_comparison(conditions, records, qid, layer, defaults):
-    st.subheader("单题生成对照")
     chosen = st.multiselect(
         "对照条件", list(conditions), default=defaults,
         format_func=lambda key: _display_text(conditions[key]["condition"]["condition_name"]),
@@ -711,7 +713,7 @@ def _question_comparison(conditions, records, qid, layer, defaults):
     for start in range(0, len(chosen), 3):
         group = chosen[start:start + 3]
         for column, key in zip(st.columns(len(group)), group, strict=True):
-            with column:
+            with column.container(border=True):
                 st.markdown(f"**{_display_text(conditions[key]['condition']['condition_name'])}**")
                 row = records[key].get(qid)
                 if row is None:
@@ -742,68 +744,70 @@ def _render_diagnostics(data, selected_conditions):
     if not runs:
         st.info("当前筛选下暂无可浏览的逐题记录。")
         return
-    run = st.selectbox("诊断运行", list(runs), format_func=runs.__getitem__)
-    conditions = {entry["id"]: entry for entry in selected_conditions if entry["run_id"] == run}
-    records = data["records_by_condition"]
-    targets = [key for key in conditions if key != _baseline_id(key)]
+    with dashboard_section("诊断筛选与裁判翻转"):
+        run = st.selectbox("诊断运行", list(runs), format_func=runs.__getitem__)
+        conditions = {entry["id"]: entry for entry in selected_conditions if entry["run_id"] == run}
+        records = data["records_by_condition"]
+        targets = [key for key in conditions if key != _baseline_id(key)]
 
-    queue_col, target_col, flip_col = st.columns(3)
-    with queue_col:
-        queue = st.selectbox("队列", ("全部", "可答题", "应拒答题"))
-    with target_col:
-        target = st.selectbox(
-            "目标干预条件", targets, disabled=not targets,
-            format_func=lambda key: _display_text(conditions[key]["condition"]["condition_name"]),
-        )
-    baseline = None
-    if target is not None:
-        baseline = _baseline_id(target)
-        if baseline in data["conditions"] and baseline not in conditions:
-            conditions[baseline] = data["conditions"][baseline]
-        st.caption(f"同运行基线 · {Path(baseline).name}")
-    conditions = dict(sorted(
-        conditions.items(), key=lambda item: _condition_order(item[1]["condition"]),
-    ))
-    records = {key: records.get(key, {}) for key in conditions}
-    qids = sorted({
-        qid for rows in records.values() for qid in rows
-        if queue == "全部" or ("_abs" in qid) == (queue == "应拒答题")
-    })
-    flips = _judge_flips(qids, records.get(baseline, {}), records.get(target, {}))
-    with flip_col:
-        flip = st.selectbox("裁判翻转", ("全部", *JUDGE_FLIPS.values()) if flips else ("全部",))
-    if flips:
-        counts = Counter(flips.values())
-        for column, label in zip(st.columns(len(JUDGE_FLIPS)), JUDGE_FLIPS.values(), strict=True):
-            column.metric(label, counts[label])
-    elif target is not None:
-        st.info("当前队列暂无同题裁判配对，可浏览已有逐题记录。")
-    if flip != "全部":
-        qids = [qid for qid in qids if flips.get(qid) == flip]
-    if not qids:
-        st.info("当前筛选下暂无可浏览的逐题记录。")
-        return
+        queue_col, target_col, flip_col = st.columns(3)
+        with queue_col:
+            queue = st.selectbox("队列", ("全部", "可答题", "应拒答题"))
+        with target_col:
+            target = st.selectbox(
+                "目标干预条件", targets, disabled=not targets,
+                format_func=lambda key: _display_text(conditions[key]["condition"]["condition_name"]),
+            )
+        baseline = None
+        if target is not None:
+            baseline = _baseline_id(target)
+            if baseline in data["conditions"] and baseline not in conditions:
+                conditions[baseline] = data["conditions"][baseline]
+            st.caption(f"同运行基线 · {Path(baseline).name}")
+        conditions = dict(sorted(
+            conditions.items(), key=lambda item: _condition_order(item[1]["condition"]),
+        ))
+        records = {key: records.get(key, {}) for key in conditions}
+        qids = sorted({
+            qid for rows in records.values() for qid in rows
+            if queue == "全部" or ("_abs" in qid) == (queue == "应拒答题")
+        })
+        flips = _judge_flips(qids, records.get(baseline, {}), records.get(target, {}))
+        with flip_col:
+            flip = st.selectbox("裁判翻转", ("全部", *JUDGE_FLIPS.values()) if flips else ("全部",))
+        if flips:
+            counts = Counter(flips.values())
+            for column, label in zip(st.columns(len(JUDGE_FLIPS)), JUDGE_FLIPS.values(), strict=True):
+                column.metric(label, counts[label])
+        elif target is not None:
+            st.info("当前队列暂无同题裁判配对，可浏览已有逐题记录。")
+        if flip != "全部":
+            qids = [qid for qid in qids if flips.get(qid) == flip]
+        if not qids:
+            st.info("当前筛选下暂无可浏览的逐题记录。")
+            return
 
-    layers = sorted({row["layer"] for entry in conditions.values() for row in entry["layers"]})
-    layer = st.selectbox("诊断层号", layers, index=layers.index(7) if 7 in layers else 0,
-                         format_func=lambda value: f"L{value}", disabled=not layers)
-    st.subheader("逐题指标")
-    st.dataframe([
-        {
-            "题目": _display_text(qid),
-            "条件": _display_text(conditions[key]["condition"]["condition_name"]),
-            "裁判判定": JUDGE_VERDICTS[row.get("judge_label")],
-            "语义拒答": REFUSAL_VERDICTS[row.get("refusal_label")],
-            "裁判翻转": flips.get(qid) if key == target else None,
-            **_diagnostic_metrics(row, layer),
-        }
-        for qid in qids for key, rows in records.items() if (row := rows.get(qid)) is not None
-    ], hide_index=True, width="stretch")
-    qid = st.selectbox("题目 question_id", qids, format_func=_display_text)
-    defaults = [key for key in conditions if key in (baseline, target) and qid in records[key]]
-    if not defaults:
-        defaults = [next(key for key, rows in records.items() if qid in rows)]
-    _question_comparison(conditions, records, qid, layer, defaults)
+    with dashboard_section("逐题指标"):
+        layers = sorted({row["layer"] for entry in conditions.values() for row in entry["layers"]})
+        layer = st.selectbox("诊断层号", layers, index=layers.index(7) if 7 in layers else 0,
+                             format_func=lambda value: f"L{value}", disabled=not layers)
+        st.dataframe([
+            {
+                "题目": _display_text(qid),
+                "条件": _display_text(conditions[key]["condition"]["condition_name"]),
+                "裁判判定": JUDGE_VERDICTS[row.get("judge_label")],
+                "语义拒答": REFUSAL_VERDICTS[row.get("refusal_label")],
+                "裁判翻转": flips.get(qid) if key == target else None,
+                **_diagnostic_metrics(row, layer),
+            }
+            for qid in qids for key, rows in records.items() if (row := rows.get(qid)) is not None
+        ], hide_index=True, width="stretch")
+    with dashboard_section("单题生成对照"):
+        qid = st.selectbox("题目 question_id", qids, format_func=_display_text)
+        defaults = [key for key in conditions if key in (baseline, target) and qid in records[key]]
+        if not defaults:
+            defaults = [next(key for key, rows in records.items() if qid in rows)]
+        _question_comparison(conditions, records, qid, layer, defaults)
 
 
 def main(argv=None):

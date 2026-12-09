@@ -6,6 +6,7 @@ from importlib.resources import files
 
 import jsonschema
 import pytest
+from streamlit.testing.v1 import AppTest
 
 from latent_working_memory.dashboard_charts import (
     GROUP_GAP,
@@ -14,6 +15,7 @@ from latent_working_memory.dashboard_charts import (
     _est_text_px,
     _legend_layout,
     _wrap_label,
+    dashboard_section,
     grouped_bar_x_encoding,
     grouped_bar_x_offset_encoding,
     interactive_bar_chart_spec,
@@ -558,3 +560,21 @@ def test_interactive_chart_rejects_invalid_legend_groups(chart_spec, legend_grou
 def test_interactive_chart_requires_colors(chart_spec):
     with pytest.raises(ValueError, match="^colors must be non-empty$"):
         chart_spec(x=X, y=Y, colors={})
+
+
+def test_dashboard_section_renders_bordered_container():
+    assert callable(dashboard_section)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from latent_working_memory.dashboard_charts import dashboard_section\n"
+        "with dashboard_section('板块标题', caption='板块说明'):\n"
+        "    st.write('内容')\n"
+    ).run()
+    assert not app.exception
+    containers = [
+        element for element in app
+        if element.type == "flex_container" and element.proto.flex_container.border is True
+    ]
+    assert len(containers) == 1
+    assert [h.value for h in app.subheader] == ["板块标题"]
+    assert [c.value for c in app.caption] == ["板块说明"]
