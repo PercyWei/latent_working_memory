@@ -11,7 +11,9 @@ import streamlit as st
 
 from benchmarks.longmemeval.data import QUESTION_TYPES
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
     interactive_line_chart_spec,
     render_vega_chart,
     stamp_vega_spec as stamp_vega_spec,
@@ -303,7 +305,7 @@ def _grouped_bar(
         "sort": x_sort,
         "axis": {"labelAngle": 0, "title": None},
     })
-    x_offset = {"field": "序列", "type": "nominal", "sort": color_domain}
+    x_offset = grouped_bar_x_offset_encoding({"field": "序列", "type": "nominal", "sort": color_domain})
     y_enc = {"field": y_field, "type": "quantitative", "title": None}
     if pct:
         y_enc["scale"] = {"domain": [0, 1]}
@@ -343,6 +345,7 @@ def _grouped_bar(
             ],
             "height": height,
             "resolve": {"legend": {"color": "independent"}},
+            "config": GROUPED_BAR_CONFIG,
         },
     )
 

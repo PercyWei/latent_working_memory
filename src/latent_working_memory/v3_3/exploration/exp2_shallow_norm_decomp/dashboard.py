@@ -11,7 +11,9 @@ from statistics import fmean
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
     interactive_line_chart_spec,
     reference_rule_layer,
     render_vega_chart,
@@ -290,7 +292,7 @@ def _grouped_bar(data, colors, x_order, y_title=None, reference=None):
         "field": "区域", "type": "nominal", "sort": x_order,
         "axis": {"labelAngle": 0, "title": None},
     })
-    x_offset = {"field": "序列", "type": "nominal", "sort": list(colors)}
+    x_offset = grouped_bar_x_offset_encoding({"field": "序列", "type": "nominal", "sort": list(colors)})
     color = _color_encoding(colors)
     tooltip = [
         {"field": "区域"}, {"field": "序列"},
@@ -311,6 +313,7 @@ def _grouped_bar(data, colors, x_order, y_title=None, reference=None):
     layers.extend(zero_bar_indicator_layers(x, x_offset, "值", color, tooltip=tooltip))
     _render_vega(data, {
         "height": 260, "layer": layers, "resolve": {"legend": {"color": "independent"}},
+        "config": GROUPED_BAR_CONFIG,
     })
 
 

@@ -15,6 +15,7 @@ GROUP_GAP = 6
 LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
 LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0))
+GROUPED_BAR_CONFIG = {"bar": {"discreteBandSize": {"band": 1}}}
 
 
 def stamp_vega_spec(data, spec) -> dict:
@@ -465,6 +466,14 @@ def grouped_bar_x_encoding(x: dict) -> dict:
     }
 
 
+def grouped_bar_x_offset_encoding(x_offset: dict) -> dict:
+    """在子柱比例尺内留出间距，避免 Streamlit 主题的 bar discreteBandSize 使分组柱与文本偏移。"""
+    return {
+        **x_offset,
+        "scale": {"paddingInner": 0.15, "paddingOuter": 0.075, **x_offset.get("scale", {})},
+    }
+
+
 def zero_bar_indicator_layers(
     x: dict,
     x_offset: dict,
@@ -477,6 +486,7 @@ def zero_bar_indicator_layers(
     extra_transforms: Sequence[dict] = (),
 ) -> list[dict]:
     """在零值柱的位置绘制彩色短条，可选择附加数值标签。"""
+    x_offset = grouped_bar_x_offset_encoding(x_offset)
     transform = [*extra_transforms, {"filter": f"datum[{json.dumps(y_field, ensure_ascii=False)}] === 0"}]
     encoding = {
         "x": {key: value for key, value in x.items() if key in ("field", "type", "sort")},
@@ -543,7 +553,7 @@ def interactive_bar_chart_spec(
         {"shape": "square", "size": 70},
         legend_groups=legend_groups,
     )
-    x_offset = {"field": series_field, "type": "nominal", "sort": domain}
+    x_offset = grouped_bar_x_offset_encoding({"field": series_field, "type": "nominal", "sort": domain})
     opacity = _hover_opacity_expr(series_field, dim_opacity)
     visible_series = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     bar_encoding = {
@@ -573,7 +583,7 @@ def interactive_bar_chart_spec(
         "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
         "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
         "layer": [{"layer": plot_layers}, legend_group],
-        "config": {"view": {"stroke": None}},
+        "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     }
     if description is not None:
         spec["description"] = description

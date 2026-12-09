@@ -8,7 +8,9 @@ from pathlib import Path
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
     interactive_line_chart_spec,
     render_vega_chart,
     zero_bar_indicator_layers,
@@ -186,7 +188,7 @@ def _bars(title, rows, colors, x):
         "field": x, "type": "nominal", "sort": None,
         "axis": {"labelAngle": 0, "title": None},
     })
-    x_offset = {"field": "序列", "type": "nominal", "sort": domain}
+    x_offset = grouped_bar_x_offset_encoding({"field": "序列", "type": "nominal", "sort": domain})
     color = {
         "field": "序列", "type": "nominal",
         "legend": {"orient": "top", "title": None, "labelLimit": 0},
@@ -209,6 +211,7 @@ def _bars(title, rows, colors, x):
             *zero_bar_indicator_layers(x_enc, x_offset, "值", color, tooltip=tooltip),
         ],
         "resolve": {"legend": {"color": "independent"}},
+        "config": GROUPED_BAR_CONFIG,
     })
 
 

@@ -9,11 +9,13 @@ import pytest
 
 from latent_working_memory.dashboard_charts import (
     GROUP_GAP,
+    GROUPED_BAR_CONFIG,
     ROW_GAP,
     _est_text_px,
     _legend_layout,
     _wrap_label,
     grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     stamp_vega_spec,
@@ -208,8 +210,9 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
     )
     assert spec["height"] == 260
     assert "description" not in spec
-    for key in ("autosize", "resolve", "config"):
+    for key in ("autosize", "resolve"):
         assert spec[key] == line_spec[key]
+    assert spec["config"] == {**line_spec["config"], **GROUPED_BAR_CONFIG}
 
     plot, legend = spec["layer"]
     line_plot, line_legend = line_spec["layer"]
@@ -248,7 +251,9 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
         "value": 1,
     }
     assert encoding["y"] == Y
-    assert encoding["xOffset"] == {"field": series_field, "type": "nominal", "sort": list(colors)}
+    assert encoding["xOffset"] == grouped_bar_x_offset_encoding(
+        {"field": series_field, "type": "nominal", "sort": list(colors)}
+    )
     assert encoding["color"] == {
         "field": series_field,
         "type": "nominal",
@@ -331,6 +336,26 @@ def test_grouped_bar_x_encoding_leaves_quantitative_axis_intact(vega_lite_schema
     assert encoding is not x
 
 
+def test_grouped_bar_x_offset_encoding_preserves_overrides(vega_lite_schema):
+    x_offset = {
+        "field": "series", "type": "nominal", "sort": ["B", "A"],
+        "scale": {"paddingInner": 0.25},
+    }
+    original = deepcopy(x_offset)
+    encoding = grouped_bar_x_offset_encoding(x_offset)
+    assert x_offset == original
+    assert encoding == {**original, "scale": {"paddingInner": 0.25, "paddingOuter": 0.075}}
+    jsonschema.validate(
+        {
+            "data": {"values": []},
+            "mark": "bar",
+            "encoding": {"x": {"field": "metric", "type": "nominal"}, "xOffset": encoding, "y": Y},
+            "config": GROUPED_BAR_CONFIG,
+        },
+        vega_lite_schema,
+    )
+
+
 @pytest.mark.parametrize("show_label", [True, False])
 def test_zero_bar_indicator_layers(show_label, vega_lite_schema):
     x = {"field": "metric", "type": "nominal", "sort": ["first"], "axis": {"title": None}}
@@ -351,7 +376,7 @@ def test_zero_bar_indicator_layers(show_label, vega_lite_schema):
     assert color["legend"] == {"title": None}
     expected_encoding = {
         "x": {"field": "metric", "type": "nominal", "sort": ["first"]},
-        "xOffset": x_offset,
+        "xOffset": grouped_bar_x_offset_encoding(x_offset),
         "y": {"field": y_field, "type": "quantitative"},
         "color": {**color, "legend": None},
         **options,

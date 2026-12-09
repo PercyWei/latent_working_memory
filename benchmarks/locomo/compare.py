@@ -7,7 +7,12 @@ import streamlit as st
 from benchmarks.data import LOCOMO_CATEGORIES, LOCOMO_COMMIT
 from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart
 from benchmarks.dashboard_data import load_details, load_judge_results, show_judge_answer, show_judge_statistics
-from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
+from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
+    grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
+    zero_bar_indicator_layers,
+)
 
 
 def load_run(label, directory):
@@ -87,7 +92,7 @@ def show_comparison(runs, all_labels, colors=None, show_chart=True):
         }
         x = grouped_bar_x_encoding({"field": "评估范围", "type": "nominal", "sort": scopes,
                                     "axis": {"title": None, "labelAngle": 0}})
-        x_offset = {"field": "运行", "type": "nominal", "sort": all_labels}
+        x_offset = grouped_bar_x_offset_encoding({"field": "运行", "type": "nominal", "sort": all_labels})
         color = {"field": "运行", "type": "nominal", "legend": {"values": all_labels}, "scale": color_scale}
         tooltip = [
             {"field": "运行", "type": "nominal"},
@@ -95,6 +100,7 @@ def show_comparison(runs, all_labels, colors=None, show_chart=True):
             {"field": "F1 (%)", "type": "quantitative", "format": ".2f"},
         ]
         st.vega_lite_chart(chart, {
+            "config": GROUPED_BAR_CONFIG,
             "resolve": {"legend": {"color": "independent"}},
             "layer": [
                 {"mark": "bar", "encoding": {

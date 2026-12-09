@@ -9,7 +9,7 @@ from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from latent_working_memory.dashboard_charts import LEGEND_TIERS
+from latent_working_memory.dashboard_charts import LEGEND_TIERS, grouped_bar_x_offset_encoding
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention import (
     EXPERIMENT_ARTIFACT_ROOT,
     dashboard,
@@ -411,7 +411,10 @@ def _bars(charts):
         field = color["field"]
         domain = color["scale"]["domain"]
         assert color["legend"] is None
-        assert encoding["xOffset"] == {"field": field, "type": "nominal", "sort": domain}
+        assert encoding["xOffset"] == grouped_bar_x_offset_encoding(
+            {"field": field, "type": "nominal", "sort": domain}
+        )
+        assert spec["config"]["bar"] == {"discreteBandSize": {"band": 1}}
         assert domain == [row[field] for row in legend["data"]["values"]]
         assert len(domain) == len(set(domain))
         assert set(domain) == {row[field] for row in rows}

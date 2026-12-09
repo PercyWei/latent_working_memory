@@ -15,7 +15,12 @@ from benchmarks.dashboard_data import (
 )
 from benchmarks.qasper.data import SPLIT_FILES
 from benchmarks.vendor.qasper import ANSWER_TYPES
-from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
+from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
+    grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
+    zero_bar_indicator_layers,
+)
 
 
 TASK_LABELS = {f"qasper/{split}": f"QASPER · {split}" for split in SPLIT_FILES}
@@ -85,11 +90,12 @@ def show_scores(runs, show_chart=True):
         st.subheader("Answer F1 对比")
         x = grouped_bar_x_encoding({"field": "指标", "type": "nominal", "sort": list(scores),
                                     "axis": {"title": None, "labelAngle": 0}})
-        x_offset = {"field": "运行", "type": "nominal", "sort": labels}
+        x_offset = grouped_bar_x_offset_encoding({"field": "运行", "type": "nominal", "sort": labels})
         color = {"field": "运行", "type": "nominal", "scale": {"domain": labels, "scheme": "tableau20"},
                  "legend": {"orient": "top", "direction": "vertical", "title": None,
                             "values": labels, "labelLimit": 0}}
         st.vega_lite_chart(chart, {
+            "config": GROUPED_BAR_CONFIG,
             "resolve": {"legend": {"color": "independent"}},
             "encoding": {
                 "x": x,

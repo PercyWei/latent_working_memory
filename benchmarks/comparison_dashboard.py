@@ -7,7 +7,12 @@ import streamlit as st
 
 from benchmarks.comparison_runs import prepare_runs
 from benchmarks.dashboard_data import judge_config, judge_groups
-from latent_working_memory.dashboard_charts import grouped_bar_x_encoding, zero_bar_indicator_layers
+from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
+    grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
+    zero_bar_indicator_layers,
+)
 
 
 def select_runs(available, scope):
@@ -77,11 +82,12 @@ def show_score_chart(runs, scores_by_label, colors, color_labels=None):
     ]
     x = grouped_bar_x_encoding({"field": "指标", "type": "nominal", "sort": metrics,
                                 "axis": {"title": None, "labelAngle": 0}})
-    x_offset = {"field": "运行", "type": "nominal", "sort": labels}
+    x_offset = grouped_bar_x_offset_encoding({"field": "运行", "type": "nominal", "sort": labels})
     color = {"field": "运行", "type": "nominal", "scale": color_scale,
              "legend": {"orient": "top", "direction": "vertical", "title": None,
                         "values": labels, "labelLimit": 0}}
     st.vega_lite_chart(chart, {
+        "config": GROUPED_BAR_CONFIG,
         "resolve": {"legend": {"color": "independent"}},
         "encoding": {
             "x": x,

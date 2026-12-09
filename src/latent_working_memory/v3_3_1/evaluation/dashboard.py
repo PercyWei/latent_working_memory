@@ -11,7 +11,9 @@ import re
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     grouped_bar_x_encoding,
+    grouped_bar_x_offset_encoding,
     interactive_line_chart_spec,
     reference_rule_layer,
     render_vega_chart,
@@ -283,7 +285,7 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
             "field": "category", "type": "nominal", "sort": list(categories),
             "axis": {"title": None, "labelAngle": 0},
         }),
-        "xOffset": {"field": "run", "type": "nominal", "sort": domain},
+        "xOffset": grouped_bar_x_offset_encoding({"field": "run", "type": "nominal", "sort": domain}),
         "y": _y_encoding(rows, percent),
     }
     color = {
@@ -312,6 +314,7 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
             }},
         ],
         "resolve": {"legend": {"color": "independent"}},
+        "config": GROUPED_BAR_CONFIG,
     })
 
 
