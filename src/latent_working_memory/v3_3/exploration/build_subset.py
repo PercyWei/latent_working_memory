@@ -1,4 +1,4 @@
-"""按模型自己的 Oracle 判分抽样，将两份原始历史配对成嵌套干扰档位。"""
+"""按模型对应的 Oracle 判分抽样，配对两份历史以构造嵌套的干扰会话集合。"""
 
 import argparse
 from collections import Counter
@@ -193,35 +193,37 @@ def build_subset(
     }
 
 
-def assemble_sessions(oracle_sample, s_sample, entry, k, position="chronological", clock="s"):
-    """按清单组装输入并返回各会话的 S 时间序下标。默认使用单调一致的 S 时间轴。"""
-    if clock not in {"oracle", "s"}:
-        raise ValueError(f"unknown clock: {clock}")
-    core, distractors = entry["core"], entry["distractors"]
-    if k != "all":
-        if type(k) is not int or not 0 <= k <= len(distractors):
-            raise ValueError(f"invalid distractor count {k!r} for pool of {len(distractors)}")
-        distractors = distractors[:k]
+def assemble_sessions(oracle_sample, s_sample, entry, distractors, position="chronological", source="s"):
+    """按数据来源和干扰会话数组装输入，并返回各会话的 S 时间序下标。"""
+    if source not in {"oracle", "s"}:
+        raise ValueError(f"unknown source: {source}")
+    core, distractor_indices = entry["core"], entry["distractors"]
+    if distractors != "all":
+        if type(distractors) is not int or not 0 <= distractors <= len(distractor_indices):
+            raise ValueError(
+                f"invalid distractor count {distractors!r} for pool of {len(distractor_indices)}"
+            )
+        distractor_indices = distractor_indices[:distractors]
     sessions = list(s_sample.input.sessions)
-    source = oracle_sample.input if clock == "oracle" else s_sample.input
-    if clock == "oracle":
-        for index, session in zip(core, source.sessions, strict=True):
+    source_input = oracle_sample.input if source == "oracle" else s_sample.input
+    if source == "oracle":
+        for index, session in zip(core, source_input.sessions, strict=True):
             sessions[index] = session
     if position == "chronological":
         # 按 S 的自然时间序槽位放置会话，避免跨划分重采日期将核心会话整体挤到首尾。
-        order = sorted([*core, *distractors])
-        if clock == "oracle":
+        order = sorted([*core, *distractor_indices])
+        if source == "oracle":
             oracle_order = iter(core)
             order = [next(oracle_order) if i in core else i for i in order]
     else:
         if entry["question_type"] not in SINGLE_SESSION_TYPES or len(core) != 1:
             raise ValueError("position control requires a single-session extraction question")
-        order = sorted(distractors)
+        order = sorted(distractor_indices)
         positions = {"front": 0, "middle": len(order) // 2, "back": len(order)}
         if position not in positions:
             raise ValueError(f"unknown position: {position}")
         order.insert(positions[position], core[0])
-    return replace(source, sessions=tuple(sessions[i] for i in order)), tuple(order)
+    return replace(source_input, sessions=tuple(sessions[i] for i in order)), tuple(order)
 
 
 def _oracle_detail(spec):

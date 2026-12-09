@@ -109,11 +109,11 @@ def _condition_summary(condition, observations, geometry):
 
 
 def _paired_comparisons(conditions, observations):
-    lookup = {(Path(name).parent, item["condition"]["k"], item["condition"]["variant"]): name
+    lookup = {(Path(name).parent, item["condition"]["distractors"], item["condition"]["variant"]): name
               for name, item in conditions.items()}
     comparisons = []
-    for (directory, k, variant), full_name in lookup.items():
-        if variant != "full" or (text_name := lookup.get((directory, k, "text"))) is None:
+    for (directory, distractors, variant), full_name in lookup.items():
+        if variant != "full" or (text_name := lookup.get((directory, distractors, "text"))) is None:
             continue
         full, text = observations[full_name], observations[text_name]
         questions = sorted(full.keys() & text.keys())
@@ -169,7 +169,7 @@ def collect(root):
 
     def sweep_order(item):
         c = item[1]["condition"]
-        return Path(item[0]).parent, c["k"] == "all", c["k"], c["variant"]
+        return Path(item[0]).parent, c["distractors"] == "all", c["distractors"], c["variant"]
 
     conditions = dict(sorted(conditions.items(), key=sweep_order))
     return {
@@ -195,14 +195,15 @@ def _table(lines, headers, rows):
 
 
 def _condition_label(c):
-    return f"{c['model']} · {c['checkpoint']} · {c['compression']} · {c['clock']} · k={c['k']} · {c['variant']}"
+    return (f"{c['model']} · {c['checkpoint']} · {c['compression']} · {c['source']}"
+            f" · D={c['distractors']} · {c['variant']}")
 
 
 def _report(summary):
     lines = [
         "层号从 L0 开始。记录按题等权平均。L4–L6 与 L8+ 对各自覆盖的层等权平均。"
         "破折号表示该项缺少观测。双折去偏在对侧无重叠会话上拟合。"
-        "k=all full 的跨折均值余弦使用排除重叠会话后的两折均值，其余条件使用各折全量均值。",
+        "D=all full 的跨折均值余弦使用排除重叠会话后的两折均值，其余条件使用各折全量均值。",
     ]
     if not summary["conditions"]:
         lines.extend(("", "尚无已完成的运行。"))

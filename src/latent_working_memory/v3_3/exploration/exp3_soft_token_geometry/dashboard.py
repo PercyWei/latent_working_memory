@@ -54,7 +54,7 @@ LABEL_HUES = {label: MODE_HUES[key] for labels in (MODE_LABELS, V_MODE_LABELS)
               for key, label in labels.items()}
 LABEL_ORDER = {label: index for index, mode in enumerate(MODE_HUES)
                for labels in (MODE_LABELS, V_MODE_LABELS) if (label := labels.get(mode)) is not None}
-DASHES = {"full": [1, 0], "text": [6, 4], "k0": [8, 3, 2, 3]}
+DASHES = {"full": [1, 0], "text": [6, 4], "d0": [8, 3, 2, 3]}
 NO_POINTS = "当前筛选下暂无有效数据点。"
 
 
@@ -97,7 +97,7 @@ def load_dashboard_data(input_root):
 
 def _model_label(condition):
     return (f"{condition['method'].upper()} · {condition['model']} · {condition['checkpoint']}"
-            f" ({condition['compression']}) · {condition['clock']}")
+            f" ({condition['compression']}) · {condition['source']}")
 
 
 def _run_labels(entries):
@@ -106,7 +106,7 @@ def _run_labels(entries):
         c = entry["condition"]
         checkpoint = c["checkpoint"] if len(c["checkpoint"]) <= 36 else c["model"]
         labels[str(Path(name).parent)] = (
-            f"{c['method'].upper()} · {checkpoint} ({c['compression']}) · {c['clock']}"
+            f"{c['method'].upper()} · {checkpoint} ({c['compression']}) · {c['source']}"
         )
     counts = Counter(labels.values())
     return {run: f"[{index}] {label} · {run}" if counts[label] > 1 else label
@@ -115,7 +115,7 @@ def _run_labels(entries):
 
 def _condition_label(entry):
     c = entry["condition"]
-    suffix = f"k={c['k']} · {c['variant']}"
+    suffix = f"D={c['distractors']} · {c['variant']}"
     return f"{entry['run_label']} · {suffix}" if entry["run_label"] is not None else suffix
 
 
@@ -151,7 +151,7 @@ def _curves(title, entries, fields, space=None, pct=False, reference=None, domai
                 else:
                     hue = LABEL_HUES.get(label, METRIC_HUES[metric]) if len(fields) > 1 else None
                     colors[series] = _color(c, hue)
-                dashes[series] = DASHES["k0" if c["k"] == 0 else c["variant"]]
+                dashes[series] = DASHES["d0" if c["distractors"] == 0 else c["variant"]]
     if not points:
         st.info(NO_POINTS)
         return
@@ -226,19 +226,19 @@ def _select_run(entries):
         dict(item, run_label=choices[run] if len(runs) > 1 else None)
         for name, item in entries.items() if (run := str(Path(name).parent)) in runs
     ]
-    levels = sorted({item["condition"]["k"] for item in selected},
-                    key=lambda k: -float("inf") if k == "all" else -k)
+    levels = sorted({item["condition"]["distractors"] for item in selected},
+                    key=lambda count: -float("inf") if count == "all" else -count)
     preferred = [level for level in levels if level in ("all", 0)]
-    levels = st.sidebar.multiselect("干扰档位 k", levels, default=preferred or levels,
-                                    format_func=str)
+    levels = st.sidebar.multiselect("干扰会话数 D", levels, default=preferred or levels,
+                                    format_func=lambda count: f"D={count}")
     variants = sorted({item["condition"]["variant"] for item in selected})
     variants = st.sidebar.multiselect("条件 (full / text)", variants, default=variants)
-    selected = [item for item in selected if item["condition"]["k"] in levels
+    selected = [item for item in selected if item["condition"]["distractors"] in levels
                 and item["condition"]["variant"] in variants]
     if not selected:
-        st.info("当前模型、干扰档位和条件的组合暂无数据。")
+        st.info("当前模型、干扰会话数和条件的组合暂无数据。")
     return sorted(selected, key=lambda item: (
-        item["run_label"], levels.index(item["condition"]["k"]), item["condition"]["variant"],
+        item["run_label"], levels.index(item["condition"]["distractors"]), item["condition"]["variant"],
     ))
 
 
@@ -253,14 +253,14 @@ def _overview(entries):
         c = entry["condition"]
         row = entry["geometry_slices"][space][layer_slice]
         table.append({
-            "模型与压缩设置": _model_label(c), "k": str(c["k"]), "条件": c["variant"],
+            "模型与压缩设置": _model_label(c), "干扰会话数 D": str(c["distractors"]), "条件": c["variant"],
             "题数": entry["samples"],
             **{label: region_value(row, region, key) for key, label in (
                 ("p_global", "全局能量"), ("p_between", "会话间能量"),
                 ("p_within", "会话内能量"), ("p_pos", "段内位置能量"),
                 ("snr", "SNR"), ("effective_rank_centered", "中心有效秩"),
                 ("fold_mean_cosine", "跨折均值余弦"),
-                ("k0_vs_kall_mean_cosine", "k=0 与 k=all 均值余弦"),
+                ("d0_vs_dall_mean_cosine", "D=0 与 D=all 均值余弦"),
             )},
         })
     st.dataframe(table, hide_index=True, width="stretch")
@@ -424,7 +424,7 @@ def _diagnostics(entries):
         if row is None:
             continue
         table.append({
-            "题目": qid, "k": str(c["k"]), "条件": c["variant"], "层": row["layer"],
+            "题目": qid, "干扰会话数 D": str(c["distractors"]), "条件": c["variant"], "层": row["layer"],
             "K 均值方向余弦": row["ev_di_mean_cosine"].get("k_pre_rope"),
             "V 均值方向余弦": row["ev_di_mean_cosine"].get("v"),
             **{f"Δeff · {MODE_LABELS[mode]}": row.get(f"ev_minus_di_eff_{mode}")
@@ -465,7 +465,7 @@ def main(argv=None):
     selected = _select_run(entries)
     if not selected:
         return
-    st.caption("full 为深色实线，text 为同色系浅色虚线，k=0 为点划线。")
+    st.caption("full 为深色实线，text 为同色系浅色虚线，D=0 为点划线。")
     if view == VIEWS[0]:
         _overview(selected)
     elif view == VIEWS[1]:

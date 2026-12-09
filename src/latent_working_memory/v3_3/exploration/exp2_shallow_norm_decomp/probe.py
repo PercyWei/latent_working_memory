@@ -169,7 +169,7 @@ def _q_metrics(hidden, baseline):
         "q_intra_cosine": intra.item() if intra is not None else None,
         "q_drift_cosine_mean": None,
         "q_drift_cosine_last": None,
-        "q_norm_ratio_vs_k0": None,
+        "q_norm_ratio_vs_d0": None,
     }
     if baseline is not None:
         baseline = baseline.to(q.device)
@@ -178,7 +178,7 @@ def _q_metrics(hidden, baseline):
         baseline_norm = baseline.norm(dim=-1).mean()
         mean, last, ratio = torch.stack((drift.mean(), drift[-1], norm / baseline_norm)).tolist()
         row.update(q_drift_cosine_mean=mean, q_drift_cosine_last=last,
-                   q_norm_ratio_vs_k0=ratio if math.isfinite(ratio) else None)
+                   q_norm_ratio_vs_d0=ratio if math.isfinite(ratio) else None)
     return row
 
 

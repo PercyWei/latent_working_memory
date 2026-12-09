@@ -70,11 +70,11 @@ def parse_args(argv=None):
 def series_label(c):
     """保留 checkpoint、压缩设置和对照类型，区分 Oracle 与 S。"""
     label = f"{c['method'].upper()} · {c['checkpoint']} ({c['compression']}) · {c['variant']}"
-    return f"{label} · Oracle" if c["clock"] == "oracle" else label
+    return f"{label} · Oracle" if c["source"] == "oracle" else label
 
 
-def k_label(c):
-    return str(c["k"])
+def distractor_label(c):
+    return str(c["distractors"])
 
 
 def _summary_path(root):
@@ -172,7 +172,7 @@ def _load_records(root, paths, include_incomplete):
     def sweep_order(item):
         name, result = item
         c = result["condition"]
-        return Path(name).parent, c["k"] == "all", c["k"], c["variant"]
+        return Path(name).parent, c["distractors"] == "all", c["distractors"], c["variant"]
 
     conditions = dict(sorted(conditions.items(), key=sweep_order))
     summary = {
@@ -313,25 +313,25 @@ def _checkpoint_groups(entries):
     return groups, labels
 
 
-def _select_k(entries, nonzero=False):
-    options = {k_label(e["condition"]) for e in entries}
+def _select_distractors(entries, nonzero=False):
+    options = {distractor_label(e["condition"]) for e in entries}
     if nonzero:
         options.discard("0")
     if not options:
-        st.info("当前筛选下暂无对应的干扰档位。")
+        st.info("当前筛选下暂无对应的干扰会话数。")
         return None
     order = sorted(options - {"all"}, key=int, reverse=True)
     if "all" in options:
         order.insert(0, "all")
-    return st.selectbox("干扰档位 k", order)
+    return st.selectbox("干扰会话数 D", order)
 
 
-def _select_clock(entries):
-    clocks = sorted({entry["condition"]["clock"] for entry in entries})
-    if len(clocks) <= 1:
+def _select_source(entries):
+    sources = sorted({entry["condition"]["source"] for entry in entries})
+    if len(sources) <= 1:
         return entries
-    clock = st.selectbox("评估时钟", clocks, index=clocks.index("s"))
-    return [entry for entry in entries if entry["condition"]["clock"] == clock]
+    source = st.selectbox("数据来源", sources, index=sources.index("s"))
+    return [entry for entry in entries if entry["condition"]["source"] == source]
 
 
 def _layer_range(entries, default_max):
@@ -363,7 +363,7 @@ def _layer_chart(title, entries, metrics, layer_range, *, palette="series", refe
     compact = palette in ("region", "metric")
     data, colors, dashes, metric_order = [], {}, {}, {}
     for entry in sorted(entries, key=lambda e: (*_checkpoint_key(e["condition"]),
-                                                e["condition"]["clock"],
+                                                e["condition"]["source"],
                                                 e["condition"]["variant"])):
         c = entry["condition"]
         base = series_label(c)
@@ -372,7 +372,7 @@ def _layer_chart(title, entries, metrics, layer_range, *, palette="series", refe
             name = f"{base} · {label}" if label else base
             if compact:
                 name = f"{label} · {c['variant']}"
-                if c["clock"] == "oracle":
+                if c["source"] == "oracle":
                     name += " · Oracle"
                 metric_order[name] = index
             if palette == "metric":
@@ -401,12 +401,12 @@ def _layer_chart(title, entries, metrics, layer_range, *, palette="series", refe
 
 
 def _render_overview(entries, paired):
-    k_col, layer_col, log_col = st.columns((1, 2, 1))
-    with k_col:
-        k = _select_k(entries)
-    if k is None:
+    distractor_col, layer_col, log_col = st.columns((1, 2, 1))
+    with distractor_col:
+        distractors = _select_distractors(entries)
+    if distractors is None:
         return
-    entries = [entry for entry in entries if k_label(entry["condition"]) == k]
+    entries = [entry for entry in entries if distractor_label(entry["condition"]) == distractors]
     with layer_col:
         layer_range = _layer_range(entries, 15)
     log = log_col.checkbox("模长使用对数纵轴")
@@ -414,7 +414,7 @@ def _render_overview(entries, paired):
     settings = defaultdict(dict)
     for entry in entries:
         c = entry["condition"]
-        settings[(*_checkpoint_key(c), c["clock"])][c["variant"]] = entry
+        settings[(*_checkpoint_key(c), c["source"])][c["variant"]] = entry
 
     rows = []
     for variants in settings.values():
@@ -424,13 +424,13 @@ def _render_overview(entries, paired):
         jump = full["l6_to_l7"] if full else None
         l7 = next((layer for layer in full["layers"] if layer["layer"] == 7), None) if full else None
         rows.append({
-            "Checkpoint": c["checkpoint"], "压缩": c["compression"], "时钟": c["clock"],
+            "Checkpoint": c["checkpoint"], "压缩": c["compression"], "来源": c["source"],
             "基座模型": c["model"], "样本数 full": full["samples"] if full else None,
             "样本数 text": control["samples"] if control else None,
             "L4–L6 干扰输出倍率": _value(shallow, DISTRACTOR, "post_o_ratio"),
             **{label: _value(shallow, DISTRACTOR, key)
                for key, label in FACTOR_LABELS.items()},
-            "L7−L6 Q 模长比": _value(jump, None, "q_norm_ratio_vs_k0"),
+            "L7−L6 Q 模长比": _value(jump, None, "q_norm_ratio_vs_d0"),
             "L7 Q 逐位置漂移余弦": _value(l7, None, "q_drift_cosine_mean"),
             "L7 问题后缀注意力占比": _value(l7, "question_suffix", "mass"),
         })
@@ -559,14 +559,14 @@ def _render_value_comparisons(entries, region, layer_range, log):
 
 def _render_factors(entries, paired):
     groups, labels = _checkpoint_groups(entries)
-    checkpoint_col, k_col, region_col = st.columns((3, 1, 1))
+    checkpoint_col, distractor_col, region_col = st.columns((3, 1, 1))
     selected = checkpoint_col.selectbox("Checkpoint", sorted(groups), format_func=labels.__getitem__)
-    with k_col:
-        entries = _select_clock(groups[selected])
-        k = _select_k(entries, nonzero=True)
-    if k is None:
+    with distractor_col:
+        entries = _select_source(groups[selected])
+        distractors = _select_distractors(entries, nonzero=True)
+    if distractors is None:
         return
-    entries = [entry for entry in entries if k_label(entry["condition"]) == k]
+    entries = [entry for entry in entries if distractor_label(entry["condition"]) == distractors]
     region = region_col.selectbox(
         "对照区域", REGIONS, index=REGIONS.index(DISTRACTOR), format_func=REGION_LABELS.__getitem__,
     )
@@ -736,7 +736,7 @@ def _jump_table(entries):
                 "干扰区投影后输出模长": _value(layer, DISTRACTOR, "post_o_norm"),
                 "Q 逐位置漂移余弦": _value(layer, None, "q_drift_cosine_mean"),
                 "末位 token T 漂移余弦": _value(layer, None, "q_drift_cosine_last"),
-                "Q 模长比": _value(layer, None, "q_norm_ratio_vs_k0"),
+                "Q 模长比": _value(layer, None, "q_norm_ratio_vs_d0"),
                 "Q 内部余弦": _value(layer, None, "q_intra_cosine"),
             })
             rows.append(row)
@@ -751,7 +751,7 @@ def _jump_table(entries):
 def _render_jump(entries):
     """比较跨模型的 Q 漂移，并细看一个 checkpoint 的残差与打分。"""
     groups, labels = _checkpoint_groups(entries)
-    checkpoint_col, clock_col, k_col = st.columns([3, 1, 1])
+    checkpoint_col, source_col, distractor_col = st.columns([3, 1, 1])
     with checkpoint_col:
         checkpoints = st.multiselect(
             "选择 checkpoint", list(groups), default=list(groups), format_func=labels.__getitem__,
@@ -759,11 +759,11 @@ def _render_jump(entries):
     if not checkpoints:
         st.info("请选择至少一个 checkpoint。")
         return
-    with clock_col:
-        selected = _select_clock([entry for checkpoint in checkpoints for entry in groups[checkpoint]])
-    with k_col:
-        k = _select_k(selected)
-    selected = [entry for entry in selected if k_label(entry["condition"]) == k]
+    with source_col:
+        selected = _select_source([entry for checkpoint in checkpoints for entry in groups[checkpoint]])
+    with distractor_col:
+        distractors = _select_distractors(selected)
+    selected = [entry for entry in selected if distractor_label(entry["condition"]) == distractors]
     available, _ = _checkpoint_groups(selected)
     focus_col, range_col, log_col = st.columns([3, 2, 1])
     with focus_col:
@@ -778,10 +778,10 @@ def _render_jump(entries):
     left, right = st.columns(2)
     with left:
         _layer_chart(
-            "Q 模长比（相对 k=0） (q_norm_ratio_vs_k0)", selected,
-            ((None, "q_norm_ratio_vs_k0", "Q 模长比"),), layer_range, reference=1, x_ref=6.5,
-            caption="同题当前 Q 的平均残差流模长除以 k=0 的平均模长。高于 1 表示模长膨胀。",
-            y_title="当前 / k=0 模长比",
+            "Q 模长比（相对 D=0） (q_norm_ratio_vs_d0)", selected,
+            ((None, "q_norm_ratio_vs_d0", "Q 模长比"),), layer_range, reference=1, x_ref=6.5,
+            caption="同题当前 Q 的平均残差流模长除以 D=0 的平均模长。高于 1 表示模长膨胀。",
+            y_title="当前 / D=0 模长比",
         )
     with right:
         _layer_chart(
@@ -789,9 +789,9 @@ def _render_jump(entries):
             ((None, "q_drift_cosine_mean", "Q 逐位置平均"),
              (None, "q_drift_cosine_last", "末位 token T")), layer_range,
             palette="metric" if len(available) == 1 else "series", reference=1, x_ref=6.5,
-            caption="同题同位置相对 k=0 的余弦，分别展示 Q 全部位置的均值与末位 token T。"
+            caption="同题同位置相对 D=0 的余弦，分别展示 Q 全部位置的均值与末位 token T。"
                     "越接近 1，方向越接近无干扰基准。",
-            y_title="相对 k=0 的余弦",
+            y_title="相对 D=0 的余弦",
         )
     left, right = st.columns(2)
     with left:
@@ -970,10 +970,10 @@ def _render_question(entries, records, layer_range, log):
         )
     with right:
         _layer_chart(
-            "Q 模长比（相对 k=0） (q_norm_ratio_vs_k0)", question_entries,
-            [(None, "q_norm_ratio_vs_k0", "Q 模长比")], layer_range, palette="metric", reference=1,
-            caption="本题当前 Q 的平均残差流模长与 k=0 基准之比。高于 1 表示模长膨胀。",
-            y_title="当前 / k=0 模长比",
+            "Q 模长比（相对 D=0） (q_norm_ratio_vs_d0)", question_entries,
+            [(None, "q_norm_ratio_vs_d0", "Q 模长比")], layer_range, palette="metric", reference=1,
+            caption="本题当前 Q 的平均残差流模长与 D=0 基准之比。高于 1 表示模长膨胀。",
+            y_title="当前 / D=0 模长比",
         )
     _render_value_comparisons(question_entries, DISTRACTOR, layer_range, log)
 
@@ -982,9 +982,9 @@ def _render_diagnostics(entries, dashboard):
     """展示四区构成，并在逐题数据可用时开放逐头与题目下钻。"""
     groups, labels = _checkpoint_groups(entries)
     checkpoint = st.selectbox("选择 checkpoint", list(groups), format_func=labels.__getitem__)
-    selected = _select_clock(groups[checkpoint])
-    k = _select_k(selected)
-    selected = [entry for entry in selected if k_label(entry["condition"]) == k]
+    selected = _select_source(groups[checkpoint])
+    distractors = _select_distractors(selected)
+    selected = [entry for entry in selected if distractor_label(entry["condition"]) == distractors]
     by_variant = {entry["condition"]["variant"]: entry for entry in selected}
     layer_range = _layer_range(selected, None)
     log = st.checkbox("模长使用对数纵轴")
@@ -999,7 +999,7 @@ def _render_diagnostics(entries, dashboard):
                                    if layer_range[0] <= layer["layer"] <= layer_range[1]]
                 _stacked_mass({**by_variant[variant], "layers": filtered_layers})
             else:
-                st.info(f"当前档位暂无 {variant} 条件。")
+                st.info(f"当前干扰会话数下暂无 {variant} 条件。")
     st.caption("色相区分四区。同一区域用深色实线表示 full、浅色虚线表示 text。")
     left, right = st.columns(2)
     with left:

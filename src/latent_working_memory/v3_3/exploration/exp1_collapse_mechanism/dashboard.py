@@ -24,7 +24,8 @@ from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_re
 )
 
 
-K_ORDER = ("Oracle 0", "0", "2", "4", "8", "16", "32", "all")
+DISTRACTOR_ORDER = ("Oracle 0", "D=0", "D=2", "D=4", "D=8", "D=16", "D=32", "D=all")
+DISTRACTOR_AXIS = "干扰会话数 D"
 REGION_LABELS = {
     "sink_or_system": "系统头 / Sink",
     "evidence_soft": "核心证据软槽",
@@ -112,10 +113,10 @@ def _select_checkpoint(entries, widget, label, **kwargs):
     return groups[selected]
 
 
-def k_label(c):
-    if c["clock"] == "oracle" and c["k"] == 0:
+def distractor_label(c):
+    if c["source"] == "oracle" and c["distractors"] == 0:
         return "Oracle 0"
-    return str(c["k"])
+    return f"D={c['distractors']}"
 
 
 def _read_jsonl_safe(path):
@@ -205,12 +206,31 @@ def _load_entries_cached(root_str, include_incomplete, signature):
 
 
 def load_dashboard_data(input_root, include_incomplete=True):
-    """直接从各条件目录构建可视化视图，通过文件签名缓存加速切换响应。"""
+    """从条件目录加载逐题记录，也可从 summary.json 加载汇总视图。"""
     root = Path(input_root).expanduser().resolve()
-    if not root.exists():
+    report = root
+    if root.is_dir():
+        signature = _dir_signature(root, include_incomplete)
+        if entries := _load_entries_cached(str(root), include_incomplete, signature):
+            return entries
+        report = root / "report/summary.json"
+    if not report.is_file():
         return []
-    signature = _dir_signature(root, include_incomplete)
-    return _load_entries_cached(str(root), include_incomplete, signature)
+
+    runs = json.loads(report.read_text(encoding="utf-8"))["runs"]
+    entries = []
+    for name, run in runs.items():
+        count = sum(cohort["samples"] for cohort in run["cohorts"].values())
+        entries.append({
+            "id": name,
+            "directory": report.parent.parent / name,
+            **run,
+            "complete": True,
+            "done_count": count,
+            "expected_count": count,
+            "records": {},
+        })
+    return entries
 
 
 def _render_vega(data, spec):
@@ -387,8 +407,8 @@ def render_step1(entries):
     score_pts, eos_pts, rep_pts, deos_pts = [], [], [], []
     for e in chrono:
         c, s = e["condition"], e["cohorts"]["answerable"]
-        kl = k_label(c)
-        common = {"序列": e["_series"], "干扰档位": kl, "样本数": s["samples"]}
+        level = distractor_label(c)
+        common = {"序列": e["_series"], DISTRACTOR_AXIS: level, "样本数": s["samples"]}
         if s[score_key] is not None:
             score_pts.append({**common, "得分": s[score_key]})
         eos_pts.append({**common, "首词空串率": s["first_eos_rate"]})
@@ -398,19 +418,20 @@ def render_step1(entries):
     with cols[0]:
         st.markdown(f"**{metric_options[score_key]}**")
         _line_chart(
-            score_pts, "干扰档位", "得分", domain, colors, K_ORDER, pct=True, x_title="干扰会话数 k"
+            score_pts, DISTRACTOR_AXIS, "得分", domain, colors, DISTRACTOR_ORDER,
+            pct=True, x_title=DISTRACTOR_AXIS,
         )
     with cols[1]:
         st.markdown("**首步结束符裕度 Δ_eos（> 0 即触发首词空串）**")
         _line_chart(
             deos_pts,
-            "干扰档位",
+            DISTRACTOR_AXIS,
             "Δ_eos",
             domain,
             colors,
-            K_ORDER,
+            DISTRACTOR_ORDER,
             zero_rule=True,
-            x_title="干扰会话数 k",
+            x_title=DISTRACTOR_AXIS,
         )
 
     cols2 = st.columns(2)
@@ -418,25 +439,25 @@ def render_step1(entries):
         st.markdown("**首词 EOS 空串率**")
         _line_chart(
             eos_pts,
-            "干扰档位",
+            DISTRACTOR_AXIS,
             "首词空串率",
             domain,
             colors,
-            K_ORDER,
+            DISTRACTOR_ORDER,
             pct=True,
-            x_title="干扰会话数 k",
+            x_title=DISTRACTOR_AXIS,
         )
     with cols2[1]:
         st.markdown("**耗尽预算复读率**")
         _line_chart(
             rep_pts,
-            "干扰档位",
+            DISTRACTOR_AXIS,
             "预算复读率",
             domain,
             colors,
-            K_ORDER,
+            DISTRACTOR_ORDER,
             pct=True,
-            x_title="干扰会话数 k",
+            x_title=DISTRACTOR_AXIS,
         )
 
     slices = [e for e in chrono if e["cohorts"]["answerable"]["slice_fidelity"]]
@@ -446,11 +467,11 @@ def render_step1(entries):
         cos_pts, norm_pts = [], []
         for e in slices:
             fid = e["cohorts"]["answerable"]["slice_fidelity"]
-            kl = k_label(e["condition"])
+            level = distractor_label(e["condition"])
             cos_pts.append(
                 {
                     "序列": e["_series"],
-                    "干扰档位": kl,
+                    DISTRACTOR_AXIS: level,
                     "对齐槽余弦相似度": fid["mean_slot_cosine"],
                     "样本数": e["cohorts"]["answerable"]["samples"],
                 }
@@ -459,7 +480,7 @@ def render_step1(entries):
                 norm_pts.append(
                     {
                         "序列": e["_series"],
-                        "干扰档位": kl,
+                        DISTRACTOR_AXIS: level,
                         "对齐槽 L2 范数比": fid["l2_norm_ratio"],
                         "样本数": e["cohorts"]["answerable"]["samples"],
                     }
@@ -469,23 +490,23 @@ def render_step1(entries):
             st.markdown("**抠出证据切片 vs. 零干扰证据的逐槽余弦相似度**")
             _line_chart(
                 cos_pts,
-                "干扰档位",
+                DISTRACTOR_AXIS,
                 "对齐槽余弦相似度",
                 s_domain,
                 s_colors,
-                K_ORDER,
-                x_title="干扰会话数 k",
+                DISTRACTOR_ORDER,
+                x_title=DISTRACTOR_AXIS,
             )
         with fcols[1]:
             st.markdown("**抠出证据切片 vs. 零干扰证据的 L2 范数比**")
             _line_chart(
                 norm_pts,
-                "干扰档位",
+                DISTRACTOR_AXIS,
                 "对齐槽 L2 范数比",
                 s_domain,
                 s_colors,
-                K_ORDER,
-                x_title="干扰会话数 k",
+                DISTRACTOR_ORDER,
+                x_title=DISTRACTOR_AXIS,
             )
 
     pos_runs = [e for e in step1 if e["condition"]["position"] != "chronological"]
@@ -500,10 +521,10 @@ def render_step1(entries):
             val = s[score_key]
             if val is not None:
                 p_pts.append(
-                    {"序列": e["_series"], "干扰档位": f"k={k_label(e['condition'])}", "得分": val}
+                    {"序列": e["_series"], DISTRACTOR_AXIS: distractor_label(e["condition"]), "得分": val}
                 )
         _grouped_bar(
-            p_pts, "干扰档位", "得分", p_domain, p_colors, x_sort=[f"k={k}" for k in K_ORDER]
+            p_pts, DISTRACTOR_AXIS, "得分", p_domain, p_colors, x_sort=DISTRACTOR_ORDER
         )
 
     with st.expander("Step 1 详细统计表（含样本进度与护栏题）"):
@@ -524,7 +545,8 @@ def render_step1(entries):
                         "基座模型": c["model"],
                         "压缩设置": c["compression"],
                         "位置": POSITION_LABELS[c["position"]],
-                        "干扰档位": k_label(c),
+                        "数据来源": c["source"],
+                        DISTRACTOR_AXIS: distractor_label(c),
                         "变体": VARIANT_LABELS[c["variant"]],
                         "题群": "可答题" if cohort == "answerable" else "拒答护栏",
                         "样本数": s["samples"],
@@ -563,16 +585,17 @@ def render_step2(entries):
         sub,
         key=lambda x: (
             x["condition"]["compression"],
-            K_ORDER.index(k_label(x["condition"])),
+            DISTRACTOR_ORDER.index(distractor_label(x["condition"])),
             x["condition"]["variant"] != "full",
         ),
     ):
         c, s = e["condition"], e["cohorts"]["answerable"]
         variant = VARIANT_LABELS[c["variant"]]
-        tag = f"{c['compression']} · k={k_label(c)} · {variant}"
+        level = distractor_label(c)
+        tag = f"{c['compression']} · {level} · {variant}"
         label_map[tag] = e
         hue = _series_hue(c["method"], c["checkpoint"], c["compression"])
-        shade = 0.27 + 0.05 * K_ORDER.index(k_label(c)) + (0.12 if c["variant"] == "text" else 0)
+        shade = 0.27 + 0.05 * DISTRACTOR_ORDER.index(level) + (0.12 if c["variant"] == "text" else 0)
         layer_colors[tag] = _hex(hue, shade)
         for reg in REGIONS:
             stack_rows.append(
@@ -586,7 +609,7 @@ def render_step2(entries):
         crash_rows.append(
             {
                 "序列": e["_series"],
-                "干扰档位": f"k={k_label(c)}",
+                DISTRACTOR_AXIS: level,
                 "异常生成率 (空串+复读)": min(1.0, s["first_eos_rate"] + s["repetition_rate"]),
             }
         )
@@ -634,15 +657,15 @@ def render_step2(entries):
         d_dom, d_col = _palette_order(sub)
         _grouped_bar(
             crash_rows,
-            "干扰档位",
+            DISTRACTOR_AXIS,
             "异常生成率 (空串+复读)",
             d_dom,
             d_col,
-            x_sort=[f"k={k}" for k in K_ORDER],
+            x_sort=DISTRACTOR_ORDER,
         )
 
     st.subheader("2. 逐层（Layer 0 → 末层）微观动力学曲线")
-    defaults = [k for k in label_map if "k=0" in k or "k=32" in k or "k=all" in k][:3]
+    defaults = [k for k in label_map if "D=0" in k or "D=32" in k or "D=all" in k][:3]
     chosen_keys = st.multiselect(
         "选择对比的条件曲线", list(label_map), default=defaults or list(label_map)[:2]
     )
@@ -709,6 +732,7 @@ def render_step2(entries):
             rows.append(
                 {
                     "条件": key,
+                    "数据来源": e["condition"]["source"],
                     "样本数": s["samples"],
                     "平均软槽": s["soft_tokens"],
                     "中深层系统头": s["deep_sink_or_system"],
@@ -753,7 +777,7 @@ def render_step3(entries):
         if e["condition"]["benchmark"] == "longmemeval" and "answerable" in e["cohorts"]
     ]
     if lme:
-        st.subheader("1. LongMemEval 零训练注意力分母校准扫描（k = all）")
+        st.subheader("1. LongMemEval 零训练注意力分母校准扫描（D=all）")
         for e in lme:
             e["_series"] = series_label(e["condition"], include_demean=True)
         domain, colors = _palette_order(lme)
@@ -850,6 +874,10 @@ def render_step3(entries):
 
 def render_examples(entries):
     st.subheader("同题多条件生成结果并排对照")
+    entries = [e for e in entries if e["records"]]
+    if not entries:
+        st.info("暂无可浏览的逐题记录。")
+        return
     steps = sorted({e["condition"]["step"] for e in entries})
     c_top = st.columns(3)
     step = c_top[0].selectbox("选择实验步骤", steps, format_func=lambda s: f"Step {s}")
@@ -908,7 +936,7 @@ def render_examples(entries):
             title = (
                 f"γ={c['gamma']:g}" + (" · 去均值" if c["demean"] else "")
                 if step == 3
-                else f"k={k_label(c)} · {VARIANT_LABELS[c['variant']]}"
+                else f"{distractor_label(c)} · {VARIANT_LABELS[c['variant']]}"
             )
             if c["compression"] not in {"cr4", "dynamic"}:
                 title = f"{c['compression']} · {title}"
@@ -922,6 +950,7 @@ def render_examples(entries):
             with col.container(border=True):
                 st.markdown(f"**{title}**")
                 st.caption(
+                    f"数据来源 {c['source']} · "
                     f"软槽/总长: {row['context']['memory_tokens']}/{row['reader_tokens']} · "
                     f"生成词数: {row['generated_tokens']} ({row['stop_reason']}) · "
                     f"Δ_eos={row['delta_eos']:+.2f}{judge_txt}"
@@ -946,7 +975,7 @@ def parse_args(argv=None):
         "--input-root",
         type=Path,
         default=EXPERIMENT_ARTIFACT_ROOT,
-        help="实验产物根目录，默认 artifacts/v3-3/exploration",
+        help="实验产物根目录或 report/summary.json 文件",
     )
     return parser.parse_args(argv)
 

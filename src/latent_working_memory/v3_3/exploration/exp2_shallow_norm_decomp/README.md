@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:13:37 Asia/Shanghai
 
-最后修订时间：20261206 12:17:19 Asia/Shanghai
+最后修订时间：20261209 11:28:56 Asia/Shanghai
 
 沿用[共用子集与输入构造](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
 
@@ -15,8 +15,8 @@
 
 每条输入沿序列划分为四个物理区域：`sink_or_system`（系统头）、`evidence_soft`（证据区）、`distractor_soft`（干扰区）与 `question_suffix`（问题后缀，末尾为 `T`）。每个 checkpoint 默认使用自己的 80 道可答题，并通过以下两组对照隔离干扰来源与剂量效应：
 
-- **`full`（软干扰）vs `text`（普通 token 对照）**：同一道题在相同干扰档位下共享完全一致的证据区、总长度与物理位置，`text` 仅将干扰位置替换为等长普通 token embedding，从而剥离序列长度效应，单独分离 soft embedding 的影响。
-- **`k=0` 与多档干扰（如 `k=8`、`k=all`）**：`k=0` 在同一时间轴提供每道题无干扰时的干净问题后缀基准，用于衡量不同干扰规模下问题后缀隐态的模长膨胀与方向漂移。
+- **`full`（软干扰）vs `text`（普通 token 对照）**：同一道题在相同干扰会话数下共享完全一致的证据区、总长度与物理位置，`text` 仅将干扰位置替换为等长普通 token embedding，从而剥离序列长度效应，单独分离 soft embedding 的影响。
+- **干扰会话数 `D`（如 `D=0`、`D=8`、`D=all`）**：`D=0` 提供同一题、同一数据来源的无干扰问题后缀基准，用于衡量不同干扰规模下问题后缀隐态的模长膨胀与方向漂移。
 
 ## 物理分解与指标
 
@@ -129,7 +129,7 @@ $$
 
 #### 2）`full` / `text` 配对归因
 
-为量化同一道题在 `full`（软干扰）与 `text`（等长普通 token 对照）之间输出模长差异的贡献来源，汇总针对相同运行、干扰档位、题号和层（以及合并 `L4–L6` 三层的配对观测）构建同题配对。设有效配对集合 $\mathcal P_r$ 为满足两侧 $O^{\mathrm{post}}_r, B_r, G_r, C_r > 0$ 的配对集合，对任意配对 $i \in \mathcal P_r$ 与正因子 $X \in \{O^{\mathrm{post}}_r, B_r, G_r, C_r\}$，定义自然对数差：
+为量化同一道题在 `full`（软干扰）与 `text`（等长普通 token 对照）之间输出模长差异的贡献来源，汇总针对相同运行、干扰会话数、题号和层（以及合并 `L4–L6` 三层的配对观测）构建同题配对。设有效配对集合 $\mathcal P_r$ 为满足两侧 $O^{\mathrm{post}}_r, B_r, G_r, C_r > 0$ 的配对集合，对任意配对 $i \in \mathcal P_r$ 与正因子 $X \in \{O^{\mathrm{post}}_r, B_r, G_r, C_r\}$，定义自然对数差：
 
 $$
 \Delta\ln X^{(i)} = \ln X^{(i)}_{\mathrm{full}} - \ln X^{(i)}_{\mathrm{text}} = \ln \frac{X^{(i)}_{\mathrm{full}}}{X^{(i)}_{\mathrm{text}}}, \qquad
@@ -195,7 +195,7 @@ $$
 
 #### 2）问题后缀 `Q` 的模长膨胀、方向漂移与内部塌缩
 
-记当前条件下问题后缀 `question_suffix` 进入当前层 `input_layernorm` 前的 FP32 残差流隐态为 $\mathbf q_1,\dots,\mathbf q_n$（其中 $n=|\mathcal I_Q|$，末尾 $\mathbf q_n$ 对应末位 token `T`），并记同一道题在 `k=0` 无干扰基准、同一层的对应隐态为 $\mathbf q_1^{(0)},\dots,\mathbf q_n^{(0)}$（均值为 $\bar H_Q^{(0)}$）。围绕幅度膨胀、方向偏离和内部坍缩计算四项指标：
+记当前条件下问题后缀 `question_suffix` 进入当前层 `input_layernorm` 前的 FP32 残差流隐态为 $\mathbf q_1,\dots,\mathbf q_n$（其中 $n=|\mathcal I_Q|$，末尾 $\mathbf q_n$ 对应末位 token `T`），并记同一道题在 `D=0` 无干扰基准、同一层的对应隐态为 $\mathbf q_1^{(0)},\dots,\mathbf q_n^{(0)}$（均值为 $\bar H_Q^{(0)}$）。围绕幅度膨胀、方向偏离和内部坍缩计算四项指标：
 
 $$
 \begin{aligned}
@@ -206,11 +206,11 @@ c_Q^{\mathrm{intra}} &= \frac{1}{n(n-1)}\sum_{1 \le i \ne j \le n}\cos(\mathbf q
 \end{aligned}
 $$
 
-- **Q 模长比（相对 `k=0`）**（`q_norm_ratio_vs_k0`，记作 $\gamma_Q$）：
-  - 当前层问题后缀的平均残差模长 $\bar H_Q$ 除以同一道题 `k=0` 基准下的平均模长 $\bar H_Q^{(0)}$，衡量干扰注入后问题隐态相对干净基准的幅度变化倍数。
+- **Q 模长比（相对 `D=0`）**（`q_norm_ratio_vs_d0`，记作 $\gamma_Q$）：
+  - 当前层问题后缀的平均残差模长 $\bar H_Q$ 除以同一道题 `D=0` 基准下的平均模长 $\bar H_Q^{(0)}$，衡量干扰注入后问题隐态相对干净基准的幅度变化倍数。
   - $\gamma_Q \approx 1$ 表示问题后缀幅度基本未受干扰影响；$\gamma_Q$ 显著大于 1 说明问题后缀本身发生了明显的模长膨胀。
 - **Q 逐位置漂移余弦 / 末位 token `T` 漂移余弦**（`q_drift_cosine_mean` / `q_drift_cosine_last`，记作 $\bar c_Q^{\mathrm{drift}}$ / $c_T^{\mathrm{drift}}$）：
-  - 在相同位置索引上一一计算当前隐态 $\mathbf q_i$ 与 `k=0` 基准 $\mathbf q_i^{(0)}$ 的余弦相似度（向量逐元素完全相同时记为 1），分别对全部 $n$ 个位置取均值或单取末位 token `T` 的值，衡量问题隐态在语义方向上的保持程度。
+  - 在相同位置索引上一一计算当前隐态 $\mathbf q_i$ 与 `D=0` 基准 $\mathbf q_i^{(0)}$ 的余弦相似度（向量逐元素完全相同时记为 1），分别对全部 $n$ 个位置取均值或单取末位 token `T` 的值，衡量问题隐态在语义方向上的保持程度。
   - 余弦接近 1 说明问题隐态方向基本未受浅层干扰污染；数值大幅跌落则说明浅层干扰已经把问题表征推离原有语义流形。
 - **Q 内部余弦**（`q_intra_cosine`，记作 $c_Q^{\mathrm{intra}}$）：
   - 对同层问题后缀内全部不同位置对 $(i \ne j)$ 的归一化隐态计算两两余弦相似度并取均值（仅在 $n > 1$ 时计算，$n \le 1$ 记为 `null`），衡量问题后缀不同 token 位置之间的方向重合程度。
@@ -264,7 +264,7 @@ $$
 
 - **数值精度**：区域分解与整体校验共用同一套 FP32 末位注意力得分、Value 聚合与投影诊断；查询残差流则沿用模型前向精度传播。
 - **零分母处理**：阶段 1 与阶段 2 中各比值指标的分母为零时，相应分解因子（及占比）统一记为 `0`。
-- **空区域**：序列中不存在该区域时整区记录写入 `null`（例如 `k=0` 时的干扰区 `distractor_soft`）。
+- **空区域**：序列中不存在该区域时整区记录写入 `null`（例如 `D=0` 时的干扰区 `distractor_soft`）。
 - **滑动窗口外区域**：当区域全部位置落在当前层滑动窗口外时，注意力占比 `mass` 记为 `0`，得分统计（`lse`、`eff_per_token_logit`、`mean_logit`、`max_logit`）写入 `null`；阶段 1 的 Value 几何特征仍覆盖该区域的全部实际位置。
 
 ## A100 运行
@@ -296,17 +296,17 @@ CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
 uv run --frozen python -m "$pkg.summarize" --input-root "${out}_smoke"
 ```
 
-全量运行各使用子集中的 80 题。`--clock` 默认 `s`，可选择 `oracle`。`--levels` 可选 `0 2 4 8 16 32 all`。支持省略 `0` 以仅保存指定档位，此时仍按题计算 `k=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
+全量运行各使用子集中的 80 题。`--source` 指定数据来源，默认 `s`，也可选择 `oracle`。`--levels` 指定干扰会话数，可选 `0 2 4 8 16 32 all`。省略 `0` 时仅保存指定条件，仍按题计算 `D=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${icae[@]}" \
-  --manifest "$manifest" --output-root "$out" --clock s --levels 0 8 all
+  --manifest "$manifest" --output-root "$out" --source s --levels 0 8 all
 CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
-  --manifest "$manifest" --output-root "$out" --clock s --levels 0 8 all
+  --manifest "$manifest" --output-root "$out" --source s --levels 0 8 all
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
-运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<clock>/`，包含 `plan.json` 和条件目录 `<clock>_k<k>_<variant>/`。每个条件保存 `condition.json` 和逐题 `records.jsonl`，`k=0` 仅有 `full`。全部条件发布后写入运行级 `done.json`。汇总将未完成的条件列入 `incomplete_conditions`，在 `<input-root>/report/` 写出 `summary.json` 和 `report.md`。报告按 checkpoint 展示逐层总览、`full/text` 的三个投影因子，以及 `L6 → L7` 两侧的注意力打分和 Q 漂移。
+运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`，包含 `plan.json` 和条件目录 `<source>_d<distractors>_<variant>/`。每个条件保存 `condition.json` 和逐题 `records.jsonl`。条件元数据以 `source` 和 `distractors` 分别记录数据来源和干扰会话数。`D=0` 仅有 `full`。全部条件发布后写入运行级 `done.json`。汇总将未完成的条件列入 `incomplete_conditions`，在 `<input-root>/report/` 写出 `summary.json` 和 `report.md`。报告按 checkpoint 展示逐层总览、`full/text` 的三个投影因子，以及 `L6 → L7` 两侧的注意力打分和 Q 漂移。
 
 ## 交互式看板
 

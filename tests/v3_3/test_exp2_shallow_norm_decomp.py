@@ -218,7 +218,7 @@ def test_bf16_projection_matches_fp32_lora_in_current_adapter_mode(disabled):
         assert [parameter.dtype for parameter in attn.o_proj.parameters()] == parameter_dtypes
 
 
-def test_k0_empty_distractor_and_positionwise_query_drift():
+def test_d0_empty_distractor_and_positionwise_query_drift():
     decoder = make_decoder("qwen3")
     embeds = torch.randn(12, decoder.config.hidden_size)
     prefix, suffix = embeds[:9], embeds[9:]
@@ -228,19 +228,19 @@ def test_k0_empty_distractor_and_positionwise_query_drift():
         "distractor_soft": [], "question_suffix": [(5, 8)],
     }
     baseline = analyze_single_step(decoder, base_prefix, suffix, base_regions)["q_hidden_states"]
-    k0 = analyze_single_step(decoder, base_prefix, suffix, base_regions, baseline_q_hidden=baseline)
-    for layer in k0["layers"]:
+    d0 = analyze_single_step(decoder, base_prefix, suffix, base_regions, baseline_q_hidden=baseline)
+    for layer in d0["layers"]:
         assert layer["regions"]["distractor_soft"] is None
-        for field in ("q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_k0"):
+        for field in ("q_drift_cosine_mean", "q_drift_cosine_last", "q_norm_ratio_vs_d0"):
             assert layer[field] == pytest.approx(1.0, abs=TOL)
-    json.dumps(k0["layers"], allow_nan=False)
+    json.dumps(d0["layers"], allow_nan=False)
 
     current = analyze_single_step(decoder, prefix, suffix, REGION_SPANS)["q_hidden_states"]
     comparison = analyze_single_step(decoder, prefix, suffix, REGION_SPANS, baseline_q_hidden=baseline)
     expected = torch.nn.functional.cosine_similarity(current, baseline, dim=-1)
     assert_close([row["q_drift_cosine_mean"] for row in comparison["layers"]], expected.mean(dim=-1))
     assert_close([row["q_drift_cosine_last"] for row in comparison["layers"]], expected[:, -1])
-    assert_close([row["q_norm_ratio_vs_k0"] for row in comparison["layers"]],
+    assert_close([row["q_norm_ratio_vs_d0"] for row in comparison["layers"]],
                  current.norm(dim=-1).mean(dim=-1) / baseline.norm(dim=-1).mean(dim=-1))
     for invalid in (baseline[:-1], baseline[:, :-1]):
         with pytest.raises(ValueError):
@@ -263,21 +263,27 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
         "--method", "sdcc", "--model-path", "models/tiny", "--checkpoint", "checkpoints/tiny-sdcc",
         "--ratio", "0.125", "--manifest", str(manifest),
         "--benchmark-data", str(tmp_path), "--output-root", str(output),
-        "--levels", "all", "--max-questions", "1",
+        "--source", "s", "--levels", "all", "--max-questions", "1",
     ])
     run_dir = output / "longmemeval/sdcc/tiny-sdcc/ratio0.125_s"
     assert (run_dir / "done.json").is_file()
-    assert json.loads((run_dir / "plan.json").read_text())["question_ids"] == ["q"]
-    assert prefill.call_count == 3  # k=0 基准与实际落盘的 full/text 各一次
+    plan = json.loads((run_dir / "plan.json").read_text())
+    assert plan["question_ids"] == ["q"]
+    assert plan["source"] == plan["args"]["source"] == "s"
+    assert prefill.call_count == 3  # D=0 基准与实际落盘的 full/text 各一次
     conditions = sorted(run_dir.glob("*/condition.json"))
-    assert [path.parent.name for path in conditions] == ["s_kall_full", "s_kall_text"]
+    assert [path.parent.name for path in conditions] == ["s_dall_full", "s_dall_text"]
     for path in conditions:
+        condition = json.loads(path.read_text())
+        assert condition == plan["conditions"][path.parent.name]
+        assert (condition["source"], condition["distractors"]) == ("s", "all")
         rows = [json.loads(line) for line in path.with_name("records.jsonl").read_text().splitlines()]
         assert [row["question_id"] for row in rows] == ["q"]
-        assert all(layer["q_drift_cosine_last"] is not None for layer in rows[0]["layers"])
+        assert all(layer["q_drift_cosine_last"] is not None and layer["q_norm_ratio_vs_d0"] is not None
+                   for layer in rows[0]["layers"])
         json.dumps(rows, allow_nan=False)
 
-    incomplete = run_dir.with_name("dynamic_s") / "s_kall_full"
+    incomplete = run_dir.with_name("dynamic_s") / "s_dall_full"
     incomplete.mkdir(parents=True)
     for filename in ("condition.json", "records.jsonl"):
         (incomplete / filename).write_bytes(conditions[0].with_name(filename).read_bytes())
@@ -291,7 +297,7 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
     factors = layer["regions"]["distractor_soft"]
     assert_close(factors["delta_ln_post_o_norm"], sum(factors[f"delta_ln_{name}"] for name in "bgc"))
     report = (output / "report/report.md").read_text()
-    assert all(label in report for label in ("tiny-sdcc", "L4", "L6", "L7", "L8"))
+    assert all(label in report for label in ("tiny-sdcc", "D=all", "L4", "L6", "L7", "L8"))
 
 
 DASHBOARD_MODELS = {
@@ -306,15 +312,15 @@ DASHBOARD_VIEWS = (
 )
 
 
-def _dashboard_record(qid, k, variant):
+def _dashboard_record(qid, distractors, variant):
     layers = []
     for layer in range(9):
         regions = dict.fromkeys(REGIONS)
         for region in REGIONS:
-            if k == 0 and region == "distractor_soft":
+            if distractors == 0 and region == "distractor_soft":
                 continue
             masked = region == "sink_or_system"
-            mass = 0 if masked else (0.5 if k == 0 else 1 / 3)
+            mass = 0 if masked else (0.5 if distractors == 0 else 1 / 3)
             post = 0 if masked else (layer + 1) * (2 if variant == "full" else 1)
             logit = None if masked else float(layer)
             regions[region] = {
@@ -336,16 +342,16 @@ def _dashboard_record(qid, k, variant):
             "layer": layer, "regions": regions,
             "total_pre_o_norm": 0.25 + layer, "total_post_o_norm": 0.5 + layer,
             "lse_all": 1.0 + layer, "q_norm": 1.0 + layer,
-            "q_intra_cosine": None if k == 0 else 0.5,
-            "q_norm_ratio_vs_k0": 1.0 if k == 0 else 1.0 + layer / 10,
-            "q_drift_cosine_mean": 1.0 if k == 0 else 0.75,
-            "q_drift_cosine_last": 1.0 if k == 0 else 0.5,
+            "q_intra_cosine": None if distractors == 0 else 0.5,
+            "q_norm_ratio_vs_d0": 1.0 if distractors == 0 else 1.0 + layer / 10,
+            "q_drift_cosine_mean": 1.0 if distractors == 0 else 0.75,
+            "q_drift_cosine_last": 1.0 if distractors == 0 else 0.5,
         })
     return {
         "question_id": qid, "session_order": [0, 1],
         "context": {"memory_tokens": 6 if qid == "q1" else 8, "encoder_tokens": 20},
         "regions": {
-            name: [] if k == 0 and name == "distractor_soft" else [[i, i + 1]]
+            name: [] if distractors == 0 and name == "distractor_soft" else [[i, i + 1]]
             for i, name in enumerate(REGIONS)
         },
         "layers": layers,
@@ -355,12 +361,12 @@ def _dashboard_record(qid, k, variant):
 def _write_dashboard_run(root, method, checkpoint, model, compression, settings, complete=True):
     run_dir = root / "longmemeval" / method / checkpoint / f"{compression}_s"
     conditions = {
-        f"s_k{k}_{variant}": {
+        f"s_d{distractors}_{variant}": {
             "benchmark": "longmemeval", "method": method, "checkpoint": checkpoint,
-            "model": model, "compression": compression, "ratio": None, "clock": "s",
-            "k": k, "variant": variant,
+            "model": model, "compression": compression, "ratio": None, "source": "s",
+            "distractors": distractors, "variant": variant,
         }
-        for k, variant in settings
+        for distractors, variant in settings
     }
     run_dir.mkdir(parents=True)
     (run_dir / "plan.json").write_text(json.dumps({
@@ -374,7 +380,7 @@ def _write_dashboard_run(root, method, checkpoint, model, compression, settings,
         (directory / "condition.json").write_text(json.dumps(condition), encoding="utf-8")
         qids = ("q1", "q2") if complete else ("q1",)
         lines = "".join(
-            json.dumps(_dashboard_record(qid, condition["k"], condition["variant"])) + "\n"
+            json.dumps(_dashboard_record(qid, condition["distractors"], condition["variant"])) + "\n"
             for qid in qids
         ).encode("utf-8")
         if not complete:
@@ -407,7 +413,7 @@ def test_dashboard_cli_and_palette():
     assert dashboard.parse_args(["--input-root", "report/summary.json"]).input_root == Path(
         "report/summary.json"
     )
-    assert dashboard.k_label({"clock": "s", "k": "all"}) == "all"
+    assert dashboard.distractor_label({"source": "s", "distractors": "all"}) == "all"
     assert dashboard.REGION_LABELS == {
         "sink_or_system": "系统头",
         "evidence_soft": "证据区",
@@ -449,7 +455,7 @@ def test_dashboard_loads_completed_and_live_records(dashboard_artifacts):
     assert all(entry["complete"] for entry in done["entries"])
     assert {key: done[key] for key in report} == report
 
-    full_dir = live_run / "s_k8_full"
+    full_dir = live_run / "s_d8_full"
     live_id = str(full_dir.relative_to(raw_root))
     live = dashboard.load_dashboard_data(raw_root)
     assert live["paired"] == report["paired"]
@@ -493,7 +499,7 @@ def test_dashboard_loads_summary_from_directory_or_file(dashboard_artifacts):
 def test_dashboard_rejects_invalid_head_schema(tmp_path, field, invalid_value):
     checkpoint, model = next(iter(DASHBOARD_MODELS.items()))
     run_dir = _write_dashboard_run(tmp_path, "icae", checkpoint, model, "cr4", (("all", "full"),))
-    path = run_dir / "s_kall_full/records.jsonl"
+    path = run_dir / "s_dall_full/records.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     regions = rows[-1]["layers"][-1]["regions"]
     if field == "distractor_soft":
@@ -608,7 +614,7 @@ def _dashboard_app(input_root):
 def test_null_head_metrics_are_excluded_from_summary_and_heatmap(tmp_path):
     checkpoint, model = next(iter(DASHBOARD_MODELS.items()))
     run_dir = _write_dashboard_run(tmp_path, "icae", checkpoint, model, "cr4", (("all", "full"),))
-    directory = run_dir / "s_kall_full"
+    directory = run_dir / "s_dall_full"
     path = directory / "records.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     mixed_rows = [rows[0], deepcopy(rows[1])]

@@ -29,7 +29,7 @@ def run(args):
         compression = f"ratio{args.ratio:g}"
     settings = {
         "benchmark": "longmemeval", "method": args.method, "checkpoint": checkpoint,
-        "model": model, "compression": compression, "ratio": args.ratio, "clock": args.clock,
+        "model": model, "compression": compression, "ratio": args.ratio, "source": args.source,
     }
     subset = json.loads(args.manifest.read_text(encoding="utf-8"))
     pools = subset["answerable"]
@@ -46,15 +46,15 @@ def run(args):
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
     )
     conditions = {
-        (k, variant): f"{args.clock}_k{k}_{variant}"
-        for k in (level if level == "all" else int(level) for level in args.levels)
-        for variant in (("full",) if k == 0 else ("full", "text"))
+        (distractors, variant): f"{args.source}_d{distractors}_{variant}"
+        for distractors in (level if level == "all" else int(level) for level in args.levels)
+        for variant in (("full",) if distractors == 0 else ("full", "text"))
     }
     metadata = {
-        name: {**settings, "k": k, "variant": variant}
-        for (k, variant), name in conditions.items()
+        name: {**settings, "distractors": distractors, "variant": variant}
+        for (distractors, variant), name in conditions.items()
     }
-    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.clock}"
+    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
     directory.mkdir(parents=True, exist_ok=False)
     write_json(directory / "plan.json", {
         **settings,
@@ -71,24 +71,24 @@ def run(args):
         path.mkdir()
         write_json(path / "condition.json", condition)
 
-    print(f"LongMemEval {args.clock} | {args.method}/{checkpoint}/{compression} | {len(ids)} 题",
+    print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | {len(ids)} 题",
           flush=True)
     print(f"清单 {args.manifest} | 数据 {args.benchmark_data} | 输出 {directory}", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint)
-    levels = [0, *dict.fromkeys(k for k, _ in conditions if k != 0)]
+    levels = [0, *dict.fromkeys(distractors for distractors, _ in conditions if distractors != 0)]
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):
             entry = subset["questions"][qid]
             blocks = {}
             baseline = None
-            for k in levels:
-                item, order = assemble_sessions(oracle[qid], full[qid], entry, k, clock=args.clock)
+            for distractors in levels:
+                item, order = assemble_sessions(oracle[qid], full[qid], entry, distractors, source=args.source)
                 texts = {
                     idx: format_history(replace(item, sessions=(session,)))
                     for idx, session in zip(order, item.sessions, strict=True)
                 }
                 history = backend.encode(texts, order, set(entry["core"]), blocks, args.ratio)
-                for variant in ("full",) if k == 0 else ("full", "text"):
+                for variant in ("full",) if distractors == 0 else ("full", "text"):
                     text_control = variant == "text"
                     prefix, suffix, regions = backend.prepare(
                         history, format_question(item), 0, control=text_control,
@@ -104,12 +104,12 @@ def run(args):
                             prefix_residual_stats=residuals,
                         )
                     del cache, prefix, suffix
-                    if k == 0:
+                    if distractors == 0:
                         baseline = result["q_hidden_states"]
                         for row in result["layers"]:
                             row.update(q_drift_cosine_mean=1.0, q_drift_cosine_last=1.0,
-                                       q_norm_ratio_vs_k0=1.0)
-                    name = conditions.get((k, variant))
+                                       q_norm_ratio_vs_d0=1.0)
+                    name = conditions.get((distractors, variant))
                     if name is not None:
                         row = {
                             "question_id": qid, "session_order": order, "context": history.metadata,
@@ -137,7 +137,7 @@ def main(argv=None):
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--levels", nargs="+", choices=["0", "2", "4", "8", "16", "32", "all"],
                         default=["0", "8", "all"])
-    parser.add_argument("--clock", choices=["s", "oracle"], default="s")
+    parser.add_argument("--source", choices=["s", "oracle"], default="s")
     parser.add_argument("--max-questions", type=int, help="仅运行清单中的前 N 题")
     args = parser.parse_args(argv)
     if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):

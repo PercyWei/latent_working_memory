@@ -161,7 +161,7 @@ def test_rejects_duplicate_names_and_mismatched_append_metadata(
 
 
 @pytest.mark.parametrize("qid", ["example", "example_abs"])
-def test_two_date_axes_and_decoy_matching(tmp_path, qid):
+def test_source_dates_and_decoy_matching(tmp_path, qid):
     a = ("a", "2023/05/01", "Text A")
     b = ("b", "2023/05/02", "Text B")
     ids = ["a", "b"] if "_abs" not in qid else []
@@ -179,9 +179,9 @@ def test_two_date_axes_and_decoy_matching(tmp_path, qid):
     entry = _pair_sessions(oracle, full, 123)
     assert entry["core"] == [3, 0] and set(entry["distractors"]) == {1, 2}
     assert [d["s_index"] for d in entry["core_date_changes"]] == [3, 0]
-    assert assemble_sessions(o, s, entry, 0, clock="oracle") == (o.input, (3, 0))
+    assert assemble_sessions(o, s, entry, distractors=0, source="oracle") == (o.input, (3, 0))
     assert assemble_sessions(o, s, entry, "all") == (s.input, (0, 1, 2, 3))
-    mixed, order = assemble_sessions(o, s, entry, "all", clock="oracle")
+    mixed, order = assemble_sessions(o, s, entry, "all", source="oracle")
     assert mixed.question_date == o.input.question_date
     assert order == (3, 1, 2, 0)
     assert tuple(mixed.sessions[i] for i, j in enumerate(order) if j in entry["core"]) == (
@@ -191,7 +191,7 @@ def test_two_date_axes_and_decoy_matching(tmp_path, qid):
         assemble_sessions(o, s, entry, 2, "front")
 
 
-def test_oracle_clock_keeps_s_interleaved_slot_positions_across_different_days(tmp_path):
+def test_oracle_source_keeps_s_interleaved_slot_positions_across_different_days(tmp_path):
     core = ("c", "2023/05/28", "Core event")
     full_sessions = [
         ("d0", "2023/05/24 01:00", "Early distractor"),
@@ -205,7 +205,7 @@ def test_oracle_clock_keeps_s_interleaved_slot_positions_across_different_days(t
     (o,) = load_longmemeval("longmemeval_oracle", tmp_path)
     (s,) = load_longmemeval("longmemeval_s_cleaned", tmp_path)
     entry = _pair_sessions(oracle, full, 7)
-    _, order = assemble_sessions(o, s, entry, "all", clock="oracle")
+    _, order = assemble_sessions(o, s, entry, "all", source="oracle")
     assert order == (0, 1, 2)
 
 
@@ -225,9 +225,9 @@ def test_nested_distractors_stable_equal_dates_and_position_controls(tmp_path):
     assert entry == _pair_sessions(oracle, full, 41)
     assert entry["distractors"] != _pair_sessions(oracle, full, 42)["distractors"]
     previous = set()
-    for k in (0, 2, 4, 8, 16, 32, "all"):
-        n = 40 if k == "all" else k
-        history, order = assemble_sessions(o, s, entry, k)
+    for distractors in (0, 2, 4, 8, 16, 32, "all"):
+        n = 40 if distractors == "all" else distractors
+        history, order = assemble_sessions(o, s, entry, distractors)
         assert set(order) == {15, *entry["distractors"][:n]}
         assert set(order) > previous
         assert order == tuple(sorted(order))
@@ -264,6 +264,6 @@ def test_identical_oracle_dates_preserve_tied_core_order(tmp_path):
     (o,) = load_longmemeval("longmemeval_oracle", tmp_path)
     (s,) = load_longmemeval("longmemeval_s_cleaned", tmp_path)
     entry = _pair_sessions(o_row, s_row, 1)
-    assert assemble_sessions(o, s, entry, 0, clock="oracle")[0] == o.input
-    assert assemble_sessions(o, s, entry, "all", clock="oracle")[1] == (2, 1, 0)
+    assert assemble_sessions(o, s, entry, 0, source="oracle")[0] == o.input
+    assert assemble_sessions(o, s, entry, "all", source="oracle")[1] == (2, 1, 0)
     assert assemble_sessions(o, s, entry, "all")[0] == s.input

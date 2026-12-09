@@ -26,7 +26,7 @@ def score_subset(predictions, benchmark_data, concurrency=DEFAULT_CONCURRENCY, r
         condition = json.loads(condition_path.read_text()) if condition_path.exists() else {}
         if condition and condition["benchmark"] != "longmemeval":
             raise ValueError("only LongMemEval uses the subset judge")
-        split = "longmemeval_s_cleaned" if condition.get("clock") == "s" else "longmemeval_oracle"
+        split = "longmemeval_s_cleaned" if condition.get("source") == "s" else "longmemeval_oracle"
         samples = {s.id: s for s in load_longmemeval(split, benchmark_data)}
         with path.open(encoding="utf-8") as stream:
             predictions = [json.loads(line) for line in stream]

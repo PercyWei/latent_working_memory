@@ -48,7 +48,7 @@ def _session_hash(session):
 
 
 def _assign_gram_devices(primary, requested, measurements, region_bytes):
-    needed = region_bytes * sum(1 if k == 0 else 2 for k, _ in measurements)
+    needed = region_bytes * sum(1 if distractors == 0 else 2 for distractors, _ in measurements)
     single = choose_gram_device(primary, requested, needed)
     if (
         requested != "auto" or primary.type != "cuda"
@@ -123,16 +123,16 @@ def _merge_geometry(totals, conditions, layers, vocab, fold_bases, eigen_device=
     geometry = {
         name: {space: [] for space in SPACES} for name in conditions.values()
     }
-    kall = first["all", "full"]["evidence_soft"]
-    k0 = first.get((0, "full"))
+    dall = first["all", "full"]["evidence_soft"]
+    d0 = first.get((0, "full"))
     condition_order = sorted(conditions, key=lambda key: key[1] != "text")
     for space in SPACES:
         for layer in range(layers):
             centered_text = {}
-            for k, variant in condition_order:
-                key = k, variant
+            for distractors, variant in condition_order:
+                key = distractors, variant
                 current = first[key]
-                controls = first.get((k, "text"), {})
+                controls = first.get((distractors, "text"), {})
                 rows = {}
                 for region in SOFT_REGIONS:
                     if region not in current:
@@ -141,14 +141,14 @@ def _merge_geometry(totals, conditions, layers, vocab, fold_bases, eigen_device=
                     acc = current[region][space]
                     control = controls.get(region, {}).get(space) if variant == "full" else None
                     if control is not None and control.mean(layer) is not None:
-                        reference = (control.mean(layer), centered_text[k, region])
+                        reference = (control.mean(layer), centered_text[distractors, region])
                     else:
                         reference = None
                     centered = acc.centered_spectrum(
                         layer, 16, eigen_device=eigen_device,
                     ) if acc.mean(layer) is not None else None
                     if variant == "text" and centered is not None:
-                        centered_text[k, region] = centered[1]
+                        centered_text[distractors, region] = centered[1]
                     row = acc.summary(
                         layer, reference=reference, centered=centered,
                         vocab=vocab if space == "hidden" and layer == 0 else None,
@@ -156,9 +156,9 @@ def _merge_geometry(totals, conditions, layers, vocab, fold_bases, eigen_device=
                     )
                     if row is not None:
                         row["fold_mean_cosine"] = stability[key, region, space][layer]
-                        row["k0_vs_kall_mean_cosine"] = (
-                            _mean_comparison(k0[region][space], kall[space], layer)
-                            if k0 is not None and region == "evidence_soft" and key in (
+                        row["d0_vs_dall_mean_cosine"] = (
+                            _mean_comparison(d0[region][space], dall[space], layer)
+                            if d0 is not None and region == "evidence_soft" and key in (
                                 (0, "full"), ("all", "full"),
                             ) else None
                         )
@@ -187,7 +187,7 @@ def run(args):
         compression = f"ratio{args.ratio:g}"
     settings = {
         "benchmark": "longmemeval", "method": args.method, "checkpoint": checkpoint,
-        "model": model, "compression": compression, "ratio": args.ratio, "clock": args.clock,
+        "model": model, "compression": compression, "ratio": args.ratio, "source": args.source,
     }
     subset = json.loads(args.manifest.read_text(encoding="utf-8"))
     pools = subset["answerable"]
@@ -205,19 +205,20 @@ def run(args):
     )
     levels = [level if level == "all" else int(level) for level in args.levels]
     conditions = {
-        (k, variant): f"{args.clock}_k{k}_{variant}"
-        for k in levels for variant in (("full",) if k == 0 else ("full", "text"))
+        (distractors, variant): f"{args.source}_d{distractors}_{variant}"
+        for distractors in levels for variant in (("full",) if distractors == 0 else ("full", "text"))
     }
     settings_by_condition = {
-        name: {**settings, "k": k, "variant": variant} for (k, variant), name in conditions.items()
+        name: {**settings, "distractors": distractors, "variant": variant}
+        for (distractors, variant), name in conditions.items()
     }
     run_levels = list(dict.fromkeys(["all", *levels]))
     core_by_id = {qid: set(subset["questions"][qid]["core"]) for qid in ids}
     hashes_by_id = {}
 
-    def assemble(qid, k):
+    def assemble(qid, distractors):
         return assemble_sessions(
-            oracle[qid], full[qid], subset["questions"][qid], k, clock=args.clock,
+            oracle[qid], full[qid], subset["questions"][qid], distractors, source=args.source,
         )
 
     for qid in ids:
@@ -230,7 +231,7 @@ def run(args):
         for qid in ids
     })
 
-    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.clock}"
+    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
     directory.mkdir(parents=True, exist_ok=False)
     plan = {
         **settings,
@@ -247,7 +248,7 @@ def run(args):
         path.mkdir()
         write_json(path / "condition.json", condition)
 
-    print(f"LongMemEval {args.clock} | {model} | {args.method}/{checkpoint}/{compression} | {len(ids)} 题",
+    print(f"LongMemEval {args.source} | {model} | {args.method}/{checkpoint}/{compression} | {len(ids)} 题",
           flush=True)
     print(f"清单 {args.manifest} | 数据 {args.benchmark_data} | 输出 {directory}", flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)}", flush=True)
@@ -266,7 +267,7 @@ def run(args):
     unique_devices = set(gram_devices.values())
     gram_label = (
         str(next(iter(unique_devices))) if len(unique_devices) == 1
-        else ", ".join(f"{conditions.get(k, k)}={v}" for k, v in gram_devices.items())
+        else ", ".join(f"{conditions.get(key, key)}={device}" for key, device in gram_devices.items())
     )
     plan.update(dtype=str(embed.weight.dtype).removeprefix("torch."),
                 prefix_attention=config._attn_implementation, gram_device=gram_label)
@@ -283,26 +284,26 @@ def run(args):
         core = core_by_id[qid]
         excluded = {idx for idx, digest in hashes_by_id[qid].items() if digest in overlap}
         blocks = {}
-        for k in run_levels:
-            if replay and (k, "full") not in conditions:
+        for distractors in run_levels:
+            if replay and (distractors, "full") not in conditions:
                 continue
-            item, order = assemble(qid, k)
+            item, order = assemble(qid, distractors)
             texts = {
                 idx: format_history(replace(item, sessions=(session,)))
                 for idx, session in zip(order, item.sessions, strict=True)
             }
             if replay:
-                history = cached[qid].pop(k)
+                history = cached[qid].pop(distractors)
             else:
                 history = backend.encode(texts, order, core, blocks, args.ratio)
-                if fold == 0 and (k, "full") in conditions:
+                if fold == 0 and (distractors, "full") in conditions:
                     history = replace(history, slots=history.slots.to("cpu", torch.bfloat16),
                                       distractor_ids=[])
-                    cached[qid][k] = history
+                    cached[qid][distractors] = history
             history = replace(history, slots=history.slots.to(embed.weight))
             prefix, suffix, regions = backend.prepare(history, format_question(item), 0)
             spans = assign_disjoint_session_spans(history, order, core, regions)
-            if unique_acc is not None and not replay and k == "all":
+            if unique_acc is not None and not replay and distractors == "all":
                 offset = regions["sink_or_system"][0][1]
                 for idx, span in spans.items():
                     digest = sha1(texts[idx].encode()).hexdigest()
@@ -313,7 +314,7 @@ def run(args):
                     unique_acc.update(0, vectors)
                     unique_acc.update_session(0, vectors, span.pos_idx)
             for variant in ("full", "text"):
-                key = k, variant
+                key = distractors, variant
                 if key not in measurements:
                     continue
                 name = conditions.get(key)
@@ -430,7 +431,7 @@ def main(argv=None):
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--levels", nargs="+", choices=["0", "8", "all"], default=["0", "all"])
-    parser.add_argument("--clock", choices=["s", "oracle"], default="s")
+    parser.add_argument("--source", choices=["s", "oracle"], default="s")
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--gram-device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--max-questions", type=int, help="仅运行清单中的前 N 题")

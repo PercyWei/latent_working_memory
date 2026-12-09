@@ -2,7 +2,7 @@
 
 创建时间：20261206 16:12:00 Asia/Shanghai
 
-最后修订时间：20261206 16:12:00 Asia/Shanghai
+最后修订时间：20261209 11:29:48 Asia/Shanghai
 
 沿用[共用子集与输入构造](../README.md)，对 `ICAE`（`Mistral-7B` / `Qwen3-4B`）与 `SDCC`（`Qwen3-4B`）编码产生的 soft token 进行全层、高精度（FP64）几何刻画与 2-Fold Out-of-Sample `K/V` 静态偏置拆解，仅执行前缀预填与单步问题前向，不做自回归生成。
 
@@ -13,9 +13,9 @@
 1. **高共线性的本质分解（模块 1）**：soft token 极高的方向同向性究竟源自**跨文档、跨题目的全局静态模态偏置**，还是源自**文档级内容差异**、**段内固定位置模板（`ICAE`）**或**会话内局部平滑度（`SDCC`）**。
 2. **低秩谱、流形偏离与残差惯性（模块 2）**：soft token 塌缩在多少有效维度的子空间内、相对自然文本及静态词表流形偏离多远；不同模长尺度的 soft token 在全层传播中呈现何种**残差惯性**或流形回归轨迹。
 3. **2-Fold `K/V` 静态穿透与精确 RoPE 打分拆解（模块 3）**：仅凭对侧折无重叠会话估计的静态模态均值向量及 Top-k 主方向，在多大程度上直接解释了软干扰在 `V` 端的相干叠加与在 `K` 端的异常单 token 有效 logit，以及静态 `K` 偏置在 RoPE 高/低频通道上的能量分布。
-4. **证据区与干扰区区分度（模块 4）**：编码器对证据区与干扰区是否施加了几乎一致的模态偏置；剥离静态模态偏置后，证据区在逐 token 有效 logit 与注意力占比上能否从背景软干扰中恢复区分度，以及 `SDCC` 整篇双向编码在 `k=0` 与 `k=all` 之间模态中心是否发生漂移。
+4. **证据区与干扰区区分度（模块 4）**：编码器对证据区与干扰区是否施加了几乎一致的模态偏置；剥离静态模态偏置后，证据区在逐 token 有效 logit 与注意力占比上能否从背景软干扰中恢复区分度，以及 `SDCC` 整篇双向编码在 `D=0` 与 `D=all` 之间模态中心是否发生漂移。
 
-实验采用两组对照与严格的防泄漏协议：
+数据来源通过 `--source` 选择 `s` 或 `oracle`，干扰会话数 $D$ 通过 `--levels` 指定。`D=all` 使用清单中该题的全部干扰会话。两组对照与双折划分如下。
 
 - **会话对齐的等长普通文本对照（`full` vs `text`）**：先为 `evidence_soft` 与 `distractor_soft` 的每个前缀位置分配互斥的唯一归属会话（解决 `SDCC` 边界共池化 token 的归属重叠），再在 `text` 对照中对每个干扰会话 $d$ 从其自身正文抽取前 $N_d$ 个真实 token embedding 进行同位置替换，确保 `between-session` 与 `within-session` 方差分解具有严格对齐的会话边界与长度。
 - **词表静态 embedding 参照（`vocab_baseline`）**：直接统计解码器词表输入矩阵（`ICAE` 扣除追加的 memory token 词表项）的全局能量占比、有效秩与 Top-16 主子空间基，作为 `L0` 空间流形基准。
@@ -67,7 +67,7 @@ $$
 
 - 跨四个空间追踪同题、同层证据区均值与干扰区均值的余弦 `ev_di_mean_cosine`。
 - 追踪静态去偏前后证据区相对干扰区的逐 token 有效 logit 差 `ev_minus_di_eff_{raw,debias_mean,debias_top4}` 与证据区注意力占比 `ev_mass_{raw,debias_mean,debias_top4}`。
-- 对 `k=0 full` 同时使用 `k=all full` 对侧折静态基评估其 `evidence_soft` 去偏效果，并在 `geometry.json` 记录 `k0_vs_kall_mean_cosine`。
+- 对 `D=0 full` 同时使用 `D=all full` 对侧折静态基评估其 `evidence_soft` 去偏效果，并在 `geometry.json` 记录 `d0_vs_dall_mean_cosine`。
 
 ## A100 运行
 
@@ -96,16 +96,16 @@ sdcc=(--method sdcc --model-path ~/models/Qwen3-4B-Instruct-2507
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${mistral_icae[@]}" \
-  --manifest "$manifest" --output-root "$out" --clock s --levels 0 all --chunk-size 8192
+  --manifest "$manifest" --output-root "$out" --source s --levels 0 all --chunk-size 8192
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${qwen_icae[@]}" \
-  --manifest "$manifest" --output-root "$out" --clock s --levels 0 all --chunk-size 8192
+  --manifest "$manifest" --output-root "$out" --source s --levels 0 all --chunk-size 8192
 CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
-  --manifest "$manifest" --output-root "$out" --clock s --levels 0 all --chunk-size 8192
+  --manifest "$manifest" --output-root "$out" --source s --levels 0 all --chunk-size 8192
 
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
-每个运行目录输出 `plan.json`、`geometry.json`、各条件 `<clock>_k<k>_<variant>/records.jsonl` 及 `done.json`；`summarize` 在 `<input-root>/report/` 生成 `summary.json` 与 `report.md`。
+每个运行目录输出 `plan.json`、`geometry.json` 与 `done.json`。各条件以 `{source}_d{distractors}_{variant}` 命名，如 `s_d0_full`、`s_dall_full` 与 `s_dall_text`，目录内保存 `condition.json` 和 `records.jsonl`。`summarize` 在 `<input-root>/report/` 生成 `summary.json` 与 `report.md`。
 
 ## 交互式看板
 

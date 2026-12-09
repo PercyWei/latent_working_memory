@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261208 16:24:55 Asia/Shanghai
+最后修订时间：20261209 11:28:48 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入、探针和子集清单。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -20,7 +20,7 @@
 | `__init__.py` | 定义四个物理区域，解析并校验模型、checkpoint 和实验目录名 |
 | `backends.py` | 加载 ICAE 与 SDCC，封装各自的压缩和解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
-| `build_subset.py` | 按 checkpoint 分层抽取可答题，生成共用护栏与干扰顺序，组装 S / Oracle 时间轴上的历史 |
+| `build_subset.py` | 按 checkpoint 分层抽取可答题，生成共用护栏与干扰顺序，按 S / Oracle 数据来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
 | `results.py` | 计算生成行为指标并持久化逐条件结果 |
 | `score_subset.py` | 对 LongMemEval 子集逐条件执行官方裁判 |

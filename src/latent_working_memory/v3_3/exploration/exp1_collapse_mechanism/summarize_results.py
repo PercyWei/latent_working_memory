@@ -143,10 +143,10 @@ def _pairs(runs, observations):
         c = run["condition"]
         contrasts = []
         if c["benchmark"] == "longmemeval" and c["variant"] == "full":
-            if c["k"] != 0:
-                contrasts.append(("length", {**c, "k": 0}))
-            elif c["clock"] == "s":
-                contrasts.append(("clock", {**c, "clock": "oracle"}))
+            if c["distractors"] != 0:
+                contrasts.append(("length", {**c, "distractors": 0}))
+            elif c["source"] == "s":
+                contrasts.append(("source", {**c, "source": "oracle"}))
         if c["variant"] in {"text", "slice"}:
             contrasts.append((c["variant"], {**c, "variant": "full"}))
         if c["gamma"] != 0:
@@ -185,8 +185,8 @@ def _table(lines, headers, rows):
 
 def _label(c):
     method = f"{c['method']} · {c['checkpoint']} ({c['compression']})"
-    clock = "LoCoMo" if c["benchmark"] == "locomo" else c["clock"]
-    label = f"{method} · {clock}/{c['position']} · k={c['k']} {c['variant']}"
+    source = "LoCoMo" if c["benchmark"] == "locomo" else c["source"]
+    label = f"{method} · {source}/{c['position']} · D={c['distractors']} {c['variant']}"
     if c["step"] == 3:
         label += f" · γ={c['gamma']:g}" + (" 去均值" if c["demean"] else "")
     return label
@@ -292,7 +292,7 @@ def summarize(input_root, output_dir=None):
         name, run = item
         c = run["condition"]
         return (c["step"], c["benchmark"], c["method"], c["checkpoint"], Path(name).parent,
-                c["clock"], c["k"] == "all", c["k"],
+                c["source"], c["distractors"] == "all", c["distractors"],
                 c["variant"] != "full", c["variant"], c["gamma"])
 
     runs = dict(sorted(runs.items(), key=sweep_order))

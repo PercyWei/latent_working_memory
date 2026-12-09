@@ -50,7 +50,7 @@ def common_parser(description, step, levels):
         "--position", choices=["chronological", "front", "middle", "back"], default="chronological"
     )
     parser.add_argument(
-        "--clock", choices=["oracle", "s"], default="s", help="用于主扫描的核心会话及问题日期"
+        "--source", choices=["oracle", "s"], default="s", help="主扫描的核心会话与提问日期的数据来源"
     )
     parser.add_argument("--max-new-tokens", type=int, help="LongMemEval 默认 128，LoCoMo 默认 50")
     parser.add_argument("--start-layer", type=int, default=8, help="从零编号的首个校准及汇总层")
@@ -96,7 +96,7 @@ def _output(args, settings, data_dir, ids):
     run = args.output_root / f"step{args.step}" / args.benchmark / args.method
     name = settings["compression"]
     if args.benchmark == "longmemeval":
-        name += f"_{args.position}_{args.clock}"
+        name += f"_{args.position}_{args.source}"
     if args.step == 3:
         name += "_demean" if args.demean_soft_values else "_calibration"
     plan = {
@@ -149,17 +149,17 @@ def _generate(backend, prepared, cache, condition, m0, reference):
     return row
 
 
-def _long_condition(args, backend, output, settings, sample, item, order, k, clock,
-                    oracle, history):
+def _long_condition(args, backend, output, settings, sample, item, order, distractors, source,
+                    baseline_history, history):
     modes = ["full"]
-    if args.step == 1 and args.ratio is not None and k != 0:
+    if args.step == 1 and args.ratio is not None and distractors != 0:
         modes.append("slice")
-    if args.step == 2 and k != 0:
+    if args.step == 2 and distractors != 0:
         modes.append("text")
-    m0 = args.m0 or (128 if args.method == "icae" else len(oracle.slots))
+    m0 = args.m0 or (128 if args.method == "icae" else len(baseline_history.slots))
     for mode in modes:
         view = isolate_evidence(history) if mode == "slice" else history
-        fidelity = compare_evidence(history, oracle) if mode == "slice" else None
+        fidelity = compare_evidence(history, baseline_history) if mode == "slice" else None
         prepared = backend.prepare(
             view, format_question(item), settings["max_new_tokens"], control=mode == "text"
         )
@@ -168,8 +168,8 @@ def _long_condition(args, backend, output, settings, sample, item, order, k, clo
             for gamma in args.gamma:
                 condition = {
                     **settings,
-                    "k": k,
-                    "clock": clock,
+                    "distractors": distractors,
+                    "source": source,
                     "position": args.position,
                     "variant": mode,
                     "gamma": gamma,
@@ -185,7 +185,7 @@ def _long_condition(args, backend, output, settings, sample, item, order, k, clo
                 )
                 if fidelity is not None:
                     row["slice_fidelity"] = fidelity
-                name = f"{clock}_k{k}_{mode}_g{gamma:g}"
+                name = f"{source}_d{distractors}_{mode}_g{gamma:g}"
                 output.record(name, condition, row)
         del cache
 
@@ -219,12 +219,12 @@ def run_longmemeval(args):
         ]
     if not ids:
         raise ValueError("no questions match this position condition")
-    levels = [k if k == "all" else int(k) for k in args.levels]
-    clocks = [(args.clock, levels)]
-    if args.clock == "s" and 0 in levels and args.position == "chronological":
-        clocks.insert(0, ("oracle", [0]))
-    elif args.clock == "oracle" and "all" in levels and args.position == "chronological":
-        clocks.append(("s", ["all"]))
+    levels = [level if level == "all" else int(level) for level in args.levels]
+    source_levels = [(args.source, levels)]
+    if args.source == "s" and 0 in levels and args.position == "chronological":
+        source_levels.insert(0, ("oracle", [0]))
+    elif args.source == "oracle" and "all" in levels and args.position == "chronological":
+        source_levels.append(("s", ["all"]))
     output = _output(args, settings, data, ids)
     backend = load_backend(args.method, args.model_path, args.checkpoint)
     with torch.autocast("cuda", enabled=False):
@@ -232,9 +232,9 @@ def run_longmemeval(args):
             entry = subset["questions"][qid]
             blocks = {}
 
-            def assemble(k, clock):
+            def assemble(distractors, source):
                 item, order = assemble_sessions(
-                    oracle[qid], full[qid], entry, k, args.position, clock
+                    oracle[qid], full[qid], entry, distractors, args.position, source
                 )
                 texts = {
                     idx: format_history(replace(item, sessions=(session,)))
@@ -243,21 +243,23 @@ def run_longmemeval(args):
                 history = backend.encode(texts, order, set(entry["core"]), blocks, args.ratio)
                 return item, order, history
 
-            previous_clock = None
-            for clock, ks in clocks:
-                sample = oracle[qid] if clock == "oracle" else full[qid]
-                if previous_clock is not None and clock != previous_clock:
-                    # 两条时间轴的干扰会话相同，切换时钟时仅重算核心会话块。
+            previous_source = None
+            for source, distractor_counts in source_levels:
+                sample = oracle[qid] if source == "oracle" else full[qid]
+                if previous_source is not None and source != previous_source:
+                    # 干扰会话均来自 S，切换数据来源时仅重算核心会话块。
                     for index in entry["core"]:
                         blocks.pop(index, None)
-                previous_clock = clock
-                # 当前时间轴的 M0 和切片保真度严格锚定同一时钟、同倍率的零干扰起点。
-                baseline = assemble(0, clock)
-                for k in ks:
-                    item, order, history = baseline if k == 0 else assemble(k, clock)
-                    _long_condition(args, backend, output, settings, sample, item, order, k, clock,
-                                    baseline[2], history)
-                    if k != 0:
+                previous_source = source
+                # M0 和切片保真度采用同一数据来源、同倍率的零干扰基线。
+                baseline = assemble(0, source)
+                for distractors in distractor_counts:
+                    item, order, history = (
+                        baseline if distractors == 0 else assemble(distractors, source)
+                    )
+                    _long_condition(args, backend, output, settings, sample, item, order,
+                                    distractors, source, baseline[2], history)
+                    if distractors != 0:
                         del history
                 del baseline
             blocks.clear()
@@ -294,8 +296,8 @@ def run_locomo(args):
                             "gamma": gamma,
                             "variant": "full",
                             "position": "chronological",
-                            "clock": "locomo",
-                            "k": "all",
+                            "source": "locomo",
+                            "distractors": "all",
                         }
                         row = _generate(
                             backend, prepared, cache, condition, m0, sample.references[0]
@@ -307,7 +309,7 @@ def run_locomo(args):
                             context=history.metadata,
                             score=score_sample("locomo", sample, row["hypothesis"]),
                         )
-                        output.record(f"full_g{gamma:g}", condition, row)
+                        output.record(f"locomo_dall_full_g{gamma:g}", condition, row)
             del cache
             print(f"{group[0].metadata['conversation_id']} | {len(group)} QA", flush=True)
     output.finish()

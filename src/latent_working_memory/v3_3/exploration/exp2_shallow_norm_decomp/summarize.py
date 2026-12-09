@@ -109,14 +109,14 @@ def _factor_pairs(pairs):
 
 
 def _paired_comparisons(conditions, observations):
-    lookup = {(Path(name).parent, c["condition"]["k"], c["condition"]["variant"]): name
+    lookup = {(Path(name).parent, c["condition"]["distractors"], c["condition"]["variant"]): name
               for name, c in conditions.items()}
     comparisons = []
     for name, result in conditions.items():
         condition = result["condition"]
         if condition["variant"] != "full":
             continue
-        other = lookup.get((Path(name).parent, condition["k"], "text"))
+        other = lookup.get((Path(name).parent, condition["distractors"], "text"))
         if other is None:
             continue
         a, b = observations[name], observations[other]
@@ -154,7 +154,7 @@ def _table(lines, headers, rows):
 
 
 def _condition_label(c, paired=False):
-    label = f"{c['compression']} · {c['clock']} · k={c['k']}"
+    label = f"{c['compression']} · {c['source']} · D={c['distractors']}"
     return label if paired else f"{label} · {c['variant']}"
 
 
@@ -231,7 +231,7 @@ def _report(summary):
                  *[_region_values(layer, name, "lse", "eff_per_token_logit") for name in REGIONS],
                  _region_values(layer, "distractor_soft", "post_o_norm"),
                  *[_fmt(layer[key]) for key in ("q_drift_cosine_mean", "q_drift_cosine_last",
-                                                "q_norm_ratio_vs_k0", "q_intra_cosine")]]
+                                                "q_norm_ratio_vs_d0", "q_intra_cosine")]]
                 for item in conditions.values()
                 for label, layer in _layer_rows(item, 4, 8, "L7−L6", "l6_to_l7")])
     if summary["incomplete_conditions"]:
@@ -274,7 +274,7 @@ def summarize(input_root):
     def sweep_order(item):
         name, result = item
         c = result["condition"]
-        return Path(name).parent, c["k"] == "all", c["k"], c["variant"]
+        return Path(name).parent, c["distractors"] == "all", c["distractors"], c["variant"]
 
     conditions = dict(sorted(conditions.items(), key=sweep_order))
     summary = {"conditions": conditions, "paired": _paired_comparisons(conditions, observations),

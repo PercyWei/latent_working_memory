@@ -8,13 +8,14 @@ from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import dashb
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     SDCC_CHECKPOINT,
     _palette_order,
-    k_label,
+    distractor_label,
     load_dashboard_data,
     parse_args,
     series_color,
     series_label,
     stamp_vega_spec,
 )
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_results import summarize
 
 
 MISTRAL = "mistral_7b_ft_icae"
@@ -26,8 +27,8 @@ BASE_CONDITION = {
     "model": "Mistral-7B-Instruct-v0.2",
     "compression": "cr4",
     "step": 1,
-    "k": "all",
-    "clock": "s",
+    "distractors": "all",
+    "source": "s",
     "position": "chronological",
     "variant": "full",
     "gamma": 0.0,
@@ -39,7 +40,7 @@ BASE_CONDITION = {
 def _make_condition(root, c, rows, complete=True, judged=False):
     directory = (
         root / f"step{c['step']}" / c["benchmark"] / c["method"] / c["checkpoint"]
-        / "run" / f"{c['clock']}_k{c['k']}_{c['variant']}_g{c['gamma']:g}"
+        / "run" / f"{c['source']}_d{c['distractors']}_{c['variant']}_g{c['gamma']:g}"
     )
     directory.mkdir(parents=True, exist_ok=True)
     (directory.parent / "plan.json").write_text(
@@ -114,7 +115,7 @@ def test_loads_completed_and_live_in_progress_conditions(tmp_path):
         "checkpoint": SDCC_CHECKPOINT,
         "model": "Qwen3-4B-Instruct-2507",
         "compression": "ratio0.125",
-        "k": 8,
+        "distractors": 8,
     }
     _make_condition(
         tmp_path,
@@ -149,9 +150,9 @@ def test_loads_completed_and_live_in_progress_conditions(tmp_path):
     assert {e["condition"]["checkpoint"] for e in reloaded} == {SDCC_CHECKPOINT, "another-sdcc"}
 
 
-def test_k_label_and_color_family_separation():
-    assert k_label({"clock": "oracle", "k": 0}) == "Oracle 0"
-    assert k_label({"clock": "s", "k": "all"}) == "all"
+def test_distractor_label_and_color_family_separation():
+    assert distractor_label({"source": "oracle", "distractors": 0}) == "Oracle 0"
+    assert distractor_label({"source": "s", "distractors": "all"}) == "D=all"
     colors = {
         series_color("icae", MISTRAL, "cr4"),
         series_color("icae", QWEN, "cr4"),
@@ -165,10 +166,34 @@ def test_k_label_and_color_family_separation():
     assert str(parse_args([]).input_root) == "artifacts/v3-3/exploration/exp1_collapse_mechanism"
 
 
+def test_summary_only_loads_from_dir_and_file_and_renders(tmp_path):
+    _make_condition(tmp_path, BASE_CONDITION, [_sample_record()])
+    archive = tmp_path / "archive"
+    summary = summarize(tmp_path, archive / "report")
+    path = archive / "report/summary.json"
+    from_file = load_dashboard_data(path)
+    assert load_dashboard_data(archive) == from_file
+    entry, = from_file
+    assert entry["cohorts"] == summary["runs"][entry["id"]]["cohorts"]
+    assert entry["complete"] and entry["done_count"] == entry["expected_count"] == 1
+    assert entry["records"] == {}
+
+    app = AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import main\n"
+        f"main(['--input-root', {str(path)!r}])"
+    ).run()
+    assert not app.exception
+    assert app.dataframe[0].value["数据来源"].tolist() == ["s"]
+    assert app.dataframe[0].value["干扰会话数 D"].tolist() == ["D=all"]
+    app.sidebar.radio[0].set_value("逐题生成对照").run()
+    assert not app.exception
+    assert app.info[0].value == "暂无可浏览的逐题记录。"
+
+
 def test_stamp_vega_spec_separates_same_shape_models():
     spec = {"mark": "bar"}
-    icae_rows = [{"条件": "k=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.851}]
-    sdcc_rows = [{"条件": "k=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.132}]
+    icae_rows = [{"条件": "D=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.851}]
+    sdcc_rows = [{"条件": "D=all · 软前缀", "区域": "无关干扰区", "注意力占比": 0.132}]
     s_icae = stamp_vega_spec(icae_rows, spec)
     s_sdcc = stamp_vega_spec(sdcc_rows, spec)
     assert s_icae["data"]["name"] != s_sdcc["data"]["name"]
@@ -187,7 +212,7 @@ def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
             record["layers"][0]["r_bias"] = 0.25 if checkpoint == MISTRAL else 0.75
             _make_condition(tmp_path, condition, [record])
             if step == 3:
-                loco = {**condition, "benchmark": "locomo", "clock": "locomo"}
+                loco = {**condition, "benchmark": "locomo", "source": "locomo"}
                 row = {**record, "metadata": {"category": 1}, "score": record["token_f1"]}
                 _make_condition(tmp_path, loco, [row])
 

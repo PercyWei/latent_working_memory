@@ -2,22 +2,22 @@
 
 创建时间：20261128 21:36:05 Asia/Shanghai
 
-最后修订时间：20261204 16:11:06 Asia/Shanghai
+最后修订时间：20261209 11:30:59 Asia/Shanghai
 
 Step 1 测量随干扰增加的生成退化，并单独读出 SDCC 的证据切片。Step 2 在原位置以普通文本替换干扰槽，观测首步注意力和生成的变化。Step 3 校准中深层读出注意力，在 LongMemEval 核对可答题和拒答护栏，再用 LoCoMo 官方 F1 复核。全部评估使用本地产物。[三步验证方案](../../../../../notes/v3-3/20261128_route1_collapse_mechanism_verification.md)
 
-## 子集、时间轴与端点
+## 子集、数据来源与端点
 
-每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。所有 checkpoint 共用 20 道随机抽取的 `_abs` 护栏题。清单的 `details`、`strata`、`answerable` 以 checkpoint 名为键，分别记录裁判文件、分层名额和实际抽取的题号。`intersection` 取所有 checkpoint **完整答对池**的交集。同一道题在各 checkpoint 共用会话索引、日期和干扰排列，每个档位取排列的前 `k` 场。
+每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。所有 checkpoint 共用 20 道随机抽取的 `_abs` 护栏题。清单的 `details`、`strata`、`answerable` 以 checkpoint 名为键，分别记录裁判文件、分层名额和实际抽取的题号。`intersection` 取所有 checkpoint **完整答对池**的交集。同一道题在各 checkpoint 共用会话索引、日期和干扰排列，干扰会话数记为 `D`，每个条件取排列的前 `D` 场。
 
 项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。首次构造时将全数据审计计数写入 `date_audit`，追加时沿用该审计结果。
 
 | 运行条件 | 核心日期和提问日期 | 端点与用途 |
 |---|---|---|
-| 默认 `--clock s` | 统一使用 S 时间轴 | 全程保持各场会话时间戳单调递增，`k=all` 精确还原完整 S，`k=0..all` 核心文本与 ICAE 软块逐比特一致；默认时间序扫描含 `0` 时额外产出 `oracle_k0_*` 锚点 |
-| 显式 `--clock oracle` | 核心与提问固定为 Oracle，干扰保留 S | `k=0` 精确还原 Oracle；混入干扰时仍按 S 的槽位穿插放置，避免跨划分日期差异把核心会话挤到首尾 |
+| 默认 `--source s` | 核心会话与提问日期均来自 S | 全程保持各场会话时间戳单调递增，`D=all` 精确还原完整 S，`D=0..all` 核心文本与 ICAE 软块逐比特一致；默认时间序扫描含 `D=0` 时额外产出 `oracle_d0_*` 锚点 |
+| 显式 `--source oracle` | 核心与提问固定为 Oracle，干扰保留 S | `D=0` 精确还原 Oracle；混入干扰时仍按 S 的槽位穿插放置，避免跨划分日期差异把核心会话挤到首尾 |
 
-`front/middle/back` 仅使用有一个核心会话的单会话可答题，保持干扰的时间序，分别在干扰前、第 `k//2` 场之后或末尾插入核心。原 Oracle 判对是**入选条件**。所有图表的 `k=0` 指标均来自本次实际生成和评分，尤其 ICAE 的多核心题在本实验逐场分段。
+`front/middle/back` 仅使用有一个核心会话的单会话可答题，保持干扰的时间序，分别在干扰前、第 `D//2` 场之后或末尾插入核心。原 Oracle 判对是**入选条件**。所有图表的 `D=0` 指标均来自本次实际生成和评分，尤其 ICAE 的多核心题在本实验逐场分段。
 
 ## A100 完整运行命令
 
@@ -64,7 +64,7 @@ uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset \
 "${icae_run[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${qwen_icae[@]}" --levels all --start-layer 8
 ```
 
-**Step 1** 默认运行七个干扰档位。SDCC 固定倍率的每个非零档另行生成证据切片答案。
+**Step 1** 默认运行七种干扰会话数。SDCC 固定倍率的每个非零干扰条件另行生成证据切片答案。
 
 ```bash
 "${icae_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}"
@@ -79,7 +79,7 @@ for pos in front middle back; do
 done
 ```
 
-**Step 2** 在可答子集上比较原软前缀与等长普通文本。零干扰档只有基线。
+**Step 2** 在可答子集上比较原软前缀与等长普通文本。零干扰条件只有基线。
 
 ```bash
 "${icae_run[@]}" "$pkg.step2" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}" --levels 0 8 32 all
@@ -130,6 +130,8 @@ bash src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/scripts/
   --input-root artifacts/v3-3/exploration/exp1_collapse_mechanism
 ```
 
+仅有汇总产物时，也可将 `report/summary.json` 传给 `--input-root` 查看曲线和统计。逐题对照依赖 `records.jsonl`。
+
 ## 参数与读出协议
 
 | 参数 | 含义 |
@@ -137,12 +139,12 @@ bash src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/scripts/
 | `--manifest`、`--benchmark-data` | 默认清单 `artifacts/v3-3/exploration/subset.json`。数据目录默认 `data/benchmarks/longmemeval` 或 `data/benchmarks/locomo` |
 | `--output-root` | 默认 `artifacts/v3-3/exploration/exp1_collapse_mechanism/`。同一方法的不同 checkpoint 共用此根目录。同一 checkpoint 的运行名已存在时，改变预算、层或 γ 重跑需指定另一个根目录 |
 | `--ratio` | SDCC 不传时使用原生动态倍率、scale=0。0.125 和 0.0625 分别使用 8×、16× 池化 |
-| `--levels`、`--position`、`--clock` | 分别选择干扰档位、证据位置和日期轨道。LoCoMo 使用完整对话 |
+| `--levels`、`--position`、`--source` | 分别选择干扰会话数、证据位置和数据来源。LoCoMo 使用完整对话 |
 | `--max-new-tokens` | LongMemEval 默认 128。LoCoMo 默认 50。生成 token 数包含实际生成的 EOS |
-| `--gamma`、`--start-layer`、`--m0` | Step 3 默认 γ 为 0、0.5、1、1.5，层号从 0 计，默认自第 8 层起。ICAE 基准为 128。SDCC 在 LongMemEval 用同题同倍率原生 Oracle 槽数，在 LoCoMo 默认 256 |
+| `--gamma`、`--start-layer`、`--m0` | Step 3 默认 γ 为 0、0.5、1、1.5，层号从 0 计，默认自第 8 层起。ICAE 基准为 128。SDCC 在 LongMemEval 用同题、同数据来源与同倍率的零干扰软槽数，在 LoCoMo 默认 256 |
 | `--unclamped-ratio`、`--demean-soft-values` | 默认平移量为 γ ln(max(M/M₀,1))。前一开关使用 γ ln(M/M₀)，后一开关在相同层对软槽 KV 缓存中的 V 逐 KV 头去均值 |
 
-ICAE 每场独立加原生特殊词元，按上游规则分成 `ceil(L/512)` 个近等长段，每段追加 128 个记忆槽，缓存 Writer 输出。同题同时间轴只拼接缓存块。Reader 使用官方系统模板、`[FT]`、问题和回答前导，整个预填和读出期间禁用 adapter，候选词表限制在原基座词表。完整 S 逐场分段可能引入额外槽。记录 Reader 额定窗口与输入加预算是否超过窗口，保留真实位置进行 RoPE 运算。
+ICAE 每场独立加原生特殊词元，按上游规则分成 `ceil(L/512)` 个近等长段，每段追加 128 个记忆槽，缓存 Writer 输出。同题同数据来源只拼接缓存块。Reader 使用官方系统模板、`[FT]`、问题和回答前导，整个预填和读出期间禁用 adapter，候选词表限制在原基座词表。完整 S 逐场分段可能引入额外槽。记录 Reader 额定窗口与输入加预算是否超过窗口，保留真实位置进行 RoPE 运算。
 
 SDCC 一次分词 `format_history` 拼接的整篇正文，保留字符 offset，并在末尾确保有 Writer EOS。整篇只经一次双向编码，直接将 projector 输出展开至 ChatML 模板的唯一占位符，解码器 LoRA 保持启用。固定倍率池化时，正文 token `t` 属于槽 `(pad_len+t)//pool_size`，其中 `pad_len=(-L)%pool_size`。上游动态池化从首个有效 token 分桶，最后一池可以较短。正文、特殊词元和共槽边界的归属见 `soft_inputs.py`。混合槽只计入一个注意力区域，触及核心正文的槽优先归证据。切片保真度按会话对齐公共槽数，保存逐槽余弦、L2 比以及每场完整切片均值的余弦。整段 L2 比分子与分母均使用各自去重后的全部证据槽，保留长短切片的长度差异。
 
@@ -152,10 +154,12 @@ SDCC 一次分词 `format_history` 拼接的整篇正文，保留字符 offset�
 
 运行目录为 `<output-root>/step<N>/<benchmark>/<method>/<checkpoint>/<run>/`。例如，两组 ICAE 的 Step 1 默认扫描分别写入 `step1/longmemeval/icae/mistral_7b_ft_icae/cr4_chronological_s/` 和 `step1/longmemeval/icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4/cr4_chronological_s/`。
 
+条件目录为 `{source}_d{distractors}_{variant}_g{gamma}`，例如 `s_d8_full_g0`、`oracle_d0_full_g0` 或 `locomo_dall_full_g0`。`condition.json` 中 `source` 为 `s`、`oracle` 或 `locomo`，`distractors` 为非负整数或 `"all"`。
+
 运行级 `plan.json` 和各条件的 `condition.json` 均记录 `method`、`checkpoint` 与 `model`，其中 `model` 取 `--model-path` 的末级目录名。每个条件保存逐题 `records.jsonl` 和完成后的 `predictions.jsonl`。区间均为零起点、左闭右开。Step 2 保留末层归一化后的首步查询向量。裁判保存 `details.jsonl` 与 `judge_summary.json`。汇总入口写出 `report/summary.json` 和 `report/report.md`。报告按 checkpoint 排序，配对差值限于同一运行。看板可叠加多个 checkpoint 的曲线，也可在微观探针和逐题对照中按方法与 checkpoint 选择。
 
-- **子断言 1**　按干扰档位读取可答题准确率、首步 EOS 率、预算耗尽复读率和 Δ_eos。首步 EOS 以生成 token 判断，Δ_eos 在允许的词表计算。复读要求耗尽预算且不同 token 三元组数占比小于 0.2。SDCC 同倍率比较整篇与剥离切片的生成表现，以及切片的向量保真度。
-- **子断言 2**　四区质量之和为 1。逐层记录各查询头在 `o_proj` 前的加权和平均 L2、投影后输出 L2、各 KV 头的 Value 均值偏置比，并按条件计算不同题目的末层隐状态两两余弦均值。对照同档位的 `full` 和 `text`。
+- **子断言 1**　按干扰会话数读取可答题准确率、首步 EOS 率、预算耗尽复读率和 Δ_eos。首步 EOS 以生成 token 判断，Δ_eos 在允许的词表计算。复读要求耗尽预算且不同 token 三元组数占比小于 0.2。SDCC 同倍率比较整篇与剥离切片的生成表现，以及切片的向量保真度。
+- **子断言 2**　四区质量之和为 1。逐层记录各查询头在 `o_proj` 前的加权和平均 L2、投影后输出 L2、各 KV 头的 Value 均值偏置比，并按条件计算不同题目的末层隐状态两两余弦均值。对照同一干扰会话数下的 `full` 和 `text`。
 - **子断言 3**　比较各 γ 与 0 的可答准确率、空串、复读、注意力恢复及 LoCoMo 官方 Token F1。护栏单列官方拒答成功率，可答题上的固定拒答模板命中率用于识别一律拒答的情形。LongMemEval 本地 Token F1 为辅助参考指标，准确率来自已完成的官方裁判判定。
 
 | 模块 | 职责 |

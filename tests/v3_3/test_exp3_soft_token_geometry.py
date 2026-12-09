@@ -491,7 +491,7 @@ def exp3_artifacts(tmp_path_factory):
             directory = run.run(Namespace(
                 method=method, model_path=Path(f"models/{method}-model"), checkpoint=Path(checkpoint),
                 ratio=None, manifest=base / "subset.json", benchmark_data=base, output_root=root,
-                levels=["0", "all"], clock="s", chunk_size=4, gram_device="cpu", max_questions=None,
+                levels=["0", "all"], source="s", chunk_size=4, gram_device="cpu", max_questions=None,
             ))
         assert len(backend.encoded) == len(questions) * 2
         folds = strict_json((directory / "plan.json").read_text(encoding="utf-8"))["folds"]
@@ -511,6 +511,9 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
     assert len(directories) == 2
     for directory in directories:
         plan = strict_json((directory / "plan.json").read_text(encoding="utf-8"))
+        condition_names = {"s_d0_full", "s_dall_full", "s_dall_text"}
+        assert plan["source"] == plan["args"]["source"] == "s"
+        assert plan["conditions"].keys() == condition_names
         folds = plan["folds"]
         assert len(folds) == 2 and not set(folds[0]) & set(folds[1])
         assert set(folds[0]) | set(folds[1]) == set(questions)
@@ -526,7 +529,7 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
             assert unique["hidden"]["p_pos"] is not None
         else:
             assert unique is None
-        assert len(geometry["conditions"]) == 3
+        assert geometry["conditions"].keys() == condition_names
         for name, spaces in geometry["conditions"].items():
             assert set(spaces) == {"hidden", "normed", "k_pre_rope", "v"}
             assert len(spaces["hidden"]) == 9
@@ -535,14 +538,16 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
                     evidence = layer["regions"]["evidence_soft"]
                     assert evidence["effective_rank_centered"] > 0
                     assert -1 <= evidence["fold_mean_cosine"] <= 1
-                    if name == "s_k0_full":
+                    if name == "s_d0_full":
                         assert layer["regions"]["distractor_soft"] is None
-        hidden_l0 = geometry["conditions"]["s_kall_full"]["hidden"][0]["regions"]["evidence_soft"]
+        hidden_l0 = geometry["conditions"]["s_dall_full"]["hidden"][0]["regions"]["evidence_soft"]
         assert hidden_l0["fold_mean_cosine"] == pytest.approx(1, abs=FP64_TOL)
-        assert hidden_l0["k0_vs_kall_mean_cosine"] == pytest.approx(1, abs=FP64_TOL)
+        assert hidden_l0["d0_vs_dall_mean_cosine"] == pytest.approx(1, abs=FP64_TOL)
         assert hidden_l0["cos_to_l0"] == pytest.approx(1, abs=FP64_TOL)
         for condition_path in directory.glob("*/condition.json"):
             condition = strict_json(condition_path.read_text(encoding="utf-8"))
+            assert condition == plan["conditions"][condition_path.parent.name]
+            assert condition["source"] == "s"
             rows = [strict_json(line) for line in condition_path.with_name("records.jsonl").read_text(
                 encoding="utf-8",
             ).splitlines()]
@@ -552,7 +557,7 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
                 assert row["question_id"] in folds[row["fold"]]
                 assert len(row["layers"]) == 9
                 assert row["layers"][0]["regions"]["evidence_soft"]["v_r_bias_debias_top4"] is not None
-                if condition["k"] == 0:
+                if condition["distractors"] == 0:
                     assert row["layers"][0]["regions"]["distractor_soft"] is None
                 else:
                     assert row["oos_excluded_sessions"] == [1]
@@ -570,10 +575,10 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
         ]
         assert paired["slices"]["L4–L6"]["ev_mass_raw"] == pytest.approx(sum(difference) / len(difference))
     report = (root / "report" / "report.md").read_text(encoding="utf-8")
-    assert "tiny-sdcc" in report and "tiny-icae" in report and "L8+" in report
+    assert all(label in report for label in ("tiny-sdcc", "tiny-icae", "L8+", "D=0", "D=all"))
 
 
-def test_cli_k0_only_one_question_has_no_opposite_fold_basis(tmp_path, monkeypatch):
+def test_cli_d0_only_one_question_has_no_opposite_fold_basis(tmp_path, monkeypatch):
     write_longmemeval_fixture(tmp_path)
     backend = TinyGeometryBackend("sdcc")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
@@ -581,12 +586,12 @@ def test_cli_k0_only_one_question_has_no_opposite_fold_basis(tmp_path, monkeypat
     run.main([
         "--method", "sdcc", "--model-path", "models/sdcc-model", "--checkpoint", "tiny-sdcc",
         "--manifest", str(tmp_path / "subset.json"), "--benchmark-data", str(tmp_path),
-        "--output-root", str(root), "--levels", "0", "--max-questions", "1",
+        "--output-root", str(root), "--source", "oracle", "--levels", "0", "--max-questions", "1",
     ])
     assert sorted(len(texts) for texts in backend.encoded) == [1, 3]
     directory = next(root.rglob("done.json")).parent
-    assert {p.parent.name for p in directory.glob("*/condition.json")} == {"s_k0_full"}
-    row = strict_json((directory / "s_k0_full" / "records.jsonl").read_text(encoding="utf-8"))
+    assert {p.parent.name for p in directory.glob("*/condition.json")} == {"oracle_d0_full"}
+    row = strict_json((directory / "oracle_d0_full" / "records.jsonl").read_text(encoding="utf-8"))
     assert row["question_id"] == "q0"
     evidence = row["layers"][0]["regions"]["evidence_soft"]
     assert evidence["v_r_bias_raw"] is not None
@@ -643,7 +648,7 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
             assert color["domain"] == dash["domain"] and len(color["domain"]) == 4
             for entry in summary["conditions"].values():
                 c = entry["condition"]
-                if c["k"] != "all":
+                if c["distractors"] != "all":
                     continue
                 index, = (i for i, label in enumerate(color["domain"])
                           if c["checkpoint"] in label and c["variant"] in label.split(" · "))
@@ -667,6 +672,7 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
         assert not any(word in rendered for word in forbidden)
 
     models, levels, variants = app.sidebar.multiselect
+    assert levels.label == "干扰会话数 D" and levels.options == ["D=all", "D=0"]
     models.set_value(models.value[:1])
     levels.set_value(["all"])
     variants.set_value(["text"])
@@ -675,13 +681,14 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
     encodings = [json.loads(chart.proto.spec)["layer"][0]["layer"][-1]["encoding"]
                  for chart in app.get("vega_lite_chart")]
     snr, = (item for item in encodings if item["y"]["title"] == "内容信噪比 SNR")
-    assert snr["color"]["scale"]["domain"] == ["k=all · text"]
+    assert snr["color"]["scale"]["domain"] == ["D=all · text"]
 
     app.sidebar.multiselect[0].set_value([]).run()
     assert not app.exception
     assert app.info and not app.get("vega_lite_chart")
 
     work = Path(probe.__file__).parent
-    files = [*work.glob("*.py"), *work.glob("scripts/*.sh"), Path(__file__), root / "report" / "report.md"]
+    files = [*work.glob("*.py"), *work.glob("scripts/*.sh"), work / "README.md",
+             Path(__file__), root / "report" / "report.md"]
     for path in files:
         assert not any(word in path.read_text(encoding="utf-8") for word in forbidden), path.name

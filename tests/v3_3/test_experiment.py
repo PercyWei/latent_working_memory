@@ -114,7 +114,7 @@ def run_cli(module, tmp_path, monkeypatch, options, method="sdcc", model="tiny",
 def test_longmemeval_cli_writes_scoreable_paired_conditions(tmp_path, monkeypatch, module):
     write_fixture(tmp_path)
     monkeypatch.setattr(experiment, "load_backend", lambda *args: TinyBackend())
-    options = ["--levels", "0", "all", "--ratio", "0.125", "--start-layer", "1"]
+    options = ["--source", "s", "--levels", "0", "all", "--ratio", "0.125", "--start-layer", "1"]
     if module is step3:
         options += ["--gamma", "0", "1"]
     run_cli(module, tmp_path, monkeypatch, options)
@@ -136,28 +136,29 @@ def test_longmemeval_cli_writes_scoreable_paired_conditions(tmp_path, monkeypatc
         assert rows[0]["m0"] == 2
         if module is not step1:
             assert len(rows[0]["layers"]) == 2
-        if settings["clock"] == "s":
+        if settings["source"] == "s":
             assert rows[0]["metadata"]["question_date"] == "2026/05/20"
     report = summarize(tmp_path / "output")
     assert len(report["runs"]) == len(conditions)
-    base = conditions["s_kall_full_g0"]
-    assert "oracle_k0_full_g0" in conditions
-    assert conditions["s_k0_full_g0"]["context"]["memory_tokens"] == 2
+    assert "source" in {pair["contrast"] for pair in report["paired"]}
+    base = conditions["s_dall_full_g0"]
+    assert "oracle_d0_full_g0" in conditions
+    assert conditions["s_d0_full_g0"]["context"]["memory_tokens"] == 2
     assert base["session_order"] == [0, 1, 2]
     if module is step1:
-        sliced = conditions["s_kall_slice_g0"]
+        sliced = conditions["s_dall_slice_g0"]
         assert sliced["regions"]["distractor_soft"] == []
         assert sliced["slice_fidelity"]["mean_slot_cosine"] == pytest.approx(1)
         assert sliced["context"]["memory_tokens"] == 2
     if module is step2:
-        assert conditions["s_kall_text_g0"]["regions"] == base["regions"]
+        assert conditions["s_dall_text_g0"]["regions"] == base["regions"]
         assert len(base["hidden_state"]) == 8
     if module is step3:
 
         def mass(row):
             return sum(row["layers"][1][k] for k in ("evidence_soft", "distractor_soft"))
 
-        assert mass(conditions["s_kall_full_g1"]) < mass(base)
+        assert mass(conditions["s_dall_full_g1"]) < mass(base)
 
 
 def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, monkeypatch):
@@ -171,10 +172,12 @@ def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, mo
                 f"{checkpoint}.safetensors")
         run = (tmp_path / "output/step1/longmemeval/icae" / checkpoint / "cr4_chronological_s")
         plan = json.loads((run / "plan.json").read_text())
-        condition_dir = run / "s_k2_full_g0"
+        condition_dir = run / "s_d2_full_g0"
         condition = json.loads((condition_dir / "condition.json").read_text())
         assert condition["checkpoint"] == plan["checkpoint"] == checkpoint
         assert condition["model"] == plan["model"] == model
+        assert condition["source"] == plan["args"]["source"] == "s"
+        assert condition["distractors"] == 2
         predictions = (condition_dir / "predictions.jsonl").read_text().splitlines()
         assert [json.loads(r)["question_id"] for r in predictions] == plan["question_ids"]
         assert plan["question_ids"] == [qid, "q_abs"]
@@ -239,8 +242,10 @@ def test_locomo_uses_one_history_and_native_category_scoring(tmp_path, monkeypat
     )
     assert backend.encoded == native_prefill.call_count == 1
     paths = list((tmp_path / "output").rglob("records.jsonl"))
-    assert len(paths) == 2
+    assert {path.parent.name for path in paths} == {"locomo_dall_full_g0", "locomo_dall_full_g1"}
     for path in paths:
+        condition = json.loads(path.with_name("condition.json").read_text())
+        assert (condition["source"], condition["distractors"]) == ("locomo", "all")
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         assert [r["metadata"]["category"] for r in rows] == [2, 3]
         assert all(r["m0"] == 256 and r["score"] == 1 for r in rows)
