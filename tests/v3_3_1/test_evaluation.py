@@ -42,6 +42,16 @@ def stage0_checkpoint(tmp_path, local_model):
 
 
 @pytest.fixture
+def stage_a_checkpoint(tmp_path, local_model):
+    config, tokenizer, backbone = local_model
+    config = replace(config, stage="stage_a", training=TrainingConfig.for_stage("stage_a"))
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
+    engine = TrainingEngine(model, "cpu")
+    engine.completed_steps = 3
+    return engine.save_checkpoint(tmp_path / "stage-a-run" / "train")
+
+
+@pytest.fixture
 def lm_data(tmp_path):
     path = tmp_path / "test" / "lm.jsonl"
     path.parent.mkdir()
@@ -250,6 +260,81 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert (lm_output / "summary.json").read_bytes() == lm_summary
 
 
+def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_data, monkeypatch):
+    data = tmp_path / "qa.jsonl"
+    rows = [
+        {
+            "id": f"qa-{i}", "source": "musique" if i % 2 else "hotpotqa",
+            "question": "Which " + "river " * (i + 1) + "?", "answer": "Nile",
+            "answer_aliases": ["the Nile"], "supporting_indices": [] if i == 1 else [0],
+            "native_paragraph_count": i + 1,
+            "paragraphs": [
+                {"title": f"Map {j}", "text": "The longest river here is the Nile. " * 2}
+                for j in range(i + 1)
+            ],
+        }
+        for i in range(5)
+    ]
+    write_rows(data, rows)
+    common = ["--checkpoint", str(stage_a_checkpoint), "--device", "cpu"]
+    argv = [*common, "--data", str(data), "--max-new-tokens", "5"]
+    single = qa.main([*argv, "--batch-size", "1", "--output-id", "qa-single"])
+    calls = []
+    generate = MemoryCoupledLatentLoopModel.prefill_generate_batch
+
+    def record_generate(model, samples, coarse_list, max_new_tokens=32, expanded_sets=None):
+        calls.append((len(samples), expanded_sets is not None))
+        if expanded_sets is not None:
+            assert list(expanded_sets) == [set(sample["evidence"]) for sample in samples]
+            assert all(expanded_sets)
+        return generate(model, samples, coarse_list, max_new_tokens, expanded_sets)
+
+    monkeypatch.setattr(MemoryCoupledLatentLoopModel, "prefill_generate_batch", record_generate)
+    batched = qa.main([*argv, "--batch-size", "4", "--output-id", "qa-batched"])
+    assert calls == [(4, False), (3, True), (1, False), (1, True)]
+
+    ref, actual = [assert_products(output, "qa", "# QA 生成样例\n\n") for output in (single, batched)]
+    assert [summary["inputs"]["batch_size"] for summary in (ref, actual)] == [1, 4]
+    for summary in (ref, actual):
+        assert summary["inputs"]["read_mode"] == "block_prefill"
+        assert summary["checkpoint"]["stage"] == "stage_a"
+        assert "ntp_token_share" not in summary["config"]
+    assert actual["by_source"].keys() == ref["by_source"].keys() == {"hotpotqa", "musique"}
+    metrics = {"samples", "em", "f1", "confidence", "margin", "easy_rate",
+               "ecr", "gold_em", "gold_f1", "gold_ecr"}
+    for group, expected_group in zip(
+        [actual["overall"], *actual["by_source"].values()],
+        [ref["overall"], *ref["by_source"].values()],
+        strict=True,
+    ):
+        assert group.keys() == metrics
+        assert group == pytest.approx(expected_group, rel=1e-5, abs=1e-5)
+
+    details = read_rows(batched / "details.jsonl")
+    assert [row["id"] for row in details] == [row["id"] for row in rows]
+    for row, expected_row in zip(details, read_rows(single / "details.jsonl"), strict=True):
+        assert {
+            "gold_prediction", "gold_em", "gold_f1", "gold_ecr", "ecr", "num_chunks", "evidence_chunks",
+        } <= row.keys()
+        assert row == pytest.approx(expected_row, rel=1e-5, abs=1e-5)
+        assert row["num_chunks"] > 0
+        assert row["evidence_chunks"] == sorted(set(row["evidence_chunks"]))
+        if row["id"] == "qa-1":
+            assert row["evidence_chunks"] == []
+            for key in ("prediction", "em", "f1", "ecr"):
+                assert row[f"gold_{key}"] == row[key]
+        else:
+            assert row["evidence_chunks"]
+            assert 0 < row["gold_ecr"] < row["ecr"]
+    qualitative = (batched / "qualitative.md").read_text(encoding="utf-8")
+    assert qualitative == (single / "qualitative.md").read_text(encoding="utf-8")
+    for label in ("零展开生成", "真值展开生成"):
+        assert qualitative.count(f"{label}\n\n<pre>") == len(rows)
+
+    with pytest.raises(ValueError, match="evaluation requires a stage0 checkpoint, got stage_a"):
+        lm.main([*common, "--data", str(lm_data)])
+
+
 @pytest.mark.parametrize("attention", ["sdpa", "eager"])
 @pytest.mark.parametrize("wrap_memory", [True, False])
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])
@@ -319,6 +404,40 @@ def test_batch_encoding_and_generation_match_single_rows(local_model, attention,
         assert tokens == ref_tokens
         assert logps == pytest.approx(ref_logps, rel=1e-5, abs=1e-5)
         assert margins == pytest.approx(ref_margins, rel=1e-5, abs=1e-5)
+
+
+@pytest.mark.parametrize("wrap_fine", [True, False])
+@torch.inference_mode()
+def test_prefill_generate_batch_with_expanded_sets_matches_single_rows(local_model, wrap_fine):
+    config, tokenizer, backbone = local_model
+    config = replace(
+        config, stage="stage_a", training=TrainingConfig.for_stage("stage_a"),
+        model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_fine=wrap_fine)),
+    )
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    samples = [
+        {"chunks": [Chunk((3, 4)), Chunk((5, 6, 7)), Chunk((8,))],
+         "system_ids": (9, 10), "question_ids": (11, 12)},
+        {"chunks": [Chunk((13,)), Chunk((14, 15, 16, 17))], "question_ids": (18,)},
+    ]
+    coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
+    expanded_sets = [{0, 2}, {0, 1}]
+    batched = model.prefill_generate_batch(samples, coarse, 5, expanded_sets=expanded_sets)
+    for sample, slots, expanded, result in zip(samples, coarse, expanded_sets, batched, strict=True):
+        memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()), slots)
+        reference = model._generate_with_scores(
+            model._view(memory, expanded), model._question(sample["question_ids"]), 5,
+        )
+        assert model.prefill_generate_batch([sample], [slots], 5, expanded_sets=[expanded]) == [reference]
+        tokens, logps, margins = result
+        ref_tokens, ref_logps, ref_margins = reference
+        assert tokens == ref_tokens
+        assert logps == pytest.approx(ref_logps, rel=1e-5, abs=1e-5)
+        assert margins == pytest.approx(ref_margins, rel=1e-5, abs=1e-5)
+
+    for invalid in ([{0}], [{-1}, set()], [set(), {2}]):
+        with pytest.raises(ValueError):
+            model.prefill_generate_batch(samples, coarse, 5, expanded_sets=invalid)
 
 
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])

@@ -4,7 +4,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from itertools import accumulate, chain, islice
+from itertools import chain, islice
 import random
 import re
 
@@ -720,27 +720,63 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     @torch.inference_mode()
     def prefill_generate_batch(
-        self, samples, coarse_list, max_new_tokens=32
+        self, samples, coarse_list, max_new_tokens=32, expanded_sets=None,
     ) -> list[tuple[list[int], list[float], list[float]]]:
         if self.config.stage == "stage0":
             raise ValueError(_BLOCK_PREFILL_STAGE_ERROR)
         if not samples:
             return []
+        if max_new_tokens < 1:
+            return [([], [], []) for _ in samples]
+        expanded_list = (
+            [set() for _ in samples] if expanded_sets is None else [set(indices) for indices in expanded_sets]
+        )
+        if len(expanded_list) != len(samples):
+            raise ValueError("expanded_sets must contain one set per sample")
+        if any(
+            not 0 <= j < len(sample["chunks"])
+            for sample, expanded in zip(samples, expanded_list, strict=True)
+            for j in expanded
+        ):
+            raise ValueError("expanded chunk index out of range")
         if len(samples) == 1:
             sample, = samples
             coarse, = coarse_list
+            expanded = expanded_list[0]
             memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
             return [self._generate_with_scores(
-                self._view(memory, set()), self._question(sample["question_ids"]), max_new_tokens,
+                self._view(memory, expanded), self._question(sample["question_ids"]), max_new_tokens,
             )]
 
         self._activate("decoder")
-        coarse_kv = []
-        coarse_slots = chain.from_iterable(coarse_list)
-        while units := [self.m4.coarse(c) for c in islice(coarse_slots, 256)]:
-            coarse_kv.extend(prefill_units(
-                self.decoder, units, [self.m4.coarse_drop_prefix] * len(units),
-            ))
+        coarse_kv = {}
+        coarse_slots = (
+            (i, j, coarse_list[i][j])
+            for i, sample in enumerate(samples)
+            for j in range(len(sample["chunks"]))
+            if j not in expanded_list[i]
+        )
+        while batch := list(islice(coarse_slots, 256)):
+            caches = prefill_units(
+                self.decoder, [self.m4.coarse(c) for _, _, c in batch],
+                [self.m4.coarse_drop_prefix] * len(batch),
+            )
+            coarse_kv.update(zip(((i, j) for i, j, _ in batch), caches, strict=True))
+            del caches
+        fine_kv = {}
+        fine_slots = (
+            (i, j, chunk.token_ids)
+            for i, sample in enumerate(samples)
+            for j, chunk in enumerate(sample["chunks"])
+            if j in expanded_list[i]
+        )
+        while batch := list(islice(fine_slots, 32)):
+            caches = prefill_units(
+                self.decoder, [self.m4.fine(self._embed(ids)) for _, _, ids in batch],
+                [self.m4.fine_drop_prefix] * len(batch),
+            )
+            fine_kv.update(zip(((i, j) for i, j, _ in batch), caches, strict=True))
+            del caches
 
         systems = [tuple(sample.get("system_ids", ())) for sample in samples]
         system_kv = {}
@@ -751,12 +787,17 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     system = torch.cat((system, self.m4.mem_start))
                 system_kv[sys_ids] = prefill_units(self.decoder, [system])
 
-        offsets = [0, *accumulate(map(len, coarse_list))]
         unit_groups = [
-            [*system_kv.get(sys_ids, ()), *coarse_kv[start:end]]
-            for sys_ids, start, end in zip(systems, offsets[:-1], offsets[1:], strict=True)
+            [
+                *system_kv.get(sys_ids, ()),
+                *(
+                    fine_kv[(i, j)] if j in expanded_list[i] else coarse_kv[(i, j)]
+                    for j in range(len(sample["chunks"]))
+                ),
+            ]
+            for i, (sample, sys_ids) in enumerate(zip(samples, systems, strict=True))
         ]
-        del coarse_kv, system_kv
+        del coarse_kv, fine_kv, system_kv
         ctx_lens = [sum(unit[0][0].size(2) for unit in units) for units in unit_groups]
         ctx_max = max(ctx_lens)
         padded_kv = []

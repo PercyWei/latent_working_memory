@@ -1,4 +1,4 @@
-"""独立评估 Stage 0 的零展开问答。"""
+"""独立评估 Stage 0 零展开问答和 Stage A 零展开与真值展开问答。"""
 
 import argparse
 from collections import defaultdict
@@ -13,14 +13,16 @@ import torch.distributed as dist
 
 from latent_working_memory.v3_1_1.io import write_json
 
+from ..chunking import honest_ecr
 from ..preparation.bucketing import score_coarse_answer
 from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
+from ..scoring import score_answer
 from ..training.samples import pack_qa
 from ._common import (
     add_common_arguments,
     base_summary,
     gather_ordered_rows,
-    load_stage0_model,
+    load_eval_model,
     mean,
     prepare_output_dir,
     resolve_checkpoint,
@@ -34,16 +36,40 @@ def default_qa_output_id(data_path: str | Path) -> str:
     return validate_output_id(path.parent.name if path.stem.casefold() == "qa" else path.stem)
 
 
+def _decode_prediction(tokenizer, tokens, eos_ids):
+    end = len(tokens)
+    while end and tokens[end - 1] in eos_ids:
+        end -= 1
+    return tokenizer.decode(tokens[:end], skip_special_tokens=True).strip()
+
+
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
     samples = [sample for _, _, sample in batch]
     coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-    decoded = model.causal_generate_batch(samples, coarse, max_new_tokens)
-    for (index, row, _), (generated, logps, margins) in zip(batch, decoded, strict=True):
+    stage0 = model.config.stage == "stage0"
+    if stage0:
+        decoded = model.causal_generate_batch(samples, coarse, max_new_tokens)
+    else:
+        decoded = model.prefill_generate_batch(samples, coarse, max_new_tokens)
+        expanded_sets = [set(sample.get("evidence", ())) for sample in samples]
+        expand_indices = [k for k, expanded in enumerate(expanded_sets) if expanded]
+        gold_decoded = decoded.copy()
+        if expand_indices:
+            expanded_decoded = model.prefill_generate_batch(
+                [samples[k] for k in expand_indices], [coarse[k] for k in expand_indices],
+                max_new_tokens, expanded_sets=[expanded_sets[k] for k in expand_indices],
+            )
+            for k, result in zip(expand_indices, expanded_decoded, strict=True):
+                gold_decoded[k] = result
+        eos_ids = model._stop_token_ids()
+        model_config = model.config.model
+
+    for k, ((index, row, sample), (generated, logps, margins)) in enumerate(zip(batch, decoded, strict=True)):
         references = [row["answer"], *row.get("answer_aliases", [])]
         scored = score_coarse_answer(
             model, tokenizer, row, None, None, generated, token_logps=logps, token_margins=margins,
         )
-        yield {
+        detail = {
             "index": index,
             "id": row["id"],
             "source": row["source"],
@@ -51,14 +77,35 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
             "references": references,
             **scored,
         }
+        if not stage0:
+            chunks = sample["chunks"]
+            evidence = expanded_sets[k]
+            gold_prediction = _decode_prediction(tokenizer, gold_decoded[k][0], eos_ids)
+            gold_f1, gold_em = score_answer(gold_prediction, references)
+            extra_tokens = len(sample.get("system_ids", ())) + 2 * int(model_config.wrapping.wrap_memory)
+            ecr, gold_ecr = (
+                honest_ecr(
+                    chunks, expanded, coarse_tokens=model_config.coarse_unit_tokens,
+                    extra_tokens=extra_tokens, wrap_fine=model_config.wrapping.wrap_fine,
+                ) if chunks else None
+                for expanded in (set(), evidence)
+            )
+            detail.update(
+                num_chunks=len(chunks), evidence_chunks=sorted(evidence), ecr=ecr,
+                gold_prediction=gold_prediction, gold_em=gold_em, gold_f1=gold_f1, gold_ecr=gold_ecr,
+            )
+        yield detail
 
 
-def _summarize_qa(rows):
-    return {
+def _summarize_qa(rows, *, stage="stage0"):
+    summary = {
         "samples": len(rows),
         **{metric: mean(rows, metric) for metric in ("em", "f1", "confidence", "margin")},
         "easy_rate": mean(rows, "easy"),
     }
+    if stage != "stage0":
+        summary.update({metric: mean(rows, metric) for metric in ("ecr", "gold_em", "gold_f1", "gold_ecr")})
+    return summary
 
 
 def _evaluate(args, checkpoint, data_path, output, output_id, device):
@@ -75,7 +122,8 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     first_row = next(rows, None)
     if first_row is None:
         raise ValueError(f"no QA samples in {data_path}")
-    model, tokenizer, config, step = load_stage0_model(checkpoint, device)
+    model, tokenizer, config, step = load_eval_model(checkpoint, device, allowed_stages=("stage0", "stage_a"))
+    read_mode = "causal" if config.stage == "stage0" else "block_prefill"
     indexed_rows = ((i, row) for i, row in enumerate(chain((first_row,), rows)) if i % world == rank)
 
     def prepare(item):
@@ -106,11 +154,11 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "max_tokens": args.max_tokens,
         "max_new_tokens": args.max_new_tokens,
         "batch_size": args.batch_size,
-        "read_mode": "causal",
+        "read_mode": read_mode,
     })
-    summary["overall"] = _summarize_qa(results)
+    summary["overall"] = _summarize_qa(results, stage=config.stage)
     summary["by_source"] = {
-        source: _summarize_qa(rows) for source, rows in sorted(by_source.items())
+        source: _summarize_qa(rows, stage=config.stage) for source, rows in sorted(by_source.items())
     }
 
     prepare_output_dir(output, [checkpoint, data_path], args.overwrite)
@@ -123,7 +171,11 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
             stream.write(f"### 样本 {row['index']}\n\n<pre>{escape(row['question'])}</pre>\n\n")
             references = "\n".join(row["references"])
             stream.write(f"参考\n\n<pre>{escape(references)}</pre>\n\n")
-            stream.write(f"生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
+            if config.stage == "stage0":
+                stream.write(f"生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
+            else:
+                stream.write(f"零展开生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
+                stream.write(f"真值展开生成\n\n<pre>{escape(row['gold_prediction'])}</pre>\n\n")
     write_json(output / "summary.json", summary)
     print(
         f"[eval-qa] done samples={len(results):,} saved={output} ({time.perf_counter() - started:.1f}s)",

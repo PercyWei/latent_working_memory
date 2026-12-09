@@ -44,7 +44,7 @@ QA_METRICS = {
 }
 
 
-def _write_eval(directory, task, step, run, *, details=True):
+def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
     if task == "lm":
         sources = ("fineweb", "wikipedia")
         summary_metrics = {**LM_METRICS, **AE_METRICS, "ae_gen_samples": 2}
@@ -71,6 +71,19 @@ def _write_eval(directory, task, step, run, *, details=True):
             "easy": easy,
             **answer_metrics,
         }
+        if stage == "stage_a":
+            gold_scores = {"gold_em": float(easy), "gold_f1": 1.0 if easy else 0.2, "ecr": 8.0, "gold_ecr": 2.5}
+            summary_metrics = {**QA_METRICS, **gold_scores}
+            row.update({
+                **gold_scores,
+                "em": 0.0,
+                "f1": 0.2,
+                "easy": False,
+                "prediction": "Coarse prediction",
+                "gold_prediction": "Reference City" if easy else f"Gold view from {run}",
+                "num_chunks": 4,
+                "evidence_chunks": [1],
+            })
     encoding = (
         {"pooling_type": "gist", "num_coarse_tokens": 64, "mask_type": "chunk_independent"}
         if run == "run2"
@@ -81,14 +94,14 @@ def _write_eval(directory, task, step, run, *, details=True):
     summary = {
         "task": task,
         "output_id": directory.name,
-        "checkpoint": {"path": checkpoint_path, "step": step, "stage": "stage0"},
+        "checkpoint": {"path": checkpoint_path, "step": step, "stage": stage},
         "config": {"encoding": {**encoding, "max_chunk_tokens": 512}},
         "inputs": {"data": f"/remote/data/{directory.name}.jsonl"},
         "overall": {"samples": len(sources), **summary_metrics},
         "by_source": {source: {"samples": 1, **summary_metrics} for source in sources},
     }
     if task == "qa":
-        summary["inputs"]["read_mode"] = "causal"
+        summary["inputs"]["read_mode"] = "causal" if stage == "stage0" else "block_prefill"
     directory.mkdir(parents=True)
     (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
     if details:
@@ -444,6 +457,56 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.run()
     assert not app.exception and not app.get("vega_lite_chart")
     assert app.info
+
+
+def test_dashboard_renders_stage_a_qa_views(tmp_path):
+    single_step = _write_eval(
+        tmp_path / "run2/eval/global_step_100/qa_test", "qa", 100, "run2", stage="stage_a",
+    )
+    _write_eval(tmp_path / "run2/eval/global_step_200/qa_test", "qa", 200, "run2", stage="stage_a")
+    _write_eval(tmp_path / "run10/eval/global_step_100/qa_test", "qa", 100, "run10", stage="stage_a")
+
+    app = _app(single_step)
+    assert not app.exception
+    assert app.title[0].value == "v3.3.1 评估看板"
+    charts = _chart_specs(app)
+    assert [spec["description"] for spec in charts] == ["问答 EM / F1", "粗读诊断", "有效压缩率（ECR）"]
+    assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in charts)
+    assert [row["category"] for row in _chart_data(charts[0])] == [
+        "真值展开 EM", "真值展开 F1", "零展开 EM", "零展开 F1",
+    ]
+    assert [row["category"] for row in _chart_data(charts[2])] == ["零展开 ECR", "真值展开 ECR"]
+    ecr_bar = next(layer["encoding"] for layer in charts[2]["layer"] if layer["mark"] == "bar")
+    assert "format" not in (ecr_bar["y"].get("axis") or {})
+
+    captions = [caption.value for caption in app.caption]
+    assert "run2 · 零展开" in captions
+    assert "run2 · 真值展开" in captions
+    assert [block.value for block in app.code] == [
+        "Reference City\nReference", "Coarse prediction", "Reference City",
+    ]
+    details = app.dataframe[1].value
+    assert list(details.columns) == [
+        "run", "step", "EM", "F1", "confidence", "margin", "easy", "Gold EM", "Gold F1", "ECR", "Gold ECR",
+    ]
+    assert details.loc[0, ["EM", "Gold EM", "ECR", "Gold ECR"]].to_list() == [0.0, 1.0, 8.0, 2.5]
+
+    app.selectbox("qa-sample-status:qa_test").select("仅看答错").run()
+    assert not app.exception and any("没有题目" in block.value for block in app.info)
+
+    app = _app(tmp_path)
+    assert not app.exception
+    charts = _chart_specs(app)
+    assert [spec["description"] for spec in charts] == [
+        "真值展开 EM", "真值展开 F1", "零展开 EM", "零展开 F1",
+        "Easy rate", "Confidence", "Margin", "零展开 ECR", "真值展开 ECR",
+    ]
+    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in charts)
+
+    status = app.selectbox("qa-sample-status:qa_test")
+    for option in ("仅看答错", "仅看分歧"):
+        status.select(option).run()
+        assert not app.exception and any(widget.label == "题目" for widget in app.selectbox)
 
 
 @pytest.mark.parametrize("exists", [True, False])

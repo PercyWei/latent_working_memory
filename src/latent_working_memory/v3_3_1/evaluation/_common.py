@@ -38,7 +38,7 @@ def resolve_checkpoint(path: str | Path) -> Path:
             if (match := _CHECKPOINT_STEP.fullmatch(candidate.parent.name)) and candidate.is_file():
                 candidates.append((int(match[1]), candidate))
     if not candidates:
-        raise FileNotFoundError(f"no Stage 0 checkpoint state.pt found at {path}")
+        raise FileNotFoundError(f"no checkpoint state.pt found at {path}")
     return max(candidates, key=lambda item: item[0])[1].resolve()
 
 
@@ -167,11 +167,11 @@ def run_distributed_evaluation(args, module_name, argv, checkpoint, data_path, o
     return target.output
 
 
-def load_stage0_model(checkpoint, device):
+def load_eval_model(checkpoint, device, allowed_stages=("stage0",)):
     state = torch.load(checkpoint, weights_only=False, map_location="cpu")
     config = config_from_dict(state["config"])
-    if config.stage != "stage0":
-        raise ValueError("evaluation requires a stage0 checkpoint")
+    if config.stage not in allowed_stages:
+        raise ValueError(f"evaluation requires a {' or '.join(allowed_stages)} checkpoint, got {config.stage}")
     if device.type == "cuda":
         config = replace(config, compute=replace(
             config.compute, dtype="bfloat16", attention_implementation="flash_attention_2",
@@ -181,6 +181,10 @@ def load_stage0_model(checkpoint, device):
     model.load_trainable_state_dict(state["model"])
     model.eval()
     return model, tokenizer, config, state["step"]
+
+
+def load_stage0_model(checkpoint, device):
+    return load_eval_model(checkpoint, device, allowed_stages=("stage0",))
 
 
 def gather_ordered_rows(local_rows):
@@ -214,7 +218,7 @@ def base_summary(task, output_id, checkpoint, step, config, model, inputs_dict):
             "model_name_or_path": config.model_name_or_path,
             "encoding": asdict(config.model.encoding),
             "wrapping": asdict(config.model.wrapping),
-            "ntp_token_share": config.training.objective.ntp_token_share,
+            **({"ntp_token_share": config.training.objective.ntp_token_share} if config.stage == "stage0" else {}),
             "seed": config.seed,
             "dtype": config.compute.dtype,
             "attention_implementation": model.decoder.config._attn_implementation,
