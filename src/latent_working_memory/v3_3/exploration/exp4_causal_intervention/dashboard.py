@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter, defaultdict
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -15,10 +14,7 @@ from latent_working_memory.dashboard_charts import (
     interactive_line_chart_spec,
     render_vega_chart,
 )
-from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
-    _hex,
-    _series_hue,
-)
+from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import _hex
 from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import REGION_LABELS
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention import (
     EXPERIMENT_ARTIFACT_ROOT,
@@ -36,13 +32,19 @@ VIEWS = (
 )
 DISTRACTOR_LABELS = {0: "D=0 (d0)", "all": "D=all (dall)"}
 PRESET_ORDER = {name: index for index, name in enumerate(PRESETS)}
-FAMILY_STYLES = {
-    "baseline": (0.00, 0.40, (1, 0)),
-    "norm_scale": (0.09, 0.48, (8, 3)),
-    "l0_ablation": (-0.11, 0.45, (3, 3)),
-    "v_only": (0.05, 0.46, (6, 4)),
-    "k_only": (-0.05, 0.42, (2, 3)),
-    "kv_joint": (0.15, 0.44, (8, 3, 2, 3)),
+PRESET_COLORS = {
+    "baseline": (0.60, 0.30, 0.16, 0.0),
+    "norm_scale": (0.09, 0.44, 0.84, 0.0),
+    "residual": (0.74, 0.45, 0.68, 0.0),
+    "static": (0.77, 0.54, 0.46, 0.0),
+    "v_l0_6": (0.59, 0.46, 0.78, -0.025),
+    "v_all": (0.63, 0.35, 0.78, -0.025),
+    "k_l0": (0.47, 0.41, 0.72, -0.02),
+    "k_l0_6": (0.44, 0.31, 0.74, -0.02),
+    "k_l0_mean_only": (0.26, 0.42, 0.62, -0.02),
+    "k_l0_6_mean_only": (0.24, 0.34, 0.60, -0.02),
+    "kv_l0_6": (0.99, 0.46, 0.78, 0.025),
+    "kv_all": (0.95, 0.35, 0.78, 0.025),
 }
 JUDGE_LABELS = {
     "judge_overall_acc": "总准确率",
@@ -306,12 +308,14 @@ def _condition_order(condition):
             target if target is not None else 0.0)
 
 
-def _family(preset):
-    if preset.l0_mode != "none":
-        return "norm_scale" if preset.l0_mode == "norm_scale" else "l0_ablation"
-    if preset.v_mode != "none":
-        return "kv_joint" if preset.k_mode != "none" else "v_only"
-    return "k_only" if preset.k_mode != "none" else "baseline"
+def _run_style(run_tag):
+    if "screen" in run_tag:
+        return 0.09, 0.52, (2, 2)
+    if run_tag.startswith("dall"):
+        return 0.00, 1.00, (1, 0)
+    if run_tag.startswith("d0"):
+        return 0.16, 0.80, (6, 3)
+    return 0.08, 0.72, (4, 2, 1, 2)
 
 
 def _model_label(condition):
@@ -387,19 +391,19 @@ def _series_styles(entries):
     for entry in sorted(entries, key=lambda item: (_condition_order(item["condition"]), item["id"])):
         condition = entry["condition"]
         key = entry["id"]
-        preset = PRESETS[condition["name"]]
-        offset, lightness, dash = FAMILY_STYLES[_family(preset)]
-        hue = _series_hue(condition["method"], condition["checkpoint"], condition["compression"])
-        strength = min(condition["lambda_v"], condition["lambda_k"])
-        shade, saturation, gap = hashlib.sha256(key.encode()).digest()[:3]
-        color = _hex(hue + offset, lightness + 0.09 * (1 - strength) + 0.08 * shade / 255,
-                     saturation=0.61 + 0.14 * saturation / 255)
-        if dash != (1, 0):
-            dash = (*dash[:-1], dash[-1] + gap % 4)
-        while color in used:
+        run_tag = entry.get("run_tag") or Path(key).parent.name
+        weakness = 1.0 - min(condition["lambda_v"], condition["lambda_k"])
+        hue, lightness, saturation, hue_shift = PRESET_COLORS[condition["name"]]
+        light_delta, sat_scale, dash = _run_style(run_tag)
+        color = _hex(
+            hue + hue_shift * weakness,
+            min(0.74, max(0.22, lightness + 0.12 * weakness + light_delta)),
+            saturation=min(0.92, max(0.10, saturation * sat_scale)),
+        )
+        while (color, dash) in used:
             color = f"#{(int(color[1:], 16) + 1) % 0x1000000:06x}"
-        styles[key] = color, dash
-        used.add(color)
+        styles[key] = (color, dash)
+        used.add((color, dash))
     return styles
 
 
