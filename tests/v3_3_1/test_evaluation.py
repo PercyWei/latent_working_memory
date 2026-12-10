@@ -1,6 +1,7 @@
 """用本地微型 Qwen3 验证独立评估入口与产物归属。"""
 
 from dataclasses import replace
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -224,25 +225,28 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert list(summary["by_source"]) == ["hotpotqa", "musique"]
     details = read_rows(output / "details.jsonl")
     assert [detail["id"] for detail in details] == ["m1", "h1"]
-    metrics = ("em", "f1", "confidence", "margin")
+    metrics = ("zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin")
     for detail in details:
         assert detail.keys() == {
-            "index", "id", "source", "question", "references", "prediction", "easy", *metrics,
+            "index", "id", "source", "question", "references", "zero_expand_prediction", "zero_expand_easy", *metrics,
         }
         group = summary["by_source"][detail["source"]]
         assert group == {
             "samples": 1,
             **{metric: detail[metric] for metric in metrics},
-            "easy_rate": float(detail["easy"]),
+            "zero_expand_easy_rate": float(detail["zero_expand_easy"]),
         }
     assert summary["overall"] == pytest.approx({
         "samples": 2,
         **{
             metric: sum(group[metric] for group in summary["by_source"].values()) / 2
-            for metric in (*metrics, "easy_rate")
+            for metric in (*metrics, "zero_expand_easy_rate")
         },
     })
-    assert (output / "qualitative.md").read_text().count("生成\n\n<pre>") == 2
+    qualitative = (output / "qualitative.md").read_text(encoding="utf-8")
+    assert qualitative.count("\n生成\n\n<pre>") == 2
+    for detail in details:
+        assert f"\n生成\n\n<pre>{escape(detail['zero_expand_prediction'])}</pre>" in qualitative
 
     ext_output = step_dir / "musique-dev-ext"
     assert qa.main([*common, "--data", str(ext)]) == ext_output
@@ -300,8 +304,10 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
         assert summary["checkpoint"]["stage"] == "stage_a"
         assert "ntp_token_share" not in summary["config"]
     assert actual["by_source"].keys() == ref["by_source"].keys() == {"hotpotqa", "musique"}
-    metrics = {"samples", "em", "f1", "confidence", "margin", "easy_rate",
-               "ecr", "gold_em", "gold_f1", "gold_ecr"}
+    metrics = {
+        "samples", "zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin",
+        "zero_expand_easy_rate", "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+    }
     for group, expected_group in zip(
         [actual["overall"], *actual["by_source"].values()],
         [ref["overall"], *ref["by_source"].values()],
@@ -313,23 +319,28 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
     details = read_rows(batched / "details.jsonl")
     assert [row["id"] for row in details] == [row["id"] for row in rows]
     for row, expected_row in zip(details, read_rows(single / "details.jsonl"), strict=True):
-        assert {
-            "gold_prediction", "gold_em", "gold_f1", "gold_ecr", "ecr", "num_chunks", "evidence_chunks",
-        } <= row.keys()
+        assert row.keys() == {
+            "index", "id", "source", "question", "references", "num_chunks", "evidence_chunks",
+            "zero_expand_prediction", "zero_expand_f1", "zero_expand_em", "zero_expand_confidence",
+            "zero_expand_margin", "zero_expand_easy", "zero_expand_ecr",
+            "gold_expand_prediction", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+        }
         assert row == pytest.approx(expected_row, rel=1e-5, abs=1e-5)
         assert row["num_chunks"] > 0
         assert row["evidence_chunks"] == sorted(set(row["evidence_chunks"]))
         if row["id"] == "qa-1":
             assert row["evidence_chunks"] == []
             for key in ("prediction", "em", "f1", "ecr"):
-                assert row[f"gold_{key}"] == row[key]
+                assert row[f"gold_expand_{key}"] == row[f"zero_expand_{key}"]
         else:
             assert row["evidence_chunks"]
-            assert 0 < row["gold_ecr"] < row["ecr"]
+            assert 0 < row["gold_expand_ecr"] < row["zero_expand_ecr"]
     qualitative = (batched / "qualitative.md").read_text(encoding="utf-8")
     assert qualitative == (single / "qualitative.md").read_text(encoding="utf-8")
-    for label in ("零展开生成", "真值展开生成"):
+    for label, key in (("零展开生成", "zero_expand_prediction"), ("真值展开生成", "gold_expand_prediction")):
         assert qualitative.count(f"{label}\n\n<pre>") == len(rows)
+        for row in details:
+            assert f"{label}\n\n<pre>{escape(row[key])}</pre>" in qualitative
 
     with pytest.raises(ValueError, match="evaluation requires a stage0 checkpoint, got stage_a"):
         lm.main([*common, "--data", str(lm_data)])

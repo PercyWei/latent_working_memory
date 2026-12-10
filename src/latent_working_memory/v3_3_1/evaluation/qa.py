@@ -102,15 +102,15 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
             "source": row["source"],
             "question": row["question"],
             "references": references,
-            **scored,
+            **{f"zero_expand_{metric}": value for metric, value in scored.items()},
         }
         if not stage0:
             chunks = sample["chunks"]
             evidence = expanded_sets[k]
-            gold_prediction = _decode_prediction(tokenizer, gold_decoded[k][0], eos_ids)
-            gold_f1, gold_em = score_answer(gold_prediction, references)
+            gold_expand_prediction = _decode_prediction(tokenizer, gold_decoded[k][0], eos_ids)
+            gold_expand_f1, gold_expand_em = score_answer(gold_expand_prediction, references)
             extra_tokens = len(sample.get("system_ids", ())) + 2 * int(model_config.wrapping.wrap_memory)
-            ecr, gold_ecr = (
+            zero_expand_ecr, gold_expand_ecr = (
                 honest_ecr(
                     chunks, expanded, coarse_tokens=model_config.coarse_unit_tokens,
                     extra_tokens=extra_tokens, wrap_fine=model_config.wrapping.wrap_fine,
@@ -118,8 +118,9 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
                 for expanded in (set(), evidence)
             )
             detail.update(
-                num_chunks=len(chunks), evidence_chunks=sorted(evidence), ecr=ecr,
-                gold_prediction=gold_prediction, gold_em=gold_em, gold_f1=gold_f1, gold_ecr=gold_ecr,
+                num_chunks=len(chunks), evidence_chunks=sorted(evidence),
+                zero_expand_ecr=zero_expand_ecr, gold_expand_prediction=gold_expand_prediction,
+                gold_expand_em=gold_expand_em, gold_expand_f1=gold_expand_f1, gold_expand_ecr=gold_expand_ecr,
             )
         yield detail
 
@@ -127,11 +128,15 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
 def _summarize_qa(rows, *, stage="stage0"):
     summary = {
         "samples": len(rows),
-        **{metric: mean(rows, metric) for metric in ("em", "f1", "confidence", "margin")},
-        "easy_rate": mean(rows, "easy"),
+        **{metric: mean(rows, metric) for metric in (
+            "zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin",
+        )},
+        "zero_expand_easy_rate": mean(rows, "zero_expand_easy"),
     }
     if stage != "stage0":
-        summary.update({metric: mean(rows, metric) for metric in ("ecr", "gold_em", "gold_f1", "gold_ecr")})
+        summary.update({metric: mean(rows, metric) for metric in (
+            "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+        )})
     return summary
 
 
@@ -201,10 +206,10 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
             references = "\n".join(row["references"])
             stream.write(f"参考\n\n<pre>{escape(references)}</pre>\n\n")
             if config.stage == "stage0":
-                stream.write(f"生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
+                stream.write(f"生成\n\n<pre>{escape(row['zero_expand_prediction'])}</pre>\n\n")
             else:
-                stream.write(f"零展开生成\n\n<pre>{escape(row['prediction'])}</pre>\n\n")
-                stream.write(f"真值展开生成\n\n<pre>{escape(row['gold_prediction'])}</pre>\n\n")
+                stream.write(f"零展开生成\n\n<pre>{escape(row['zero_expand_prediction'])}</pre>\n\n")
+                stream.write(f"真值展开生成\n\n<pre>{escape(row['gold_expand_prediction'])}</pre>\n\n")
     write_json(output / "summary.json", summary)
     print(
         f"[eval-qa] done samples={len(results):,} saved={output} ({time.perf_counter() - started:.1f}s)",

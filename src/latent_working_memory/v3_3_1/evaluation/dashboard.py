@@ -65,12 +65,16 @@ LM_GEOMETRY_TRENDS = (
     ("intra_chunk_cos", "块内余弦相似度", False, ()),
 )
 LM_TRENDS = (*LM_QUALITY_LOSS_TRENDS, *LM_GEOMETRY_TRENDS)
-QA_SCORES = {"em": "EM", "f1": "F1"}
-QA_DIAGNOSTICS = {"easy_rate": "Easy rate", "confidence": "Confidence", "margin": "Margin"}
-QA_STAGE_A_SCORES = {
-    "gold_em": "真值展开 EM", "gold_f1": "真值展开 F1", "em": "零展开 EM", "f1": "零展开 F1",
+QA_SCORES = {"zero_expand_em": "零展开 EM", "zero_expand_f1": "零展开 F1"}
+QA_DIAGNOSTICS = {
+    "zero_expand_easy_rate": "零展开 Easy rate",
+    "zero_expand_confidence": "零展开 Confidence",
+    "zero_expand_margin": "零展开 Margin",
 }
-QA_ECR = {"ecr": "零展开 ECR", "gold_ecr": "真值展开 ECR"}
+QA_STAGE_A_SCORES = {
+    "gold_expand_em": "真值展开 EM", "gold_expand_f1": "真值展开 F1", **QA_SCORES,
+}
+QA_ECR = {"zero_expand_ecr": "零展开 ECR", "gold_expand_ecr": "真值展开 ECR"}
 
 
 def parse_args(argv=None):
@@ -178,7 +182,7 @@ def discover_eval_entries(input_paths):
             or any(not isinstance(summary.get(key), dict) for key in _SUMMARY_MAPPINGS)
             or not isinstance(summary["config"].get("encoding", {}), dict)
             or (summary["task"] == "qa"
-                and not isinstance(summary["overall"].get("em"), (int, float)))
+                and not isinstance(summary["overall"].get("zero_expand_em"), (int, float)))
         ):
             continue
         checkpoint = summary["checkpoint"]
@@ -391,16 +395,16 @@ def _render_qa_charts(entries, colors, history):
     sources = _sources(history or entries)
     output_id = entries[0]["output_id"]
     overall = [entry["summary"]["overall"] for entry in (history or entries)]
-    has_gold = any("gold_em" in metrics for metrics in overall)
-    has_ecr = any("ecr" in metrics or "gold_ecr" in metrics for metrics in overall)
+    has_gold = any("gold_expand_em" in metrics for metrics in overall)
+    has_ecr = any("zero_expand_ecr" in metrics or "gold_expand_ecr" in metrics for metrics in overall)
     with st.container(border=True):
         st.subheader("问答质量与诊断")
         source = _source_scope(sources, f"qa-metrics-source:{output_id}")
         if history:
             if has_gold:
                 metric_groups = [
-                    ({metric: QA_STAGE_A_SCORES[metric] for metric in ("gold_em", "gold_f1")}, True),
-                    ({metric: QA_STAGE_A_SCORES[metric] for metric in QA_SCORES}, True),
+                    ({metric: QA_STAGE_A_SCORES[metric] for metric in ("gold_expand_em", "gold_expand_f1")}, True),
+                    (QA_SCORES, True),
                     (QA_DIAGNOSTICS, True),
                 ]
                 if has_ecr:
@@ -588,11 +592,15 @@ def _qa_status_matches(rows, status):
     if status == "全部":
         return True
     if status == "仅看 easy":
-        return any(row["easy"] for row in rows.values())
+        return any(row["zero_expand_easy"] for row in rows.values())
     if status == "仅看答错":
-        return any((row["gold_em"] if "gold_em" in row else row["em"]) == 0 for row in rows.values())
+        return any(
+            (row["gold_expand_em"] if "gold_expand_em" in row else row["zero_expand_em"]) == 0
+            for row in rows.values()
+        )
     return len({
-        (row["prediction"], row["em"], row.get("gold_prediction"), row.get("gold_em"))
+        (row["zero_expand_prediction"], row["zero_expand_em"],
+         row.get("gold_expand_prediction"), row.get("gold_expand_em"))
         for row in rows.values()
     }) > 1
 
@@ -613,7 +621,7 @@ def render_qa_samples(runs, *, output_id):
             key=f"qa-sample-source:{scope}",
         )
         error_help = "答错指至少一个预测的 EM 为 0。"
-        if any("gold_em" in _stats(entry) for entry in entries):
+        if any("gold_expand_em" in _stats(entry) for entry in entries):
             error_help = "答错指至少一个 run 的 EM 为 0（有真值展开时使用真值展开 EM）。"
         status = status_col.selectbox(
             "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
@@ -641,7 +649,7 @@ def render_qa_samples(runs, *, output_id):
         _show_references("参考答案", {
             run: "\n".join(row["references"]) for run, row in selected.items()
         })
-        has_gold = any("gold_em" in answer for answer in selected.values())
+        has_gold = any("gold_expand_em" in answer for answer in selected.values())
         table = []
         for entry in entries:
             run = entry["run_name"]
@@ -650,21 +658,27 @@ def render_qa_samples(runs, *, output_id):
                 st.text("该 run 没有此题的回答记录。")
                 continue
             answer = selected[run]
-            has_gold_prediction = "gold_prediction" in answer
+            has_gold_prediction = "gold_expand_prediction" in answer
             st.caption(f"{run} · 零展开" if has_gold_prediction else run)
-            st.code(answer["prediction"] or "（空回答）", language=None, wrap_lines=True)
+            st.code(answer["zero_expand_prediction"] or "（空回答）", language=None, wrap_lines=True)
             if has_gold_prediction:
                 st.caption(f"{run} · 真值展开")
-                st.code(answer["gold_prediction"] or "（空回答）", language=None, wrap_lines=True)
+                st.code(answer["gold_expand_prediction"] or "（空回答）", language=None, wrap_lines=True)
             metrics = {
-                "run": run, "step": entry["step"], "EM": answer["em"], "F1": answer["f1"],
-                "confidence": answer.get("confidence"), "margin": answer.get("margin"),
-                "easy": answer.get("easy"),
+                "run": run,
+                "step": entry["step"],
+                "zero_expand_em": answer["zero_expand_em"],
+                "zero_expand_f1": answer["zero_expand_f1"],
+                "zero_expand_confidence": answer["zero_expand_confidence"],
+                "zero_expand_margin": answer["zero_expand_margin"],
+                "zero_expand_easy": answer["zero_expand_easy"],
             }
             if has_gold:
                 metrics.update({
-                    "Gold EM": answer.get("gold_em"), "Gold F1": answer.get("gold_f1"),
-                    "ECR": answer.get("ecr"), "Gold ECR": answer.get("gold_ecr"),
+                    "gold_expand_em": answer.get("gold_expand_em"),
+                    "gold_expand_f1": answer.get("gold_expand_f1"),
+                    "zero_expand_ecr": answer.get("zero_expand_ecr"),
+                    "gold_expand_ecr": answer.get("gold_expand_ecr"),
                 })
             table.append(metrics)
         st.dataframe(table, hide_index=True)
