@@ -11,6 +11,7 @@ import sys
 
 import pytest
 import torch
+from transformers import DynamicCache
 
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
 from latent_working_memory.v3_3_1 import model as model_module
@@ -30,7 +31,7 @@ from latent_working_memory.v3_3_1.evaluation._lm import (
 )
 from latent_working_memory.v3_3_1.losses import chunked_cross_entropy
 import test_training_pipeline
-from test_training_pipeline import read_rows, write_rows
+from test_training_pipeline import local_model_config, read_rows, write_rows
 
 # pytest 的控制台入口需优先导入仓库中的 benchmarks，避免与 pysbd 的同名包冲突。
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -53,7 +54,10 @@ def stage0_checkpoint(tmp_path, local_model):
 @pytest.fixture
 def stage_a_checkpoint(tmp_path, local_model):
     config, tokenizer, backbone = local_model
-    config = replace(config, stage="stage_a", training=TrainingConfig.for_stage("stage_a"))
+    config = replace(
+        config, stage="stage_a", model=local_model_config("stage_a", config.model.encoding),
+        training=TrainingConfig.for_stage("stage_a"),
+    )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
     engine = TrainingEngine(model, "cpu")
     engine.completed_steps = 3
@@ -631,7 +635,7 @@ def test_batch_encoding_and_generation_match_single_rows(local_model, attention,
         stage=stage,
         training=TrainingConfig.for_stage(stage),
         compute=replace(config.compute, attention_implementation=attention),
-        model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_memory=wrap_memory)),
+        model=local_model_config(stage, config.model.encoding, wrap_memory=wrap_memory),
     )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     assert model.decoder.config._attn_implementation == attention
@@ -664,7 +668,9 @@ def test_batch_encoding_and_generation_match_single_rows(local_model, attention,
         for sample, coarse in zip(samples, single_coarse, strict=True):
             prompt, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
             with model.backbone.disable_adapter():
-                reference = model._generate_with_scores(model_module._View([], [], [], None), prompt, 5)
+                (reference,) = model._greedy_decode_batch(
+                    [prompt], 5, model._stop_token_ids(), DynamicCache(), [0], score=True,
+                )
             assert model.causal_generate_batch([sample], [coarse], 5) == [reference]
             single_results.append(reference)
     else:
@@ -697,7 +703,7 @@ def test_prefill_generate_batch_with_expanded_sets_matches_single_rows(local_mod
     config, tokenizer, backbone = local_model
     config = replace(
         config, stage="stage_a", training=TrainingConfig.for_stage("stage_a"),
-        model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_fine=wrap_fine)),
+        model=local_model_config("stage_a", config.model.encoding, wrap_fine=wrap_fine),
     )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     samples = [
@@ -730,7 +736,7 @@ def test_batch_with_empty_context_stops_each_row_at_eos(local_model, monkeypatch
     config, tokenizer, backbone = local_model
     config = replace(
         config, stage=stage, training=TrainingConfig.for_stage(stage),
-        model=replace(config.model, wrapping=replace(config.model.wrapping, wrap_memory=False)),
+        model=local_model_config(stage, config.model.encoding, wrap_memory=False),
     )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     eos = tokenizer.eos_token_id

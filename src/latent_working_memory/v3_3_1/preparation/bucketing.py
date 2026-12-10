@@ -252,9 +252,12 @@ def bucket_file(
     shard_index=0,
     num_shards=1,
     batch_size=8,
+    max_rounds: int = 5,
 ):
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
+    if max_rounds < 1:
+        raise ValueError("max_rounds must be at least 1")
     if not 0 <= shard_index < num_shards:
         raise ValueError("shard_index must be in [0,num_shards)")
     source, output = Path(input_path).resolve(), Path(output_path)
@@ -269,7 +272,6 @@ def bucket_file(
     if not 0 <= min_margin <= 1:
         raise ValueError("min_margin must be in [0,1]")
     config = model.config
-    max_rounds = config.model.expansion.max_rounds
     rows = (
         (index, row) for index, row in enumerate(read_rows(input_path))
         if index % num_shards == shard_index
@@ -334,9 +336,12 @@ def main(argv=None):
     parser.add_argument("--ecot", action="store_true", help="仅输出经教师动作和答案校验的轨迹")
     parser.add_argument("--min-tokens", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=16384)
+    parser.add_argument("--max-rounds", type=int, default=5)
     args = parser.parse_args(argv)
     if args.batch_size < 1:
         parser.error("--batch-size must be at least 1")
+    if args.max_rounds < 1:
+        parser.error("--max-rounds must be at least 1")
     index, count = args.shard_index, args.num_shards
     if not 0 <= index < count:
         parser.error("--shard-index must be in [0, --num-shards)")
@@ -401,6 +406,7 @@ def main(argv=None):
         index,
         count,
         batch_size=args.batch_size,
+        max_rounds=args.max_rounds,
     )
     if distributed:
         paths = [None] * count

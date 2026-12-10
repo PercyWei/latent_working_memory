@@ -12,35 +12,18 @@
     },
     "wrapping": {
       "wrap_coarse": false,
-      "wrap_fine": true,
+      "wrap_fine": null,
       "wrap_memory": true,
-      "num_sink_tokens": 1
+      "num_sink_tokens": null
     },
-    "expansion": {
-      "num_latent_tokens": 2,
-      "router_type": "inner_attention",
-      "router_layers": null,
-      "latent_readout": "last_token",
-      "latent_update": "overwrite",
-      "max_rounds": 5,
-      "halt_threshold": 0.5,
-      "cum_prob_threshold": 0.8,
-      "max_expand_per_round": 3,
-      "max_expand_ratio_per_round": 0.2,
-      "max_total_expanded": null,
-      "min_ecr": 0.0
-    },
+    "expansion": null,
     "lora": {
       "encoder": {
         "rank": 32,
         "alpha": 64,
         "dropout": 0.0
       },
-      "decoder": {
-        "rank": 32,
-        "alpha": 64,
-        "dropout": 0.05
-      },
+      "decoder": null,
       "target_modules": [
         "q_proj",
         "k_proj",

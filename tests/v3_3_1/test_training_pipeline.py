@@ -62,6 +62,18 @@ def read_rows(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines()]
 
 
+def local_model_config(stage, encoding, **wrapping):
+    return ModelConfig.for_stage(
+        stage,
+        encoding=encoding,
+        wrapping=WrappingConfig.for_stage(stage, **wrapping),
+        lora=ModelLoraConfig(
+            encoder=AdapterLoraConfig(rank=2),
+            decoder=AdapterLoraConfig(rank=2, dropout=0.05) if stage != "stage0" else None,
+        ),
+    )
+
+
 @pytest.fixture
 def local_model(tmp_path):
     folder = tmp_path / "qwen"
@@ -85,13 +97,7 @@ def local_model(tmp_path):
     teacher.save_pretrained(folder)
     config = ExperimentConfig(
         model_name_or_path=str(folder),
-        model=ModelConfig(
-            encoding=EncodingConfig(max_chunk_tokens=32, num_coarse_tokens=2),
-            lora=ModelLoraConfig(
-                encoder=AdapterLoraConfig(rank=2),
-                decoder=AdapterLoraConfig(rank=2, dropout=0.05),
-            ),
-        ),
+        model=local_model_config("stage0", EncodingConfig(max_chunk_tokens=32, num_coarse_tokens=2)),
         compute=ComputeConfig(dtype="float32", attention_implementation="sdpa"),
     )
     return config, tokenizer, teacher
@@ -133,7 +139,6 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     swanlab = SwanLabConfig(tracking=False)
     base = replace(
         config,
-        model=replace(config.model, wrapping=WrappingConfig(num_sink_tokens=4)),
         training=TrainingConfig.for_stage(
             "stage0",
             data=TrainingDataConfig(lm_path=paths["lm_path"], dev_lm_path=paths["dev_lm_path"]),
@@ -215,6 +220,7 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         cfg = replace(
             base,
             stage=stage,
+            model=local_model_config(stage, base.model.encoding, num_sink_tokens=4),
             training=TrainingConfig.for_stage(
                 stage,
                 data=TrainingDataConfig.for_stage(stage, **paths),
@@ -274,9 +280,10 @@ def test_stage0_cursor_tracks_supervised_tokens(tmp_path, local_model):
 @pytest.mark.parametrize("mask_type,encoder_tokens", [("chunk_independent", 21), ("chunk_contextualized", 24)])
 def test_stage0_work_counts_spans_and_wrappers(mask_type, encoder_tokens):
     config = ExperimentConfig(
-        model=ModelConfig(
+        model=ModelConfig.for_stage(
+            "stage0",
             encoding=EncodingConfig(mask_type=mask_type, num_coarse_tokens=2, pooling_type="gist"),
-            wrapping=WrappingConfig(wrap_coarse=True),
+            wrapping=WrappingConfig.for_stage("stage0", wrap_coarse=True),
         ),
         compute=ComputeConfig(gradient_checkpointing=False),
     )
@@ -352,9 +359,12 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
         ]),
     }
     loop = TrainingLoopConfig(total_steps=4, gradient_accumulation_steps=8)
-    config = replace(base, stage="stage_a", training=TrainingConfig.for_stage(
-        "stage_a", data=TrainingDataConfig.for_stage("stage_a", **paths), loop=loop,
-    ))
+    config = replace(
+        base, stage="stage_a", model=local_model_config("stage_a", base.model.encoding),
+        training=TrainingConfig.for_stage(
+            "stage_a", data=TrainingDataConfig.for_stage("stage_a", **paths), loop=loop,
+        ),
+    )
     global_cursor, *workers = [MixedSampleCursor(config, tokenizer) for _ in range(3)]
     try:
         assert global_cursor.order["instruct_ctx"] == [1]
@@ -386,9 +396,12 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
         for sample in zero_samples.values():
             assert torch.isfinite(model.forward_stage_a(sample))
 
-    stage_b = replace(config, stage="stage_b", training=TrainingConfig.for_stage(
-        "stage_b", data=TrainingDataConfig.for_stage("stage_b", **paths), loop=loop,
-    ))
+    stage_b = replace(
+        config, stage="stage_b", model=local_model_config("stage_b", config.model.encoding),
+        training=TrainingConfig.for_stage(
+            "stage_b", data=TrainingDataConfig.for_stage("stage_b", **paths), loop=loop,
+        ),
+    )
     cursor = MixedSampleCursor(stage_b, tokenizer)
     try:
         assert "instruct_ctx" not in cursor.state_dict()["order"]
@@ -406,7 +419,8 @@ def test_validate_contextual_dev_instruct(tmp_path, local_model, monkeypatch):
         "stage_a", dev_instruct_path=write_rows(dev / "instruct.jsonl", [row]),
     )
     config = replace(
-        base, stage="stage_a", training=TrainingConfig.for_stage("stage_a", data=data),
+        base, stage="stage_a", model=local_model_config("stage_a", base.model.encoding),
+        training=TrainingConfig.for_stage("stage_a", data=data),
     )
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
 
@@ -450,9 +464,9 @@ def test_stage_templates_round_trip():
         assert config_from_dict(payload) == config
         assert config.stage == path.stem and config.model.encoding.num_coarse_tokens == 16
         assert config.model.encoding.min_chunk_tokens == 448
-        assert config.model.wrapping == WrappingConfig()
-        assert config.model.expansion == ExpansionConfig()
-        assert config.model.lora == ModelLoraConfig()
+        assert config.model.wrapping == WrappingConfig.for_stage(config.stage)
+        assert config.model.expansion == ExpansionConfig.for_stage(config.stage)
+        assert config.model.lora == ModelLoraConfig.for_stage(config.stage)
         assert config.training.optimizer.wrapping_lr == wrapping_lrs.get(path.stem)
         assert config.compute.gradient_checkpointing == ("encoder" if path.stem == "stage0" else True)
         assert config.training.data.max_dev_samples == (200 if path.stem == "stage0" else None)
@@ -513,7 +527,12 @@ def test_stage_a_variant_templates_round_trip():
         for suffix in ("s5000", "bs64_s1250"):
             stage0_path = Path("configs/v3_3_1/stage0") / f"{base_stem}_{suffix}.json"
             stage0_config = load_config(stage0_path)
-            assert replace(stage0_config.model, lora=config.model.lora) == config.model
+            stage0_model = stage0_config.model
+            assert stage0_model.encoding == config.model.encoding
+            assert stage0_model.wrapping.wrap_coarse == config.model.wrapping.wrap_coarse
+            assert stage0_model.wrapping.wrap_memory == config.model.wrapping.wrap_memory
+            assert stage0_model.lora.encoder == config.model.lora.encoder
+            assert stage0_model.lora.target_modules == config.model.lora.target_modules
         if path.stem.endswith("_bs64_s1500"):
             assert config.compute.encode_batch_size == 32
             assert config.training.loop.gradient_accumulation_steps == 32
@@ -688,7 +707,7 @@ def test_expansion_config_defaults():
 @pytest.mark.parametrize("ratio,total", [(None, None), (0.35, 7)])
 def test_expansion_caps_config_json_round_trip(ratio, total):
     expansion = ExpansionConfig(max_expand_ratio_per_round=ratio, max_total_expanded=total)
-    config = ExperimentConfig(model=ModelConfig(expansion=expansion))
+    config = ExperimentConfig(stage="stage_b", model=ModelConfig.for_stage("stage_b", expansion=expansion))
     payload = json.loads(json.dumps(config_to_dict(config)))
     assert payload["model"]["expansion"]["max_expand_ratio_per_round"] == ratio
     assert payload["model"]["expansion"]["max_total_expanded"] == total
@@ -696,7 +715,7 @@ def test_expansion_caps_config_json_round_trip(ratio, total):
 
 
 def test_expansion_router_layers_json():
-    payload = config_to_dict(ExperimentConfig())
+    payload = config_to_dict(ExperimentConfig(stage="stage_b"))
     expansion = payload["model"]["expansion"]
     assert expansion["router_layers"] is None
 
@@ -819,7 +838,10 @@ def test_bucket_scores_content_and_requires_margin(
     local_model, monkeypatch, stage, probabilities, bucket,
 ):
     config, tokenizer, _ = local_model
-    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
+    config = replace(
+        config, stage=stage, model=local_model_config(stage, config.model.encoding),
+        training=TrainingConfig.for_stage(stage),
+    )
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
     row = {
         "question": "Which code?",

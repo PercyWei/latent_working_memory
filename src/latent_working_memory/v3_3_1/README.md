@@ -2,9 +2,9 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261210 15:31:48 Asia/Shanghai
+最后修订时间：20261210 20:12:50 Asia/Shanghai
 
-同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
+写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
 | 文件 | 职责 |
 | --- | --- |
@@ -43,11 +43,11 @@
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |
 | `training.dev`、`training.swanlab` | Stage A 至 C 的验证生成长度，以及实验跟踪。Stage 0 只验证 LM，省略 `training.dev`。 |
 
-`model.wrapping` 由 `wrap_coarse`、`wrap_fine`、`wrap_memory`（对应 `<|coarse_*|>`、`<|fine_*|>`、`<|mem_*|>`）与 `num_sink_tokens`（派生 `enable_sink = num_sink_tokens > 0`）构成。Stage 0 按配置启用并训练 M4 的粗块和记忆标记。`<|fine_*|>` 与 `ephemeral sink` 从 Stage A 起随 M5 和 Block Attention 使用。Block Attention 对粗块与展开细块分别检查包裹配置，已包裹块的起始标记兼作局部 sink，未包裹的块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。默认模板采用 `wrap_coarse=false`、`wrap_fine=true`、`wrap_memory=true`、`num_sink_tokens=1`，对照组合可设为 `wrap_coarse=true`、`wrap_fine=true`、`wrap_memory=false`。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
+Stage 0 按 `model.wrapping.wrap_coarse` 和 `wrap_memory` 启用 M4 的粗块和记忆标记，`wrap_fine`、`num_sink_tokens` 和 `model.lora.decoder` 均为 `null`。Stage A 起配置这三个字段，并按需创建细块标记和 `ephemeral sink`。Block Attention 中，已包裹块的起始标记兼作局部 sink，未包裹块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。模板默认使用 `wrap_coarse=false` 和 `wrap_memory=true`，Stage A 起默认使用 `wrap_fine=true` 和 `num_sink_tokens=1`。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
 
 压缩指令输入以基座原生 ChatML 角色标记为外层，在 `user` 消息的 `Context:\n` 后插入经 `M4` 包裹的记忆序列（启用 `wrap_memory` 时外包 `<|mem_*|>`，启用块包裹时内包逐块 `<|coarse_*|>` 或 `<|fine_*|>`），再以 `\n\n` 连接任务指令。QA 在记忆后接 `\n\nQuestion: ` 与问题并使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）；AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在 `user` 消息内直接以 `\n\n` 拼接非空 `context` 与 `question`。完整序列对照见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md#chatml-组合方式与各阶段序列形态)。
 
-`model.expansion.router_type` 默认使用 `inner_attention`，根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
+Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `model.expansion` 只设置 `max_rounds`、`max_total_expanded` 和 `min_ecr`，其余字段为 `null`。Stage B 和 Stage C 创建 M6–M9，默认用 `inner_attention` 根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
 
 `model.expansion.num_latent_tokens` 默认为 2，范围为 1 至 16。`latent_readout` 默认为 `last_token`，路由和停机均读取最后一个 latent 位置。`all_mean` 和 `all_weighted` 均使用所有 latent 位置打分，`inner_attention` 用 `logsumexp` 聚合位置分数，`similarity` 先对各块内的粗 token 匹配分数做 `logsumexp`，再对 latent 位置取均值。停机分别对这些位置的隐藏状态取均值或学习加权汇聚。`latent_update` 控制多轮 `latent token` 的后缀更新形式，默认为 `overwrite`（第 2 轮起原位覆盖上一轮的 `K` 个 latent 位置，使读取后缀始终保持定长 `[<|mem_end|>, Q, E^(r)]` 或 `[Q, E^(r)]`），设为 `append` 时改为逐轮在末尾累积追加（`[..., Q, E^(1), ..., E^(r)]`）。Stage C 的 `c3_single_step_q` 使用问题末位作单步决策。
 
@@ -63,13 +63,13 @@
 
 `prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开难度分级。Stage 0 使用因果解码，Stage A 使用 Block Attention 预填，后者的分级数据保存在 `<variant>/qa-sa/{train,dev}.jsonl`，供 Stage B/C 使用。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，保存到 `<variant>/ecot/{train,dev}.jsonl` 供显式分支使用。经 `Pure-LOO` 归因后的 JSONL 也可直接执行难度分级。具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)，命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 
-每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
+每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 加载前一阶段已有的方法权重，新增参数使用当前阶段的初始化值。Stage B 到 Stage C 继承 latent 控制器的结构配置，展开与停机策略可单独设置。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，要求实验配置和进程数一致，并恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
 `training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各训练和验证数据池的样本数。验证数据超过上限时，按 `(source, bucket)` 确定性分层抽样。Stage 0 模板的验证上限为 `200`。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
 
 ## 推理与计量
 
-Stage 0 的零展开 QA 将粗表示与 ChatML 拼成单一因果前缀，由 `eval_qa.sh` 生成 `causal` 指标并在 `dashboard.sh` 中展示。Stage A 起可用 Block Attention 预填和循环读取。
+Stage 0 的零展开 QA 将粗表示与 ChatML 拼成单一因果前缀，由 `eval_qa.sh` 生成 `causal` 指标并在 `dashboard.sh` 中展示。Stage A 起使用 Block Attention 预填，Stage B、Stage B-Explicit 和 Stage C 支持循环读取。
 
 ```python
 import torch

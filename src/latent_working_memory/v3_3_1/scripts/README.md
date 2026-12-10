@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261210 15:31:48 Asia/Shanghai
+最后修订时间：20261210 20:12:50 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -355,7 +355,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 - `prepare_qa_pool.sh`：`--max-per-source` 在扩长前为每个 `--qa` 训练输入设置抽样上限，省略时使用全量输入；`--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（`--dev-ext` 禁用，多卡自动 `torchrun` 分片，配合 `--filter-batch-size 64`、`--filter-max-new-tokens 32` 与 `--device cuda`）；`--relevant-ratio 0.5` 控制 BM25 高相关干扰段占比；`--max-paragraph-tokens 2048` 设定干扰段词元上限；`--no-qa-distractors` 关闭同划分其他 QA 段落混入。
 - `prepare_loo.sh`：`--top-m 16`（最大扫描段数）、`--pair-top-k 6`（成对屏蔽候选数，设为 `0` 关闭）、`--delta-ev 0.1`（证据阈值）、`--no-normalize-by-length`（由答案长度均值改为求和）。
-- `prepare_bucket.sh`：`--checkpoint`（接受 `state.pt` 或所在目录）、`--confidence 0.5`、`--min-margin 0.3`、`--batch-size 8`（每个进程的分级批大小），加 `--ecot` 时生成显式动作轨迹。
+- `prepare_bucket.sh` 接受 `--checkpoint`（`state.pt` 或所在目录）、`--confidence 0.5`、`--min-margin 0.3` 和 `--batch-size 8`（每个进程的分级批大小）。加 `--ecot` 时生成显式动作轨迹，由 `--max-rounds 5` 限制每条轨迹的轮数，含最终作答。
 - `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/lm/test.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
 - `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每题生成的答案长度。
 - 两个评估脚本都必填 `--checkpoint`，可用 `--max-samples` 限制样本数。`--batch-size` 设置每个进程的评估批大小，默认为 `8`，最小为 `1`。默认使用 `--device cuda`。输出控制使用 `--output-id`、`--output-root` 和 `--overwrite`。

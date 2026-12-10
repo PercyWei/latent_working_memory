@@ -47,7 +47,8 @@ def qa_row(paragraphs, supports, **fields):
 
 def test_instruct_ids_and_compressed_instruct_sample():
     tokenizer = ByteTokenizer()
-    config = ExperimentConfig(stage="stage_a", model=ModelConfig(
+    config = ExperimentConfig(stage="stage_a", model=ModelConfig.for_stage(
+        "stage_a",
         encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=14),
     ))
     row = {"question": "\n\nWhich river?", "answer": "Nile"}
@@ -168,7 +169,8 @@ def test_pack_batches_distractors(budget, batch_sizes):
 
 def test_pack_qa_multihop_dispersion_quota():
     width, ratio = 32, 0.9
-    cfg = ExperimentConfig(stage="stage_a", model=ModelConfig(
+    cfg = ExperimentConfig(stage="stage_a", model=ModelConfig.for_stage(
+        "stage_a",
         encoding=EncodingConfig(max_chunk_tokens=width),
     ))
     supports = [{"title": letter, "text": letter.lower()} for letter in "ABC"]
@@ -197,7 +199,8 @@ def test_pack_qa_multihop_dispersion_quota():
     ],
 )
 def test_pack_maps_only_positive_paragraph_overlap(body_length, hops, evidence, scores):
-    cfg = ExperimentConfig(stage="stage_a", model=ModelConfig(
+    cfg = ExperimentConfig(stage="stage_a", model=ModelConfig.for_stage(
+        "stage_a",
         encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=16),
     ))
     paragraphs = [{"title": "A", "text": "a" * body_length}, {"title": "B", "text": "b"}]
@@ -217,9 +220,10 @@ def test_pack_maps_only_positive_paragraph_overlap(body_length, hops, evidence, 
     [(4, [1, 2, 3]), (2, [2]), (1, [])],
 )
 def test_pack_explicit_actions_fall_back_to_largest_overlap(max_rounds, expansions):
-    cfg = ExperimentConfig(stage="stage_b_explicit", model=ModelConfig(
+    cfg = ExperimentConfig(stage="stage_b_explicit", model=ModelConfig.for_stage(
+        "stage_b_explicit",
         encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=16),
-        expansion=ExpansionConfig(max_rounds=max_rounds),
+        expansion=replace(ExpansionConfig.for_stage("stage_b_explicit"), max_rounds=max_rounds),
     ))
     paragraphs = [{"title": "A", "text": "a" * 30}, {"title": "D", "text": "z" * 8}]
     answer = "<answer>Nile</answer>"
@@ -254,7 +258,8 @@ def test_byte_tokenizer_preserves_character_boundaries():
 
 @pytest.mark.parametrize(("title", "cap"), [("T", 53), (None, 65)])
 def test_lm_chunks_preserve_original_tokens_and_cap(title, cap):
-    cfg = ExperimentConfig(stage="stage0", model=ModelConfig(
+    cfg = ExperimentConfig(stage="stage0", model=ModelConfig.for_stage(
+        "stage0",
         encoding=EncodingConfig(max_chunk_tokens=16),
     ))
     tokenizer = ByteTokenizer()
@@ -368,7 +373,7 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monk
             monkeypatch.setattr(cursor_data, name, record_deferral(getattr(cursor_data, name)))
     cfg = ExperimentConfig(
         stage=stage,
-        model=ModelConfig(encoding=EncodingConfig(max_chunk_tokens=32)),
+        model=ModelConfig.for_stage(stage, encoding=EncodingConfig(max_chunk_tokens=32)),
         training=TrainingConfig.for_stage(
             stage, data=data,
             loop=TrainingLoopConfig(total_steps=4, micro_batch_size=2, gradient_accumulation_steps=8),

@@ -54,7 +54,7 @@ WRAPPING_PRESETS = (
 
 def tiny_model(
     stage="stage_c", *, encoding=None, wrapping=None, expansion=None, compute=None,
-    encoder_dropout=0.0, decoder_dropout=0.0, objective=None, num_hidden_layers=2,
+    encoder_dropout=0.0, decoder_dropout=0.0, decoder_rank=4, objective=None, num_hidden_layers=2,
 ):
     torch.manual_seed(21)
     cfg = Qwen3Config(
@@ -69,13 +69,17 @@ def tiny_model(
     )
     exp = ExperimentConfig(
         stage=stage,
-        model=ModelConfig(
+        model=ModelConfig.for_stage(
+            stage,
             encoding=encoding or EncodingConfig(num_coarse_tokens=3),
-            wrapping=wrapping or WrappingConfig(),
-            expansion=expansion or ExpansionConfig(),
+            wrapping=wrapping or WrappingConfig.for_stage(stage),
+            expansion=expansion or ExpansionConfig.for_stage(stage),
             lora=ModelLoraConfig(
                 encoder=AdapterLoraConfig(rank=4, alpha=8, dropout=encoder_dropout),
-                decoder=AdapterLoraConfig(rank=4, alpha=8, dropout=decoder_dropout),
+                decoder=(
+                    AdapterLoraConfig(rank=decoder_rank, alpha=8, dropout=decoder_dropout)
+                    if stage != "stage0" else None
+                ),
             ),
         ),
         compute=compute or ComputeConfig(dtype="float32", attention_implementation="sdpa"),
@@ -403,14 +407,19 @@ def test_gradcache_matches_autograd(kind, dropout, n, mask_type, m2_type):
     assert torch.equal(torch.get_rng_state(), after)
 
 
-@pytest.mark.parametrize("stage", ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c"))
+@pytest.mark.parametrize(("stage", "router_type"), [
+    ("stage0", None), ("stage_a", None), ("stage_b_explicit", None),
+    *product(("stage_b", "stage_c"), ("inner_attention", "similarity")),
+])
 @pytest.mark.parametrize("mask_type", ("chunk_independent", "chunk_contextualized"))
-@pytest.mark.parametrize("router_type", ("inner_attention", "similarity"))
 def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_type):
+    expansion = ExpansionConfig.for_stage(stage)
+    if expansion is not None:
+        expansion = replace(expansion, router_type=router_type, max_rounds=3)
     model = tiny_model(
         stage,
         encoding=EncodingConfig(num_coarse_tokens=3, mask_type=mask_type, pooling_type="gist"),
-        expansion=ExpansionConfig(router_type=router_type, max_rounds=3),
+        expansion=expansion,
         encoder_dropout=0.1,
         decoder_dropout=0.15,
     )
@@ -524,7 +533,7 @@ def test_long_general_instruct_checkpointing_parity():
 @pytest.mark.parametrize("wrap_coarse", (False, True))
 @torch.no_grad()
 def test_stage0_input_layout(wrap_coarse):
-    model = tiny_model("stage0", wrapping=WrappingConfig(wrap_coarse=wrap_coarse))
+    model = tiny_model("stage0", wrapping=WrappingConfig.for_stage("stage0", wrap_coarse=wrap_coarse))
     chunks = [Chunk((i, i + 1)) for i in range(10, 22, 2)]
     ntp = {"kind": "ntp", "chunks": chunks, "spans": ((2, 1), (1, 2))}
     coarse = model.encode_chunks(chunks, (0, 1, 3))
@@ -836,8 +845,9 @@ def test_engine_step_and_stage_checkpoints(tmp_path):
         if path is not None:
             assert engine.load_checkpoint(path) == 0
             assert not engine.optimizer.state
-            for name, weight in model.trainable_state_dict().items():
-                assert torch.equal(weight, previous[name])
+            inherited = model.trainable_state_dict()
+            for name, weight in previous.items():
+                assert torch.equal(weight, inherited[name])
         row = (
             dict(kind="ntp", chunks=sample["chunks"], spans=((2, 2),))
             if stage == "stage0" else sample
@@ -851,20 +861,6 @@ def test_engine_step_and_stage_checkpoints(tmp_path):
         assert resumed.load_checkpoint(path) == 1 and resumed.optimizer.state
         for name, weight in resumed.model.trainable_state_dict().items():
             assert torch.equal(weight, previous[name])
-
-
-def test_checkpoint_compatibility(tmp_path):
-    source = TrainingEngine(tiny_model("stage0"))
-    path = source.save_checkpoint(tmp_path)
-    compute = replace(source.model.config.compute, attention_implementation="eager")
-    target = TrainingEngine(tiny_model("stage_a", compute=compute, encoder_dropout=0.2))
-    assert target.load_checkpoint(path, resume=False) == 0
-
-    with pytest.raises(ValueError, match="same experiment config and world size"):
-        TrainingEngine(tiny_model("stage0", compute=compute)).load_checkpoint(path, resume=True)
-    target = TrainingEngine(tiny_model("stage_a", expansion=ExpansionConfig(max_rounds=4)))
-    with pytest.raises(ValueError, match="configuration differs"):
-        target.load_checkpoint(path, resume=False)
 
 
 @pytest.mark.parametrize(

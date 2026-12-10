@@ -420,45 +420,72 @@ class TrainingEngine(BaseEngine):
         if set(state) != fields:
             raise ValueError("invalid memory-coupled loop checkpoint fields")
         saved = config_from_dict(state["config"])
-        saved_lora, target_lora = saved.model.lora, self.config.model.lora
-        lora = replace(
-            saved_lora,
-            encoder=replace(saved_lora.encoder, dropout=target_lora.encoder.dropout),
-            decoder=replace(saved_lora.decoder, dropout=target_lora.decoder.dropout),
-        )
-        if (
-            saved.model_name_or_path != self.config.model_name_or_path
-            or replace(saved.model, lora=lora) != self.config.model
-        ):
-            raise ValueError("checkpoint backbone or method configuration differs")
+        if saved.model_name_or_path != self.config.model_name_or_path:
+            raise ValueError("checkpoint backbone differs")
         source = saved.stage
+        target = self.config.stage
         if resume is None:
-            resume = self.config.stage == source
-        if resume and (
-            saved != self.config or len(state["rng"]) != self.world_size
-        ):
-            raise ValueError("resuming requires the same experiment config and world size")
+            resume = target == source
         if not resume:
             predecessors = {
                 "stage0": (), "stage_a": ("stage0",), "stage_b": ("stage_a",),
                 "stage_b_explicit": ("stage_a",), "stage_c": ("stage_b", "stage_b_explicit"),
             }
-            if self.completed_steps or source not in predecessors[self.config.stage]:
-                raise ValueError(f"cannot initialize {self.config.stage} from {source}")
+            if self.completed_steps or source not in predecessors[target]:
+                raise ValueError(f"cannot initialize {target} from {source}")
+
+            saved_model, target_model = saved.model, self.config.model
+            saved_lora, target_lora = saved_model.lora, target_model.lora
+            saved_wrapping, target_wrapping = saved_model.wrapping, target_model.wrapping
+            if (
+                saved_model.encoding != target_model.encoding
+                or saved_wrapping.wrap_coarse != target_wrapping.wrap_coarse
+                or saved_wrapping.wrap_memory != target_wrapping.wrap_memory
+                or saved_lora.target_modules != target_lora.target_modules
+                or replace(saved_lora.encoder, dropout=target_lora.encoder.dropout) != target_lora.encoder
+                or (source != "stage0" and (
+                    saved_wrapping != target_wrapping
+                    or replace(saved_lora.decoder, dropout=target_lora.decoder.dropout) != target_lora.decoder
+                ))
+                or (source == "stage_b" and (
+                    saved_model.expansion.structural_key() != target_model.expansion.structural_key()
+                ))
+            ):
+                raise ValueError("checkpoint inherited method configuration differs")
+
+            groups = self.model.module_parameters()
+            added = []
+            if source == "stage0":
+                added = groups["m5"] + [
+                    p for name, p in self.model.m4.named_parameters()
+                    if name in {"fine_start", "fine_end", "sink"}
+                ]
+            elif source in ("stage_a", "stage_b_explicit") and self.model._has_latent_controller:
+                added = [p for name in ("m6", "m7", "m8", "m9") for p in groups[name]]
+            allowed_missing = set()
+            if added:
+                added_ids = {id(p) for p in added}
+                allowed_missing = {
+                    name for name, p in self.model._method_parameters().items() if id(p) in added_ids
+                }
+            self.model.load_trainable_state_dict(state["model"], allowed_missing_keys=allowed_missing)
+            return self.completed_steps
+
+        if saved != self.config or len(state["rng"]) != self.world_size:
+            raise ValueError("resuming requires the same experiment config and world size")
         self.model.load_trainable_state_dict(state["model"])
-        if resume:
-            self.completed_steps = state["step"]
-            self.cursor_state = state["cursor_state"]
-            if self.config.stage == "stage0":
-                training = self.config.training
-                warmup = training.objective.warmup_steps(training.loop.total_steps)
-                phase = 1 if warmup and self.completed_steps <= warmup else 2
-                if self.model.stage0_phase != phase:
-                    self._configure_optimizer(phase)
-            if self.config.stage == "stage_c":
-                last_update = max(0, self.completed_steps - 1)
-                self.model.gate_temperature = self._gate_temperature(last_update)
-            self.optimizer.load_state_dict(state["optimizer"])
-            self.scheduler.load_state_dict(state["scheduler"])
-            restore_rng(state["rng"][self.rank], self.device)
+        self.completed_steps = state["step"]
+        self.cursor_state = state["cursor_state"]
+        if target == "stage0":
+            training = self.config.training
+            warmup = training.objective.warmup_steps(training.loop.total_steps)
+            phase = 1 if warmup and self.completed_steps <= warmup else 2
+            if self.model.stage0_phase != phase:
+                self._configure_optimizer(phase)
+        if target == "stage_c":
+            last_update = max(0, self.completed_steps - 1)
+            self.model.gate_temperature = self._gate_temperature(last_update)
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.scheduler.load_state_dict(state["scheduler"])
+        restore_rng(state["rng"][self.rank], self.device)
         return self.completed_steps

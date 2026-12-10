@@ -15,7 +15,7 @@ import torch
 
 from latent_working_memory.v3_3_1 import (
     ExperimentConfig, MemoryCoupledLatentLoopModel, StageAObjectiveConfig, TrainingConfig,
-    TrainingDataConfig,
+    TrainingDataConfig, config_to_dict,
 )
 from latent_working_memory.v3_3_1.preparation import bucketing, corpus, parametric_filter, qa_pool, stage0
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25, normalized
@@ -24,6 +24,7 @@ from latent_working_memory.v3_3_1.preparation.records import (
 )
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
 import test_training_pipeline
+from test_training_pipeline import local_model_config
 
 
 local_model = test_training_pipeline.local_model
@@ -1142,7 +1143,10 @@ def _bucket_row(index, length):
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])
 def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypatch, stage):
     config, tokenizer, backbone = local_model
-    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
+    config = replace(
+        config, stage=stage, model=local_model_config(stage, config.model.encoding),
+        training=TrainingConfig.for_stage(stage),
+    )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     row = _bucket_row(0, 3)
     sample = bucketing._pack_sample(row, tokenizer, config)
@@ -1183,7 +1187,10 @@ def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypa
 ])
 def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypatch, stage, decode_name):
     config, tokenizer, backbone = local_model
-    config = replace(config, stage=stage, training=TrainingConfig.for_stage(stage))
+    config = replace(
+        config, stage=stage, model=local_model_config(stage, config.model.encoding),
+        training=TrainingConfig.for_stage(stage),
+    )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
     decode = getattr(model, decode_name)
     rows = [_bucket_row(i, 1 + (i * 3) % 7) for i in range(19)]
@@ -1254,6 +1261,56 @@ def test_bucketing_rejects_nonpositive_batch_size(tmp_path, capsys, batch_size):
         ])
     assert error.value.code == 2
     assert "--batch-size must be at least 1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
+def test_bucketing_round_budget_with_no_model_expansion(tmp_path, local_model, monkeypatch, stage):
+    config, tokenizer, backbone = local_model
+    config = replace(
+        config, stage=stage, model=local_model_config(stage, config.model.encoding),
+        training=TrainingConfig.for_stage(stage),
+    )
+    assert config.model.expansion is None
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
+    checkpoint = tmp_path / "state.pt"
+    torch.save({"config": config_to_dict(config), "model": model.trainable_state_dict()}, checkpoint)
+    source, direct, output = (tmp_path / f"{name}.jsonl" for name in ("qa", "direct", "out"))
+    _write_rows(source, [{"id": "one", "evidence": [0]}, {"id": "two", "evidence": [0, 1]}])
+    monkeypatch.setattr(bucketing, "bucket_sample", lambda _m, _t, row, *_: dict(row, bucket="hard"))
+    monkeypatch.setattr(bucketing, "_pack_sample", lambda row, _t, _c: row)
+    calls = []
+
+    def synthesize(_model, _tokenizer, row, _min_tokens, _max_tokens, max_rounds):
+        calls.append((row["id"], max_rounds))
+        return ["<answer>Nile</answer>"]
+
+    monkeypatch.setattr(bucketing, "synthesize_actions", synthesize)
+    bucketing.bucket_file(model, tokenizer, source, direct, ecot=True)
+    assert calls == [("one", 5), ("two", 5)]
+    assert [row["id"] for row in read_rows(direct)] == ["one", "two"]
+
+    calls.clear()
+    bucketing.main([
+        "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint),
+        "--device", "cpu", "--ecot", "--max-rounds", "2",
+    ])
+    assert calls == [("one", 2)]
+    (row,) = read_rows(output)
+    assert row["id"] == "one" and row["actions"] == ["<answer>Nile</answer>"]
+
+
+@pytest.mark.parametrize("max_rounds", [0, -1])
+def test_bucketing_rejects_nonpositive_round_budget(tmp_path, capsys, max_rounds):
+    output = tmp_path / "out.jsonl"
+    with pytest.raises(ValueError, match="max_rounds must be at least 1"):
+        bucketing.bucket_file(None, None, "qa.jsonl", output, max_rounds=max_rounds)
+    with pytest.raises(SystemExit) as error:
+        bucketing.main([
+            "--input", "qa.jsonl", "--output", str(output),
+            "--checkpoint", "state.pt", "--max-rounds", str(max_rounds),
+        ])
+    assert error.value.code == 2
+    assert "--max-rounds must be at least 1" in capsys.readouterr().err
 
 
 def test_bucketing_launches_torchrun_with_allowed_devices(tmp_path, monkeypatch):

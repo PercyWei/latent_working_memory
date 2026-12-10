@@ -86,6 +86,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         self.tokenizer = tokenizer
         encoding = config.model.encoding
         expansion, lora = config.model.expansion, config.model.lora
+        self._has_decoder_lora = lora.decoder is not None
+        self._has_latent_controller = expansion is not None and expansion.router_type is not None
         dtype = getattr(torch, config.compute.dtype)
         if device is None:
             device = (
@@ -114,7 +116,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("compact prefill requires fixed default RoPE")
         if base.attention_dropout:
             raise ValueError("chunk replay requires zero backbone attention dropout")
-        if expansion.router_type == "inner_attention":
+        if self._has_latent_controller and expansion.router_type == "inner_attention":
             self.router_layers = (
                 expansion.router_layers
                 if expansion.router_layers is not None
@@ -141,15 +143,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             ),
             adapter_name="encoder",
         )
-        self.backbone.add_adapter(
-            "decoder",
-            LoraConfig(
-                r=lora.decoder.rank,
-                lora_alpha=lora.decoder.alpha,
-                lora_dropout=lora.decoder.dropout,
-                target_modules=projections,
-            ),
-        )
+        if self._has_decoder_lora:
+            self.backbone.add_adapter(
+                "decoder",
+                LoraConfig(
+                    r=lora.decoder.rank,
+                    lora_alpha=lora.decoder.alpha,
+                    lora_dropout=lora.decoder.dropout,
+                    target_modules=projections,
+                ),
+            )
         d = base.hidden_size
         self.m2 = (
             AdaptiveMeanPoolCompressor(encoding.num_coarse_tokens)
@@ -158,16 +161,19 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         )
         self.m3 = CrossSpaceProjector(d)
         self.m4 = TokenWrapping(d, config.model.wrapping)
-        self.m6 = LatentTokenEmbeddings(expansion.num_latent_tokens, d)
-        self.m7 = InterRoundResidual(d)
-        self.m8 = (
-            InnerAttentionRouter(
-                self.router_layers, base.num_attention_heads, expansion.latent_readout
+        if self._has_latent_controller:
+            self.m6 = LatentTokenEmbeddings(expansion.num_latent_tokens, d)
+            self.m7 = InterRoundResidual(d)
+            self.m8 = (
+                InnerAttentionRouter(
+                    self.router_layers, base.num_attention_heads, expansion.latent_readout
+                )
+                if expansion.router_type == "inner_attention"
+                else SimilarityRouter(d, expansion.latent_readout)
             )
-            if expansion.router_type == "inner_attention"
-            else SimilarityRouter(d, expansion.latent_readout)
-        )
-        self.m9 = HaltingGateHead(d, expansion.latent_readout)
+            self.m9 = HaltingGateHead(d, expansion.latent_readout)
+        else:
+            self.m6 = self.m7 = self.m8 = self.m9 = None
         self._lora_layers = [
             layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
         ]
@@ -211,9 +217,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def module_parameters(self):
         return {
             "m1": self._adapter_parameters("encoder"),
-            "m5": self._adapter_parameters("decoder"),
+            "m5": self._adapter_parameters("decoder") if self._has_decoder_lora else [],
             **{
-                name: list(getattr(self, name).parameters())
+                name: list(mod.parameters()) if (mod := getattr(self, name)) is not None else []
                 for name in ("m2", "m3", "m4", "m6", "m7", "m8", "m9")
             },
         }
@@ -244,16 +250,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 active -= {1, 2, 3}
             elif control == "c3_single_step_q":
                 active = {1, 2, 3}
-        self._adapter_grad = {"encoder": 1 in active, "decoder": 5 in active}
+        self._adapter_grad = {
+            "encoder": 1 in active,
+            **({"decoder": 5 in active} if self._has_decoder_lora else {}),
+        }
         for name, params in self.module_parameters().items():
             for p in params:
                 p.requires_grad_(int(name[1:]) in active)
-        if stage == "stage0":
-            if self.m4.wrap_fine:
-                self.m4.fine_start.requires_grad_(False)
-                self.m4.fine_end.requires_grad_(False)
-            if self.m4.num_sink_tokens:
-                self.m4.sink.requires_grad_(False)
         self.train(self.training)
 
     def train(self, mode=True):
@@ -318,14 +321,20 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return {k: p.detach().cpu().clone() for k, p in self._method_parameters().items()}
 
     @torch.no_grad()
-    def load_trainable_state_dict(self, state):
+    def load_trainable_state_dict(self, state, allowed_missing_keys=()):
         params = self._method_parameters()
-        if params.keys() != state.keys() or any(
-            state[k].shape != p.shape or state[k].dtype != p.dtype for k, p in params.items()
-        ):
-            raise ValueError("method parameter names, shapes or dtypes differ")
-        for k, p in params.items():
-            p.copy_(state[k])
+        unexpected = state.keys() - params.keys()
+        if unexpected:
+            raise ValueError(f"unexpected method parameter names: {sorted(unexpected)}")
+        missing = (params.keys() - state.keys()) - set(allowed_missing_keys)
+        if missing:
+            raise ValueError(f"missing method parameter names: {sorted(missing)}")
+        for name, value in state.items():
+            param = params[name]
+            if value.shape != param.shape or value.dtype != param.dtype:
+                raise ValueError(f"method parameter {name!r} shape or dtype differs")
+        for name, value in state.items():
+            params[name].copy_(value)
 
     def _ids(self, ids):
         return torch.as_tensor(ids, device=self.device, dtype=torch.long)
@@ -531,6 +540,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return torch.cat((self.m4.mem_end, q)) if self.m4.wrap_memory else q
 
     def _decision(self, memory, expanded, prefix, previous, use_latent=True):
+        if not self._has_latent_controller:
+            raise RuntimeError("_decision requires a latent controller")
         expansion = self.config.model.expansion
         k = expansion.num_latent_tokens
         if use_latent:
@@ -579,6 +590,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     def _permitted(self, memory, expanded, j):
         expansion = self.config.model.expansion
+        if expansion is None:
+            raise RuntimeError("_permitted requires model.expansion")
         return (
             0 <= j < len(memory.token_ids)
             and j not in expanded
@@ -835,6 +848,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     @torch.no_grad()
     def read_loop(self, memory, question_ids, max_new_tokens=32):
+        if not self._has_latent_controller:
+            raise RuntimeError("read_loop requires a latent controller")
         if memory.explicit or max_new_tokens < 1:
             raise ValueError(
                 "implicit reading requires ordinary memory and a positive token budget"
@@ -860,6 +875,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     @torch.no_grad()
     def explicit_read_loop(self, memory, question_ids, max_new_tokens=64):
+        expansion = self.config.model.expansion
+        if expansion is None:
+            raise RuntimeError("explicit_read_loop requires model.expansion")
         if not memory.explicit or max_new_tokens < 1:
             raise ValueError(
                 "explicit reading requires numbered memory and a positive token budget"
@@ -867,7 +885,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         expanded, trace = set(), []
         prefix = self._question(question_ids)
         answer, status = None, "round_limit"
-        max_rounds = self.config.model.expansion.max_rounds
+        max_rounds = expansion.max_rounds
         for r in range(max_rounds):
             ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
             action = _ACTION.fullmatch(self.tokenizer.decode(ids, skip_special_tokens=False))
@@ -1055,6 +1073,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return (positives + negatives)[:limit]
 
     def _collaborate(self, sample, coarse=None, stage_c=False, metrics=None, memory=None):
+        if not self._has_latent_controller:
+            raise RuntimeError("_collaborate requires a latent controller")
         objective = self.config.training.objective
         expansion = self.config.model.expansion
         control = objective.attribution_control if stage_c else None

@@ -47,9 +47,12 @@ def _string_tuple(name, values):
     return tuple(values)
 
 
-def _validate_groups(config, types):
+def _validate_groups(config, types, optional=()):
     for name, cls in types.items():
-        if type(getattr(config, name)) is not cls:
+        value = getattr(config, name)
+        if value is None and name in optional:
+            continue
+        if type(value) is not cls:
             raise ValueError(f"{name} must be a {cls.__name__}")
 
 
@@ -76,46 +79,60 @@ class EncodingConfig:
 @dataclass(frozen=True)
 class WrappingConfig:
     wrap_coarse: bool = False
-    wrap_fine: bool = True
+    wrap_fine: bool | None = True
     wrap_memory: bool = True
-    num_sink_tokens: int = 1
+    num_sink_tokens: int | None = 1
 
     def __post_init__(self):
-        for name in ("wrap_coarse", "wrap_fine", "wrap_memory"):
+        for name in ("wrap_coarse", "wrap_memory"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
-        _integer("num_sink_tokens", self.num_sink_tokens, 0, 64)
+        if self.wrap_fine is not None and type(self.wrap_fine) is not bool:
+            raise ValueError("wrap_fine must be None or a boolean")
+        if self.num_sink_tokens is not None:
+            _integer("num_sink_tokens", self.num_sink_tokens, 0, 64)
         if self.wrap_coarse and self.wrap_fine and self.num_sink_tokens:
             object.__setattr__(self, "num_sink_tokens", 0)
 
     @property
     def enable_sink(self) -> bool:
-        return self.num_sink_tokens > 0
+        return bool(self.num_sink_tokens)
+
+    @classmethod
+    def for_stage(cls, stage: str, **overrides) -> "WrappingConfig":
+        defaults = {"wrap_fine": None, "num_sink_tokens": None} if stage == "stage0" else {}
+        return cls(**(defaults | overrides))
 
 
 @dataclass(frozen=True)
 class ExpansionConfig:
-    num_latent_tokens: int = 2
-    router_type: str = "inner_attention"
+    num_latent_tokens: int | None = 2
+    router_type: str | None = "inner_attention"
     router_layers: tuple[int, ...] | None = None
-    latent_readout: str = "last_token"
-    latent_update: str = "overwrite"
+    latent_readout: str | None = "last_token"
+    latent_update: str | None = "overwrite"
     max_rounds: int = 5
-    halt_threshold: float = 0.5
-    cum_prob_threshold: float = 0.8
-    max_expand_per_round: int = 3
+    halt_threshold: float | None = 0.5
+    cum_prob_threshold: float | None = 0.8
+    max_expand_per_round: int | None = 3
     max_expand_ratio_per_round: float | None = 0.2
     max_total_expanded: int | None = None
     min_ecr: float = 0.0
 
     def __post_init__(self):
-        _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
-        _choice("router_type", self.router_type, ("inner_attention", "similarity"))
-        _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
-        _choice("latent_update", self.latent_update, ("overwrite", "append"))
+        if self.num_latent_tokens is not None:
+            _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
+        if self.router_type is not None:
+            _choice("router_type", self.router_type, ("inner_attention", "similarity"))
+        if self.latent_readout is not None:
+            _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
+        if self.latent_update is not None:
+            _choice("latent_update", self.latent_update, ("overwrite", "append"))
         if self.router_type == "similarity" and self.router_layers is not None:
             raise ValueError("similarity router requires router_layers=None")
         if self.router_layers is not None:
+            if self.router_type is None:
+                raise ValueError("router_type=None requires router_layers=None")
             if not isinstance(self.router_layers, (tuple, list)) or not self.router_layers:
                 raise ValueError(
                     "router_layers must be None or a nonempty sequence of layer indices"
@@ -126,14 +143,42 @@ class ExpansionConfig:
                 raise ValueError("router_layers must have distinct indices")
             object.__setattr__(self, "router_layers", tuple(self.router_layers))
         _integer("max_rounds", self.max_rounds)
-        _number("halt_threshold", self.halt_threshold, maximum=1)
-        _number("cum_prob_threshold", self.cum_prob_threshold, maximum=1, positive=True)
-        _integer("max_expand_per_round", self.max_expand_per_round)
+        if self.halt_threshold is not None:
+            _number("halt_threshold", self.halt_threshold, maximum=1)
+        if self.cum_prob_threshold is not None:
+            _number("cum_prob_threshold", self.cum_prob_threshold, maximum=1, positive=True)
+        if self.max_expand_per_round is not None:
+            _integer("max_expand_per_round", self.max_expand_per_round)
         if self.max_expand_ratio_per_round is not None:
             _number("max_expand_ratio_per_round", self.max_expand_ratio_per_round, maximum=1, positive=True)
         if self.max_total_expanded is not None:
             _integer("max_total_expanded", self.max_total_expanded, 0)
         _number("min_ecr", self.min_ecr)
+
+    def structural_key(self):
+        return (
+            self.num_latent_tokens, self.router_type, self.router_layers,
+            self.latent_readout, self.latent_update,
+        )
+
+    @classmethod
+    def for_stage(cls, stage: str) -> "ExpansionConfig | None":
+        _choice("stage", stage, STAGES)
+        if stage in ("stage0", "stage_a"):
+            return None
+        if stage == "stage_b_explicit":
+            return cls(
+                num_latent_tokens=None,
+                router_type=None,
+                router_layers=None,
+                latent_readout=None,
+                latent_update=None,
+                halt_threshold=None,
+                cum_prob_threshold=None,
+                max_expand_per_round=None,
+                max_expand_ratio_per_round=None,
+            )
+        return cls()
 
 
 @dataclass(frozen=True)
@@ -151,28 +196,70 @@ class AdapterLoraConfig:
 @dataclass(frozen=True)
 class ModelLoraConfig:
     encoder: AdapterLoraConfig = field(default_factory=AdapterLoraConfig)
-    decoder: AdapterLoraConfig = field(default_factory=lambda: AdapterLoraConfig(dropout=0.05))
+    decoder: AdapterLoraConfig | None = field(default_factory=lambda: AdapterLoraConfig(dropout=0.05))
     target_modules: tuple[str, ...] = (
         "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
     )
 
     def __post_init__(self):
-        _validate_groups(self, _LORA_GROUPS)
+        _validate_groups(self, _LORA_GROUPS, optional=("decoder",))
         modules = _string_tuple("target_modules", self.target_modules)
         if not modules or len(set(modules)) != len(modules):
             raise ValueError("target_modules must contain distinct module names")
         object.__setattr__(self, "target_modules", modules)
+
+    @classmethod
+    def for_stage(cls, stage: str) -> "ModelLoraConfig":
+        return cls(decoder=None) if stage == "stage0" else cls()
+
+
+_REQUIRED_LATENT_FIELDS = (
+    "num_latent_tokens", "router_type", "latent_readout", "latent_update",
+    "halt_threshold", "cum_prob_threshold", "max_expand_per_round",
+)
 
 
 @dataclass(frozen=True)
 class ModelConfig:
     encoding: EncodingConfig = field(default_factory=EncodingConfig)
     wrapping: WrappingConfig = field(default_factory=WrappingConfig)
-    expansion: ExpansionConfig = field(default_factory=ExpansionConfig)
+    expansion: ExpansionConfig | None = field(default_factory=ExpansionConfig)
     lora: ModelLoraConfig = field(default_factory=ModelLoraConfig)
 
     def __post_init__(self):
-        _validate_groups(self, _MODEL_GROUPS)
+        _validate_groups(self, _MODEL_GROUPS, optional=("expansion",))
+
+    @classmethod
+    def for_stage(cls, stage: str, **overrides) -> "ModelConfig":
+        defaults = {
+            "wrapping": WrappingConfig.for_stage(stage),
+            "expansion": ExpansionConfig.for_stage(stage),
+            "lora": ModelLoraConfig.for_stage(stage),
+        }
+        return cls(**(defaults | overrides))
+
+    def _validate_stage(self, stage: str):
+        stage0 = stage == "stage0"
+        for name, value, must_be_null in (
+            ("model.wrapping.wrap_fine", self.wrapping.wrap_fine, stage0),
+            ("model.wrapping.num_sink_tokens", self.wrapping.num_sink_tokens, stage0),
+            ("model.expansion", self.expansion, stage in ("stage0", "stage_a")),
+            ("model.lora.decoder", self.lora.decoder, stage0),
+        ):
+            if must_be_null and value is not None:
+                raise ValueError(f"{stage} requires {name}=None")
+            if not must_be_null and value is None:
+                raise ValueError(f"{stage} requires {name}")
+        if self.expansion is None:
+            return
+        if stage == "stage_b_explicit":
+            for name in (*_REQUIRED_LATENT_FIELDS, "router_layers", "max_expand_ratio_per_round"):
+                if getattr(self.expansion, name) is not None:
+                    raise ValueError(f"{stage} requires model.expansion.{name}=None")
+        else:
+            for name in _REQUIRED_LATENT_FIELDS:
+                if getattr(self.expansion, name) is None:
+                    raise ValueError(f"{stage} requires model.expansion.{name}")
 
     @property
     def coarse_unit_tokens(self) -> int:
@@ -621,7 +708,7 @@ class ExperimentConfig:
     stage: str = "stage0"
     seed: int = 42
     model_name_or_path: str = DEFAULT_MODEL_PATH
-    model: ModelConfig = field(default_factory=ModelConfig)
+    model: ModelConfig | None = None
     compute: ComputeConfig = field(default_factory=ComputeConfig)
     training: TrainingConfig | None = None
 
@@ -632,7 +719,10 @@ class ExperimentConfig:
         _text("model_name_or_path", source)
         if source.startswith(("/", "~", ".")) or Path(source).is_dir():
             object.__setattr__(self, "model_name_or_path", str(Path(source).expanduser()))
+        if self.model is None:
+            object.__setattr__(self, "model", ModelConfig.for_stage(self.stage))
         _validate_groups(self, {"model": ModelConfig, "compute": ComputeConfig})
+        self.model._validate_stage(self.stage)
         if self.training is None:
             object.__setattr__(self, "training", TrainingConfig.for_stage(self.stage))
         else:
@@ -680,12 +770,14 @@ def config_from_dict(payload) -> ExperimentConfig:
     )
     lora_defaults = ModelLoraConfig()
     for name, cls in _LORA_GROUPS.items():
+        if name == "decoder" and lora[name] is None:
+            continue
         lora[name] = replace(
             getattr(lora_defaults, name), **_config_fields(lora[name], cls, f"model.lora.{name}"),
         )
     model["lora"] = ModelLoraConfig(**lora)
     for name, cls in _MODEL_GROUPS.items():
-        if name != "lora":
+        if name != "lora" and not (name == "expansion" and model[name] is None):
             section = _config_fields(model[name], cls, f"model.{name}")
             if name == "expansion":
                 layers = section.get("router_layers")
@@ -730,9 +822,9 @@ def config_to_dict(config: ExperimentConfig) -> dict:
         payload["model_name_or_path"] = str(Path("~") / source.relative_to(Path.home()))
 
     model = payload["model"]
-    layers = model["expansion"]["router_layers"]
-    if layers is not None:
-        model["expansion"]["router_layers"] = list(layers)
+    expansion = model["expansion"]
+    if expansion is not None and expansion["router_layers"] is not None:
+        expansion["router_layers"] = list(expansion["router_layers"])
     model["lora"]["target_modules"] = list(model["lora"]["target_modules"])
 
     training = payload["training"]

@@ -52,9 +52,9 @@ class TokenWrapping(nn.Module):
     def __init__(self, hidden_size, wrapping):
         super().__init__()
         self.wrap_coarse = wrapping.wrap_coarse
-        self.wrap_fine = wrapping.wrap_fine
+        self.wrap_fine = bool(wrapping.wrap_fine)
         self.wrap_memory = wrapping.wrap_memory
-        self.num_sink_tokens = wrapping.num_sink_tokens
+        self.num_sink_tokens = wrapping.num_sink_tokens or 0
         if self.wrap_coarse:
             self.coarse_start = _embeddings(1, hidden_size)
             self.coarse_end = _embeddings(1, hidden_size)
