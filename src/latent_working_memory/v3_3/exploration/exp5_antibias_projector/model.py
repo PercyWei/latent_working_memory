@@ -141,7 +141,7 @@ class AntiBiasICAE(nn.Module):
 
         config = ProjectorConfig(hidden_size=icae.dim, mem_size=icae.mem_size, **projector_options)
         vocab_stats = ()
-        if config.proj_mode == "vocab_align":
+        if config.proj_mode in {"vocab_align", "whiten_scale", "whiten_iso"}:
             weight = icae.icae.get_base_model().get_input_embeddings().weight[: icae.pad_token_id]
             vocab_stats = compute_vocab_direction_stats(weight, config.proj_eps)
         projector = DecoupledAntiBiasProjector(config, *vocab_stats)

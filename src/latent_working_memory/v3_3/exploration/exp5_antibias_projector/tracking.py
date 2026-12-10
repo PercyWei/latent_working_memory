@@ -55,7 +55,7 @@ def build_swanlab_metadata(config, *, project, group, tags=()):
 
 def _metric_names(split, config):
     names = _METRIC_NAMES[split]
-    if config["proj_mode"] == "center_iso":
+    if config["proj_mode"] in {"center_iso", "whiten_iso"}:
         return {**names, "iso_loss": f"{split}/iso_loss"}
     return names
 

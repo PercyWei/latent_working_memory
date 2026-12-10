@@ -151,16 +151,24 @@ def test_plain_identity_and_fp32_ema_with_per_slot_scale():
     torch.testing.assert_close(center.ema_mean, samples.float().mean(dim=0))
     torch.testing.assert_close(center.ema_std, samples.float().std(dim=0, correction=0))
 
-    updated = samples[:1] * 3
-    before = center.ema_mean.clone()
-    expected = F.normalize(updated.float() - before, dim=-1) * torch.tensor([[3.0], [6.0]])
+    updated = samples * 3
+    batch_var, batch_mean = torch.var_mean(updated.float(), dim=0, correction=0)
+    before_mean, before_var = center.ema_mean.clone(), center.ema_std.square()
+    scale = torch.tensor([[3.0], [6.0]])
+    expected = F.normalize(updated.float() - batch_mean, dim=-1) * scale
     out, iso, stats = center(updated)
     torch.testing.assert_close(out, expected.bfloat16())
     assert iso.item() == 0
     assert stats["proj_scale_mean"].item() == pytest.approx(4.5)
-    torch.testing.assert_close(center.ema_mean, (before + updated[0].float()) / 2)
-    center.eval()(samples)
-    torch.testing.assert_close(center.ema_mean, (before + updated[0].float()) / 2)
+    ema_mean = (before_mean + batch_mean) / 2
+    ema_std = ((before_var + batch_var) / 2 + (batch_mean - before_mean).square() / 4).sqrt()
+    expected = F.normalize(updated.float() - ema_mean, dim=-1) * scale
+    single_out, _, _ = center(updated[:1])
+    eval_out, _, _ = center.eval()(updated)
+    torch.testing.assert_close(single_out, expected[:1].bfloat16())
+    torch.testing.assert_close(eval_out, expected.bfloat16())
+    torch.testing.assert_close(center.ema_mean, ema_mean)
+    torch.testing.assert_close(center.ema_std, ema_std)
 
 
 def test_vocab_alignment_matches_original_vocabulary_directions():
@@ -194,34 +202,67 @@ def test_vocab_alignment_matches_original_vocabulary_directions():
     assert iso.item() == 0
 
 
-def test_center_iso_fifo_has_no_self_pairs_and_penalizes_low_rank_directions():
+@pytest.mark.parametrize("mode", ["whiten_scale", "whiten_iso"])
+def test_whitening_is_zero_mean_and_invariant_to_training_drift(mode):
+    mean = torch.tensor([0.1, -0.2, 0.3])
+    std = torch.tensor([0.5, 0.3, 0.7])
+    config = ProjectorConfig(mode, 3, 1, proj_mlp_depth=0)
+    projector = DecoupledAntiBiasProjector(config, mean, std)
+    offsets = torch.tensor([[1.0, 2.0, 3.0], [3.0, 1.0, 2.0]])
+    centered = torch.stack((offsets, -offsets), dim=1).reshape(4, 1, 3)
+    samples = (centered + torch.tensor([5.0, -3.0, 2.0])).requires_grad_()
+    drift = 1000 * torch.tensor([2.0, -3.0, 7.0])
+
+    out, _, _ = projector(samples)
+    shifted, _, _ = projector(samples + drift)
+    torch.testing.assert_close(shifted, out, rtol=0, atol=0)
+    eps = config.proj_eps
+    whitened = centered / ((centered.square().mean(dim=0) + eps).sqrt() + eps) * std
+    expected = F.normalize(whitened, dim=-1, eps=eps) * F.softplus(projector.scale_param)
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(out.mean(dim=0), torch.zeros_like(out[0]))
+    (grad,) = torch.autograd.grad(out[0, 0, 0], samples)
+    assert grad.count_nonzero() > 0
+    torch.testing.assert_close(grad.sum(dim=0), torch.zeros_like(grad[0]), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["center_iso", "whiten_iso"])
+def test_isotropy_fifo_has_no_self_pairs_and_penalizes_low_rank_directions(mode):
+    vocab_mean, vocab_std = torch.zeros(8), torch.ones(8)
     projector = DecoupledAntiBiasProjector(
         ProjectorConfig(
-            "center_iso",
+            mode,
             8,
             1,
             proj_mlp_depth=0,
             proj_queue_size=2,
             proj_ema_decay=0.99,
-        )
+        ),
+        vocab_mean,
+        vocab_std,
     )
     eye = torch.eye(8)
     _, first, _ = projector(eye[:1, None], torch.tensor([11]))
     _, same_doc, _ = projector(2 * eye[:1, None], torch.tensor([11]))
     assert first.item() == same_doc.item() == 0
-    _, distinct_doc, _ = projector(-eye[:1, None], torch.tensor([12]))
-    assert distinct_doc.item() == pytest.approx(1 - 0.15**2)
+    distinct = (eye[1] - eye[0])[None, None].requires_grad_()
+    _, distinct_doc, _ = projector(distinct, torch.tensor([12]))
+    assert distinct_doc.item() == pytest.approx(0.5 - 0.15**2)
+    (grad,) = torch.autograd.grad(distinct_doc, distinct)
+    assert grad.count_nonzero() > 0
     assert projector.queue_count.item() == 2 and projector.queue_ptr.item() == 1
     assert projector.doc_queue_ids.tolist() == [12, 11]
     assert projector.doc_queue.grad_fn is None
 
     projector = DecoupledAntiBiasProjector(
         ProjectorConfig(
-            "center_iso",
+            mode,
             8,
             1,
             proj_mlp_depth=0,
-        )
+        ),
+        vocab_mean,
+        vocab_std,
     ).eval()
     doc_ids = torch.arange(8)
     low_rank = torch.cat((eye[:4], -eye[:4]))[:, None]
@@ -246,6 +287,7 @@ def test_projector_checkpoint_round_trip(tmp_path):
             proj_queue_size=2,
         )
     )
+    assert projector.mlp[-1].bias is None
     slots = torch.tensor([[[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]]])
     projector(slots, torch.tensor([3]))
     save_projector(tmp_path, projector)
@@ -262,17 +304,25 @@ def test_projector_checkpoint_round_trip(tmp_path):
     torch.testing.assert_close(actual, expected)
 
 
-def test_swanlab_iso_loss_only_for_center_iso():
-    for mode in ("plain_mlp", "center_scale", "center_iso", "vocab_align"):
+def test_swanlab_iso_loss_only_for_isotropy_modes():
+    for mode in (
+        "plain_mlp",
+        "center_scale",
+        "center_iso",
+        "vocab_align",
+        "whiten_scale",
+        "whiten_iso",
+    ):
         config = {"proj_mode": mode}
         names = tracking.defined_metrics(config)
+        uses_isotropy = mode in {"center_iso", "whiten_iso"}
         for split in ("train", "dev"):
             row = {"split": split, "loss": 2, "task_loss": float("nan"), "iso_loss": 0.25}
             iso_name = f"{split}/iso_loss"
             expected = {f"{split}/loss": 2.0}
-            if mode == "center_iso":
+            if uses_isotropy:
                 expected[iso_name] = 0.25
-            assert (iso_name in names) == (mode == "center_iso")
+            assert (iso_name in names) == uses_isotropy
             assert tracking.format_swanlab_values(row, config) == expected
 
 

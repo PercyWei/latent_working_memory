@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from torch import nn
-from torch.distributed.nn.functional import all_gather
+from torch.distributed.nn.functional import all_gather, all_reduce
 
 
 @dataclass
@@ -32,7 +32,14 @@ class ProjectorConfig:
     proj_eps: float = 1e-6
 
     def __post_init__(self):
-        if self.proj_mode not in {"plain_mlp", "center_scale", "center_iso", "vocab_align"}:
+        if self.proj_mode not in {
+            "plain_mlp",
+            "center_scale",
+            "center_iso",
+            "vocab_align",
+            "whiten_scale",
+            "whiten_iso",
+        }:
             raise ValueError(f"Unknown projection mode: {self.proj_mode}")
         if self.proj_center_granularity not in {"per_slot", "global"}:
             raise ValueError(f"Unknown centering granularity: {self.proj_center_granularity}")
@@ -81,7 +88,7 @@ def _inverse_softplus(scale):
 
 
 class DecoupledAntiBiasProjector(nn.Module):
-    """Project ICAE slots using frozen-in-eval EMA statistics."""
+    """Project ICAE slots using batch moments in training and frozen EMA in eval."""
 
     def __init__(
         self,
@@ -98,9 +105,10 @@ class DecoupledAntiBiasProjector(nn.Module):
             for _ in range(config.proj_mlp_depth - 1):
                 layers.extend((nn.Linear(width, config.proj_mlp_dim), nn.GELU()))
                 width = config.proj_mlp_dim
-            final = nn.Linear(width, config.hidden_size)
+            final = nn.Linear(width, config.hidden_size, bias=config.proj_mode == "plain_mlp")
             nn.init.zeros_(final.weight)
-            nn.init.zeros_(final.bias)
+            if final.bias is not None:
+                nn.init.zeros_(final.bias)
             self.mlp = nn.Sequential(*layers, final)
 
         shape = (config.hidden_size,)
@@ -113,7 +121,7 @@ class DecoupledAntiBiasProjector(nn.Module):
             scale_shape = (config.mem_size, 1) if config.proj_scale_mode == "per_slot" else ()
             scale = torch.full(scale_shape, config.proj_init_scale, dtype=torch.float32)
             self.scale_param = nn.Parameter(_inverse_softplus(scale))
-        if config.proj_mode == "center_iso":
+        if config.proj_mode in {"center_iso", "whiten_iso"}:
             size = config.proj_queue_size
             self.register_buffer(
                 "doc_queue", torch.zeros(size, config.hidden_size, dtype=torch.float32)
@@ -121,9 +129,11 @@ class DecoupledAntiBiasProjector(nn.Module):
             self.register_buffer("doc_queue_ids", torch.full((size,), -1, dtype=torch.long))
             self.register_buffer("queue_count", torch.zeros((), dtype=torch.long))
             self.register_buffer("queue_ptr", torch.zeros((), dtype=torch.long))
-        if config.proj_mode == "vocab_align":
+        if config.proj_mode in {"vocab_align", "whiten_scale", "whiten_iso"}:
             if vocab_dir_mean is None or vocab_dir_std is None:
-                raise ValueError("vocab_align requires the original vocabulary's direction moments")
+                raise ValueError(
+                    f"{config.proj_mode} requires the original vocabulary's direction moments"
+                )
             expected_shape = (config.hidden_size,)
             if vocab_dir_mean.shape != expected_shape or vocab_dir_std.shape != expected_shape:
                 raise ValueError("Vocabulary direction moments must match hidden_size")
@@ -170,27 +180,38 @@ class DecoupledAntiBiasProjector(nn.Module):
         scale = (norm_sum / slot_count).clamp_min(self.config.proj_eps)
         self.scale_param.copy_(_inverse_softplus(scale))
 
-    @torch.no_grad()
-    def _update_ema(self, z):
-        values = self._ema_values(z)
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            count = values.new_tensor(len(values))
-            mean = values.sum(dim=0)
+    def _normalization_stats(self, values):
+        if not self.training:
+            return self.ema_mean, self.ema_std
+
+        distributed = dist.is_initialized() and dist.get_world_size() > 1
+        count = len(values)
+        if distributed:
+            count = torch.tensor(count, device=values.device)
             dist.all_reduce(count)
-            dist.all_reduce(mean)
-            mean /= count
-            var = (values - mean).square().sum(dim=0)
-            dist.all_reduce(var)
-            var /= count
+        if count <= 1:
+            return self.ema_mean, self.ema_std
+
+        if distributed:
+            batch_mean = all_reduce(values.sum(dim=0)) / count
+            batch_var = all_reduce((values - batch_mean).square().sum(dim=0)) / count
         else:
-            var, mean = torch.var_mean(values, dim=0, correction=0)
-        weight = torch.where(self.ema_initialized, 1 - self.config.proj_ema_decay, 1.0)
-        mean, var = _merge_moments(self.ema_mean, self.ema_std.square(), mean, var, weight)
-        self.ema_mean.copy_(mean)
-        self.ema_std.copy_(var.sqrt())
-        self.ema_initialized.fill_(True)
+            batch_var, batch_mean = torch.var_mean(values, dim=0, correction=0)
+
+        with torch.no_grad():
+            weight = torch.where(self.ema_initialized, 1 - self.config.proj_ema_decay, 1.0)
+            mean, var = _merge_moments(
+                self.ema_mean, self.ema_std.square(), batch_mean.detach(), batch_var.detach(), weight
+            )
+            self.ema_mean.copy_(mean)
+            self.ema_std.copy_(var.sqrt())
+            self.ema_initialized.fill_(True)
+        return batch_mean, (batch_var + self.config.proj_eps).sqrt()
 
     def _isotropy(self, directions, segment_doc_ids):
+        queued = self.config.proj_mode in {"center_iso", "whiten_iso"}
+        if not queued:
+            directions = directions.detach()
         segments = directions.mean(dim=1)
         if segment_doc_ids is None:
             docs = segments
@@ -201,7 +222,6 @@ class DecoupledAntiBiasProjector(nn.Module):
             docs = docs.index_add_(0, inverse, segments) / counts.unsqueeze(-1)
         docs = F.normalize(docs, dim=-1, eps=self.config.proj_eps)
 
-        queued = self.config.proj_mode == "center_iso"
         distributed = (
             queued and self.training and dist.is_initialized() and dist.get_world_size() > 1
         )
@@ -251,7 +271,7 @@ class DecoupledAntiBiasProjector(nn.Module):
         slots: torch.Tensor,
         segment_doc_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Project [segment, slot, hidden] states using the previous running moments."""
+        """Project [segment, slot, hidden] states and report direction statistics."""
         config = self.config
         z = self._residual(slots)
         z_fp32 = z.float()
@@ -260,22 +280,22 @@ class DecoupledAntiBiasProjector(nn.Module):
             directions = F.normalize(z_fp32.detach(), dim=-1, eps=config.proj_eps)
             scale_mean = z_fp32.detach().norm(dim=-1).mean()
         else:
-            centered = z_fp32 - self.ema_mean
-            if config.proj_mode == "vocab_align":
-                centered = centered / (self.ema_std + config.proj_eps)
-                centered = centered * self.vocab_dir_std + self.vocab_dir_mean
+            values = self._ema_values(z_fp32)
+            mean_used, std_used = self._normalization_stats(values)
+            centered = z_fp32 - mean_used
+            if config.proj_mode in {"vocab_align", "whiten_scale", "whiten_iso"}:
+                centered = centered / (std_used + config.proj_eps) * self.vocab_dir_std
+                if config.proj_mode == "vocab_align":
+                    centered = centered + self.vocab_dir_mean
             directions = F.normalize(centered, dim=-1, eps=config.proj_eps)
             scale = F.softplus(self.scale_param)
             projected = (directions * scale).to(slots.dtype)
             scale_mean = scale.detach().mean()
-            if self.training:
-                self._update_ema(z_fp32)
 
         stats_directions = directions.detach().flatten(0, 1)
         bias = stats_directions.mean(dim=0).norm()
         bias = bias / stats_directions.norm(dim=-1).mean().clamp_min(config.proj_eps)
-        iso_directions = directions if config.proj_mode == "center_iso" else directions.detach()
-        iso_loss, cos2 = self._isotropy(iso_directions, segment_doc_ids)
+        iso_loss, cos2 = self._isotropy(directions, segment_doc_ids)
         return (
             projected,
             iso_loss,

@@ -45,7 +45,7 @@ def parse_args():
     parser.add_argument("--reader-lora-alpha", type=int, default=32)
     parser.add_argument(
         "--proj-mode",
-        choices=("plain_mlp", "center_scale", "center_iso", "vocab_align"),
+        choices=("plain_mlp", "center_scale", "center_iso", "vocab_align", "whiten_scale", "whiten_iso"),
         required=True,
     )
     parser.add_argument("--proj-mlp-dim", type=int, default=1024)
