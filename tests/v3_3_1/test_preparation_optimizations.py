@@ -1,9 +1,9 @@
 from bisect import bisect_right
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import replace
 from itertools import count, islice
 import json
+import math
 from pathlib import Path
 import random
 from types import SimpleNamespace
@@ -14,10 +14,12 @@ import pytest
 import torch
 
 from latent_working_memory.v3_3_1 import (
-    ExperimentConfig, MemoryCoupledLatentLoopModel, StageAObjectiveConfig, TrainingConfig,
+    ComputeConfig, ExperimentConfig, MemoryCoupledLatentLoopModel, StageAObjectiveConfig, TrainingConfig,
     TrainingDataConfig, config_to_dict,
 )
-from latent_working_memory.v3_3_1.preparation import bucketing, corpus, parametric_filter, qa_pool, stage0
+from latent_working_memory.v3_3_1.preparation import (
+    _distributed, corpus, ecot, expand_gain, parametric_filter, qa_pool, stage0,
+)
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25, normalized
 from latent_working_memory.v3_3_1.preparation.records import (
     atomic_output, paragraph_text, read_rows, reserved_wiki_title, sample_rows, wikipedia_row, write_row,
@@ -1098,40 +1100,14 @@ def test_qa_pool_dev_ext_forbids_parametric_filter(tmp_path):
         )
 
 
-@pytest.mark.parametrize("ecot", [False, True])
-def test_bucketing_shards_merge_in_source_order(tmp_path, monkeypatch, ecot):
-    source = tmp_path / "input.jsonl"
-    single = tmp_path / "single.jsonl"
-    merged = tmp_path / "merged.jsonl"
-    with atomic_output(source) as stream:
-        for i in [7, 5, 6, 1, 2, 5, 4]:
-            write_row(stream, {"id": str(i)})
-
-    model = SimpleNamespace(
-        config=ExperimentConfig(),
-        backbone=SimpleNamespace(disable_adapter=nullcontext, get_base_model=lambda: None),
-    )
-    monkeypatch.setattr(bucketing, "bucket_sample", lambda _m, _t, row, *_: dict(row, bucket="easy"))
-    monkeypatch.setattr(bucketing, "pack_qa", lambda *args, **kwargs: {"evidence": [0]})
-    monkeypatch.setattr(
-        bucketing, "synthesize_actions",
-        lambda _m, _t, row, *_: None if row["id"] in {"5", "7"} else ["action"],
-    )
-    bucketing.bucket_file(model, None, source, single, ecot=ecot)
-    paths = [
-        bucketing.bucket_file(model, None, source, merged, ecot=ecot, shard_index=i, num_shards=2)
-        for i in range(2)
-    ]
-    bucketing._merge_shards(paths[::-1], merged)
-    assert merged.read_bytes() == single.read_bytes()
-
-
-def _bucket_row(index, length):
+def _qa_row(index, length, supports=(0,)):
     return {
-        "id": str(index % 5),
+        "id": index % 3,
         "question": "Which river?" + " Where?" * index,
         "answer": "Nile",
-        "supporting_indices": [0],
+        "answer_aliases": ["River Nile"],
+        "native_paragraph_count": 2,
+        "supporting_indices": list(supports),
         "paragraphs": [
             {"title": "Map", "text": "Nile."},
             {"title": "Archive", "text": "A travel guide. " * length},
@@ -1139,193 +1115,373 @@ def _bucket_row(index, length):
     }
 
 
-@torch.inference_mode()
-@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
-def test_bucketing_generation_scores_match_teacher_forcing(local_model, monkeypatch, stage):
+@pytest.fixture
+def stage_a_scorer(local_model):
     config, tokenizer, backbone = local_model
     config = replace(
-        config, stage=stage, model=local_model_config(stage, config.model.encoding),
-        training=TrainingConfig.for_stage(stage),
+        config, stage="stage_a", model=local_model_config("stage_a", config.model.encoding),
+        training=TrainingConfig.for_stage("stage_a"),
     )
-    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
-    row = _bucket_row(0, 3)
-    sample = bucketing._pack_sample(row, tokenizer, config)
-
-    if stage == "stage0":
-        model.backbone.get_base_model().generation_config.eos_token_id = None
-        coarse = model.encode_chunks(sample["chunks"])
-        (tokens, logps, margins), = model.causal_generate_batch([sample], [coarse], 5)
-        query, _ = model._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)
-        view = None
-    else:
-        memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
-        view, query = model._view(memory, set()), model._question(sample["question_ids"])
-        tokens, logps, margins = model._generate_with_scores(view, query, 5)
-        assert model._generate(view, query, 5) == tokens
-    assert len(tokens) == len(logps) == len(margins)
-    tokens = [*tokens, tokenizer.eos_token_id, tokenizer.eos_token_id]
-    reference = bucketing.score_coarse_answer(model, tokenizer, row, view, query, tokens)
-    assert reference["confidence"] > 0
-
-    def reject_prediction(*_):
-        pytest.fail("scored bucketing repeated the decoder forward pass")
-
-    monkeypatch.setattr(model, "_predict", reject_prediction)
-    scored = bucketing.score_coarse_answer(
-        model, tokenizer, row, None, None, tokens,
-        token_logps=[*logps, float("-inf"), float("-inf")], token_margins=[*margins, 0.0, 0.0],
-    )
-    assert scored == pytest.approx(reference, rel=1e-5, abs=1e-5)
-    result = bucketing.bucket_sample(model, tokenizer, row, max_new_tokens=5)
-    assert result["coarse_confidence"] == pytest.approx(reference["confidence"], rel=1e-5, abs=1e-5)
-    assert result["coarse_margin"] == pytest.approx(reference["margin"], rel=1e-5, abs=1e-5)
+    return MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer), tokenizer
 
 
-@pytest.mark.parametrize(("stage", "decode_name"), [
-    ("stage0", "causal_generate_batch"),
-    ("stage_a", "prefill_generate_batch"),
+@pytest.mark.parametrize(("ids", "expected"), [
+    ([17, 18, 1], [17, 18]),
+    ([17, 1, 18], [17, 1, 18]),
+    ([1], [1]),
 ])
-def test_bucketing_batch_parity_and_shard_order(tmp_path, local_model, monkeypatch, stage, decode_name):
-    config, tokenizer, backbone = local_model
-    config = replace(
-        config, stage=stage, model=local_model_config(stage, config.model.encoding),
-        training=TrainingConfig.for_stage(stage),
+def test_expand_gain_content_answer_ids(ids, expected):
+    assert expand_gain._content_answer_ids(ids, SimpleNamespace(eos_token_id=1)) == expected
+
+
+@pytest.mark.parametrize("ratio", [None, 0.0])
+def test_expand_gain_scores_gold_content_tokens(monkeypatch, ratio):
+    config = SimpleNamespace(
+        stage="stage_a", seed=7, training=SimpleNamespace(data=TrainingDataConfig(dispersion_ratio=ratio)),
     )
-    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
-    decode = getattr(model, decode_name)
-    rows = [_bucket_row(i, 1 + (i * 3) % 7) for i in range(19)]
-    with torch.inference_mode():
-        first = bucketing._pack_sample(rows[0], tokenizer, config)
-        coarse = model.encode_chunks_batch([first["chunks"]])
-        (tokens, _, _), = decode([first], coarse, 3)
-    rows[0]["answer_aliases"] = [tokenizer.decode(tokens, skip_special_tokens=True)]
-    source, single, batched, merged = (
-        tmp_path / f"{name}.jsonl" for name in ("input", "single", "batched", "merged")
+    tokenizer = SimpleNamespace(eos_token_id=1)
+    row = {"id": 92}
+    chunks, system_ids, question_ids, memory, prefix = (object() for _ in range(5))
+    prefilled, views = [], []
+
+    def pack(record, tok, cfg, max_tokens, multihop_index, seed, dispersion_ratio):
+        assert (record, tok, cfg, max_tokens) == (row, tokenizer, config, 64)
+        assert (multihop_index, seed) == (0, config.seed + 3)
+        assert dispersion_ratio == (0.9 if ratio is None else ratio)
+        return dict(chunks=chunks, system_ids=system_ids, question_ids=question_ids,
+                    evidence=[3, 1, 3], answer_ids=[17, 18, 1])
+
+    def prefill(blocks, system, coarse=None):
+        assert (blocks, system) == (chunks, system_ids)
+        prefilled.append(memory)
+        return memory
+
+    def view(current_memory, expanded):
+        assert current_memory is memory
+        views.append(expanded)
+        return expanded
+
+    def predict(expanded, question, targets):
+        assert torch.is_inference_mode_enabled()
+        assert question is prefix and list(targets) == [17, 18]
+        p = torch.tensor([0.8, 0.9] if expanded else [0.4, 0.5])
+        logits = torch.full((2, 19), -torch.inf)
+        logits[:, 0] = (-p).log1p()
+        logits[[0, 1], targets] = p.log()
+        return logits
+
+    model = SimpleNamespace(
+        config=config, eval=lambda: None, prefill_memory=prefill,
+        _question=lambda ids: prefix if ids is question_ids else None,
+        _view=view, _predict=predict, _ids=torch.as_tensor,
     )
+    monkeypatch.setattr(expand_gain, "pack_qa", pack)
+    score = expand_gain.score_expand_gain(model, tokenizer, row, max_tokens=64, index=3)
+    zero_ll, gold_ll = (math.log(0.4 * 0.5) / 2, math.log(0.8 * 0.9) / 2)
+    assert score == pytest.approx({
+        "index": 3, "id": "92", "zero_expand_ll": zero_ll,
+        "gold_expand_ll": gold_ll, "expand_gain": gold_ll - zero_ll,
+    })
+    assert prefilled == [memory] and views == [set(), {1, 3}]
+
+
+def test_expand_gain_batch_parity_and_shard_order(tmp_path, stage_a_scorer, monkeypatch):
+    model, tokenizer = stage_a_scorer
+    rows = [_qa_row(i, i + 1, supports=() if i == 2 else (0,)) for i in range(5)]
+    source, batched, merged = (tmp_path / f"{name}.jsonl" for name in ("input", "batched", "merged"))
     _write_rows(source, rows)
-    monkeypatch.setattr(
-        bucketing, "synthesize_actions",
-        lambda _model, _tokenizer, row, *_: ["<answer>Nile</answer>"] if row["id"] != "3" else None,
-    )
-    options = {"ecot": True, "max_new_tokens": 3, "confidence": 0.0, "min_margin": 0.0}
-    bucketing.bucket_file(model, tokenizer, source, single, batch_size=1, **options)
-    expected = list(read_rows(single))
-    assert expected[0]["bucket"] == "easy" and {row["bucket"] for row in expected} == {"easy", "hard"}
-    assert [row["question"] for row in expected] == [
-        row["question"] for row in rows if row["id"] != "3"
+    expected = [
+        expand_gain.score_expand_gain(model, tokenizer, row, index=i)
+        for i, row in enumerate(rows)
     ]
+    assert expected[2]["expand_gain"] == 0.0
+    assert expected[2]["zero_expand_ll"] == expected[2]["gold_expand_ll"]
 
-    packs, microbatches = [], []
-    original_pack = bucketing.pack_qa
+    calls = Counter()
+    batch_sizes = []
+    encode_batch, prefill, predict = model.encode_chunks_batch, model.prefill_memory, model._predict
 
-    def track_packing(row, *args, **kwargs):
-        packs.append(row["question"])
-        return original_pack(row, *args, **kwargs)
+    def track_encoding(groups):
+        batch_sizes.append(len(groups))
+        return encode_batch(groups)
 
-    def track_decoding(samples, coarse, max_new_tokens):
-        lengths = [len(sample["chunks"]) for sample in samples]
-        assert torch.is_inference_mode_enabled() and lengths == sorted(lengths)
-        microbatches.append(len(samples))
-        return decode(samples, coarse, max_new_tokens)
+    def track_prefill(*args, **kwargs):
+        calls["prefill"] += 1
+        return prefill(*args, **kwargs)
 
-    monkeypatch.setattr(bucketing, "pack_qa", track_packing)
-    monkeypatch.setattr(model, decode_name, track_decoding)
-    bucketing.bucket_file(model, tokenizer, source, batched, batch_size=4, **options)
-    assert microbatches == [4, 4, 4, 4, 3]
-    assert Counter(packs) == Counter(row["question"] for row in rows)
+    def track_prediction(*args, **kwargs):
+        calls["predict"] += 1
+        return predict(*args, **kwargs)
+
+    monkeypatch.setattr(model, "encode_chunks_batch", track_encoding)
+    monkeypatch.setattr(model, "prefill_memory", track_prefill)
+    monkeypatch.setattr(model, "_predict", track_prediction)
+    expand_gain.score_expand_gain_file(model, tokenizer, source, batched, batch_size=2)
+    assert [size for size in batch_sizes if size > 1] == [2, 2]
+    assert calls == {"prefill": 5, "predict": 9}
+
     paths = [
-        bucketing.bucket_file(
-            model, tokenizer, source, merged, batch_size=4, shard_index=i, num_shards=2, **options,
+        expand_gain.score_expand_gain_file(
+            model, tokenizer, source, merged, shard_index=i, num_shards=2, batch_size=2,
         )
         for i in range(2)
     ]
-    bucketing._merge_shards(paths[::-1], merged)
+    for i, path in enumerate(paths):
+        assert [row["index"] for row in read_rows(path)] == list(range(i, len(rows), 2))
+    expand_gain._merge_shards(paths[::-1], merged)
     for path in (batched, merged):
         for actual, reference in zip(read_rows(path), expected, strict=True):
-            for name in ("coarse_confidence", "coarse_margin"):
-                assert actual.pop(name) == pytest.approx(reference[name], rel=1e-5, abs=1e-5)
-            assert actual == {
-                key: value for key, value in reference.items()
-                if key not in ("coarse_confidence", "coarse_margin")
-            }
+            assert set(actual) == {"index", "id", "zero_expand_ll", "gold_expand_ll", "expand_gain"}
+            assert actual == pytest.approx(reference, rel=1e-5, abs=1e-5)
+
+
+@pytest.mark.parametrize("stage", ["stage0", "stage_b"])
+def test_expand_gain_requires_stage_a(tmp_path, stage):
+    config = ExperimentConfig(stage=stage)
+    model = SimpleNamespace(config=config)
+    with pytest.raises(ValueError, match="stage_a"):
+        expand_gain.score_expand_gain(model, None, {})
+    checkpoint = tmp_path / "state.pt"
+    torch.save({"config": config_to_dict(config)}, checkpoint)
+    with pytest.raises(ValueError, match="stage_a"):
+        expand_gain.main([
+            "--input", "qa.jsonl", "--output", str(tmp_path / "gain.jsonl"),
+            "--checkpoint", str(checkpoint), "--device", "cpu",
+        ])
 
 
 @pytest.mark.parametrize("batch_size", [0, -1])
-def test_bucketing_rejects_nonpositive_batch_size(tmp_path, capsys, batch_size):
-    with pytest.raises(ValueError, match="batch_size must be at least 1"):
-        bucketing.bucket_file(None, None, "qa.jsonl", tmp_path / "out.jsonl", batch_size=batch_size)
+def test_expand_gain_rejects_nonpositive_batch_size(tmp_path, capsys, batch_size):
+    model = SimpleNamespace(config=ExperimentConfig(stage="stage_a"))
+    output = tmp_path / "out.jsonl"
+    with pytest.raises(ValueError, match="batch_size"):
+        expand_gain.score_expand_gain_file(model, None, "qa.jsonl", output, batch_size=batch_size)
     with pytest.raises(SystemExit) as error:
-        bucketing.main([
-            "--input", "qa.jsonl", "--output", str(tmp_path / "out.jsonl"),
+        expand_gain.main([
+            "--input", "qa.jsonl", "--output", str(output),
             "--checkpoint", "state.pt", "--batch-size", str(batch_size),
         ])
     assert error.value.code == 2
-    assert "--batch-size must be at least 1" in capsys.readouterr().err
+    assert "--batch-size" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
-def test_bucketing_round_budget_with_no_model_expansion(tmp_path, local_model, monkeypatch, stage):
-    config, tokenizer, backbone = local_model
-    config = replace(
-        config, stage=stage, model=local_model_config(stage, config.model.encoding),
-        training=TrainingConfig.for_stage(stage),
+def test_expand_gain_rejects_overwriting_input(tmp_path):
+    source = tmp_path / "qa.jsonl"
+    _write_rows(source, [{"id": "qa"}])
+    model = SimpleNamespace(config=ExperimentConfig(stage="stage_a"))
+    with pytest.raises(ValueError, match="separate output file"):
+        expand_gain.score_expand_gain_file(model, None, source, source)
+    assert list(read_rows(source)) == [{"id": "qa"}]
+
+
+def test_expand_gain_cuda_shards_merge_and_report_summary(tmp_path, monkeypatch, capsys):
+    config = ExperimentConfig(
+        stage="stage_a", compute=ComputeConfig(dtype="float32", attention_implementation="sdpa"),
     )
-    assert config.model.expansion is None
-    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
-    checkpoint = tmp_path / "state.pt"
-    torch.save({"config": config_to_dict(config), "model": model.trainable_state_dict()}, checkpoint)
-    source, direct, output = (tmp_path / f"{name}.jsonl" for name in ("qa", "direct", "out"))
-    _write_rows(source, [{"id": "one", "evidence": [0]}, {"id": "two", "evidence": [0, 1]}])
-    monkeypatch.setattr(bucketing, "bucket_sample", lambda _m, _t, row, *_: dict(row, bucket="hard"))
-    monkeypatch.setattr(bucketing, "_pack_sample", lambda row, _t, _c: row)
-    calls = []
+    source, output, checkpoint, local, peer = (
+        tmp_path / name for name in ("qa.jsonl", "gain.jsonl", "state.pt", "local.jsonl", "peer.jsonl")
+    )
+    torch.save({"config": config_to_dict(config), "model": {"weights": 42}}, checkpoint)
+    dummy_tokenizer = object()
+    events = []
+    rows = [
+        {"index": i, "id": str(i), "zero_expand_ll": ll, "gold_expand_ll": ll, "expand_gain": 0.0}
+        for i, ll in enumerate([-0.10, -0.36])
+    ]
+    _write_rows(peer, [rows[1]])
 
-    def synthesize(_model, _tokenizer, row, _min_tokens, _max_tokens, max_rounds):
-        calls.append((row["id"], max_rounds))
-        return ["<answer>Nile</answer>"]
+    def load_model(cfg, tokenizer, device):
+        assert cfg.compute.dtype == "bfloat16"
+        assert cfg.compute.attention_implementation == "flash_attention_2"
+        assert tokenizer is dummy_tokenizer and device == torch.device("cuda:0")
+        return SimpleNamespace(load_trainable_state_dict=events.append)
 
-    monkeypatch.setattr(bucketing, "synthesize_actions", synthesize)
-    bucketing.bucket_file(model, tokenizer, source, direct, ecot=True)
-    assert calls == [("one", 5), ("two", 5)]
-    assert [row["id"] for row in read_rows(direct)] == ["one", "two"]
+    def score(model, tokenizer, input_path, output_path, max_tokens, index, count, batch_size):
+        assert tokenizer is dummy_tokenizer and (input_path, output_path) == (source, output)
+        assert (max_tokens, index, count, batch_size) == (32768, 0, 2, 8)
+        _write_rows(local, [rows[index]])
+        return local
 
-    calls.clear()
-    bucketing.main([
-        "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint),
-        "--device", "cpu", "--ecot", "--max-rounds", "2",
-    ])
-    assert calls == [("one", 2)]
-    (row,) = read_rows(output)
-    assert row["id"] == "one" and row["actions"] == ["<answer>Nile</answer>"]
+    def gather(paths, path):
+        assert events == [{"weights": 42}, "empty_cache"] and path == str(local)
+        paths[:] = [path, str(peer)]
+        events.append("gather")
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setenv("LWM_ALLOWED_PHYSICAL_GPUS", "0,1")
+    monkeypatch.setattr(expand_gain, "initialize_device", lambda _: torch.device("cuda:0"))
+    monkeypatch.setattr(expand_gain.AutoTokenizer, "from_pretrained", lambda *_, **__: dummy_tokenizer)
+    monkeypatch.setattr(expand_gain, "MemoryCoupledLatentLoopModel", load_model)
+    monkeypatch.setattr(expand_gain, "score_expand_gain_file", score)
+    monkeypatch.setattr(_distributed.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_distributed.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(_distributed.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(_distributed.dist, "all_gather_object", gather)
+    monkeypatch.setattr(_distributed.dist, "destroy_process_group", lambda: events.append("destroy"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    assert expand_gain.main([
+        "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint.parent),
+    ]) == output.resolve()
+    assert list(read_rows(output)) == rows
+    assert events[-2:] == ["gather", "destroy"]
+    log = capsys.readouterr().out
+    assert "samples=2" in log and "elapsed=" in log
+    assert "zero_expand_ll(p50/p90)=" in log and "expand_gain(p10/p50/p90)=" in log
+    assert "no_expand(p_min=0.75/0.65,delta=0.10)=50.0%/100.0%" in log
 
 
-@pytest.mark.parametrize("max_rounds", [0, -1])
-def test_bucketing_rejects_nonpositive_round_budget(tmp_path, capsys, max_rounds):
-    output = tmp_path / "out.jsonl"
-    with pytest.raises(ValueError, match="max_rounds must be at least 1"):
-        bucketing.bucket_file(None, None, "qa.jsonl", output, max_rounds=max_rounds)
-    with pytest.raises(SystemExit) as error:
-        bucketing.main([
-            "--input", "qa.jsonl", "--output", str(output),
-            "--checkpoint", "state.pt", "--max-rounds", str(max_rounds),
-        ])
-    assert error.value.code == 2
-    assert "--max-rounds must be at least 1" in capsys.readouterr().err
-
-
-def test_bucketing_launches_torchrun_with_allowed_devices(tmp_path, monkeypatch):
+@pytest.mark.parametrize("module", [expand_gain, ecot])
+def test_preparation_launches_torchrun_with_allowed_devices(tmp_path, monkeypatch, module):
     output = tmp_path / "out.jsonl"
     args = ["--input", "qa.jsonl", "--output", str(output), "--checkpoint", "state.pt"]
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.delenv("LWM_ALLOWED_PHYSICAL_GPUS", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,5")
     with pytest.raises(ValueError, match="physical GPUs"):
-        bucketing.main(args)
+        module.main(args)
 
     monkeypatch.setenv("LWM_ALLOWED_PHYSICAL_GPUS", " 3, , 5 ")
     calls = []
-    monkeypatch.setattr(bucketing.subprocess, "run", lambda command, check: calls.append(command))
-    assert bucketing.main(args) == output.resolve()
+
+    def launch(command, check):
+        assert check is True
+        calls.append(command)
+
+    monkeypatch.setattr(_distributed.subprocess, "run", launch)
+    assert module.main(args) == output.resolve()
     (command,) = calls
     assert "torch.distributed.run" in command and "--nproc-per-node=2" in command
-    assert command[-len(args):] == args
+    assert command[-len(args) - 1:] == [module.__name__, *args]
+
+
+def test_verify_ecot_actions():
+    first = "<think>Check the archive.</think><expand>2</expand>"
+    second = "<think>Find the river.</think><expand>1</expand>"
+    final = "<answer>River Nile</answer>"
+    text = first + second + final
+    answers = ["Nile", "River Nile"]
+    assert ecot.verify_actions(text, [0, 1], answers, 3) == [first, second, final]
+    assert ecot.verify_actions(final, [], answers, 1) == [final]
+    assert ecot.verify_actions(text, [0, 1], answers, 2) is None
+    for rejected in (
+        text.replace("River Nile", "Thames"),
+        text.replace(">2<", ">1<"),
+        text.replace(">2<", ">3<"),
+        "<expand>2</expand><expand>1</expand>" + final,
+        first + final,
+        text + " Extra text",
+    ):
+        assert ecot.verify_actions(rejected, [0, 1], answers) is None
+
+
+def _ecot_teacher(tokenizer):
+    seen = []
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<think>"]})
+
+    def generate(input_ids, attention_mask, do_sample, max_new_tokens):
+        assert not do_sample and torch.is_inference_mode_enabled()
+        assert torch.equal(attention_mask, torch.ones_like(input_ids))
+        assert max_new_tokens == 256
+        prompt = tokenizer.decode(input_ids[0].tolist())
+        assert "Passage 1: [Map]" in prompt and "Passage 2: [Archive]" in prompt
+        question = prompt.split("Question: ", 1)[1].split("<|im_end|>", 1)[0]
+        seen.append(question)
+        answer = "Thames" if "Wrong?" in question else "River Nile"
+        text = f"<think>Read the map.</think><expand>1</expand><answer>{answer}</answer>"
+        output_ids = tokenizer.encode(text, add_special_tokens=False) + [tokenizer.eos_token_id]
+        return torch.cat([input_ids, torch.tensor([output_ids])], dim=1)
+
+    teacher = SimpleNamespace(
+        device=torch.device("cpu"),
+        generation_config=SimpleNamespace(eos_token_id=[tokenizer.eos_token_id]),
+        eval=lambda: None, generate=generate,
+    )
+    return teacher, seen
+
+
+def test_synthesize_ecot_actions_preserves_tags_and_respects_budget(local_model):
+    _, tokenizer, _ = local_model
+    teacher, calls = _ecot_teacher(tokenizer)
+    row = _qa_row(0, 1)
+    assert ecot.synthesize_actions(teacher, tokenizer, row, min_tokens=1, max_rounds=2) == [
+        "<think>Read the map.</think><expand>1</expand>", "<answer>River Nile</answer>",
+    ]
+    assert ecot.synthesize_actions(teacher, tokenizer, row, min_tokens=1, max_rounds=1) is None
+    assert ecot.synthesize_actions(teacher, tokenizer, row, min_tokens=1, max_tokens=1) is None
+    assert len(calls) == 1
+
+
+def test_synthesize_ecot_file_shard_order_and_round_budget(tmp_path, local_model):
+    _, tokenizer, _ = local_model
+    teacher, calls = _ecot_teacher(tokenizer)
+    rows = [_qa_row(i, i + 1) for i in range(7)]
+    rows[1]["question"] += " Wrong?"
+    rows[3]["supporting_indices"] = [0, 1]
+    source, single, merged = (tmp_path / f"{name}.jsonl" for name in ("qa", "single", "merged"))
+    _write_rows(source, rows)
+
+    ecot.synthesize_ecot_file(teacher, tokenizer, source, single, min_tokens=1, max_rounds=2)
+    assert calls == [row["question"] for i, row in enumerate(rows) if i != 3]
+    actions = ["<think>Read the map.</think><expand>1</expand>", "<answer>River Nile</answer>"]
+    assert list(read_rows(single)) == [
+        {**row, "actions": actions} for i, row in enumerate(rows) if i not in {1, 3}
+    ]
+
+    paths = [
+        ecot.synthesize_ecot_file(
+            teacher, tokenizer, source, merged, min_tokens=1, max_rounds=2,
+            shard_index=i, num_shards=2,
+        )
+        for i in range(2)
+    ]
+    ecot._merge_shards(paths[::-1], merged)
+    assert merged.read_bytes() == single.read_bytes()
+
+
+@pytest.mark.parametrize("checkpoint_form", ["base", "directory", "file"])
+def test_ecot_cli_uses_frozen_base_model(tmp_path, local_model, monkeypatch, checkpoint_form):
+    base_config, _, _ = local_model
+    source, output = tmp_path / "qa.jsonl", tmp_path / "ecot.jsonl"
+    row = _qa_row(0, 1)
+    _write_rows(source, [row])
+    if checkpoint_form == "base":
+        checkpoint = Path(base_config.model_name_or_path)
+    else:
+        config = ExperimentConfig(stage="stage_a", model_name_or_path=base_config.model_name_or_path)
+        directory = tmp_path / "checkpoint"
+        directory.mkdir()
+        checkpoint = directory / "state.pt"
+        torch.save({"config": config_to_dict(config)}, checkpoint)
+        if checkpoint_form == "directory":
+            checkpoint = directory
+    actions = ["<think>Read the map.</think><expand>1</expand>", "<answer>Nile</answer>"]
+
+    def synthesize(teacher, tokenizer, qa, min_tokens, max_tokens, max_rounds):
+        assert (min_tokens, max_tokens, max_rounds) == (1, 128, 2)
+        assert not teacher.training and not any(p.requires_grad for p in teacher.parameters())
+        assert not getattr(teacher, "_hf_peft_config_loaded", False)
+        assert tokenizer.eos_token == "<eos>" and qa == row
+        return actions
+
+    monkeypatch.setattr(ecot, "synthesize_actions", synthesize)
+    assert ecot.main([
+        "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint),
+        "--device", "cpu", "--min-tokens", "1", "--max-tokens", "128", "--max-rounds", "2",
+    ]) == output.resolve()
+    assert list(read_rows(output)) == [{**row, "actions": actions}]
+
+
+@pytest.mark.parametrize("max_rounds", [0, -1])
+def test_synthesize_ecot_rejects_nonpositive_round_budget(tmp_path, capsys, max_rounds):
+    output = tmp_path / "out.jsonl"
+    with pytest.raises(ValueError, match="max_rounds"):
+        ecot.synthesize_ecot_file(None, None, "qa.jsonl", output, max_rounds=max_rounds)
+    with pytest.raises(SystemExit) as error:
+        ecot.main([
+            "--input", "qa.jsonl", "--output", str(output),
+            "--checkpoint", "state.pt", "--max-rounds", str(max_rounds),
+        ])
+    assert error.value.code == 2
+    assert "--max-rounds" in capsys.readouterr().err

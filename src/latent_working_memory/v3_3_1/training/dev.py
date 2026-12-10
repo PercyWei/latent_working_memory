@@ -44,7 +44,7 @@ def _route_metrics(model, memory, sample, ordered, add):
         expanded.update(remaining)
 
 
-def _qa_metrics(model, row, sample, add):
+def _qa_metrics(model, row, sample, add, is_no_expand):
     stage, tok = model.config.stage, model.tokenizer
     max_new_tokens = model.config.training.dev.max_new_tokens
     explicit = stage == "stage_b_explicit"
@@ -82,9 +82,11 @@ def _qa_metrics(model, row, sample, add):
         result = {"ecr": model._ecr(memory, expanded)}
     if "expansions" in result:
         rounds = len(result["expansions"])
-        if row.get("bucket") == "easy":
-            add("halt/easy_r0_rate", rounds == 0 and prediction is not None)
+        r0 = rounds == 0 and prediction is not None
+        if is_no_expand:
+            add("halt/no_expand_r0_rate", r0)
         else:
+            add("halt/need_expand_r0_rate", r0)
             add("halt/avg_rounds", rounds)
     add("read/ecr", result["ecr"])
     f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
@@ -126,13 +128,14 @@ def validate(model, completed_steps, pools=None):
                 coarse, memory = None, None
                 if name == "qa":
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
-                    _, memory = _qa_metrics(model, row, sample, add)
+                    is_no_expand = i in pool.no_expand_indices
+                    _, memory = _qa_metrics(model, row, sample, add, is_no_expand=is_no_expand)
                     b2 = (
                         stage in {"stage_b", "stage_b_explicit"}
                         and completed_steps / cfg.training.loop.total_steps
                         > cfg.training.objective.b1_ratio
                     )
-                    if row.get("bucket") == "easy" and (b2 or stage == "stage_c"):
+                    if is_no_expand and (b2 or stage == "stage_c"):
                         sample["evidence"] = []
                         if "actions" in sample:
                             sample["actions"] = sample["actions"][-1:]

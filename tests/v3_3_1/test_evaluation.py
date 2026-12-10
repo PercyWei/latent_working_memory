@@ -148,7 +148,7 @@ def test_prepare_output_dir_protects_inputs(tmp_path):
 @pytest.mark.parametrize(("data", "output_id"), [
     ("musique-dev-ext/dev.jsonl", "musique-dev-ext"),
     ("multihop-gold-qa/dev.jsonl", "multihop-gold-qa"),
-    ("variant/qa-sa/train.jsonl", "qa-sa"),
+    ("variant/multihop-gold-qa/train.jsonl", "multihop-gold-qa"),
     ("musique/TEST.jsonl", "musique"),
     ("musique/QA.jsonl", "musique"),
     ("musique/custom.jsonl", "custom"),

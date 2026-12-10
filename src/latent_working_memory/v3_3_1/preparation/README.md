@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:24:00 Asia/Shanghai
 
-最后修订时间：20261210 15:31:48 Asia/Shanghai
+最后修订时间：20261210 20:42:49 Asia/Shanghai
 
 本文档介绍路线二（`v3.3.1`）的基础数据原则、各训练阶段的数据构造逻辑，以及各阶段训练数据集的数据结构与特征，不涉及底层代码实现。设计动机与训练公式衔接见[训练方案 §4](../../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md#4-训练数据体系与数据构造流程)，原始语料下载指令、目录布局及具体执行命令见[运行指南](../scripts/README.md)，整体模块分工见[包说明](../README.md)。
 
@@ -32,8 +32,9 @@
   * 窗口内至多 16 段时全扫。段落更多时，将上半层注意力在问题位置与答案预测位置的两份段落排名交替合并去重，取前 16 段。两份排名均按段落注意力密度沿位置取最大值，再对最高四分之一的注意力头取均值。
   * 屏蔽单段后，真值答案正文词元的平均对数概率下降超过 0.1 时，该段进入证据集。计算不计 EOS，且仅复用最早被删段之前的教师 KV。单段未达阈值的候选中，按交替排名取前六段做成对屏蔽。联合贡献超过阈值且超过两段单独正贡献之和时，纳入两段。只有找不到证据的样本才丢弃，教师的贪心解码结果不参与判断。
   * `hop_order` 首先按问题位置注意力选首跳，同分时比较问题中的标题命中与 IDF 加权词项重合。之后用问题及已选段落累积文本，优先寻找标题命中和按词项数平方根归一后的高 IDF 重合，再比较问题位置注意力分数。各步仍同分时优先选原始段号较小者。
-* **零展开难度分级（`Easy` / `Hard`）**仅读粗表示。`prepare_bucket.sh` 按 checkpoint 阶段选择读取路径，Stage 0 使用因果解码，Stage A 使用 Block Attention 预填。Stage B、Stage B-Explicit 和 Stage C 使用对应模型变体与压缩倍率的 Stage A 分级结果。从贪心生成序列去掉末尾 EOS 后，计算生成词元概率的几何平均值 `coarse_confidence` 和各位置最高与次高概率差的最小值 `coarse_margin`。默认要求非空答案精确命中、去重后支撑段至多一个、两项指标分别至少为 0.5 和 0.3，满足时标为 `Easy`，其余标为 `Hard`。
-* **通用指令数据（`instruct/{train,dev}.jsonl`）**分别保存原文 `context` 和指令或提问 `question`。通用指令训练与在线验证用 `\n\n` 拼接两者，直接输入解码器。Stage A 的零展开问答对 `context` 单独切块并压缩，以 `question` 作为提问。
+* **展开增益旁表**由 `preparation.expand_gain` 使用 Stage A checkpoint 在同一打包上下文中计算，默认预算为 32K。以真值答案正文词元（去掉末尾 EOS）做教师强制，分别计算仅读粗表示时的平均对数概率 `zero_expand_ll`，以及展开真值证据后得到的 `gold_expand_ll`。`expand_gain = gold_expand_ll - zero_expand_ll`，无证据时增益为 0。
+* **QA 分组**在 Stage B、B-Explicit 和 C 加载数据时进行。满足 `exp(zero_expand_ll) >= no_expand_min_prob`（默认 0.75）且 `expand_gain <= no_expand_max_gain`（默认 0.10）的样本属于 `no_expand`，其余属于 `need_expand`。配置的旁表须与 QA 文件逐行匹配 `index` 和 `id`。旁表路径为 `null` 时，全部 QA 归入 `need_expand`。
+* **通用指令数据（`instruct/{train,dev}.jsonl`）**分别保存原文 `context` 和提问 `question`。通用指令训练与在线验证用 `\n\n` 拼接两者，直接输入解码器。Stage A–C 的压缩指令问答（`instruct_ctx`）对 `context` 单独切块并压缩。
 
 ---
 
@@ -50,28 +51,27 @@
 ### Stage A：粗细混合视图与长度课程适配
 
 * **任务混配与长度课程**：固定写入端，按 **60% 混合视图问答 + 25% 零展开阅读 + 15% 通用指令数据** 混配样本；上下文预算随训练进度按 **`4K → 16K → 32K`** 三档逐步拉长（真值支撑段已超出当前课程预算的样本会递延到后续长窗口档位）。
-* **混合视图问答（60%）**在 Stage A 变体配置中直接使用未分级的 `multihop-gold-qa/train.jsonl` 训练和 `multihop-gold-qa/dev.jsonl` 验证，无需 Stage 0 难度分级。组装样本时优先保留全部支撑段，再用打乱的干扰段填满当前长度预算。拼成纯文本前先按规则排布段落，保证 **至少 90% 的多跳样本在各支撑段间至少插入 512 词元干扰段**（其余 10% 将一对支撑段相邻放置）。统一按 `[448, 512]` 词元回退切块，再按不含末尾 `\n\n` 的字符区间交叠将段落级真值映射为块级证据。展开**全部真值证据块和随机 `0–2` 个干扰块**，其余块保持粗表示。
+* **混合视图问答（60%）**使用 `multihop-gold-qa/train.jsonl` 训练和 `multihop-gold-qa/dev.jsonl` 验证。组装样本时优先保留全部支撑段，再用打乱的干扰段填满当前长度预算。拼成纯文本前先按规则排布段落，保证 **至少 90% 的多跳样本在各支撑段间至少插入 512 词元干扰段**（其余 10% 将一对支撑段相邻放置）。统一按 `[448, 512]` 词元回退切块，再按不含末尾 `\n\n` 的字符区间交叠将段落级真值映射为块级证据。展开**全部真值证据块和随机 `0–2` 个干扰块**，其余块保持粗表示。
 * **零展开阅读（25%）**由通用长文续写和通用指令数据中的压缩问答组成，各约占总样本的 `12.5%`。两路窗口均限制为 `min(当前档位, 8K)`。长文压缩前缀后续写末块，问答仅用 `context` 的粗表示和 `question` 预测 `answer`，证据置空。
 * **通用指令数据（15%）**：直接以无压缩原文监督短文本问答或指令。
 
 ### Stage B：隐式循环路由与停机校准
 
-* **基础延续**：沿用 **60% 循环问答 + 25% 零展开阅读 + 15% 通用指令数据** 配比与完整长窗口（`32K`），问答沿用 Stage A 的段落打包与 90% 跨块分散规则，并分为前后两段日程调控问答难易与展开轨迹：
-  * **B.1 多跳路由教学（前 40% 步数）**：循环问答 **100% 抽取 `Hard` 样本**，按真值或 Pure-LOO 推断的 `hop_order` 逐步教师强制展开证据块，集中训练跨块检索与多轮潜状态传递；
-  * **B.2 纠偏与停机校准（后 60% 步数）**：一方面线性提高按模型自选结果展开块的概率（最高升至 `0.8`），让模型在误选干扰块后的后续轮次学会自行纠偏；另一方面在问答流中混入 **30% `Easy` 样本并将其目标证据置空**，明确监督模型在粗表示已足够作答时首轮直接停机（零展开），避免逢题必展开。
+* **循环问答（60%）**沿用 Stage A 的打包与跨块分散规则，使用 32K 窗口。
+  * **B.1（前 40% 步数）**抽取 `need_expand`，按真值或 Pure-LOO 推断的 `hop_order` 教师强制展开。
+  * **B.2（后 60% 步数）**将模型自选展开的概率线性升至 `max_self_prob`（默认 0.8）。采样 `no_expand` 的概率取 `no_expand_ratio_b2`（默认 0.15）与其自然比例乘以 `no_expand_max_upsample`（默认 2.0）两者的较小值。采到 `no_expand` 时置空证据，监督首轮停机。
+* **零展开阅读（25%）**在 LM 续写与零展开问答均可用时各取一半，窗口最多 8K。零展开问答均匀选择可用的 `instruct_ctx` 和 `no_expand` QA，证据置空。**通用指令（15%）**直接读取原文。
 
 ### Stage B-Explicit：显式文本循环对照分支
 
-* **共享底座与显式格式**：复用与 Stage B 完全一致的任务配比、窗口预算、跨块分散打包与 B.1/B.2 难易混配日程；在每个未展开粗块前额外附带编号（`[1]..[N]`），将循环监督构造为显式文本动作序列：
-  * **`E-Direct`（直接动作）**：不生成思考文本，直接依据打包后的剩余证据块号合成 `<expand>k</expand>` 动作，收齐证据（或 `Easy` 置空时直接作答）后输出 `<answer>...</answer>`；
-  * **`E-CoT`（短思考动作）**：预先在 `4K–16K` 短窗口编号段落上由冻结基座生成 `<think>简短理由</think><expand>k</expand>...<answer>...</answer>`，**严格筛选每步命中不重复真值支撑段、覆盖全部证据且最终答案精确匹配的轨迹**；训练打包时自动把段落号重映射为重叠块号，若因支撑段自然跨块导致动作步数超出 `max_rounds`，则对跨块支撑段自动回退为字符重叠最多的主块（B.2 中置空的 `Easy` 样本仅保留末步 `<answer>` 直接作答）。
+沿用 Stage B 的采样日程，每个未展开粗块附带可见编号 `[1]..[N]`。
+
+* **E-Direct** 根据剩余证据块号合成 `<expand>k</expand>`，收齐证据后输出 `<answer>...</answer>`。
+* **E-CoT** 由 `preparation.ecot` 在 4K–16K 的编号段落窗口中生成教师轨迹。展开动作须无重复且恰好覆盖支撑段，最终答案须精确匹配。打包时将段号映射为重叠块号。若跨块导致动作超过 `max_rounds`，支撑段改映射到字符重叠最多的块。置空证据时仅保留末步作答动作。
 
 ### Stage C：压缩端与读取端端到端协同
 
-* **三类独立微批**：解冻写入端，继续按 **60% 协同问答 + 25% 零展开防塌缩 + 15% 通用指令数据** 构造彼此独立的微批：
-  * **协同问答（60%）**：按自然比例抽样 `Hard / Easy`。`Easy` 样本保持空证据以维持首轮零展开停机；`Hard` 多跳样本在决策轮围绕“尚未展开的真值证据块 + 路由器高分误选难负例块”组建 4 块候选池施加软门控，驱动压缩端学会拉开真假证据的表示区分度；
-  * **零展开防塌缩（25%）**：由一半通用长文前缀续写（`≤ 8K`）与一半 `Easy` 零展开问答组成，并对样本内**全部压缩块**反传梯度，防止粗表示在检索主导下退化为仅能匹配关键词的稀疏索引、丢失全局语义；
-  * **通用指令数据（15%）**：继续以无压缩短样本维持解码器原有能力。
+沿用 Stage B 的数据和三类微批比例，解冻写入端。协同问答按两组自然比例抽样，`no_expand` 置空证据，`need_expand` 通过证据块与高分难负例构成的候选池施加软门控。零展开阅读对样本内全部压缩块反传梯度。
 
 ---
 
@@ -84,9 +84,9 @@
 | 数据集 | 涉及训练阶段 | 来源构成 | 长度与规模分布 | 单条数据结构与字段 |
 | :--- | :--- | :--- | :--- | :--- |
 | `lm/{train,dev}.jsonl` | `Stage 0`、`Stage A`、`Stage B`、`Stage B-Explicit`、`Stage C` | 由无标注长文档截取而成，包含两类来源：1）`FineWeb` 占 `70%`（开放域网页，无标题）；2）`Wikipedia` 训练划分占 `30%`（百科词条，带标题） | 1）默认总计 `25,000` 条（按源文档留 `5%` 为 `dev`）；2）两个来源各自数据的长度分布为 `2K–4K` `25%`、`4K–6K` `35%`、`6K–8K` `40%` | `id`、`source`、`split`、`title`（FineWeb 为空）、`paragraphs: list[str]`、`token_count` |
-| `multihop-gold-qa/{train,dev}.jsonl` | `Stage A` | 对 `MuSiQue-Ans`、`HotpotQA`、`2WikiMultihopQA` 的原生段落添加同源干扰段（`50%` BM25 高相关干扰段 + `50%` 随机干扰段） | 运行指南示例限制每个来源最多 `20,000` 题，合计留 `300` 题为 `dev`。原生段落约 `2K–3K` 词元，扩展后总长为 `16K–32K` 词元，每条额外干扰段最多 `2048` 词元 | `id`、`source`、`split`、`question`、`answer`、`answer_aliases`、`paragraphs: list[{title, text}]`、`native_paragraph_count`、`supporting_indices`、`hop_order`、`token_count`。经 Pure-LOO 归因时包含 `loo_scores`、`loo_pairs` |
-| `<variant>/qa-sa/{train,dev}.jsonl` | `Stage B`、`Stage B-Explicit`（`E-Direct`）、`Stage C` | 同 Gold QA | 同 Gold QA | 在 Gold QA 字段基础上，用 Stage A checkpoint 标定 `bucket`（`easy` / `hard`）、`coarse_confidence`、`coarse_margin` |
-| `<variant>/ecot/{train,dev}.jsonl` | `Stage B-Explicit`（仅 `E-CoT` 子分支） | 同一变体下教师动作轨迹校验通过的样本 | 上下文长度为 `16K–32K` 词元 | 在难度分级数据的字段上增加 `actions: list[str]`（若干 `<think>...</think><expand>k</expand>` 接末尾 `<answer>...</answer>`，段号 `k` 从 1 起始） |
+| `multihop-gold-qa/{train,dev}.jsonl` | Stage A–C（显式分支为 E-Direct） | 对 `MuSiQue-Ans`、`HotpotQA`、`2WikiMultihopQA` 的原生段落添加同源干扰段（`50%` BM25 高相关干扰段 + `50%` 随机干扰段） | 运行指南示例限制每个来源最多 `20,000` 题，合计留 `300` 题为 `dev`。原生段落约 `2K–3K` 词元，扩展后总长为 `16K–32K` 词元，每条额外干扰段最多 `2048` 词元 | `id`、`source`、`split`、`question`、`answer`、`answer_aliases`、`paragraphs: list[{title, text}]`、`native_paragraph_count`、`supporting_indices`、`hop_order`、`token_count`。经 Pure-LOO 归因时包含 `loo_scores`、`loo_pairs` |
+| `<variant>/expand-gain/{train,dev}.jsonl` | Stage B、B-Explicit、C | Stage A checkpoint | 与对应 QA 文件逐行对齐 | `index`（从 0 开始）、`id`（字符串）、`zero_expand_ll`、`gold_expand_ll`、`expand_gain` |
+| `<variant>/ecot/{train,dev}.jsonl` | `Stage B-Explicit`（仅 `E-CoT` 子分支） | 教师动作轨迹校验通过的 QA 样本 | 上下文长度为 `16K–32K` 词元 | 在原 QA 字段上增加 `actions: list[str]`（若干 `<think>...</think><expand>k</expand>` 接末尾 `<answer>...</answer>`，段号 `k` 从 1 起始） |
 | `instruct/{train,dev}.jsonl` | `Stage A`、`Stage B`、`Stage B-Explicit`、`Stage C` | 来自 `PwC_train.jsonl`，按 `context`、`question`、`answer` 去重 | 默认留 `200` 条为 `dev`。`context` 和 `question` 以 `\n\n` 拼接后最多 `6,000` 字符 | `id`、`source`（`"pwc"`）、`split`、`context`（原 `input`）、`question`（原 `prompt`）、`answer` |
 
 * **文本格式与下标约定**：多跳 QA 每段按 `[<title>]\n<text>\n\n` 格式化，`supporting_indices` 与 `hop_order` 均以 `0` 起始指向 `paragraphs`。E-CoT 数据的 `actions` 段号 `k` 以 `1` 起始。LM 样本有标题时在首段前加 `[<title>]\n`，段间以 `\n\n` 分隔。
@@ -103,6 +103,6 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0** | `lm/train.jsonl` 的交错 **LM** 续写（监督词元 `80%–85%`）与局部 **AE** 重构（监督词元 `15%–20%`） | 全量随机抽样，无证据标注 | 预热阶段 `≤ 4K`，解冻写入端后 `≤ 8K`。有标题时首段前加 `[<title>]\n`，按统一纯文本回退切块（`[448, 512]` 词元，优先句子或换行边界） | **LM** 交错压缩段和原文段，监督原文段。**AE** 用 ChatML 复述连续 `1–2` 块的原文并监督 EOS（若提供） |
 | **Stage A** | `multihop-gold-qa/train.jsonl` 提供主 QA（`60%`），`lm/train.jsonl` 提供零展开 LM（约 `12.5%`），`instruct/train.jsonl` 提供零展开问答（约 `12.5%`）与通用指令（`15%`） | 主 QA 保留原证据，零展开问答仅抽取含 `context` 的指令并置空证据 | 主 QA 使用 `4K → 16K → 32K` 课程窗口，零展开两路最多 `min(当前档位, 8K)`，通用指令原长直入 | 主 QA 用粗细混合视图作答，零展开两路分别凭粗表示续写与作答，通用指令用无压缩原文作答 |
-| **Stage B** | `<variant>/qa-sa/train.jsonl` 提供主 QA（`60%`）与零展开 `Easy` QA（`12.5%`），`lm/train.jsonl` 提供零展开 LM（`12.5%`），`instruct/train.jsonl` 提供通用指令（`15%`） | 前 `40%` 步（B.1）的主 QA 仅抽 `Hard`，后 `60%` 步（B.2）按 `70% Hard + 30% Easy` 抽样。主 QA 与零展开问答中的 `Easy` 样本均置空证据 | 主 QA 固定 `32K`，沿用 Stage A 的跨块分散规则。零展开两路最多 `8K`，通用指令原长直入 | 主 QA 从全粗表示起步，按多轮轨迹逐步展开证据块，联合监督 `answer` 与块级路由和停机目标。零展开两路同步监督首轮停机，通用指令用无压缩原文作答 |
-| **Stage B-Explicit** | 配比同 Stage B；`E-Direct` 子分支读 `<variant>/qa-sa/train.jsonl`，`E-CoT` 子分支读 `<variant>/ecot/train.jsonl` | 同 Stage B（`E-CoT` 仅在校验通过子集内抽样；B.2 置空证据的 `Easy` 样本只保留末步 `<answer>`） | 同 Stage B（`E-CoT` 打包时自动将 `actions` 中 `1` 起始段号重映射为重叠块号；跨块超轮数时回退到最大重叠主块） | 未展开粗块前统一附带可见编号 `[1]..[N]`：1）**主 QA**：监督显式文本动作序列（`E-Direct` 为 `<expand>k</expand>` + `<answer>`，`E-CoT` 附带 `<think>...</think>`，B.2 `Easy` 仅输出 `<answer>`）；2）**零展开两路**：仅输出 `<answer>...</answer>`；3）**短文本 QA**：同 Stage A，保持无压缩原生文本 |
-| **Stage C** | 复用 Stage B 的数据集和配比，三类任务按**独立微批**采样 | 主 QA 按 `Easy / Hard` 自然比例抽样，`Easy` 置空证据。其余三路同 Stage B | 同 Stage B（主 QA `32K`、零展开两路 `≤ 8K`、通用指令原长直入） | 主 QA 采用 Stage B 的多轮展开监督，`Hard` 样本末轮额外对未展开证据块与高分干扰块组成的 4 块候选池施加软门控。零展开两路凭粗表示续写或作答，通用指令用无压缩原文作答 |
+| **Stage B** | 主 QA 使用 `multihop-gold-qa`，零展开阅读使用 LM、`instruct_ctx` 或 `no_expand` QA | B.1 使用 `need_expand`。B.2 按比例上限混入证据置空的 `no_expand` | 主 QA 32K，零展开最多 8K | 主 QA 逐轮监督答案、路由与停机，零展开监督首轮停机，通用指令使用原文 |
+| **Stage B-Explicit** | E-Direct 使用 `multihop-gold-qa`，E-CoT 使用 `<variant>/ecot` | 同 Stage B；如配置旁表，须与当前 QA 文件的行序一致 | 同 Stage B | 监督编号块的显式展开动作及最终答案 |
+| **Stage C** | 复用 Stage B 的数据与任务配比 | 主 QA 按自然比例抽取两组，`no_expand` 置空证据 | 同 Stage B | 主 QA 联合训练写入与读取，零展开梯度覆盖所有粗块 |

@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261210 20:12:50 Asia/Shanghai
+最后修订时间：20261210 21:10:18 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -18,7 +18,8 @@
 | `prepare_stage0.sh` | `preparation.stage0` | 从原始 Parquet 分片按来源与长度配额构造 Stage 0 语料及独立测试集 |
 | `prepare_qa_pool.sh` | `preparation.qa_pool` | 组装多跳 QA 段落级证据与同源高相关/随机干扰段（可选训练集无上下文裸答过滤），支持构造 MuSiQue 扩长评测集 |
 | `prepare_loo.sh` | `preparation.loo` | 冻结教师短上下文 `Pure-LOO` 离线归因（多卡自动 `torchrun` 分片并合并） |
-| `prepare_bucket.sh` | `preparation.bucketing` | 做零展开 Hard/Easy 难度分级。Stage 0 采用因果解码，Stage A 采用 Block Attention 预填。多卡自动 `torchrun` 分片并合并，可选生成 `E-CoT` 轨迹 |
+| `prepare_expand_gain.sh` | `preparation.expand_gain` | 使用 Stage A checkpoint 做教师强制打分，写出展开增益旁表 |
+| `prepare_ecot.sh` | `preparation.ecot` | 生成并校验显式动作轨迹，供 Stage B-Explicit 的 E-CoT 分支使用 |
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 对 Stage 0 checkpoint 独立评估单一 `causal` 读取模式的零展开 QA 并保存生成样例 |
@@ -77,8 +78,8 @@ data/
     │   ├── dev.jsonl                         # 正式评测用 MuSiQue-dev-ext（16K–32K）
     │   └── preparation.json
     └── <variant>/
-        ├── qa-sa/{train,dev}.jsonl            # Stage A checkpoint 难度分级
-        └── ecot/{train,dev}.jsonl             # 可选，含 E-CoT 轨迹的难度分级结果
+        ├── expand-gain/{train,dev}.jsonl      # 可选，Stage A 展开增益旁表
+        └── ecot/{train,dev}.jsonl             # 可选，带已校验 E-CoT 轨迹的 QA
 ```
 
 ---
@@ -93,8 +94,8 @@ data/
 | Stage 0（独立 LM 评估） | `data/v3-3-1/lm/test.jsonl` | `3.4（独立 LM 测试集）` |
 | Stage 0（独立零展开 QA 评估） | `data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue-dev-ext 扩长评测集）` |
 | Stage A（训练与在线验证） | 复用 `lm/{train,dev}.jsonl`，新增 `instruct/{train,dev}.jsonl` 与 `multihop-gold-qa/{train,dev}.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
-| Stage B / B-Explicit / Stage C | 复用 `{lm,instruct}/{train,dev}.jsonl`，换用按 Stage A checkpoint 分级的 `<variant>/qa-sa/{train,dev}.jsonl`（E-CoT 分支另存 `<variant>/ecot/{train,dev}.jsonl`） | `4.3（难度分级）` |
-| 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为难度分级输入） | `3.3（可选：Pure-LOO）` |
+| Stage B / B-Explicit / Stage C | 复用 Stage A 数据，按需附加展开增益旁表。E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | `4.3（展开增益与动作轨迹）` |
+| 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为展开增益打分输入） | `3.3（可选：Pure-LOO）` |
 | Stage A–C 独立正式评估 | `data/v3-3-1/lm/test.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl`、`data/benchmarks/{musique,longmemeval,locomo}/` | `3.4（独立 LM 测试集、公共 Benchmark 与 MuSiQue-dev-ext）` |
 
 ### 3.1 下载基座模型与训练原始语料
@@ -179,7 +180,7 @@ rm data/v3-3-1/lm/all.jsonl
 
 使用 JSONL 源数据时，同时传入 `--fineweb data/v3-3-1/sources/fineweb.jsonl` 和 `--wikipedia data/v3-3-1/sources/wikipedia.jsonl`。该模式按自然段构造多片段样本，也支持 `--exclude-qa-titles`。
 
-#### Stage A–C：扩长多跳 QA 数据（难度分级前基础数据）
+#### Stage A–C：扩长多跳 QA 数据
 
 扩长前可通过 `--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（多卡可见时仅过滤阶段自动启用 `torchrun` 分片，过滤后按来源补足抽样上限，二元 `yes`/`no` 题不丢弃），并通过 `--max-per-source 20000` 限制各来源的保留样本数（省略时使用全量输入）。`split-qa` 按来源与问题 ID 留出 300 题用于在线验证，同一组合的所有记录归入同一划分。切分成功后删除临时文件 `multihop-gold-qa/all.jsonl`，保留 `multihop-gold-qa/{train,dev}.jsonl` 和 `multihop-gold-qa/preparation.json`。
 
@@ -201,7 +202,7 @@ rm data/v3-3-1/multihop-gold-qa/all.jsonl
 
 #### 可选（无标注 QA / 去标签消融）：Pure-LOO 离线归因
 
-输出 `artifacts/v3-3-1/preparation/loo.jsonl`（多卡下自动 `torchrun` 分片并汇总）。采用无标注或去标签 Pure-LOO 归因时，在执行难度分级时将该文件作为 `--input` 传入。
+输出 `artifacts/v3-3-1/preparation/loo.jsonl`（多卡下自动 `torchrun` 分片并汇总）。采用无标注或去标签 Pure-LOO 归因时，用该文件作为训练数据及展开增益打分的输入。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_loo.sh \
@@ -250,7 +251,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
 ## 4. 分阶段训练与恢复
 
 - 拷贝 [`configs/v3_3_1/`](../../../../configs/v3_3_1/) 模板后填入 `data/v3-3-1/...` 路径，默认上报至 SwanLab 项目 `latent-working-memory-v3.3`。
-- Stage B / C 使用的零展开难度分级结果按模型变体与压缩倍率分别保存。
+- 各 Stage A checkpoint 的展开增益旁表按模型变体与压缩倍率分别保存。
 - 需要多组对照并行时，可为各组分配互不重叠的 `CUDA_VISIBLE_DEVICES` 并统一放开 `LWM_ALLOWED_PHYSICAL_GPUS`（例如两组各自 2 卡并行时设为 `4,5` 与 `6,7`，并导出 `LWM_ALLOWED_PHYSICAL_GPUS=4,5,6,7`），并通过 `--swanlab-group`（及可选 `--swanlab-tag`）为同组运行指定共享的 `training.swanlab.group`，无需在配置文件中写死实验组名。
 
 ### 4.1 Stage 0：写入端通用热启与独立评估
@@ -295,7 +296,7 @@ bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh --input \
 
 ### 4.2 Stage A：混合视图适配
 
-Stage A 从 Stage 0 checkpoint 初始化，训练和在线验证分别直接读取未分级的 `data/v3-3-1/multihop-gold-qa/train.jsonl` 与 `data/v3-3-1/multihop-gold-qa/dev.jsonl`，无需用 Stage 0 checkpoint 进行难度分级。两份 Stage A 变体配置将 25% 的训练样本分配给零展开，其中 LM 续写和 `instruct/train.jsonl` 的压缩问答各占一半，即零展开问答约占全部训练样本的 12.5%。压缩问答只分块编码 `context`，以 `question` 作为提问。
+Stage A 从 Stage 0 checkpoint 初始化，训练和在线验证分别直接读取 `data/v3-3-1/multihop-gold-qa/train.jsonl` 与 `data/v3-3-1/multihop-gold-qa/dev.jsonl`。Stage A 变体配置将 25% 的训练样本分配给零展开，其中 LM 续写和 `instruct/train.jsonl` 的压缩问答各占一半，即零展开问答约占全部训练样本的 12.5%。压缩问答只分块编码 `context`，以 `question` 作为提问。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
@@ -303,21 +304,33 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
   --init-checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt
 ```
 
-### 4.3 Stage B / Stage B-Explicit：难度分级与循环路由训练
+### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 
-使用 Stage A checkpoint 进行难度分级，并从该 checkpoint 启动 Stage B 或 Stage B-Explicit。将配置中的 `training.data.qa_path` 与 `training.data.dev_qa_path` 指向对应变体的 `qa-sa/train.jsonl` 与 `qa-sa/dev.jsonl`。训练 E-CoT 显式分支时，在 `prepare_bucket.sh` 中追加 `--ecot` 并将两个路径指向 `data/v3-3-1/<variant>/ecot/{train,dev}.jsonl`。
+训练和在线验证默认读取 `multihop-gold-qa/{train,dev}.jsonl`。启用 QA 分组时，用同一 Stage A checkpoint 分别打分，在 `training.data.qa_gain_path` 和 `training.data.dev_qa_gain_path` 中填入对应旁表路径。两个准备脚本在多卡上自动通过 `torchrun` 分片并按输入顺序合并。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/multihop-gold-qa/train.jsonl \
-  --checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt \
-  --output data/v3-3-1/<variant>/qa-sa/train.jsonl
+stage_a_checkpoint='artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt'
+variant_dir='data/v3-3-1/<variant>'
+for split in train dev; do
+  CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_expand_gain.sh \
+    --input "data/v3-3-1/multihop-gold-qa/${split}.jsonl" \
+    --checkpoint "$stage_a_checkpoint" \
+    --output "$variant_dir/expand-gain/${split}.jsonl"
+done
+```
 
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_bucket.sh \
-  --input data/v3-3-1/multihop-gold-qa/dev.jsonl \
-  --checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt \
-  --output data/v3-3-1/<variant>/qa-sa/dev.jsonl
+训练 E-CoT 分支时，对每个划分运行 `prepare_ecot.sh`，再将 `qa_path` 和 `dev_qa_path` 指向生成的文件。启用 QA 分组时，以这些文件为输入生成对应旁表。
 
+```bash
+for split in train dev; do
+  CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_ecot.sh \
+    --input "data/v3-3-1/multihop-gold-qa/${split}.jsonl" \
+    --checkpoint "$stage_a_checkpoint" \
+    --output "$variant_dir/ecot/${split}.jsonl"
+done
+```
+
+```bash
 # 隐式循环分支
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
   --config <stage_b.json> --run-id <run_stageb> \
@@ -331,7 +344,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.4 Stage C：端到端协同训练
 
-复用 `4.3` 难度分级后的问答数据 `<variant>/qa-sa/{train,dev}.jsonl`，接续 Stage B checkpoint 启动训练。
+沿用 Stage B 的问答数据与可选展开增益旁表，从 Stage B checkpoint 启动训练。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
@@ -351,11 +364,12 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.6 常用参数说明
 
-以下参数可覆盖默认行为。归因与难度分级判定口径见[数据构造说明](../preparation/README.md)。
+以下参数可覆盖默认行为。归因与展开增益分组规则见[数据构造说明](../preparation/README.md)。
 
 - `prepare_qa_pool.sh`：`--max-per-source` 在扩长前为每个 `--qa` 训练输入设置抽样上限，省略时使用全量输入；`--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（`--dev-ext` 禁用，多卡自动 `torchrun` 分片，配合 `--filter-batch-size 64`、`--filter-max-new-tokens 32` 与 `--device cuda`）；`--relevant-ratio 0.5` 控制 BM25 高相关干扰段占比；`--max-paragraph-tokens 2048` 设定干扰段词元上限；`--no-qa-distractors` 关闭同划分其他 QA 段落混入。
 - `prepare_loo.sh`：`--top-m 16`（最大扫描段数）、`--pair-top-k 6`（成对屏蔽候选数，设为 `0` 关闭）、`--delta-ev 0.1`（证据阈值）、`--no-normalize-by-length`（由答案长度均值改为求和）。
-- `prepare_bucket.sh` 接受 `--checkpoint`（`state.pt` 或所在目录）、`--confidence 0.5`、`--min-margin 0.3` 和 `--batch-size 8`（每个进程的分级批大小）。加 `--ecot` 时生成显式动作轨迹，由 `--max-rounds 5` 限制每条轨迹的轮数，含最终作答。
+- `prepare_expand_gain.sh` 接受 Stage A 的 `--checkpoint`（`state.pt` 或所在目录），默认 `--max-tokens 32768`、`--batch-size 8`（每进程）。
+- `prepare_ecot.sh` 的 `--checkpoint` 接受基座模型目录或用于定位基座的 checkpoint。默认 `--min-tokens 4096`、`--max-tokens 16384`、`--max-rounds 5`（含最终作答）。
 - `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/lm/test.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
 - `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每题生成的答案长度。
 - 两个评估脚本都必填 `--checkpoint`，可用 `--max-samples` 限制样本数。`--batch-size` 设置每个进程的评估批大小，默认为 `8`，最小为 `1`。默认使用 `--device cuda`。输出控制使用 `--output-id`、`--output-root` 和 `--overwrite`。

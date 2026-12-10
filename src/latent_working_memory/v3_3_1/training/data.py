@@ -1,9 +1,11 @@
 """按 JSONL 字节偏移读取样本，在运行时分块并调度各阶段的监督任务。"""
 
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import blake2b
 import json
+import math
 from pathlib import Path
 import random
 
@@ -16,8 +18,8 @@ from .samples import (
 
 def _select_stratified(records, limit):
     by_group = {}
-    for index, (_, _, source, bucket, _) in enumerate(records):
-        by_group.setdefault((source, bucket), []).append(index)
+    for index, (_, _, source, group, _) in enumerate(records):
+        by_group.setdefault((source, group), []).append(index)
     groups = sorted(by_group)
     if limit < len(groups):
         largest = sorted(groups, key=lambda key: (-len(by_group[key]), key))
@@ -41,24 +43,52 @@ def _select_stratified(records, limit):
 
 
 class _Pool:
-    """仅常驻行偏移和分桶索引。恢复时按已选行的内容识别相同数据。"""
+    """仅常驻行偏移与分组索引，恢复时校验已选行与展开评分。"""
 
-    def __init__(self, path, name, limit, dev):
+    def __init__(
+        self, path, name, limit, dev, *,
+        gain_path=None, no_expand_min_prob=None, no_expand_max_gain=None,
+    ):
         self.path = Path(path).expanduser().resolve()
         self.offsets = []
         self.ids = set()
-        self.buckets = {"easy": [], "hard": []}
+        self.groups = {"no_expand": [], "need_expand": []}
         self.contextual = []
         digest = blake2b(digest_size=16)
         stratify = dev and limit is not None
         records = []
-        with self.path.open("rb") as stream:
-            while stratify or limit is None or len(self.offsets) < limit:
-                offset = stream.tell()
-                line = stream.readline()
-                if not line:
+        use_gain = name == "qa" and gain_path is not None
+        gain_digest = blake2b(digest_size=16) if use_gain else None
+        with (
+            self.path.open("rb") as stream,
+            (Path(gain_path).expanduser().open("rb") if use_gain else nullcontext()) as gain_stream,
+        ):
+            for raw_index, line in enumerate(iter(stream.readline, b"")):
+                capped = not stratify and limit is not None and len(self.offsets) >= limit
+                if capped and gain_stream is None:
                     break
                 row = json.loads(line)
+                group = "need_expand"
+                if gain_stream is not None:
+                    gain_line = gain_stream.readline()
+                    if not gain_line:
+                        raise ValueError(
+                            f"QA gain sidecar {gain_path} has different line count from {self.path}"
+                        )
+                    gain_row = json.loads(gain_line)
+                    if gain_row["index"] != raw_index or str(gain_row["id"]) != str(row["id"]):
+                        raise ValueError(
+                            f"QA gain sidecar {gain_path} index or id mismatch at row {raw_index}"
+                        )
+                    if (
+                        math.exp(float(gain_row["zero_expand_ll"])) >= no_expand_min_prob
+                        and float(gain_row["expand_gain"]) <= no_expand_max_gain
+                    ):
+                        group = "no_expand"
+                    gain_digest.update(gain_line)
+                if capped:
+                    continue
+                offset = stream.tell() - len(line)
                 if row["split"] not in ({"train", "dev"} if dev else {"train"}):
                     raise ValueError(f"ineligible split in {self.path}: {row['split']!r}")
                 source = row.get("source", "")
@@ -74,28 +104,32 @@ class _Pool:
                     self.ids.add((source.removesuffix("-dev-ext"), identifier))
                 elif name == "instruct":
                     self.ids.add(("instruct", (row.get("context", ""), row["question"], row["answer"])))
-                bucket = row.get("bucket", "hard")
-                bucket_indices = self.buckets[bucket]
                 contextual = name == "instruct" and bool((row.get("context") or "").strip())
                 if stratify:
-                    records.append((offset, line, source, bucket, contextual))
+                    records.append((offset, line, source, group, contextual))
                 else:
                     if contextual:
                         self.contextual.append(len(self.offsets))
-                    bucket_indices.append(len(self.offsets))
+                    self.groups[group].append(len(self.offsets))
                     self.offsets.append(offset)
                     digest.update(line)
+            if gain_stream is not None and gain_stream.readline():
+                raise ValueError(f"QA gain sidecar {gain_path} has different line count from {self.path}")
         if stratify:
             selected = (
                 _select_stratified(records, limit) if len(records) > limit else range(len(records))
             )
             for index, original in enumerate(selected):
-                offset, line, _, bucket, contextual = records[original]
+                offset, line, _, group, contextual = records[original]
                 if contextual:
                     self.contextual.append(index)
-                self.buckets[bucket].append(index)
+                self.groups[group].append(index)
                 self.offsets.append(offset)
                 digest.update(line)
+        self.no_expand_indices: set[int] = set(self.groups["no_expand"])
+        if gain_digest is not None:
+            digest.update(gain_digest.digest())
+            digest.update(repr((no_expand_min_prob, no_expand_max_gain)).encode())
         self.identity = digest.hexdigest()
         if not self.offsets:
             raise ValueError(f"empty sample pool: {self.path}")
@@ -116,10 +150,20 @@ class _Pool:
 def load_pools(config, dev=False):
     data = config.training.data
     limit = data.max_dev_samples if dev else data.max_train_samples
+    prefix = "dev_" if dev else ""
     pools = {}
     for name in ("lm", "qa", "instruct"):
-        path = getattr(data, f"{'dev_' if dev else ''}{name}_path")
-        if path:
+        path = getattr(data, f"{prefix}{name}_path")
+        if not path:
+            continue
+        if name == "qa" and config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
+            objective = config.training.objective
+            pools[name] = _Pool(
+                path, name, limit, dev, gain_path=getattr(data, f"{prefix}qa_gain_path"),
+                no_expand_min_prob=objective.no_expand_min_prob,
+                no_expand_max_gain=objective.no_expand_max_gain,
+            )
+        else:
             pools[name] = _Pool(path, name, limit, dev)
     return pools
 
@@ -155,10 +199,10 @@ class MixedSampleCursor:
         self.order = {}
         for name, pool in self.train_pools.items():
             if name == "qa":
-                self.order.update({k: v.copy() for k, v in pool.buckets.items() if v})
+                self.order.update({k: v.copy() for k, v in pool.groups.items() if v})
             else:
                 self.order[name] = list(range(len(pool.offsets)))
-            if config.stage == "stage_a" and name == "instruct" and pool.contextual:
+            if config.stage != "stage0" and name == "instruct" and pool.contextual:
                 self.order["instruct_ctx"] = pool.contextual.copy()
         for order in self.order.values():
             self.rng.shuffle(order)
@@ -174,10 +218,10 @@ class MixedSampleCursor:
             if (
                 objective.zero_expand_ratio
                 and "lm" not in self.order
-                and "easy" not in self.order
+                and "no_expand" not in self.order
                 and "instruct_ctx" not in self.order
             ):
-                raise ValueError("zero-expand sampling requires LM data, contextual instruct, or Easy QA")
+                raise ValueError("zero-expand sampling requires LM data, contextual instruct, or no_expand QA")
             if objective.instruct_ratio and "instruct" not in self.order:
                 raise ValueError("general instruct sampling requires instruct_path")
         self.step = self.multihop_index = 0
@@ -206,6 +250,8 @@ class MixedSampleCursor:
     def load_state_dict(self, state):
         if state["identity"] != self.identity:
             raise ValueError("cursor checkpoint belongs to different training data")
+        if state["order"].keys() != self.order.keys():
+            raise ValueError("cursor checkpoint uses different sampling groups")
         self.step, self.multihop_index = state["step"], state["multihop_index"]
         self.offsets, self.epoch = state["offsets"].copy(), state["epoch"].copy()
         self.order = deepcopy(state["order"])
@@ -222,7 +268,7 @@ class MixedSampleCursor:
         index = order[self.offsets[name]]
         self.offsets[name] += 1
         pool = self.train_pools[
-            "qa" if name in {"hard", "easy"} else ("instruct" if name == "instruct_ctx" else name)
+            "qa" if name in {"no_expand", "need_expand"} else ("instruct" if name == "instruct_ctx" else name)
         ]
         return pool[index]
 
@@ -262,35 +308,45 @@ class MixedSampleCursor:
         zero = kind == "zero_expand_reg"
         if zero:
             cap = min(cap, 8192)
-            use_instruct_ctx = stage == "stage_a" and "instruct_ctx" in self.order
-            has_zero_qa = use_instruct_ctx or "easy" in self.order
+            has_instruct_ctx = "instruct_ctx" in self.order
+            has_no_expand = "no_expand" in self.order
+            has_zero_qa = has_instruct_ctx or has_no_expand
             if "lm" in self.order and (not has_zero_qa or rng.random() < 0.5):
                 row = self._take("lm")
                 if materialize:
                     return continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
                 return None
-            if use_instruct_ctx:
+            if has_instruct_ctx and (not has_no_expand or rng.random() < 0.5):
                 row = self._take("instruct_ctx")
                 if materialize:
                     return compressed_instruct_sample(row, tok, cfg, cap)
                 return None
         b_stage = stage in {"stage_b", "stage_b_explicit"}
         b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio
-        if zero or "hard" not in self.order:
-            bucket = "easy"
-        elif "easy" not in self.order:
-            bucket = "hard"
+        if zero:
+            group = "no_expand"
+        elif "no_expand" not in self.order:
+            group = "need_expand"
         elif b_stage:
-            bucket = "easy" if b2 and rng.random() < objective.easy_ratio_b2 else "hard"
+            group = "need_expand"
+            if b2:
+                count = len(self.order["no_expand"])
+                natural = count / (count + len(self.order.get("need_expand", ())))
+                effective_ratio = min(
+                    objective.no_expand_ratio_b2, objective.no_expand_max_upsample * natural,
+                )
+                if rng.random() < effective_ratio:
+                    group = "no_expand"
         else:
-            bucket = rng.choices(("easy", "hard"), [len(self.order[k]) for k in ("easy", "hard")])[
-                0
-            ]
-        # 当前轮剩余部分和一次完整重排覆盖桶中每个样本，允许超窗证据递延到下一档课程。
-        size = len(self.order[bucket])
+            groups = ("no_expand", "need_expand")
+            group = rng.choices(groups, [len(self.order.get(k, ())) for k in groups])[0]
+        if group not in self.order:
+            raise ValueError(f"{stage} {kind} sampling requires a {group} QA sample")
+        # 当前轮剩余部分和一次完整重排覆盖组内每个样本，允许超窗证据递延到下一档课程。
+        size = len(self.order[group])
         defer = stage == "stage_a" and cap < cfg.training.data.length_curriculum[-1]
-        for _ in range(2 * size - self.offsets[bucket]):
-            row = self._take(bucket)
+        for _ in range(2 * size - self.offsets[group]):
+            row = self._take(group)
             sample_seed = rng.getrandbits(63)
             try:
                 if materialize:
@@ -306,12 +362,12 @@ class MixedSampleCursor:
                 if not defer:
                     raise
         else:
-            raise ValueError(f"no eligible {bucket} QA sample fits the {cap}-token curriculum")
+            raise ValueError(f"no eligible {group} QA sample fits the {cap}-token curriculum")
         self.multihop_index += len(set(row["supporting_indices"])) > 1
         if not materialize:
             return None
         sample["kind"] = kind
-        if zero or (bucket == "easy" and (b2 or stage == "stage_c")):
+        if zero or (group == "no_expand" and (b2 or stage == "stage_c")):
             sample["evidence"] = []
             if "actions" in sample:
                 sample["actions"] = sample["actions"][-1:]

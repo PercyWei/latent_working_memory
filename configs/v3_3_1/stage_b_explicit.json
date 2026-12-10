@@ -67,11 +67,13 @@
     },
     "data": {
       "lm_path": "data/v3-3-1/lm/train.jsonl",
-      "qa_path": "data/v3-3-1/qa-sa/train.jsonl",
+      "qa_path": "data/v3-3-1/multihop-gold-qa/train.jsonl",
       "instruct_path": "data/v3-3-1/instruct/train.jsonl",
       "dev_lm_path": "data/v3-3-1/lm/dev.jsonl",
-      "dev_qa_path": "data/v3-3-1/qa-sa/dev.jsonl",
+      "dev_qa_path": "data/v3-3-1/multihop-gold-qa/dev.jsonl",
       "dev_instruct_path": "data/v3-3-1/instruct/dev.jsonl",
+      "qa_gain_path": null,
+      "dev_qa_gain_path": null,
       "dispersion_ratio": 0.9,
       "max_context_tokens": 32768,
       "max_train_samples": null,
@@ -83,7 +85,10 @@
       "instruct_ratio": 0.15,
       "b1_ratio": 0.4,
       "max_self_prob": 0.8,
-      "easy_ratio_b2": 0.3
+      "no_expand_min_prob": 0.75,
+      "no_expand_max_gain": 0.1,
+      "no_expand_ratio_b2": 0.15,
+      "no_expand_max_upsample": 2.0
     },
     "loop": {
       "total_steps": 1000,

@@ -40,7 +40,7 @@ class ByteTokenizer:
 
 def qa_row(paragraphs, supports, **fields):
     return {
-        "split": "train", "bucket": "hard", "question": "Which river?", "answer": "Nile",
+        "split": "train", "question": "Which river?", "answer": "Nile",
         "paragraphs": paragraphs, "supporting_indices": supports, **fields,
     }
 
@@ -352,7 +352,7 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monk
                 qa_row([*evidence, *noise], [0, 1], id="multihop"),
                 qa_row([large, *noise], [0], id="deferred-support"),
                 qa_row([large], [], id="deferred-no-support"),
-                qa_row([*evidence, *noise], [1], id="easy", bucket="easy"),
+                qa_row([*evidence, *noise], [1], id="single-hop"),
             ]),
             instruct_path=pool("instruct", [{"split": "train", "question": "Say A.", "answer": "A"}]),
         )

@@ -339,7 +339,10 @@ _DATA_DEFAULTS = {
     "stage0": {},
     "stage_a": {**_QA_DATA_DEFAULTS, "length_curriculum": (4096, 16384, 32768)},
     **{
-        stage: {**_QA_DATA_DEFAULTS, "max_context_tokens": 32768}
+        stage: {
+            **_QA_DATA_DEFAULTS, "qa_gain_path": None, "dev_qa_gain_path": None,
+            "max_context_tokens": 32768,
+        }
         for stage in ("stage_b", "stage_b_explicit", "stage_c")
     },
 }
@@ -368,10 +371,13 @@ class TrainingDataConfig:
     max_context_tokens: int | None = None
     max_train_samples: int | None = None
     max_dev_samples: int | None = None
+    qa_gain_path: str | None = None
+    dev_qa_gain_path: str | None = None
 
     def __post_init__(self):
         for name in (
             "lm_path", "qa_path", "instruct_path", "dev_lm_path", "dev_qa_path", "dev_instruct_path",
+            "qa_gain_path", "dev_qa_gain_path",
         ):
             _text(name, getattr(self, name), optional=True)
         if self.dispersion_ratio is not None:
@@ -407,10 +413,17 @@ def _validate_mix(objective):
         raise ValueError("qa_ratio, zero_expand_ratio and instruct_ratio must sum to one")
 
 
+def _validate_no_expand_thresholds(objective):
+    _number("no_expand_min_prob", objective.no_expand_min_prob, maximum=1, positive=True)
+    _number("no_expand_max_gain", objective.no_expand_max_gain)
+
+
 def _validate_sampling(objective):
+    _validate_no_expand_thresholds(objective)
     _number("b1_ratio", objective.b1_ratio, maximum=1, exclusive_max=True)
     _number("max_self_prob", objective.max_self_prob, maximum=1)
-    _number("easy_ratio_b2", objective.easy_ratio_b2, maximum=1)
+    _number("no_expand_ratio_b2", objective.no_expand_ratio_b2, maximum=1)
+    _number("no_expand_max_upsample", objective.no_expand_max_upsample, positive=True)
 
 
 def _validate_routing_loss(objective):
@@ -459,7 +472,10 @@ class StageBObjectiveConfig:
     instruct_ratio: float = 0.15
     b1_ratio: float = 0.40
     max_self_prob: float = 0.80
-    easy_ratio_b2: float = 0.30
+    no_expand_min_prob: float = 0.75
+    no_expand_max_gain: float = 0.10
+    no_expand_ratio_b2: float = 0.15
+    no_expand_max_upsample: float = 2.0
     route_weight: float = 1.0
     halt_weight: float = 0.5
     halt_pos_weight: float = 1.0
@@ -478,7 +494,10 @@ class StageBExplicitObjectiveConfig:
     instruct_ratio: float = 0.15
     b1_ratio: float = 0.40
     max_self_prob: float = 0.80
-    easy_ratio_b2: float = 0.30
+    no_expand_min_prob: float = 0.75
+    no_expand_max_gain: float = 0.10
+    no_expand_ratio_b2: float = 0.15
+    no_expand_max_upsample: float = 2.0
 
     def __post_init__(self):
         _validate_mix(self)
@@ -491,6 +510,8 @@ class StageCObjectiveConfig:
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
     instruct_ratio: float = 0.15
+    no_expand_min_prob: float = 0.75
+    no_expand_max_gain: float = 0.10
     route_weight: float = 1.0
     halt_weight: float = 0.5
     reg_weight: float = 0.25
@@ -511,6 +532,7 @@ class StageCObjectiveConfig:
             ),
         )
         _validate_mix(self)
+        _validate_no_expand_thresholds(self)
         _validate_routing_loss(self)
         _number("reg_weight", self.reg_weight)
         _number("gate_temperature", self.gate_temperature, positive=True)

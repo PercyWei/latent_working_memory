@@ -189,7 +189,7 @@ def attribute_sample(
             evidence.update((i, j))
     if not evidence:
         return None
-    result = {k: v for k, v in row.items() if k not in ("bucket", "actions")}
+    result = {k: v for k, v in row.items() if k != "actions"}
     return dict(
         result,
         loo_scores=scores,

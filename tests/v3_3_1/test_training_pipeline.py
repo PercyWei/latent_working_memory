@@ -40,9 +40,6 @@ from latent_working_memory.v3_3_1 import (
 )
 from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.preparation.bm25 import BM25
-from latent_working_memory.v3_3_1.preparation.bucketing import (
-    bucket_sample, synthesize_actions, verify_actions,
-)
 from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_loo
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
@@ -60,6 +57,14 @@ def write_rows(path, rows):
 
 def read_rows(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines()]
+
+
+def gain_row(index, identifier, *, probability=0.8, gain=0.05):
+    zero_ll = math.log(probability)
+    return {
+        "index": index, "id": str(identifier), "zero_expand_ll": zero_ll,
+        "gold_expand_ll": zero_ll + gain, "expand_gain": gain,
+    }
 
 
 def local_model_config(stage, encoding, **wrapping):
@@ -121,8 +126,8 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         for pool, rows in {
             "lm": [lm],
             "qa": [
-                {**qa, "supporting_indices": [0, 1], "hop_order": [1, 0], "bucket": "hard"},
-                {**qa, "supporting_indices": [0], "hop_order": [0], "bucket": "easy"},
+                {**qa, "supporting_indices": [0, 1], "hop_order": [1, 0]},
+                {**qa, "supporting_indices": [0], "hop_order": [0]},
             ],
             "instruct": [{"question": "Say A.", "answer": "A"}],
         }.items():
@@ -132,6 +137,14 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
             paths[("" if split == "train" else "dev_") + pool + "_path"] = write_rows(
                 tmp_path / f"{split}-{pool}.jsonl", records
             )
+    gain_paths = {
+        ("" if split == "train" else "dev_") + "qa_gain_path": write_rows(
+            tmp_path / f"{split}-gain.jsonl", [
+                gain_row(0, f"{split}-qa-0", gain=0.2), gain_row(1, f"{split}-qa-1"),
+            ],
+        )
+        for split in ("train", "dev")
+    }
     loop = TrainingLoopConfig(
         total_steps=3, gradient_accumulation_steps=3, dev_every=2, save_every=1, save_total_limit=2,
     )
@@ -223,7 +236,9 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
             model=local_model_config(stage, base.model.encoding, num_sink_tokens=4),
             training=TrainingConfig.for_stage(
                 stage,
-                data=TrainingDataConfig.for_stage(stage, **paths),
+                data=TrainingDataConfig.for_stage(
+                    stage, **(paths if stage == "stage_a" else paths | gain_paths),
+                ),
                 loop=replace(loop, total_steps=2, gradient_accumulation_steps=4),
                 scheduler=scheduler,
                 swanlab=swanlab,
@@ -242,7 +257,8 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         "train/ans_loss", "train/route_loss", "train/halt_loss", "train/reg_loss",
         "write/coarse_effective_rank", "write/inter_chunk_cos", "route/recall_at_1",
         "route/recall_at_k", "route/hop1_recall_at_k", "route/bridge_recall_at_k",
-        "halt/easy_r0_rate", "halt/avg_rounds", "read/ecr", "read/zero_expand_coarse_acc",
+        "halt/no_expand_r0_rate", "halt/need_expand_r0_rate", "halt/avg_rounds",
+        "read/ecr", "read/zero_expand_coarse_acc",
         "read/uncompressed_instruct_acc", "dev/loss", "dev/em", "dev/f1",
     }
     assert expected <= metrics[-1].keys()
@@ -368,8 +384,8 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
     global_cursor, *workers = [MixedSampleCursor(config, tokenizer) for _ in range(3)]
     try:
         assert global_cursor.order["instruct_ctx"] == [1]
-        assert global_cursor.order["hard"] == [0]
-        assert "easy" not in global_cursor.order
+        assert global_cursor.order["need_expand"] == [0]
+        assert "no_expand" not in global_cursor.order
         zero_samples = {}
         for _ in range(loop.total_steps):
             expected = global_cursor.next_step(world_size=2)
@@ -396,15 +412,53 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
         for sample in zero_samples.values():
             assert torch.isfinite(model.forward_stage_a(sample))
 
-    stage_b = replace(
-        config, stage="stage_b", model=local_model_config("stage_b", config.model.encoding),
-        training=TrainingConfig.for_stage(
-            "stage_b", data=TrainingDataConfig.for_stage("stage_b", **paths), loop=loop,
-        ),
+
+@pytest.mark.parametrize("stage", ["stage_b", "stage_b_explicit", "stage_c"])
+def test_stage_bc_zero_expand_uses_lm_contextual_instruct_and_qa(tmp_path, local_model, stage):
+    base, tokenizer, _ = local_model
+    contextual = {"question": "Which city?", "answer": "Cairo", "context": "Cairo is on the Nile."}
+    qa = {
+        "id": "qa", "split": "train", "question": "Which river?", "answer": "Nile",
+        "paragraphs": [{"title": "Map", "text": "Nile."}], "supporting_indices": [0],
+    }
+    paths = {
+        "lm_path": write_rows(tmp_path / "lm.jsonl", [
+            {"split": "train", "paragraphs": ["A river flows past the village. " * 3]},
+        ]),
+        "qa_path": write_rows(tmp_path / "qa.jsonl", [qa]),
+        "qa_gain_path": write_rows(tmp_path / "gain.jsonl", [gain_row(0, qa["id"])]),
+        "instruct_path": write_rows(tmp_path / "instruct.jsonl", [
+            {"split": "train", "question": "Say A.", "answer": "A"},
+            {"split": "train", **contextual},
+        ]),
+    }
+    config = replace(
+        base, stage=stage, model=local_model_config(stage, base.model.encoding),
+        training=TrainingConfig.for_stage(stage, data=TrainingDataConfig.for_stage(stage, **paths)),
     )
-    cursor = MixedSampleCursor(stage_b, tokenizer)
+    cursor = MixedSampleCursor(config, tokenizer)
     try:
-        assert "instruct_ctx" not in cursor.state_dict()["order"]
+        assert cursor.order["instruct_ctx"] == [1]
+        counts = Counter()
+        for _ in range(100):
+            sample = cursor._sample("zero_expand_reg", 1024)
+            assert sample["evidence"] == []
+            counts[tuple(sample["question_ids"])] += 1
+        lm = tuple(memory_prompt(tokenizer, "Continue the passage.")["question_ids"])
+        instruct = tuple(chat_prompt(tokenizer, contextual["question"])["question_ids"])
+        (qa_prefix,) = counts.keys() - {lm, instruct}
+        assert counts[lm] == pytest.approx(50, abs=15)
+        assert counts[instruct] == pytest.approx(25, abs=12)
+        assert counts[qa_prefix] == pytest.approx(25, abs=12)
+    finally:
+        cursor.close()
+
+    data = replace(config.training.data, qa_gain_path=None, lm_path=None)
+    cursor = MixedSampleCursor(replace(config, training=replace(config.training, data=data)), tokenizer)
+    try:
+        assert cursor.order["need_expand"] == [0]
+        assert "no_expand" not in cursor.order
+        assert tuple(cursor._sample("zero_expand_reg", 1024)["question_ids"]) == instruct
     finally:
         cursor.close()
 
@@ -453,7 +507,6 @@ def test_stage_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1").glob("*.json"))
     assert {path.stem for path in paths} == set(STAGES)
     wrapping_lrs = {"stage0": 2e-4, "stage_a": 5e-5, "stage_c": 1e-4}
-    qa_datasets = {"stage0": None, "stage_a": "multihop-gold-qa"}
     for path in paths:
         config = load_config(path)
         payload = config_to_dict(config)
@@ -470,7 +523,24 @@ def test_stage_templates_round_trip():
         assert config.training.optimizer.wrapping_lr == wrapping_lrs.get(path.stem)
         assert config.compute.gradient_checkpointing == ("encoder" if path.stem == "stage0" else True)
         assert config.training.data.max_dev_samples == (200 if path.stem == "stage0" else None)
-        _assert_training_data_paths(config.training.data, qa_datasets.get(config.stage, "qa-sa"))
+        _assert_training_data_paths(
+            config.training.data, None if config.stage == "stage0" else "multihop-gold-qa",
+        )
+        data, objective = payload["training"]["data"], payload["training"]["objective"]
+        if config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
+            assert data["qa_gain_path"] is data["dev_qa_gain_path"] is None
+            assert objective["no_expand_min_prob"] == 0.75
+            assert objective["no_expand_max_gain"] == 0.1
+            if config.stage != "stage_c":
+                assert objective["no_expand_ratio_b2"] == 0.15
+                assert objective["no_expand_max_upsample"] == 2.0
+        else:
+            for field in ("qa_gain_path", "dev_qa_gain_path"):
+                assert field not in data
+                with pytest.raises(ValueError, match=field):
+                    config_from_dict(payload | {"training": payload["training"] | {
+                        "data": data | {field: "gain.jsonl"},
+                    }})
 
 
 def test_stage0_variant_templates_round_trip():
@@ -617,7 +687,6 @@ def test_dev_pool_stratifies_and_checks_full_document_ids(tmp_path):
         selected = [pool[i] for i in range(len(pool.offsets))]
         assert Counter(row["source"] for row in selected) == {"fineweb": 17, "wikipedia": 3}
         assert selected == [row for row in rows if row in selected]
-        assert pool.buckets == {"easy": [], "hard": list(range(20))}
         selected_lines = "".join(json.dumps(row) + "\n" for row in selected).encode()
         assert pool.identity == blake2b(selected_lines, digest_size=16).hexdigest()
         assert len(pool.ids) == 100
@@ -639,26 +708,147 @@ def test_dev_pool_stratifies_and_checks_full_document_ids(tmp_path):
 
 @pytest.mark.parametrize(
     "limit,selected",
-    [(2, [3, 5]), (4, [1, 3, 4, 5]), (6, list(range(6))), (7, list(range(6)))],
+    [(2, [3, 5]), (4, [1, 2, 3, 5]), (6, list(range(6))), (7, list(range(6)))],
 )
 def test_dev_pool_quota_ties_and_full_coverage(tmp_path, limit, selected):
     rows = [
-        {"id": i, "split": "dev", "source": source, "bucket": bucket}
-        for i, (source, bucket) in enumerate(
-            [("wikipedia", "hard")] * 2 + [("fineweb", "hard")] * 2 + [("fineweb", "easy")] * 2
-        )
+        {"id": i, "split": "dev", "source": "wikipedia" if i < 2 else "fineweb"}
+        for i in range(6)
     ]
     path = write_rows(tmp_path / "dev.jsonl", rows)
-    pool = _Pool(path, "qa", limit=limit, dev=True)
+    gains = write_rows(tmp_path / "gain.jsonl", [
+        gain_row(i, str(i), gain=0.2 if i < 4 else 0.05) for i in range(6)
+    ])
+    options = {"gain_path": gains, "no_expand_min_prob": 0.75, "no_expand_max_gain": 0.10}
+    pool = _Pool(path, "qa", limit=limit, dev=True, **options)
     try:
         assert [pool[i]["id"] for i in range(len(pool.offsets))] == selected
+        expected = {i for i, original in enumerate(selected) if original >= 4}
+        assert pool.no_expand_indices == expected
+        assert pool.groups == {
+            "no_expand": sorted(expected),
+            "need_expand": [i for i in range(len(selected)) if i not in expected],
+        }
         if limit >= len(rows):
-            uncapped = _Pool(path, "qa", limit=None, dev=True)
+            uncapped = _Pool(path, "qa", limit=None, dev=True, **options)
             assert pool.offsets == uncapped.offsets
-            assert pool.buckets == uncapped.buckets
+            assert pool.groups == uncapped.groups
             assert pool.identity == uncapped.identity
     finally:
         pool.close()
+
+
+@pytest.mark.parametrize("issue", ["index", "id", "short", "long"])
+def test_sidecar_errors_include_unselected_rows(tmp_path, issue):
+    rows = [{"id": i, "split": "train"} for i in range(2)]
+    path = write_rows(tmp_path / "qa.jsonl", rows)
+    scores = [gain_row(i, i) for i in range(2)]
+    if issue == "short":
+        scores.pop()
+    elif issue == "long":
+        scores.append(gain_row(2, 2))
+    else:
+        scores[1][issue] = 9
+    gains = write_rows(tmp_path / "gain.jsonl", scores)
+    with pytest.raises(ValueError):
+        _Pool(
+            path, "qa", limit=1, dev=False, gain_path=gains,
+            no_expand_min_prob=0.75, no_expand_max_gain=0.1,
+        )
+
+
+def test_threshold_changes_and_sidecar_edits_invalidate_cursor(tmp_path):
+    rows = [{"split": "train", "id": i} for i in range(4)]
+    scores = [
+        gain_row(0, 0, probability=0.75, gain=0.10),
+        gain_row(1, 1, probability=0.80, gain=0.11),
+        gain_row(2, 2, probability=0.70, gain=0.05),
+        gain_row(3, 3, probability=0.70, gain=0.20),
+    ]
+    stage = "stage_c"
+    config = ExperimentConfig(stage=stage, training=TrainingConfig.for_stage(
+        stage, data=TrainingDataConfig.for_stage(
+            stage, qa_path=write_rows(tmp_path / "qa.jsonl", rows),
+            qa_gain_path=write_rows(tmp_path / "gain.jsonl", scores), max_train_samples=3,
+        ),
+    ))
+    training = config.training
+    config = replace(config, training=replace(
+        training, objective=replace(training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0),
+    ))
+    training = config.training
+    original = MixedSampleCursor(config, None)
+    relaxed = replace(training.objective, no_expand_min_prob=0.7, no_expand_max_gain=0.12)
+    regrouped = MixedSampleCursor(replace(config, training=replace(training, objective=relaxed)), None)
+    scores[3] = gain_row(3, 3, probability=0.70, gain=0.25)
+    write_rows(tmp_path / "gain.jsonl", scores)
+    rescored = MixedSampleCursor(config, None)
+    try:
+        assert original.train_pools["qa"].groups == {"no_expand": [0], "need_expand": [1, 2]}
+        assert regrouped.train_pools["qa"].groups == {"no_expand": [0, 1, 2], "need_expand": []}
+        assert rescored.order == original.order
+        state = original.state_dict()
+        for cursor in (regrouped, rescored):
+            with pytest.raises(ValueError, match="different training data"):
+                cursor.load_state_dict(state)
+    finally:
+        for cursor in (original, regrouped, rescored):
+            cursor.close()
+
+
+@pytest.mark.parametrize("stage", ["stage_b", "stage_b_explicit"])
+def test_b2_caps_no_expand_upsampling(tmp_path, local_model, stage, monkeypatch):
+    base, tokenizer, _ = local_model
+    rows = [
+        {
+            "split": "train", "id": i, "question": "Which river?", "answer": "Nile",
+            "paragraphs": [{"title": "River", "text": "Nile."}], "supporting_indices": [0],
+            "actions": ["<expand>1</expand>", "<answer>Nile</answer>"],
+        }
+        for i in range(20)
+    ]
+    training = TrainingConfig.for_stage(stage, data=TrainingDataConfig.for_stage(
+        stage, qa_path=write_rows(tmp_path / "qa.jsonl", rows),
+        qa_gain_path=write_rows(tmp_path / "gain.jsonl", [
+            gain_row(i, i, gain=0.2 if i else 0.05) for i in range(20)
+        ]),
+    ))
+    objective = replace(training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0)
+    config = replace(
+        base, stage=stage, model=local_model_config(stage, base.model.encoding),
+        training=replace(training, objective=objective, loop=TrainingLoopConfig(total_steps=10)),
+    )
+    cursor = MixedSampleCursor(config, tokenizer)
+    try:
+        monkeypatch.setattr(cursor.rng, "random", lambda: 0.0)
+        assert cursor._sample("qa_collab", 1024)["evidence"]  # B.1
+        cursor.step = 4
+        monkeypatch.setattr(cursor.rng, "random", lambda: 0.125)
+        assert cursor._sample("qa_collab", 1024)["evidence"]  # Above the 2 × 0.05 cap.
+        monkeypatch.setattr(cursor.rng, "random", lambda: 0.075)
+        sample = cursor._sample("qa_collab", 1024)
+        assert sample["evidence"] == []
+        if stage == "stage_b_explicit":
+            assert sample["actions"] == ["<answer>Nile</answer>"]
+    finally:
+        cursor.close()
+
+
+@pytest.mark.parametrize(
+    "name,value", [
+        ("no_expand_min_prob", 0), ("no_expand_min_prob", 1.01),
+        ("no_expand_max_gain", -0.01), ("b1_ratio", 1), ("max_self_prob", -0.01),
+        ("no_expand_ratio_b2", 1.01), ("no_expand_max_upsample", 0),
+    ],
+)
+def test_stage_bc_objective_rejects_invalid_sampling_parameters(name, value):
+    stages = ["stage_b", "stage_b_explicit"]
+    if name in {"no_expand_min_prob", "no_expand_max_gain"}:
+        stages.append("stage_c")
+    for stage in stages:
+        objective = TrainingConfig.for_stage(stage).objective
+        with pytest.raises(ValueError, match=name):
+            replace(objective, **{name: value})
 
 
 @pytest.mark.parametrize("invalid", [{"split": "test"}, {"source": []}])
@@ -810,77 +1000,10 @@ def test_preparation(tmp_path, local_model):
         (attributed,) = read_rows(loo_path)
         assert len(attributed["loo_scores"]) == len(row["paragraphs"])
         assert set(attributed["supporting_indices"]) <= {0, 1}
-    assert synthesize_actions(teacher, tokenizer, row, min_tokens=1, max_new_tokens=1) is None
     model = MemoryCoupledLatentLoopModel(
         replace(config, compute=ComputeConfig()), tokenizer=tokenizer,
     )
     assert model.decoder.config._attn_implementation == "sdpa"
-    assert bucket_sample(model, tokenizer, row, max_new_tokens=2)["bucket"] == "hard"
-    actions = (
-        "<think>Trace it.</think><expand>2</expand>"
-        "<think>Check.</think><expand>1</expand><answer>Nile</answer>"
-    )
-    assert len(verify_actions(actions, [0, 1], ["Nile"])) == 3
-    assert verify_actions(actions.replace("Nile", "Thames"), [0, 1], ["Nile"]) is None
-    assert verify_actions(actions.replace(">2<", ">1<"), [0, 1], ["Nile"]) is None
-
-
-@pytest.mark.parametrize(
-    ("stage", "probabilities", "bucket"),
-    [
-        ("stage0", [0.9, 0.8], "easy"),
-        ("stage_a", [0.9, 0.8], "easy"),
-        ("stage_a", [0.9, 0.51], "hard"),
-        ("stage_a", [], "hard"),
-    ],
-)
-def test_bucket_scores_content_and_requires_margin(
-    local_model, monkeypatch, stage, probabilities, bucket,
-):
-    config, tokenizer, _ = local_model
-    config = replace(
-        config, stage=stage, model=local_model_config(stage, config.model.encoding),
-        training=TrainingConfig.for_stage(stage),
-    )
-    model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer)
-    row = {
-        "question": "Which code?",
-        "answer": "AB",
-        "paragraphs": [{"title": "Code", "text": "AB."}],
-        "supporting_indices": [0],
-    }
-    body = tokenizer.encode(row["answer"], add_special_tokens=False)[:len(probabilities)]
-    (model_eos,) = tokenizer.encode("!", add_special_tokens=False)
-    model.backbone.get_base_model().generation_config.eos_token_id = (
-        model_eos if stage == "stage0" else [model_eos]
-    )
-    generated = [*body, model_eos, tokenizer.eos_token_id]
-    if stage == "stage0":
-        logps = [*(math.log(p) for p in probabilities), 0.0, 0.0]
-        margins = [*(2 * p - 1 for p in probabilities), 1.0, 1.0]
-        monkeypatch.setattr(model, "causal_generate_batch", lambda *_: [(generated, logps, margins)])
-    else:
-        logits = torch.full((len(generated), len(tokenizer)), -torch.inf)
-        logits[:, 0] = 0
-        for position, (token, probability) in enumerate(zip(body, probabilities, strict=True)):
-            logits[position, token] = math.log(probability)
-            logits[position, 0] = math.log1p(-probability)
-        monkeypatch.setattr(model, "_generate", lambda *_: generated)
-        monkeypatch.setattr(model, "_predict", lambda *_: logits)
-
-    result = bucket_sample(model, tokenizer, row)
-    assert result["bucket"] == bucket
-    confidence = math.sqrt(math.prod(probabilities)) if body else 0.0
-    assert result["coarse_confidence"] == pytest.approx(confidence)
-    assert result["coarse_margin"] == pytest.approx(
-        min((2 * p - 1 for p in probabilities), default=0.0)
-    )
-
-
-def test_bucket_rejects_stage_b():
-    model = SimpleNamespace(config=SimpleNamespace(stage="stage_b"))
-    with pytest.raises(ValueError, match="stage0.*stage_a"):
-        bucket_sample(model, None, {})
 
 
 @pytest.mark.parametrize(
