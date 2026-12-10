@@ -189,6 +189,8 @@ def load_stage0_model(checkpoint, device):
 
 def gather_ordered_rows(local_rows):
     if dist.is_initialized() and dist.get_world_size() > 1:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         gathered = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
         dist.gather_object(local_rows, gathered, dst=0)
         if gathered is None:

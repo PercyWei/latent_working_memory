@@ -11,7 +11,7 @@ import torch
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
 from latent_working_memory.v3_3_1 import model as model_module
 from latent_working_memory.v3_3_1.chunking import Chunk
-from latent_working_memory.v3_3_1.evaluation import lm, qa
+from latent_working_memory.v3_3_1.evaluation import _common, lm, qa
 from latent_working_memory.v3_3_1.evaluation._common import (
     OutputTarget,
     prepare_output_dir,
@@ -671,3 +671,22 @@ def test_eval_shell_entry_points():
         assert script.is_file() and os.access(script, os.X_OK)
     assert not (implementation / "scripts/eval_stage0.sh").exists()
     assert not (implementation / "evaluation/stage0.py").exists()
+
+
+def test_gather_ordered_rows_empties_cuda_cache_before_gather(monkeypatch):
+    calls = []
+    monkeypatch.setattr(_common.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_common.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(_common.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(_common.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_common.torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
+
+    def fake_gather(local_rows, gathered, dst=0):
+        calls.append("gather_object")
+        assert dst == 0
+        gathered[:] = [local_rows, [{"index": 1, "id": "b"}]]
+
+    monkeypatch.setattr(_common.dist, "gather_object", fake_gather)
+    rows = _common.gather_ordered_rows([{"index": 2, "id": "c"}, {"index": 0, "id": "a"}])
+    assert calls == ["empty_cache", "gather_object"]
+    assert [row["id"] for row in rows] == ["a", "b", "c"]
