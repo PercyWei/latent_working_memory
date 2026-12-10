@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from collections.abc import Sequence
 from hashlib import blake2b
 from itertools import islice
 import json
@@ -244,7 +245,7 @@ def build_qa_pool(
     seed=42,
     dev_ext=False,
     max_paragraph_tokens=2048,
-    train_pool=None,
+    train_pool: str | Path | Sequence[str | Path] | None = None,
     max_per_source=None,
     relevant_ratio=0.5,
     include_qa_distractors=True,
@@ -273,20 +274,20 @@ def build_qa_pool(
     inputs = list(zip(paths, sources, strict=True))
     if dev_ext and sources != ["musique"]:
         raise ValueError("dev-ext requires an isolated MuSiQue dev input")
+    train_pools = (train_pool,) if isinstance(train_pool, (str, Path)) else train_pool or ()
+    if train_pools and not dev_ext:
+        raise ValueError("train_pool is only used for MuSiQue-dev-ext")
     split = "dev" if dev_ext else "train"
     folder = Path(output_dir)
-    # 防止同一输出目录内以 dev-ext 覆盖训练集，反向亦然。
-    metadata = folder / "preparation-qa.json"
-    separate_output(
-        folder / "qa.jsonl", [*paths, wikipedia_path, *([train_pool] if train_pool else [])]
-    )
+    output = folder / ("dev.jsonl" if dev_ext else "all.jsonl")
+    # Gold QA 与 MuSiQue-dev-ext 分别保留各自的准备记录。
+    metadata = folder / "preparation.json"
+    separate_output(output, [*paths, wikipedia_path, *train_pools])
     if metadata.exists() and json.loads(metadata.read_text(encoding="utf-8"))["split"] != split:
         raise ValueError("train and MuSiQue-dev-ext require different output directories")
     train_titles, train_ids = set(), set()
-    if train_pool is not None:
-        if not dev_ext:
-            raise ValueError("train_pool is only used for MuSiQue-dev-ext")
-        for item in read_rows(train_pool, split="train"):
+    for pool_path in train_pools:
+        for item in read_rows(pool_path):
             train_ids.add(str(item["id"]))
             train_titles.update(normalized(p["title"]) for p in item["paragraphs"])
     raw_groups = [(name, list(read_rows(path, split=split))) for path, name in inputs]
@@ -315,7 +316,7 @@ def build_qa_pool(
     lengths = [length for _, length in distractors]
     rng = random.Random(seed)
     counts, added_distractors = Counter(), Counter(relevant=0, random=0)
-    with atomic_output(folder / "qa.jsonl") as stream:
+    with atomic_output(output) as stream:
         for name, rows in raw_groups:
             for raw in rows:
                 paragraphs, supports, hops, entities = _native(raw, name)
@@ -348,7 +349,7 @@ def build_qa_pool(
         "split": split,
         "qa_inputs": [{"source": name, "path": str(path)} for path, name in inputs],
         "tokenizer": getattr(tokenizer, "name_or_path", type(tokenizer).__name__),
-        "train_pool": str(train_pool) if train_pool else None,
+        "train_pool": [str(p) for p in train_pools],
         "wikipedia": str(wikipedia_path),
         "min_tokens": min_tokens,
         "max_tokens": max_tokens,
@@ -388,13 +389,13 @@ def main(argv=None):
     parser.add_argument("--filter-max-new-tokens", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev-ext", action="store_true", help="单独构造 MuSiQue-dev-ext")
-    parser.add_argument("--train-pool", help="dev-ext 附加去重所用的已构造训练 qa.jsonl")
+    parser.add_argument("--train-pool", action="append", help="dev-ext 去重所用的 Gold QA 文件，可重复")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     parser.add_argument("--device", default="cuda", help="裸答过滤设备")
     args = parser.parse_args(argv)
     if args.dev_ext and args.filter_parametric:
         raise ValueError("parametric filtering is forbidden for dev-ext")
-    output = Path(args.output_dir) / "qa.jsonl"
+    output = Path(args.output_dir) / ("dev.jsonl" if args.dev_ext else "all.jsonl")
     mode = "dev-ext" if args.dev_ext else "train"
     sources = dict.fromkeys(args.source)
     limit = f" max_per_source={args.max_per_source:,}" if args.max_per_source is not None else ""

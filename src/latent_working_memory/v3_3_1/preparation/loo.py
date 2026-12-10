@@ -260,7 +260,7 @@ def run_loo(input_path, output_path, teacher, tokenizer, shard_index=0, num_shar
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="准备好的 qa.jsonl")
+    parser.add_argument("--input", required=True, help="准备好的 QA JSONL 文件")
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--num-shards", type=int, default=1)

@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261207 20:46:32 Asia/Shanghai
+最后修订时间：20261210 15:31:48 Asia/Shanghai
 
 同一个 Qwen3 基座挂载两套 PEFT LoRA。写入端把每个块独立编码为 `m` 个连续向量。读取端在生成答案前，按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)；各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -21,11 +21,11 @@
 
 ## 准备数据
 
-独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`，从下载、解包、构造、难度分级到训练和恢复的完整命令行流程见[运行指南](scripts/README.md)，各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
+独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`。专用数据在 `data/v3-3-1/` 下按数据集和划分组织。各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)，目录布局与执行命令见[运行指南](scripts/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
 
-- **LM** 每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。每个会话独占一行，可将会话编号与日期写入 `title`。`prepare_stage0.sh` 默认从原始 Parquet 分片构造 25,000 条文档前缀，FineWeb 占 70%、Wikipedia 占 30%，各来源按 2K–4K、4K–6K、6K–8K 词元分配 25%、35%、40% 的配额。训练和在线验证按文档划分。独立测试集另行抽样，排除训练与在线验证的文档，并从预留的 10% Wikipedia 文档中抽取该来源的样本。可用 `--exclude-qa-titles` 从 LM 语料中排除指定 QA 评估集中的 Wikipedia 标题。
-- **QA** 保存原生段落和额外干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。MuSiQue-dev-ext 独立构造，维基文章按标题固定预留 10% 供 dev-ext 扩长。可选的 `--train-pool` 还会从新增干扰段中排除训练 QA 的原生标题，并核对题目 ID。在线验证可使用从 train 留出的独立题目，正式 MuSiQue dev／dev-ext 单独保留。
-- **通用指令数据** 使用独立的 `instruct.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。有上下文时将正文保存到 `context`。
+- **LM** 使用 `lm/{train,dev,test}.jsonl`，构造记录保存在 `lm/preparation-{train,test}.json`。每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。每个会话独占一行，可将会话编号与日期写入 `title`。`prepare_stage0.sh` 默认从原始 Parquet 分片构造 25,000 条文档前缀，FineWeb 占 70%、Wikipedia 占 30%，各来源按 2K–4K、4K–6K、6K–8K 词元分配 25%、35%、40% 的配额。训练和在线验证按文档划分，`split-lm` 成功后删除临时文件 `lm/all.jsonl`。独立测试集另行抽样，排除训练与在线验证的文档，并从预留的 10% Wikipedia 文档中抽取该来源的样本。可用 `--exclude-qa-titles` 从 LM 语料中排除指定 QA 评估集中的 Wikipedia 标题。
+- **QA** 使用 `multihop-gold-qa/{train,dev}.jsonl`，构造记录保存在 `multihop-gold-qa/preparation.json`。`split-qa` 成功后删除临时文件 `multihop-gold-qa/all.jsonl`。样本保存原生段落和额外干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。独立评估数据 `musique-dev-ext/dev.jsonl` 使用按标题预留的 10% Wikipedia 文档扩长，构造记录保存在 `musique-dev-ext/preparation.json`。可重复传入 `--train-pool` 指定 Gold QA 的 `train.jsonl` 和 `dev.jsonl`，从新增干扰段排除两份文件中的段落标题，并核对题目 ID。
+- **通用指令数据** 使用 `instruct/{train,dev}.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。有上下文时将正文保存到 `context`。
 
 无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
 
@@ -61,7 +61,7 @@
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
-`prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开难度分级。Stage 0 使用因果解码，Stage A 使用 Block Attention 预填，后者供 Stage B/C 使用。具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，另存为显式分支的 `training.data.qa_path`。经 `Pure-LOO` 归因后的 JSONL 也可直接执行难度分级。具体命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
+`prepare_bucket.sh` 按模型变体与压缩倍率独立执行零展开难度分级。Stage 0 使用因果解码，Stage A 使用 Block Attention 预填，后者的分级数据保存在 `<variant>/qa-sa/{train,dev}.jsonl`，供 Stage B/C 使用。加 `--ecot` 时在 4K–16K 上由冻结教师生成并筛选显式动作轨迹，保存到 `<variant>/ecot/{train,dev}.jsonl` 供显式分支使用。经 `Pure-LOO` 归因后的 JSONL 也可直接执行难度分级。具体判定阈值见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)，命令与多卡并行方式见[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 继承前一阶段的方法权重。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 

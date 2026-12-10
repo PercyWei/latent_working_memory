@@ -97,13 +97,13 @@ def _assert_stage0_buckets(rows, stats, expected):
 
 def test_stage0_corpus_balances_skewed_shards_and_keeps_first_prefix(tmp_path, stage0_shards):
     fineweb, wikipedia, documents = stage0_shards
-    output = tmp_path / "stage0-all"
+    output = tmp_path / "lm"
     args = (fineweb, wikipedia, output, _byte_tokenizer)
     stats = stage0.build_stage0_corpus(*args, fineweb_samples=140, wikipedia_samples=60, seed=7)
-    lm_path = output / "lm.jsonl"
+    lm_path = output / "all.jsonl"
     rows = list(read_rows(lm_path, split="train"))
     _assert_stage0_buckets(rows, stats, {"fineweb": (35, 49, 56), "wikipedia": (15, 21, 24)})
-    assert json.loads((output / "preparation-lm.json").read_text()) == stats | {
+    assert json.loads((output / "preparation-train.json").read_text()) == stats | {
         "bucket_edges": [4096, 6144], "bucket_ratios": [0.25, 0.35, 0.40],
     }
     assert stats["min_chars"] == int(2048 * 0.7)
@@ -164,13 +164,14 @@ def test_stage0_cli_excludes_titles_from_qa_formats(tmp_path, monkeypatch, mode)
         _write_rows(wikipedia, rows)
         args.extend(["--fineweb", str(fineweb), "--wikipedia", str(wikipedia)])
     stats = stage0.main(args)
-    assert [row["title"] for row in read_rows(output / "lm.jsonl")] == titles[3:]
+    assert [row["title"] for row in read_rows(output / "all.jsonl")] == titles[3:]
+    assert json.loads((output / "preparation-train.json").read_text()) == stats
     if mode == "parquet":
         assert stats["excluded"]["qa_titles"] == 3
         assert stats["buckets"] == {"fineweb": {}, "wikipedia": {"16-128": 1}}
         with pytest.raises(ValueError, match=r"16-128.*1/2"):
             stage0.main([*args, "--wikipedia-samples", "2"])
-        assert [row["title"] for row in read_rows(output / "lm.jsonl")] == titles[3:]
+        assert [row["title"] for row in read_rows(output / "all.jsonl")] == titles[3:]
     else:
         assert stats["excluded_qa_titles"] == 3
 
@@ -178,20 +179,29 @@ def test_stage0_cli_excludes_titles_from_qa_formats(tmp_path, monkeypatch, mode)
 def test_stage0_cli_build_split_and_test_are_disjoint(tmp_path, monkeypatch, capsys, stage0_shards):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(stage0.AutoTokenizer, "from_pretrained", lambda *_, **__: _byte_tokenizer)
-    all_dir = tmp_path / "data/v3-3-1/stage0-all"
-    stage0.main([
-        "--output-dir", str(all_dir), "--fineweb-samples", "140", "--wikipedia-samples", "60",
+    output = tmp_path / "data/v3-3-1/lm"
+    train_stats = stage0.main([
+        "--output-dir", str(output), "--fineweb-samples", "140", "--wikipedia-samples", "60",
     ])
-    train_path, dev_path = tmp_path / "train/lm.jsonl", tmp_path / "dev/lm.jsonl"
-    corpus.split_lm(all_dir / "lm.jsonl", train_path, dev_path, dev_ratio=0.2, seed=7)
+    all_path = output / "all.jsonl"
+    train_path, dev_path = output / "train.jsonl", output / "dev.jsonl"
+    corpus.main([
+        "split-lm", "--input", str(all_path), "--train-output", str(train_path),
+        "--dev-output", str(dev_path), "--dev-ratio", "0.2", "--seed", "7",
+    ])
+    all_path.unlink()
     train = list(read_rows(train_path, split="train"))
     dev = list(read_rows(dev_path, split="dev"))
-    output = tmp_path / "test"
     stats = stage0.main(["--test", "--output-dir", str(output), "--samples-per-source", "20"])
-    test = list(read_rows(output / "lm.jsonl", split="test"))
+    test_path = output / "test.jsonl"
+    test = list(read_rows(test_path, split="test"))
     _assert_stage0_buckets(test, stats, {"fineweb": (5, 7, 8), "wikipedia": (5, 7, 8)})
+    default_exclusions = ["data/v3-3-1/lm/train.jsonl", "data/v3-3-1/lm/dev.jsonl"]
+    assert stats["excluded"]["fineweb_files"] == stats["excluded"]["wikipedia_files"] == default_exclusions
     assert stats["excluded"]["fineweb_ids"] == 140
     assert stats["excluded"]["wikipedia_titles"] == 60
+    assert json.loads((output / "preparation-train.json").read_text()) == train_stats
+    assert json.loads((output / "preparation-test.json").read_text()) == stats
 
     pools = [
         (
@@ -205,7 +215,10 @@ def test_stage0_cli_build_split_and_test_are_disjoint(tmp_path, monkeypatch, cap
         assert train_keys.isdisjoint(dev_keys)
         assert (train_keys | dev_keys).isdisjoint(test_keys)
     assert all(reserved_wiki_title(row["title"]) for row in test if row["title"])
-    assert "data/raw/fineweb" in capsys.readouterr().out
+    log = capsys.readouterr().out
+    assert "data/raw/fineweb" in log
+    assert f"-> {all_path}" in log
+    assert f"-> {test_path}" in log
 
     held_out = next(row["title"] for row in test if row["source"] == "wikipedia")
     qa_path = tmp_path / "qa.jsonl"
@@ -216,7 +229,7 @@ def test_stage0_cli_build_split_and_test_are_disjoint(tmp_path, monkeypatch, cap
         exclude_fineweb=(train_path, dev_path), exclude_wikipedia=(train_path, dev_path),
         exclude_qa_titles=(qa_path,), samples_per_source=20,
     )
-    test = list(read_rows(output / "lm.jsonl", split="test"))
+    test = list(read_rows(test_path, split="test"))
     _assert_stage0_buckets(test, stats, {"fineweb": (5, 7, 8), "wikipedia": (5, 7, 8)})
     assert held_out not in {row["title"] for row in test}
     assert stats["excluded"]["qa_titles"] == 1
@@ -268,7 +281,7 @@ def test_stage0_reports_short_buckets(tmp_path):
             fineweb_samples=2, wikipedia_samples=0, min_tokens=16, max_tokens=80,
             bucket_edges=(40,), bucket_ratios=(0.5, 0.5),
         )
-    assert not (output / "lm.jsonl").exists()
+    assert not (output / "all.jsonl").exists()
 
 
 def test_stage0_deduplicates_ids_and_titles_across_token_bucket_edges(tmp_path):
@@ -358,15 +371,15 @@ def test_extract_fineweb_samples_nested_shards_and_preserves_urns(tmp_path):
 
     wiki_path = tmp_path / "wikipedia.jsonl"
     _write_rows(wiki_path, [])
-    stage0_dir = tmp_path / "stage0"
+    stage0_dir = tmp_path / "lm"
     tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: text.encode())
     stage0.build_stage0(output_path, wiki_path, stage0_dir, tokenizer, min_tokens=1, max_tokens=24)
-    lm_path = stage0_dir / "lm.jsonl"
+    lm_path = stage0_dir / "all.jsonl"
     assert [row["id"] for row in read_rows(lm_path, split="train")] == [
         f"fineweb:{row['id']}:{part}" for row in expected for part in range(2)
     ]
 
-    train_path, dev_path = tmp_path / "train.jsonl", tmp_path / "dev.jsonl"
+    train_path, dev_path = stage0_dir / "train.jsonl", stage0_dir / "dev.jsonl"
     corpus.split_lm(lm_path, train_path, dev_path, dev_ratio=0.5, seed=7)
     config = ExperimentConfig()
     data = TrainingDataConfig(lm_path=str(train_path), dev_lm_path=str(dev_path))
@@ -427,8 +440,8 @@ def test_extract_wikipedia_samples_nested_parquet(tmp_path):
 
 def test_prepare_instruct_deduplicates_and_splits_disjoint_pools(tmp_path):
     input_path = tmp_path / "PwC_train.jsonl"
-    train_path = tmp_path / "train" / "instruct.jsonl"
-    dev_path = tmp_path / "dev" / "instruct.jsonl"
+    train_path = tmp_path / "instruct/train.jsonl"
+    dev_path = tmp_path / "instruct/dev.jsonl"
     raw = {"input": "  Context. ", "prompt": " Who? ", "answer": " A "}
     _write_rows(input_path, [
         raw,
@@ -503,8 +516,8 @@ def test_corpus_prepare_subcommands_run_independently(tmp_path, monkeypatch, cap
         {"input": "Context.", "prompt": "Who?", "answer": answer} for answer in ("A", "B")
     ])
     corpus.main(["prepare-instruct", "--input", str(input_path), "--dev-size", "1"])
-    train = list(read_rows(tmp_path / "train/instruct.jsonl", split="train"))
-    dev = list(read_rows(tmp_path / "dev/instruct.jsonl", split="dev"))
+    train = list(read_rows(tmp_path / "instruct/train.jsonl", split="train"))
+    dev = list(read_rows(tmp_path / "instruct/dev.jsonl", split="dev"))
     assert len(train) == len(dev) == 1
     assert {train[0]["answer"], dev[0]["answer"]} == {"A", "B"}
     assert not (tmp_path / "sources").exists()
@@ -537,8 +550,9 @@ def test_corpus_prepare_subcommands_run_independently(tmp_path, monkeypatch, cap
 def test_split_lm_keeps_complete_documents_in_disjoint_cursor_pools(
     tmp_path, dev_ratio, dev_documents,
 ):
-    input_path = tmp_path / "all.jsonl"
-    train_path, dev_path = tmp_path / "train.jsonl", tmp_path / "dev.jsonl"
+    output = tmp_path / "lm"
+    input_path = output / "all.jsonl"
+    train_path, dev_path = output / "train.jsonl", output / "dev.jsonl"
     rows = [
         {"id": f"{source}:doc:{document}:{part}", "source": source, "split": "train",
          "title": "", "paragraphs": ["A paragraph."], "token_count": 3}
@@ -574,8 +588,9 @@ def test_split_lm_keeps_complete_documents_in_disjoint_cursor_pools(
 
 @pytest.mark.parametrize("duplicate_identity", [False, True])
 def test_split_qa_counts_and_keeps_source_ids_disjoint(tmp_path, duplicate_identity):
-    input_path = tmp_path / "all.jsonl"
-    train_path, dev_path = tmp_path / "train.jsonl", tmp_path / "dev.jsonl"
+    output = tmp_path / "multihop-gold-qa"
+    input_path = output / "all.jsonl"
+    train_path, dev_path = output / "train.jsonl", output / "dev.jsonl"
     rows = [
         {"id": str(i), "source": source, "split": "train", "question": "Who?", "answer": "A"}
         for source in ("musique", "hotpotqa")
@@ -748,9 +763,9 @@ def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
     wiki = tmp_path / "wikipedia.jsonl"
     _write_rows(wiki, [])
     tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: text.split())
-    output = tmp_path / "gold-all"
-    qa_path = output / "qa.jsonl"
-    metadata = output / "preparation-qa.json"
+    output = tmp_path / "multihop-gold-qa"
+    qa_path = output / "all.jsonl"
+    metadata = output / "preparation.json"
 
     seen = []
     expand_draws = 0
@@ -781,10 +796,15 @@ def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
         qa_pool.build_qa_pool(
             paths[0], wiki, output, tokenizer, "musique", dev_ext=True, max_per_source=3,
         )
+    with pytest.raises(ValueError, match="train_pool is only used for MuSiQue-dev-ext"):
+        qa_pool.build_qa_pool(*args, train_pool=paths, **options)
 
     stats = qa_pool.build_qa_pool(*args, seed=7, max_per_source=3, **options)
     assert stats["samples"] == {"hotpotqa": 5, "2wiki": 3}
+    assert stats["train_pool"] == []
     assert json.loads(metadata.read_text(encoding="utf-8")) == stats
+    with pytest.raises(ValueError, match="train and MuSiQue-dev-ext require different output directories"):
+        qa_pool.build_qa_pool(paths[0], wiki, output, tokenizer, "musique", dev_ext=True)
     assert all(stats[key] == value for key, value in options.items())
     selected_ids = [row["id"] for row in read_rows(qa_path, split="train")]
     assert selected_ids == seen
@@ -907,25 +927,54 @@ def test_qa_pool_mixes_same_split_distractors(tmp_path, indexed_passages, wiki_s
     assert stats["parametric_filter"] is None
 
 
-def test_qa_dev_ext_distractors_exclude_train_titles(tmp_path, indexed_passages):
-    train, dev, wiki = (tmp_path / name for name in ("qa-train.jsonl", "musique-dev.jsonl", "wiki.jsonl"))
-    _write_rows(train, [{"id": "train-id", "paragraphs": [{"title": "Training Title"}]}])
+@pytest.mark.parametrize("train_pool_input", ["path", "str", "cli"])
+def test_qa_dev_ext_distractors_exclude_train_pool_titles(
+    tmp_path, monkeypatch, capsys, indexed_passages, train_pool_input,
+):
+    train = tmp_path / "multihop-gold-qa/train.jsonl"
+    pool_dev = tmp_path / "multihop-gold-qa/dev.jsonl"
+    dev, wiki = tmp_path / "musique-dev.jsonl", tmp_path / "sources/wikipedia.jsonl"
+    output = tmp_path / "musique-dev-ext"
+    _write_rows(train, [
+        {"id": "train-id", "split": "train", "paragraphs": [{"title": "Training Title"}]},
+    ])
+    _write_rows(pool_dev, [
+        {"id": "pool-dev-id", "split": "dev", "paragraphs": [{"title": "Validation Title"}]},
+    ])
     _write_rows(dev, [
         {
             "id": "dev-id", "question": "Who?", "answer": "Dana", "question_decomposition": [],
             "paragraphs": [
                 {"idx": i, "title": title, "paragraph_text": "A sentence.", "is_supporting": True}
-                for i, title in enumerate((" training TITLE ", "Held-out source"))
+                for i, title in enumerate((" training TITLE ", "validation TITLE", "Held-out source"))
             ],
         },
     ])
     _write_rows(wiki, [])
-    stats = qa_pool.build_qa_pool(
-        dev, wiki, tmp_path / "output", _QATokenizer(), "musique", min_tokens=1, max_tokens=512,
-        max_paragraph_tokens=80, dev_ext=True, train_pool=train,
-    )
-    assert [p["title"] for p in indexed_passages] == ["Held-out source"]
-    assert stats["distractor_pool"] == {"wikipedia": 0, "qa": 1}
+    tokenizer = _QATokenizer()
+    expected_titles = ["Held-out source"]
+    expected_paths = [str(train)]
+    if train_pool_input == "cli":
+        monkeypatch.setattr(qa_pool.AutoTokenizer, "from_pretrained", lambda *_, **__: tokenizer)
+        stats = qa_pool.main([
+            "--qa", str(dev), "--source", "musique", "--wikipedia", str(wiki),
+            "--output-dir", str(output), "--dev-ext", "--min-tokens", "1", "--max-tokens", "512",
+            "--max-paragraph-tokens", "80", "--train-pool", str(train), "--train-pool", str(pool_dev),
+        ])
+        expected_paths.append(str(pool_dev))
+        assert f"-> {output / 'dev.jsonl'}" in capsys.readouterr().out
+    else:
+        stats = qa_pool.build_qa_pool(
+            dev, wiki, output, tokenizer, "musique", min_tokens=1, max_tokens=512,
+            max_paragraph_tokens=80, dev_ext=True, train_pool=train if train_pool_input == "path" else str(train),
+        )
+        expected_titles.insert(0, "validation TITLE")
+    assert [p["title"] for p in indexed_passages] == expected_titles
+    assert stats["distractor_pool"] == {"wikipedia": 0, "qa": len(expected_titles)}
+    assert stats["train_pool"] == expected_paths
+    assert json.loads((output / "preparation.json").read_text()) == stats
+    row, = read_rows(output / "dev.jsonl", split="dev")
+    assert row["id"] == "dev-id"
 
 
 @pytest.mark.parametrize(
@@ -1011,10 +1060,10 @@ def test_qa_pool_filter_refills_source_quota_and_keeps_all_distractors(tmp_path,
         filter_parametric=True, filter_model=None if via_cli else model,
         filter_batch_size=2, filter_max_new_tokens=5, model_path="local-model", device="cpu",
     )
-    assert [row["id"] for row in read_rows(output / "qa.jsonl")] == [str(i) for i in sorted(order[1:3])]
+    assert [row["id"] for row in read_rows(output / "all.jsonl")] == [str(i) for i in sorted(order[1:3])]
     assert stats["parametric_filter"] == {"evaluated": 4, "kept": 2, "filtered": 2}
     assert stats["distractor_pool"] == {"wikipedia": 0, "qa": 8}
-    assert json.loads((output / "preparation-qa.json").read_text()) == stats
+    assert json.loads((output / "preparation.json").read_text()) == stats
 
 
 @pytest.mark.parametrize("rank", [0, 1])

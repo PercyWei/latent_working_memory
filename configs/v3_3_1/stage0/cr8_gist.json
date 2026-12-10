@@ -64,8 +64,8 @@
       "run_id": null
     },
     "data": {
-      "lm_path": "data/v3-3-1/train/lm.jsonl",
-      "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
+      "lm_path": "data/v3-3-1/lm/train.jsonl",
+      "dev_lm_path": "data/v3-3-1/lm/dev.jsonl",
       "max_train_samples": null,
       "max_dev_samples": 200
     },

@@ -65,12 +65,12 @@
       "init_checkpoint": null
     },
     "data": {
-      "lm_path": "data/v3-3-1/train/lm.jsonl",
-      "qa_path": "data/v3-3-1/train/qa.jsonl",
-      "instruct_path": "data/v3-3-1/train/instruct.jsonl",
-      "dev_lm_path": "data/v3-3-1/dev/lm.jsonl",
-      "dev_qa_path": "data/v3-3-1/dev/qa.jsonl",
-      "dev_instruct_path": "data/v3-3-1/dev/instruct.jsonl",
+      "lm_path": "data/v3-3-1/lm/train.jsonl",
+      "qa_path": "data/v3-3-1/qa-sa/train.jsonl",
+      "instruct_path": "data/v3-3-1/instruct/train.jsonl",
+      "dev_lm_path": "data/v3-3-1/lm/dev.jsonl",
+      "dev_qa_path": "data/v3-3-1/qa-sa/dev.jsonl",
+      "dev_instruct_path": "data/v3-3-1/instruct/dev.jsonl",
       "dispersion_ratio": 0.9,
       "max_context_tokens": 32768,
       "max_train_samples": null,

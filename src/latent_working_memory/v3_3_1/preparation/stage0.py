@@ -122,10 +122,11 @@ def build_stage0(
     if not 1 <= min_tokens <= max_tokens:
         raise ValueError("expected 1 <= min_tokens <= max_tokens")
     folder = Path(output_dir)
-    separate_output(folder / "lm.jsonl", [fineweb_path, wikipedia_path, *exclude_qa_titles])
+    output = folder / "all.jsonl"
+    separate_output(output, [fineweb_path, wikipedia_path, *exclude_qa_titles])
     excluded_qa = _excluded_wiki_titles(exclude_qa_titles)
     counts = Counter()
-    with atomic_output(folder / "lm.jsonl") as stream:
+    with atomic_output(output) as stream:
         for source, path in (("fineweb", fineweb_path), ("wikipedia", wikipedia_path)):
             for row in read_rows(path, split="train"):
                 if any(key in row for key in ("question", "answer", "supporting_facts")):
@@ -169,7 +170,7 @@ def build_stage0(
         "max_tokens": max_tokens,
         "excluded_qa_titles": len(excluded_qa),
     }
-    write_json(folder / "preparation-lm.json", stats)
+    write_json(folder / "preparation-train.json", stats)
     return stats
 
 
@@ -358,10 +359,11 @@ def _build_stage0_parquet(
         raise ValueError("min_chars must be nonnegative")
 
     folder = Path(output_dir)
+    output = folder / ("test.jsonl" if split == "test" else "all.jsonl")
     fineweb_files = [str(path) for path in exclude_fineweb]
     wikipedia_files = [str(path) for path in exclude_wikipedia]
     qa_files = [str(path) for path in exclude_qa_titles]
-    separate_output(folder / "lm.jsonl", [*fineweb_files, *wikipedia_files, *qa_files])
+    separate_output(output, [*fineweb_files, *wikipedia_files, *qa_files])
     excluded_fw = _excluded_fineweb_ids(fineweb_files)
     excluded_qa = _excluded_wiki_titles(qa_files)
     excluded_wiki = _excluded_wiki_titles(wikipedia_files) | excluded_qa
@@ -377,7 +379,7 @@ def _build_stage0_parquet(
         and (not excluded_wiki or normalized(doc["title"]) not in excluded_wiki)
     )
     results = {}
-    with atomic_output(folder / "lm.jsonl") as stream:
+    with atomic_output(output) as stream:
         for source, docs in (("fineweb", fineweb_docs), ("wikipedia", wiki_docs)):
             results[source] = _sample_stratified_source(
                 stream,
@@ -415,7 +417,8 @@ def _build_stage0_parquet(
     }
     if split == "test":
         stats["require_reserved_wiki"] = reserved_wiki is True
-    write_json(folder / "preparation-lm.json", stats)
+    metadata = folder / ("preparation-test.json" if split == "test" else "preparation-train.json")
+    write_json(metadata, stats)
     return stats
 
 
@@ -546,7 +549,7 @@ def main(argv=None):
             bucket_ratios = tuple(map(float, args.bucket_ratios.split(",")))
         except ValueError:
             parser.error("--bucket-edges and --bucket-ratios require comma-separated numbers")
-    output = Path(args.output_dir) / "lm.jsonl"
+    output = Path(args.output_dir) / ("test.jsonl" if args.test else "all.jsonl")
     start = time.perf_counter()
     label = "stage0-test" if args.test else "stage0"
     fineweb = args.fineweb if jsonl else args.fineweb_dir
@@ -563,7 +566,9 @@ def main(argv=None):
     if jsonl:
         stats = build_stage0(fineweb, wikipedia, args.output_dir, tokenizer, **common)
     else:
-        test_default = ["data/v3-3-1/stage0-all/lm.jsonl"] if args.test else ()
+        test_default = (
+            ["data/v3-3-1/lm/train.jsonl", "data/v3-3-1/lm/dev.jsonl"] if args.test else ()
+        )
         parquet = dict(
             **common,
             bucket_edges=bucket_edges,

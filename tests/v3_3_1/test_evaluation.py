@@ -54,8 +54,8 @@ def stage_a_checkpoint(tmp_path, local_model):
 
 @pytest.fixture
 def lm_data(tmp_path):
-    path = tmp_path / "test" / "lm.jsonl"
-    path.parent.mkdir()
+    path = tmp_path / "data/v3-3-1/lm/test.jsonl"
+    path.parent.mkdir(parents=True)
     write_rows(path, [{
         "id": "text-1", "source": "fineweb", "split": "test",
         "paragraphs": ["A red fox.", "A blue sky."],
@@ -134,8 +134,10 @@ def test_prepare_output_dir_protects_inputs(tmp_path):
 
 
 @pytest.mark.parametrize(("data", "output_id"), [
-    ("musique-dev-ext/qa.jsonl", "musique-dev-ext"),
-    ("multihop-gold-dev/qa.jsonl", "multihop-gold-dev"),
+    ("musique-dev-ext/dev.jsonl", "musique-dev-ext"),
+    ("multihop-gold-qa/dev.jsonl", "multihop-gold-qa"),
+    ("variant/qa-sa/train.jsonl", "qa-sa"),
+    ("musique/TEST.jsonl", "musique"),
     ("musique/QA.jsonl", "musique"),
     ("musique/custom.jsonl", "custom"),
 ])
@@ -173,12 +175,14 @@ def assert_overwrite(main, argv, output, monkeypatch):
 
 
 def test_lm_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     run = tmp_path / "stage0-run"
-    argv = ["--checkpoint", str(run), "--data", str(lm_data), "--device", "cpu", "--num-ae-gen", "1"]
+    argv = ["--checkpoint", str(run), "--device", "cpu", "--num-ae-gen", "1"]
     output = run / "eval/global_step_3/lm_test"
     assert lm.main(argv) == output
     summary = assert_products(output, "lm", "# LM 生成样例\n\n## AE 重构\n\n")
     assert summary["checkpoint"] == {"path": str(stage0_checkpoint), "step": 3, "stage": "stage0"}
+    assert summary["inputs"]["data"] == str(lm_data.resolve())
     assert summary["inputs"]["split"] == "test"
     assert summary["overall"]["samples"] == summary["overall"]["ae_gen_samples"] == 1
     assert summary["by_source"] == {"fineweb": summary["overall"]}
@@ -202,22 +206,22 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert lm_output == step_dir / "lm_test"
     lm_summary = (lm_output / "summary.json").read_bytes()
 
-    data = tmp_path / "multihop-gold-dev/qa.jsonl"
-    ext = tmp_path / "musique-dev-ext/qa.jsonl"
+    data = tmp_path / "multihop-gold-qa/dev.jsonl"
+    ext = tmp_path / "musique-dev-ext/dev.jsonl"
     row = {
-        "question": "Which river?", "answer": "Nile", "answer_aliases": ["the Nile"],
+        "question": "Which river?", "answer": "Nile", "answer_aliases": ["the Nile"], "split": "dev",
         "supporting_indices": [0, 1], "native_paragraph_count": 2,
         "paragraphs": [{"title": "Map", "text": "A bridge."}, {"title": "River", "text": "Nile."}],
     }
     musique = {**row, "id": "m1", "source": "musique"}
     hotpotqa = {**row, "id": "h1", "source": "hotpotqa", "supporting_indices": [0]}
-    for path, rows in ((data, [musique, hotpotqa]), (ext, [musique])):
+    for path, rows in ((data, [musique, hotpotqa]), (ext, [dict(musique, source="musique-dev-ext")])):
         path.parent.mkdir()
         write_rows(path, rows)
 
     common += ["--max-new-tokens", "2"]
     argv = [*common, "--data", str(data)]
-    output = step_dir / "multihop-gold-dev"
+    output = step_dir / "multihop-gold-qa"
     assert qa.main(argv) == output
     summary = assert_products(output, "qa", "# QA 生成样例\n\n")
     assert summary["inputs"]["read_mode"] == "causal"
@@ -251,7 +255,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     ext_output = step_dir / "musique-dev-ext"
     assert qa.main([*common, "--data", str(ext)]) == ext_output
     ext_summary = assert_products(ext_output, "qa", "# QA 生成样例")
-    assert ext_summary["by_source"] == {"musique": ext_summary["overall"]}
+    assert ext_summary["by_source"] == {"musique-dev-ext": ext_summary["overall"]}
     assert_overwrite(qa.main, argv, output, monkeypatch)
     redirected_root = tmp_path / "other"
     redirected = redirected_root / "stage0-run/eval/global_step_3/custom-qa"
@@ -259,7 +263,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert qa.main(redirected_argv) == redirected
     assert_products(redirected, "qa", "# QA 生成样例")
     assert {path.name for path in step_dir.iterdir()} == {
-        "lm_test", "multihop-gold-dev", "musique-dev-ext",
+        "lm_test", "multihop-gold-qa", "musique-dev-ext",
     }
     assert (lm_output / "summary.json").read_bytes() == lm_summary
 
@@ -381,7 +385,7 @@ def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch)
         for row in native_rows
     ]
     native_data = tmp_path / "musique_ans_v1.0_dev.jsonl"
-    prepared_data = tmp_path / "prepared/qa.jsonl"
+    prepared_data = tmp_path / "multihop-gold-qa/dev.jsonl"
     prepared_data.parent.mkdir(parents=True, exist_ok=True)
     write_rows(native_data, native_rows)
     write_rows(prepared_data, prepared_rows)

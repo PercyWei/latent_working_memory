@@ -216,10 +216,10 @@ def main(argv=None):
     instruct = commands.add_parser("prepare-instruct", help="处理并切分 PwC 通用指令数据")
     instruct.add_argument("--input", default="data/raw/pwc/PwC_train.jsonl")
     instruct.add_argument(
-        "--train-output", type=_output_path, default=str(_OUTPUT_ROOT / "train/instruct.jsonl")
+        "--train-output", type=_output_path, default=str(_OUTPUT_ROOT / "instruct/train.jsonl")
     )
     instruct.add_argument(
-        "--dev-output", type=_output_path, default=str(_OUTPUT_ROOT / "dev/instruct.jsonl")
+        "--dev-output", type=_output_path, default=str(_OUTPUT_ROOT / "instruct/dev.jsonl")
     )
     instruct.add_argument("--dev-size", type=int, default=200)
     instruct.add_argument("--max-chars", type=int, default=6000)

@@ -424,10 +424,22 @@ def test_validate_contextual_dev_instruct(tmp_path, local_model, monkeypatch):
     assert math.isfinite(metrics["dev/loss"])
 
 
+def _assert_training_data_paths(data, qa_dataset=None):
+    root = "data/v3-3-1"
+    assert data.lm_path == f"{root}/lm/train.jsonl"
+    assert data.dev_lm_path == f"{root}/lm/dev.jsonl"
+    if qa_dataset is not None:
+        assert data.qa_path == f"{root}/{qa_dataset}/train.jsonl"
+        assert data.dev_qa_path == f"{root}/{qa_dataset}/dev.jsonl"
+        assert data.instruct_path == f"{root}/instruct/train.jsonl"
+        assert data.dev_instruct_path == f"{root}/instruct/dev.jsonl"
+
+
 def test_stage_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1").glob("*.json"))
     assert {path.stem for path in paths} == set(STAGES)
     wrapping_lrs = {"stage0": 2e-4, "stage_a": 5e-5, "stage_c": 1e-4}
+    qa_datasets = {"stage0": None, "stage_a": "multihop-gold-qa"}
     for path in paths:
         config = load_config(path)
         payload = config_to_dict(config)
@@ -444,6 +456,7 @@ def test_stage_templates_round_trip():
         assert config.training.optimizer.wrapping_lr == wrapping_lrs.get(path.stem)
         assert config.compute.gradient_checkpointing == ("encoder" if path.stem == "stage0" else True)
         assert config.training.data.max_dev_samples == (200 if path.stem == "stage0" else None)
+        _assert_training_data_paths(config.training.data, qa_datasets.get(config.stage, "qa-sa"))
 
 
 def test_stage0_variant_templates_round_trip():
@@ -465,6 +478,7 @@ def test_stage0_variant_templates_round_trip():
         assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing == "encoder"
         assert config.training.data.max_dev_samples == 200
+        _assert_training_data_paths(config.training.data)
         if path.stem.endswith("_bs64_s1250"):
             assert config.training.loop.gradient_accumulation_steps == 32
             assert config.training.loop.total_steps == 1250
@@ -494,8 +508,7 @@ def test_stage_a_variant_templates_round_trip():
         assert config.model.encoding.min_chunk_tokens == 448
         assert config.compute.gradient_checkpointing is True
         assert config.training.data.max_dev_samples == 150
-        assert config.training.data.qa_path == "data/v3-3-1/multihop-gold-train/qa.jsonl"
-        assert config.training.data.dev_qa_path == "data/v3-3-1/multihop-gold-dev/qa.jsonl"
+        _assert_training_data_paths(config.training.data, "multihop-gold-qa")
         base_stem = path.stem.removesuffix("_bs64_s1500").removesuffix("_s4000")
         for suffix in ("s5000", "bs64_s1250"):
             stage0_path = Path("configs/v3_3_1/stage0") / f"{base_stem}_{suffix}.json"
@@ -719,8 +732,9 @@ def test_preparation(tmp_path, local_model):
     assert not allowed(0) and allowed(1) and not allowed(len(wiki))
     wikipedia = write_rows(tmp_path / "wiki.jsonl", wiki)
     fineweb = write_rows(tmp_path / "fw.jsonl", [{"text": "One paragraph.\n\nAnother one."}])
-    build_stage0(fineweb, wikipedia, tmp_path, tokenizer, min_tokens=4, max_tokens=80)
-    lm = read_rows(tmp_path / "lm.jsonl")
+    lm_dir = tmp_path / "lm"
+    build_stage0(fineweb, wikipedia, lm_dir, tokenizer, min_tokens=4, max_tokens=80)
+    lm = read_rows(lm_dir / "all.jsonl")
     assert {r["source"] for r in lm} == {"fineweb", "wikipedia"}
     assert all(4 <= r["token_count"] <= 80 for r in lm)
     native = {
@@ -737,11 +751,12 @@ def test_preparation(tmp_path, local_model):
         ],
     }
     source = write_rows(tmp_path / "musique.jsonl", [native])
+    qa_dir = tmp_path / "multihop-gold-qa"
     stats = build_qa_pool(
-        source, wikipedia, tmp_path, tokenizer, "musique",
+        source, wikipedia, qa_dir, tokenizer, "musique",
         min_tokens=260, max_tokens=320, max_paragraph_tokens=320,
     )
-    qa_path = tmp_path / "qa.jsonl"
+    qa_path = qa_dir / "all.jsonl"
     (row,) = read_rows(qa_path)
     assert row["supporting_indices"] == [0, 1] and row["hop_order"] == [1, 0]
     assert set(stats["added_distractors"]) == {"relevant", "random"}

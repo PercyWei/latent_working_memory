@@ -34,7 +34,9 @@ from ._common import (
 
 def default_qa_output_id(data_path: str | Path) -> str:
     path = Path(data_path).expanduser().resolve()
-    return validate_output_id(path.parent.name if path.stem.casefold() == "qa" else path.stem)
+    if path.stem.casefold() in {"qa", "train", "dev", "test"}:
+        return validate_output_id(path.parent.name)
+    return validate_output_id(path.stem)
 
 
 def _normalize_qa_row(row):

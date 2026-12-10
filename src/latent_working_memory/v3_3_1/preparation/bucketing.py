@@ -319,7 +319,7 @@ def _merge_shards(paths, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="准备好的 qa.jsonl")
+    parser.add_argument("--input", required=True, help="准备好的 QA JSONL 文件")
     parser.add_argument("--output", required=True)
     parser.add_argument(
         "--checkpoint", required=True, help="stage0 或 stage_a 的 state.pt 或所在目录"

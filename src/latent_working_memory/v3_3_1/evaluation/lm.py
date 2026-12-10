@@ -135,7 +135,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
 def main(argv: Sequence[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_arguments(parser)
-    parser.add_argument("--data", default="data/v3-3-1/test/lm.jsonl")
+    parser.add_argument("--data", default="data/v3-3-1/lm/test.jsonl")
     parser.add_argument("--split", choices=("train", "dev", "test"), default="test")
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--max-samples", type=int)

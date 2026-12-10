@@ -132,9 +132,9 @@ def artifacts(tmp_path):
     second = tmp_path / "run10/eval"
     for step in (100, 900):
         _write_eval(first / f"global_step_{step}/lm_test", "lm", step, "run2")
-        _write_eval(first / f"global_step_{step}/multihop-gold-dev", "qa", step, "run2")
+        _write_eval(first / f"global_step_{step}/multihop-gold-qa", "qa", step, "run2")
     _write_eval(second / "global_step_300/lm_test", "lm", 300, "run10")
-    _write_eval(second / "global_step_300/multihop-gold-dev", "qa", 300, "run10")
+    _write_eval(second / "global_step_300/multihop-gold-qa", "qa", 300, "run10")
     _write_eval(first / "global_step_900/musique-dev-ext", "qa", 900, "run2")
     _write_eval(
         second / "global_step_300/musique-dev-ext", "qa", 300, "run10", details=False
@@ -171,9 +171,9 @@ def test_discover_eval_entries_at_each_granularity(artifacts, monkeypatch):
         ("lm", "lm_test", "run2", 100),
         ("lm", "lm_test", "run2", 900),
         ("lm", "lm_test", "run10", 300),
-        ("qa", "multihop-gold-dev", "run2", 100),
-        ("qa", "multihop-gold-dev", "run2", 900),
-        ("qa", "multihop-gold-dev", "run10", 300),
+        ("qa", "multihop-gold-qa", "run2", 100),
+        ("qa", "multihop-gold-qa", "run2", 900),
+        ("qa", "multihop-gold-qa", "run10", 300),
         ("qa", "musique-dev-ext", "run2", 900),
         ("qa", "musique-dev-ext", "run10", 300),
     ]
@@ -401,7 +401,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert {element.value for element in [*app.sidebar.header, *app.sidebar.caption]}.isdisjoint(
         {"对比步数", "用于汇总统计与逐题对照"}
     )
-    qa_source = "qa-metrics-source:multihop-gold-dev"
+    qa_source = "qa-metrics-source:multihop-gold-qa"
     app.selectbox(qa_source).select("musique").run()
     assert not app.exception
     assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 5
@@ -409,7 +409,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert not app.exception
     assert qa_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"] == lm_scale
 
-    qa_run2 = "run:qa:multihop-gold-dev:run2"
+    qa_run2 = "run:qa:multihop-gold-qa:run2"
     app.sidebar.checkbox(qa_run2).uncheck().run()
     assert not app.exception
     qa_filtered_charts = _chart_specs(app)
@@ -428,11 +428,11 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.sidebar.checkbox(qa_run2).check().run()
     assert not app.exception
 
-    app.selectbox("stats-step:qa:multihop-gold-dev:run2").select(100).run()
+    app.selectbox("stats-step:qa:multihop-gold-qa:run2").select(100).run()
     assert not app.exception
     assert app.dataframe[0].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
     assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 900, "run10": 300}
-    app.selectbox("qa-samples-step:qa:multihop-gold-dev:run2").select(100).run()
+    app.selectbox("qa-samples-step:qa:multihop-gold-qa:run2").select(100).run()
     assert not app.exception
     assert app.dataframe[1].value.set_index("run")["step"].to_dict() == {"run2": 100, "run10": 300}
     assert QA_METRICS.keys() <= set(app.dataframe[0].value.columns)
