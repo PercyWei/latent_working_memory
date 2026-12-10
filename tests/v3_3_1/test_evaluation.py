@@ -1,10 +1,12 @@
 """用本地微型 Qwen3 验证独立评估入口与产物归属。"""
 
 from dataclasses import replace
+import hashlib
 from html import escape
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 import torch
@@ -12,7 +14,7 @@ import torch
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
 from latent_working_memory.v3_3_1 import model as model_module
 from latent_working_memory.v3_3_1.chunking import Chunk
-from latent_working_memory.v3_3_1.evaluation import _common, lm, qa
+from latent_working_memory.v3_3_1.evaluation import _common, lm
 from latent_working_memory.v3_3_1.evaluation._common import (
     OutputTarget,
     prepare_output_dir,
@@ -28,6 +30,11 @@ from latent_working_memory.v3_3_1.evaluation._lm import (
 from latent_working_memory.v3_3_1.losses import chunked_cross_entropy
 import test_training_pipeline
 from test_training_pipeline import read_rows, write_rows
+
+# pytest 的控制台入口需优先导入仓库中的 benchmarks，避免与 pysbd 的同名包冲突。
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt  # noqa: E402
+from latent_working_memory.v3_3_1.evaluation import judge, qa  # noqa: E402
 
 
 local_model = test_training_pipeline.local_model
@@ -219,7 +226,7 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
         path.parent.mkdir()
         write_rows(path, rows)
 
-    common += ["--max-new-tokens", "2"]
+    common += ["--max-new-tokens", "2", "--no-llm-as-judge"]
     argv = [*common, "--data", str(data)]
     output = step_dir / "multihop-gold-qa"
     assert qa.main(argv) == output
@@ -285,7 +292,7 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
     ]
     write_rows(data, rows)
     common = ["--checkpoint", str(stage_a_checkpoint), "--device", "cpu"]
-    argv = [*common, "--data", str(data), "--max-new-tokens", "5"]
+    argv = [*common, "--data", str(data), "--max-new-tokens", "5", "--no-llm-as-judge"]
     single = qa.main([*argv, "--batch-size", "1", "--output-id", "qa-single"])
     calls = []
     generate = MemoryCoupledLatentLoopModel.prefill_generate_batch
@@ -390,7 +397,10 @@ def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch)
     write_rows(native_data, native_rows)
     write_rows(prepared_data, prepared_rows)
 
-    common = ["--checkpoint", str(stage_a_checkpoint), "--device", "cpu", "--max-new-tokens", "5"]
+    common = [
+        "--checkpoint", str(stage_a_checkpoint), "--device", "cpu", "--max-new-tokens", "5",
+        "--no-llm-as-judge",
+    ]
     native_out = qa.main([*common, "--data", str(native_data)])
     prepared_out = qa.main([*common, "--data", str(prepared_data), "--output-id", "prepared-ref"])
 
@@ -416,6 +426,176 @@ def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch)
             qa.main([*common, "--data", str(unanswerable), "--output-id", "bad-unanswerable"])
         with pytest.raises(ValueError, match="unsupported QA row format"):
             qa.main([*common, "--data", str(unsupported), "--output-id", "bad-format"])
+
+
+@pytest.mark.parametrize("checkpoint_fixture", ["stage0_checkpoint", "stage_a_checkpoint"])
+def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_model, monkeypatch):
+    checkpoint = request.getfixturevalue(checkpoint_fixture)
+    _, tokenizer, _ = local_model
+    has_gold = checkpoint_fixture == "stage_a_checkpoint"
+    question_ids = ["4hop__0", "2hop__1", "3hop__2"]
+    data = tmp_path / "musique_ans_v1.0_dev.jsonl"
+    write_rows(data, [
+        {
+            "id": question_id, "source": "musique" if index == 0 else "musique-dev-ext",
+            "question": f"Where is landmark {index}?", "answer": "Cairo", "answer_aliases": ["Cairo city"],
+            "supporting_indices": [0] if index else [], "native_paragraph_count": 1,
+            "paragraphs": [{"title": "Landmark", "text": "The landmark is in Cairo."}],
+        }
+        for index, question_id in enumerate(question_ids)
+    ])
+
+    def generate(model, samples, coarse, max_new_tokens, expanded_sets=None):
+        tokens = tokenizer.encode("Paris" if expanded_sets else "Cairo", add_special_tokens=False)
+        return [(tokens, [-0.1] * len(tokens), [0.8] * len(tokens)) for _ in samples]
+
+    calls = []
+
+    def judge_answer(benchmark, item, prompt):
+        index = question_ids.index(item["question_id"])
+        assert benchmark == "musique"
+        assert prompt == judge_system_prompt("musique")
+        assert item["question"] == f"Where is landmark {index}?"
+        assert item["references"] == ["Cairo", "Cairo city"]
+        prediction = item["predicted_answer"]
+        calls.append((item["question_id"], prediction))
+        return {"correct": prediction == "Cairo", "reason": f"Graded {prediction}."}
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(MemoryCoupledLatentLoopModel, "causal_generate_batch", generate)
+    monkeypatch.setattr(MemoryCoupledLatentLoopModel, "prefill_generate_batch", generate)
+    monkeypatch.setattr(judge, "judge_answer", judge_answer)
+    output = qa.main(["--checkpoint", str(checkpoint), "--data", str(data), "--device", "cpu"])
+    expected_calls = [(question_id, "Cairo") for question_id in question_ids]
+    if has_gold:
+        expected_calls.extend((question_id, "Paris") for question_id in question_ids[1:])
+    assert sorted(calls) == sorted(expected_calls)
+    assert {path.name for path in output.iterdir()} == {
+        "summary.json", "details.jsonl", "qualitative.md",
+        "judge_config.json", "judge_details.jsonl", "judge_summary.json",
+    }
+    details = read_rows(output / "judge_details.jsonl")
+    assert [(row["index"], row["id"], row["source"]) for row in details] == [
+        (0, question_ids[0], "musique"),
+        (1, question_ids[1], "musique-dev-ext"),
+        (2, question_ids[2], "musique-dev-ext"),
+    ]
+    assert all(row["zero_expand_judge_correct"] is True for row in details)
+    assert all(row["zero_expand_judge_reason"] == "Graded Cairo." for row in details)
+    if has_gold:
+        assert [row["gold_expand_judge_correct"] for row in details] == [True, False, False]
+        assert details[0]["gold_expand_judge_reason"] == details[0]["zero_expand_judge_reason"]
+    else:
+        assert all("gold_expand_judge_correct" not in row for row in details)
+
+    config = json.loads((output / "judge_config.json").read_text(encoding="utf-8"))
+    summary = json.loads((output / "judge_summary.json").read_text(encoding="utf-8"))
+    assert config == {
+        "task": "qa", "benchmark": "musique", "model": JUDGE_MODEL, **JUDGE_OPTIONS,
+        "system_prompt": judge_system_prompt("musique"),
+        "views": ["zero_expand", "gold_expand"] if has_gold else ["zero_expand"],
+        "details_sha256": hashlib.sha256((output / "details.jsonl").read_bytes()).hexdigest(),
+    }
+    assert {key: summary[key] for key in config} == config
+    overall = {"samples": 3, "zero_expand_judge_acc": 1.0}
+    one_question = {"samples": 1, "zero_expand_judge_acc": 1.0}
+    other_source = {"samples": 2, "zero_expand_judge_acc": 1.0}
+    if has_gold:
+        overall["gold_expand_judge_acc"] = 1 / 3
+        one_question["gold_expand_judge_acc"] = 1.0
+        other_source["gold_expand_judge_acc"] = 0.0
+    assert summary["overall"] == overall
+    assert list(summary["by_source"]) == ["musique", "musique-dev-ext"]
+    assert summary["by_source"] == {"musique": one_question, "musique-dev-ext": other_source}
+    assert list(summary["by_hops"]) == ["2", "3", "4"]
+    assert summary["by_hops"] == {
+        "2": {**other_source, "samples": 1}, "3": {**other_source, "samples": 1}, "4": one_question,
+    }
+
+
+@pytest.fixture
+def stored_qa_run(tmp_path):
+    output = tmp_path / "qa"
+    output.mkdir()
+    (output / "summary.json").write_text(
+        json.dumps({"task": "qa", "overall": {"samples": 3}}), encoding="utf-8",
+    )
+    write_rows(output / "details.jsonl", [
+        {
+            "index": index, "id": f"qa-{index}", "source": "musique",
+            "question": "Which city?", "references": ["Cairo"], "zero_expand_prediction": "Cairo",
+        }
+        for index in range(3)
+    ])
+    return output
+
+
+def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monkeypatch, capsys):
+    argv = ["--run-dir", str(stored_qa_run), "--concurrency", "1"]
+    original = {path.name: path.read_bytes() for path in stored_qa_run.iterdir()}
+    summary_path = stored_qa_run / "judge_summary.json"
+    details_path = stored_qa_run / "judge_details.jsonl"
+    calls = []
+    fail = True
+    correct = True
+
+    def judge_answer(benchmark, item, prompt):
+        question_id = item["question_id"]
+        calls.append(question_id)
+        if fail and question_id == "qa-1":
+            raise RuntimeError("judge request failed")
+        return {"correct": correct, "reason": "Cairo was assessed."}
+
+    monkeypatch.setattr(judge, "judge_answer", judge_answer)
+    with pytest.raises(RuntimeError, match="judge request failed"):
+        judge.main(argv)
+    assert calls == ["qa-0", "qa-1"]
+    saved, = read_rows(details_path)
+    assert saved["id"] == "qa-0"
+    assert (stored_qa_run / "judge_config.json").is_file()
+    assert not summary_path.exists()
+    with pytest.raises(FileExistsError):
+        judge.main(argv)
+
+    fail = False
+    calls.clear()
+    assert judge.main([*argv, "--resume"]) == summary_path
+    assert calls == ["qa-1", "qa-2"]
+    details = read_rows(details_path)
+    assert details[0] == saved
+    assert [row["id"] for row in details] == ["qa-0", "qa-1", "qa-2"]
+    assert "Judge Accuracy" in capsys.readouterr().out
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["overall"] == {"samples": 3, "zero_expand_judge_acc": 1.0}
+    assert "by_hops" not in summary
+
+    correct = False
+    calls.clear()
+    assert judge.main([*argv, "--overwrite"]) == summary_path
+    assert calls == ["qa-0", "qa-1", "qa-2"]
+    assert all(row["zero_expand_judge_correct"] is False for row in read_rows(details_path))
+    assert json.loads(summary_path.read_text(encoding="utf-8"))["overall"]["zero_expand_judge_acc"] == 0.0
+    assert {name: (stored_qa_run / name).read_bytes() for name in original} == original
+
+
+def test_judge_main_rejects_stale_details_on_resume(stored_qa_run, monkeypatch):
+    calls = []
+
+    def judge_answer(benchmark, item, prompt):
+        calls.append(item["question_id"])
+        return {"correct": True, "reason": "Matches the reference."}
+
+    monkeypatch.setattr(judge, "judge_answer", judge_answer)
+    argv = ["--run-dir", str(stored_qa_run)]
+    judge.main(argv)
+    calls.clear()
+    details_path = stored_qa_run / "details.jsonl"
+    details = read_rows(details_path)
+    details[0]["zero_expand_prediction"] = "Paris"
+    write_rows(details_path, details)
+    with pytest.raises(ValueError, match="details_sha256"):
+        judge.main([*argv, "--resume"])
+    assert calls == []
 
 
 @pytest.mark.parametrize("attention", ["sdpa", "eager"])
@@ -638,7 +818,10 @@ def test_qa_main_batch_scores_and_order_match_single_rows(tmp_path, stage0_check
         for i, n in enumerate([7, 2, 6, 3, 4])
     ]
     write_rows(data, rows)
-    argv = ["--checkpoint", str(stage0_checkpoint), "--data", str(data), "--device", "cpu", "--max-new-tokens", "5"]
+    argv = [
+        "--checkpoint", str(stage0_checkpoint), "--data", str(data), "--device", "cpu",
+        "--max-new-tokens", "5", "--no-llm-as-judge",
+    ]
     single = qa.main([*argv, "--batch-size", "1", "--output-id", "qa-single"])
     executed = []
     evaluate_batch = qa._evaluate_qa_batch
@@ -679,9 +862,32 @@ def test_eval_rejects_nonpositive_batch_size(main, batch_size, capsys):
     assert "--batch-size must be positive" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("concurrency", [0, -1])
+def test_qa_judge_clis_reject_nonpositive_concurrency(concurrency, capsys):
+    for main, argv, flag in (
+        (qa.main, ["--checkpoint", "state.pt", "--data", "samples.jsonl"], "--judge-concurrency"),
+        (judge.main, ["--run-dir", "output"], "--concurrency"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, flag, str(concurrency)])
+        assert exc.value.code == 2
+        assert f"{flag} must be positive" in capsys.readouterr().err
+
+
+def test_qa_main_skips_judge_in_distributed_worker(tmp_path, monkeypatch):
+    def reject_judge(*args, **kwargs):
+        pytest.fail("judge runs in the parent process only")
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(qa, "resolve_checkpoint", Path)
+    monkeypatch.setattr(qa, "run_distributed_evaluation", lambda *args: tmp_path)
+    monkeypatch.setattr(qa, "score_qa_run", reject_judge)
+    assert qa.main(["--checkpoint", "state.pt", "--data", "samples.jsonl"]) == tmp_path
+
+
 def test_eval_shell_entry_points():
     implementation = Path(lm.__file__).resolve().parents[1]
-    for name in ("eval_lm.sh", "eval_qa.sh"):
+    for name in ("eval_lm.sh", "eval_qa.sh", "eval_qa_judge.sh"):
         script = implementation / "scripts" / name
         assert script.is_file() and os.access(script, os.X_OK)
     assert not (implementation / "scripts/eval_stage0.sh").exists()

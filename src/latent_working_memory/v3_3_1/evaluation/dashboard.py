@@ -2,6 +2,7 @@
 
 import argparse
 from colorsys import hls_to_rgb
+from hashlib import sha256
 import json
 from math import isfinite
 from os import walk
@@ -74,6 +75,8 @@ QA_DIAGNOSTICS = {
 QA_STAGE_A_SCORES = {
     "gold_expand_em": "真值展开 EM", "gold_expand_f1": "真值展开 F1", **QA_SCORES,
 }
+QA_JUDGE_SCORES = {"zero_expand_judge_acc": "零展开 Judge Acc"}
+QA_STAGE_A_JUDGE_SCORES = {"gold_expand_judge_acc": "真值展开 Judge Acc", **QA_JUDGE_SCORES}
 QA_ECR = {"zero_expand_ecr": "零展开 ECR", "gold_expand_ecr": "真值展开 ECR"}
 
 
@@ -157,8 +160,34 @@ def _load_summary(signature):
         return None
 
 
+@st.cache_data(show_spinner=False)
+def _file_sha256(signature):
+    path, _, _ = signature
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _load_judge_summary(directory, has_details):
+    try:
+        summary = _load_summary(_signature(directory / "judge_summary.json"))
+    except OSError:
+        return None, False
+    if (
+        not isinstance(summary, dict) or summary.get("task") != "qa"
+        or not isinstance(summary.get("overall"), dict) or not isinstance(summary.get("by_source"), dict)
+    ):
+        return None, False
+    if has_details:
+        try:
+            digest = _file_sha256(_signature(directory / "details.jsonl"))
+        except OSError:
+            return None, True
+        if summary.get("details_sha256") != digest:
+            return None, True
+    return summary, False
+
+
 def discover_eval_entries(input_paths):
-    """扫描四种粒度的产物目录，仅解析评估摘要，不读取逐条结果。"""
+    """扫描评估摘要，按逐题产物的哈希验证裁判汇总。"""
     directories = set()
     for input_path in input_paths:
         root = _resolve_input(input_path)
@@ -194,15 +223,23 @@ def discover_eval_entries(input_paths):
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
         output_id = summary["output_id"]
+        task = summary["task"]
+        has_details = (directory / "details.jsonl").is_file()
+        judge_summary, judge_stale = (
+            _load_judge_summary(directory, has_details) if task == "qa" else (None, False)
+        )
         entries.append({
             "directory": directory,
-            "task": summary["task"],
+            "task": task,
             "output_id": output_id,
             "run_name": _run_name(directory, output_id, checkpoint_path),
             "step": step,
             "stage": checkpoint.get("stage"),
             "summary": summary,
-            "has_details": (directory / "details.jsonl").is_file(),
+            "has_details": has_details,
+            "judge_summary": judge_summary,
+            "judge_stale": judge_stale,
+            "has_judge_details": task == "qa" and (directory / "judge_details.jsonl").is_file(),
             "config_tag": _config_tag(summary["config"]),
         })
     return sorted(entries, key=lambda entry: (
@@ -227,6 +264,15 @@ def load_details(directory):
         return []
 
 
+def load_judge_details(directory):
+    path = Path(directory).resolve() / "judge_details.jsonl"
+    try:
+        rows = _load_details_cached(_signature(path))
+    except FileNotFoundError:
+        return {}
+    return {(row["source"], row["id"]): row for row in rows}
+
+
 def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65) -> str:
     hue = (0.60 + run_index * 0.61803398875) % 1.0
     return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
@@ -234,7 +280,15 @@ def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65)
 
 def _stats(entry, source=None):
     summary = entry["summary"]
-    return summary["overall"] if source is None else summary["by_source"].get(source, {})
+    stats = summary["overall"] if source is None else summary["by_source"].get(source, {})
+    if judge_summary := entry.get("judge_summary"):
+        judge_stats = judge_summary["overall"] if source is None else judge_summary["by_source"].get(source)
+        if isinstance(judge_stats, dict):
+            return {
+                **stats,
+                **{metric: value for metric, value in judge_stats.items() if metric.endswith("_judge_acc")},
+            }
+    return stats
 
 
 def _sources(entries):
@@ -392,31 +446,42 @@ def _render_lm_charts(entries, colors, history):
 
 
 def _render_qa_charts(entries, colors, history):
-    sources = _sources(history or entries)
+    displayed = history or entries
+    sources = _sources(displayed)
     output_id = entries[0]["output_id"]
-    overall = [entry["summary"]["overall"] for entry in (history or entries)]
-    has_gold = any("gold_expand_em" in metrics for metrics in overall)
-    has_ecr = any("zero_expand_ecr" in metrics or "gold_expand_ecr" in metrics for metrics in overall)
+    present = {metric for entry in displayed for metric in _stats(entry)}
+    has_gold = "gold_expand_em" in present
+    has_ecr = not present.isdisjoint(QA_ECR)
+    has_judge = any(metric.endswith("_judge_acc") for metric in present)
+    scores = QA_STAGE_A_SCORES if has_gold else QA_SCORES
+    if has_judge:
+        judge_scores = QA_STAGE_A_JUDGE_SCORES if has_gold else QA_JUDGE_SCORES
+        scores = {
+            **{metric: label for metric, label in judge_scores.items() if not history or metric in present},
+            **scores,
+        }
+    views = ("gold_expand", "zero_expand") if has_gold else ("zero_expand",)
+    scores_by_view = [
+        {metric: label for metric, label in scores.items() if metric.startswith(view)}
+        for view in views
+    ]
     with st.container(border=True):
         st.subheader("问答质量与诊断")
+        stale = [f"{entry['run_name']} · step {entry['step']}" for entry in displayed if entry.get("judge_stale")]
+        if stale:
+            st.warning(f"details.jsonl 与 Judge Accuracy 汇总不匹配，已跳过对应的裁判结果（{'、'.join(stale)}）。")
         source = _source_scope(sources, f"qa-metrics-source:{output_id}")
         if history:
-            if has_gold:
-                metric_groups = [
-                    ({metric: QA_STAGE_A_SCORES[metric] for metric in ("gold_expand_em", "gold_expand_f1")}, True),
-                    (QA_SCORES, True),
-                    (QA_DIAGNOSTICS, True),
-                ]
-                if has_ecr:
-                    metric_groups.append((QA_ECR, False))
-            else:
-                metric_groups = [(QA_SCORES, True), (QA_DIAGNOSTICS, True)]
+            metric_groups = [(metrics, True) for metrics in (*scores_by_view, QA_DIAGNOSTICS)]
+            if has_gold and has_ecr:
+                metric_groups.append((QA_ECR, False))
             for metrics, percent in metric_groups:
                 specs = [(metric, label, percent, ()) for metric, label in metrics.items()]
                 _render_trend_grid(history, specs, colors, source=source, columns=len(metrics))
         else:
-            scores = QA_STAGE_A_SCORES if has_gold else QA_SCORES
-            _bar_chart("问答 EM / F1", _metric_points(entries, scores, source=source),
+            scores = {metric: label for metrics in scores_by_view for metric, label in metrics.items()}
+            title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
+            _bar_chart(title, _metric_points(entries, scores, source=source),
                        colors, scores.values(), percent=True)
             _bar_chart("粗读诊断", _metric_points(entries, QA_DIAGNOSTICS, source=source),
                        colors, QA_DIAGNOSTICS.values(), percent=True)
@@ -463,7 +528,15 @@ def _render_statistics(runs, *, task, output_id):
                 summary = entry["summary"]
                 st.markdown(f"**{entry['run_name']} · step {entry['step']}**")
                 st.text(str(entry["directory"]))
-                st.json({key: summary[key] for key in ("checkpoint", "config", "inputs")}, expanded=False)
+                configuration = {key: summary[key] for key in ("checkpoint", "config", "inputs")}
+                if judge_summary := entry.get("judge_summary"):
+                    configuration["judge"] = {
+                        key: value for key, value in judge_summary.items()
+                        if key not in (
+                            "task", "benchmark", "system_prompt", "details_sha256", "overall", "by_source", "by_hops",
+                        )
+                    }
+                st.json(configuration, expanded=False)
 
 
 def _group_details(entries):
@@ -605,6 +678,15 @@ def _qa_status_matches(rows, status):
     }) > 1
 
 
+def _show_qa_prediction(answer, judgment, view):
+    st.code(answer[f"{view}_prediction"] or "（空回答）", language=None, wrap_lines=True)
+    correct = judgment.get(f"{view}_judge_correct")
+    if correct is not None:
+        verdict = "正确" if correct else "错误"
+        st.caption(f"裁判判定 {verdict}")
+        st.code(judgment[f"{view}_judge_reason"], language=None, wrap_lines=True)
+
+
 def render_qa_samples(runs, *, output_id):
     with st.container(border=True):
         st.subheader("逐题回答合并对照")
@@ -650,6 +732,15 @@ def render_qa_samples(runs, *, output_id):
             run: "\n".join(row["references"]) for run, row in selected.items()
         })
         has_gold = any("gold_expand_em" in answer for answer in selected.values())
+        judgments = {}
+        for entry in entries:
+            run = entry["run_name"]
+            if run in selected and entry.get("judge_summary") and entry["has_judge_details"]:
+                try:
+                    if judgment := load_judge_details(entry["directory"]).get(sample):
+                        judgments[run] = judgment
+                except (OSError, ValueError) as error:
+                    st.warning(f"{run} 的 judge_details.jsonl 读取失败（{error}）。")
         table = []
         for entry in entries:
             run = entry["run_name"]
@@ -658,12 +749,13 @@ def render_qa_samples(runs, *, output_id):
                 st.text("该 run 没有此题的回答记录。")
                 continue
             answer = selected[run]
+            judgment = judgments.get(run, {})
             has_gold_prediction = "gold_expand_prediction" in answer
             st.caption(f"{run} · 零展开" if has_gold_prediction else run)
-            st.code(answer["zero_expand_prediction"] or "（空回答）", language=None, wrap_lines=True)
+            _show_qa_prediction(answer, judgment, "zero_expand")
             if has_gold_prediction:
                 st.caption(f"{run} · 真值展开")
-                st.code(answer["gold_expand_prediction"] or "（空回答）", language=None, wrap_lines=True)
+                _show_qa_prediction(answer, judgment, "gold_expand")
             metrics = {
                 "run": run,
                 "step": entry["step"],
@@ -680,6 +772,10 @@ def render_qa_samples(runs, *, output_id):
                     "zero_expand_ecr": answer.get("zero_expand_ecr"),
                     "gold_expand_ecr": answer.get("gold_expand_ecr"),
                 })
+            if judgments:
+                metrics["zero_expand_judge_correct"] = judgment.get("zero_expand_judge_correct")
+                if has_gold:
+                    metrics["gold_expand_judge_correct"] = judgment.get("gold_expand_judge_correct")
             table.append(metrics)
         st.dataframe(table, hide_index=True)
 

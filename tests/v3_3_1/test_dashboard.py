@@ -1,4 +1,6 @@
+import ast
 from colorsys import rgb_to_hls
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -46,6 +48,7 @@ QA_METRICS = {
     "zero_expand_margin": 0.4,
     "zero_expand_easy_rate": 0.0,
 }
+JUDGE_FIXTURE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_tokens": 128}
 
 
 def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
@@ -124,6 +127,44 @@ def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
             "".join(json.dumps(record) + "\n" for record in rows), encoding="utf-8"
         )
     return directory
+
+
+def _write_judge(directory):
+    content = (directory / "details.jsonl").read_bytes()
+    details = [json.loads(line) for line in content.splitlines()]
+    views = ["zero_expand"]
+    if "gold_expand_prediction" in details[0]:
+        views.append("gold_expand")
+    judgments = []
+    by_source = {}
+    for detail in details:
+        row = {key: detail[key] for key in ("index", "source", "id")}
+        metrics = {"samples": 1}
+        for view in views:
+            prediction = detail[f"{view}_prediction"]
+            correct = prediction == "Reference City" or detail["source"] == "hotpotqa"
+            row[f"{view}_judge_correct"] = correct
+            row[f"{view}_judge_reason"] = f"Judged {prediction}."
+            metrics[f"{view}_judge_acc"] = float(correct)
+        judgments.append(row)
+        by_source[detail["source"]] = metrics
+    summary = {
+        "task": "qa", "benchmark": "musique", "model": "fixture-judge", "views": views,
+        **JUDGE_FIXTURE_OPTIONS, "system_prompt": "Grade the answer.",
+        "details_sha256": sha256(content).hexdigest(),
+        "overall": {
+            "samples": len(judgments),
+            **{
+                f"{view}_judge_acc": sum(row[f"{view}_judge_correct"] for row in judgments) / len(judgments)
+                for view in views
+            },
+        },
+        "by_source": by_source,
+    }
+    (directory / "judge_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (directory / "judge_details.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in judgments), encoding="utf-8"
+    )
 
 
 @pytest.fixture
@@ -530,6 +571,116 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
     for option in ("仅看答错", "仅看分歧"):
         status.select(option).run()
         assert not app.exception and any(widget.label == "题目" for widget in app.selectbox)
+
+
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
+def test_dashboard_renders_qa_judge_bars_statistics_and_samples(tmp_path, stage):
+    directory = _write_eval(
+        tmp_path / "run2/eval/global_step_100/qa_test", "qa", 100, "run2", stage=stage,
+    )
+    _write_judge(directory)
+    app = _app(directory)
+    assert not app.exception and not app.warning
+
+    chart = _chart_specs(app)[0]
+    assert chart["description"] == "问答质量（Judge / EM / F1）"
+    has_gold = stage == "stage_a"
+    views = ["gold_expand", "zero_expand"] if has_gold else ["zero_expand"]
+    expected_metrics = [f"{view}_{metric}" for view in views for metric in ("judge_acc", "em", "f1")]
+    assert [row["metric"] for row in _chart_data(chart)] == expected_metrics
+    bar = next(layer["encoding"] for layer in chart["layer"] if layer["mark"] == "bar")
+    assert bar["x"]["sort"] == [row["category"] for row in _chart_data(chart)]
+
+    summary = app.dataframe[0].value.iloc[0]
+    assert summary["samples"] == 3
+    assert summary["zero_expand_judge_acc"] == pytest.approx(1 / 3)
+    if has_gold:
+        assert summary["gold_expand_judge_acc"] == 1.0
+    metadata = json.loads(app.json[0].value)["judge"]
+    assert metadata["model"] == "fixture-judge"
+    assert metadata["views"] == list(reversed(views))
+    assert {key: metadata[key] for key in JUDGE_FIXTURE_OPTIONS} == JUDGE_FIXTURE_OPTIONS
+
+    details = app.dataframe[1].value.iloc[0]
+    assert not details["zero_expand_judge_correct"]
+    assert ("gold_expand_judge_correct" in details) == has_gold
+    predictions = ["Coarse prediction", "Reference City"] if has_gold else ["Reference"]
+    assert [block.value for block in app.code][1:] == [
+        value for prediction in predictions for value in (prediction, f"Judged {prediction}.")
+    ]
+    assert all(block.proto.wrap_lines for block in app.code)
+    assert any("错误" in caption.value for caption in app.caption)
+    if has_gold:
+        assert details["gold_expand_judge_correct"]
+        assert any("正确" in caption.value for caption in app.caption)
+
+    app.selectbox("stats-source:qa:qa_test").select("hotpotqa")
+    app.selectbox("qa-sample-source:qa_test").select("hotpotqa").run()
+    assert not app.exception
+    summary = app.dataframe[0].value.iloc[0]
+    assert summary["samples"] == 1
+    assert summary["zero_expand_judge_acc"] == 1.0
+    assert app.dataframe[1].value.iloc[0]["zero_expand_judge_correct"]
+    assert any("正确" in caption.value for caption in app.caption)
+
+
+def test_dashboard_renders_qa_judge_trends_for_scored_steps(tmp_path):
+    for step in (100, 200, 300):
+        directory = _write_eval(
+            tmp_path / f"run2/eval/global_step_{step}/qa_test", "qa", step, "run2", stage="stage_a",
+        )
+        if step != 200:
+            _write_judge(directory)
+    app = _app(tmp_path)
+    assert not app.exception
+    charts = {chart["description"]: chart for chart in _chart_specs(app)}
+    for view in ("真值展开", "零展开"):
+        judge_chart = charts[f"{view} Judge Acc"]
+        assert judge_chart["layer"][0]["layer"][-1]["mark"]["type"] == "line"
+        assert [row["step"] for row in _chart_data(judge_chart)] == [100, 300]
+        for metric in ("EM", "F1"):
+            assert [row["step"] for row in _chart_data(charts[f"{view} {metric}"])] == [100, 200, 300]
+
+    app.selectbox("stats-step:qa:qa_test:run2").select(200)
+    app.selectbox("qa-samples-step:qa:qa_test:run2").select(200).run()
+    assert not app.exception
+    assert "zero_expand_judge_acc" not in app.dataframe[0].value.columns
+    assert "zero_expand_judge_correct" not in app.dataframe[1].value.columns
+
+
+def test_dashboard_warns_and_drops_qa_judge_data_when_details_change(tmp_path):
+    directory = _write_eval(tmp_path / "run2/eval/global_step_100/qa_test", "qa", 100, "run2")
+    _write_judge(directory)
+    app = _app(directory)
+    assert not app.exception and not app.warning
+
+    with (directory / "details.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write("\n")
+
+    entry, = dashboard.discover_eval_entries([directory])
+    assert entry["judge_stale"] and entry["judge_summary"] is None
+    app.run()
+    assert not app.exception
+    assert any("details.jsonl" in warning.value for warning in app.warning)
+    assert _chart_specs(app)[0]["description"] == "问答 EM / F1"
+    assert "zero_expand_judge_acc" not in app.dataframe[0].value.columns
+    assert "zero_expand_judge_correct" not in app.dataframe[1].value.columns
+    assert [block.value for block in app.code] == ["Reference City\nReference", "Reference"]
+
+
+def test_dashboard_has_no_bare_expressions_for_streamlit_magic():
+    tree = ast.parse(Path(dashboard.__file__).read_text(encoding="utf-8"))
+    docstrings = {
+        node.body[0] for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_docstring(node) is not None
+    }
+    unexpected = [
+        (node.lineno, ast.unparse(node)) for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and node not in docstrings
+        and not isinstance(node.value, (ast.Call, ast.Yield, ast.YieldFrom))
+    ]
+    assert not unexpected
 
 
 @pytest.mark.parametrize("exists", [True, False])

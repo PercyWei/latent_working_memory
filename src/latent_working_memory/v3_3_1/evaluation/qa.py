@@ -5,12 +5,15 @@ from collections import defaultdict
 from collections.abc import Sequence
 from html import escape
 from itertools import chain, islice
+import os
 from pathlib import Path
 import time
 
 import torch
 import torch.distributed as dist
 
+from benchmarks.judge_launch import add_judge_arguments
+from benchmarks.judge_pool import DEFAULT_CONCURRENCY
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..chunking import honest_ecr
@@ -30,6 +33,7 @@ from ._common import (
     run_distributed_evaluation,
     validate_output_id,
 )
+from .judge import score_qa_run
 
 
 def default_qa_output_id(data_path: str | Path) -> str:
@@ -227,8 +231,10 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-tokens", type=int, default=32768)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--batch-size", type=int, default=8)
+    add_judge_arguments(parser)
+    parser.add_argument("--judge-concurrency", type=int, default=DEFAULT_CONCURRENCY)
     args = parser.parse_args(argv)
-    for option in ("max_samples", "max_tokens", "max_new_tokens", "batch_size"):
+    for option in ("max_samples", "max_tokens", "max_new_tokens", "batch_size", "judge_concurrency"):
         value = getattr(args, option)
         if value is not None and value < 1:
             parser.error(f"--{option.replace('_', '-')} must be positive")
@@ -236,9 +242,12 @@ def main(argv: Sequence[str] | None = None) -> Path:
     checkpoint = resolve_checkpoint(args.checkpoint)
     data_path = Path(args.data).expanduser().resolve()
     output_id = args.output_id if args.output_id is not None else default_qa_output_id(data_path)
-    return run_distributed_evaluation(
+    output = run_distributed_evaluation(
         args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate,
     )
+    if args.judge and os.environ.get("WORLD_SIZE") is None:
+        score_qa_run(output, concurrency=args.judge_concurrency)
+    return output
 
 
 if __name__ == "__main__":
