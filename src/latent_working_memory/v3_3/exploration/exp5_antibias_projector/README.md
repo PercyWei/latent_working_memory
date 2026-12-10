@@ -59,7 +59,7 @@ train_exp5 --run-name "r3-${winner}-joint_small-d" --train-mode joint_unfreeze \
   --proj-mode "$winner" --num-distractors 3 --abstention-prob 0.15 --max-steps 1000
 ```
 
-双卡时，用 `CUDA_VISIBLE_DEVICES=0,1 "$icae_python" -m torch.distributed.run --standalone --nproc-per-node=2 -m "$pkg.train"` 替换单卡 Python 入口。默认产物在 `$out/runs/<run_name>/`，包含 `config.json`、`metrics.jsonl` 和 `checkpoints/step-*/`。训练指标按 optimizer step 记录，token 计数包含正文和实际送入 Writer、Reader 的非填充 token。
+双卡时，用 `CUDA_VISIBLE_DEVICES=0,1 "$icae_python" -m torch.distributed.run --standalone --nproc-per-node=2 -m "$pkg.train"` 替换单卡 Python 入口。默认产物在 `$out/runs/<run_name>/`，包含 `config.json`、`metrics.jsonl` 和 `checkpoints/step-*/`。训练指标按 optimizer step 记录，token 计数包含正文和实际送入 Writer、Reader 的非填充 token。需要高频率查看连续 `dev/*` 曲线时，可传入 `--max-dev-samples 512 --eval-steps 50` 在内存中按固定种子抽样验证（不落盘派生文件）。
 
 ## SwanLab 实时记录与回放
 

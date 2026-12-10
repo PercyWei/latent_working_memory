@@ -15,6 +15,7 @@ from latent_working_memory.v3_3.exploration.exp5_antibias_projector import (
     eval_bridge,
     summarize,
     tracking,
+    train,
 )
 from latent_working_memory.v3_3.exploration.exp5_antibias_projector.data import (
     AntiBiasCollator,
@@ -470,3 +471,21 @@ def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):
     assert result["layer_slices"]["L0"]["ev_minus_di_eff"] is not None
     assert (tmp_path / "report" / "summary.json").is_file()
     assert "tiny/dall_s" in (tmp_path / "report" / "report.md").read_text(encoding="utf-8")
+
+
+def test_select_dev_subset_is_deterministic_and_keeps_distractor_pool(qa_data):
+    dataset = AntiBiasQADataset(
+        qa_data,
+        _Tokenizer(),
+        first_mem_id=512,
+        ft_token_id=514,
+        mem_size=2,
+        compression_rate=2,
+    )
+    assert train._select_dev_subset(dataset, None, seed=42) is dataset
+    assert train._select_dev_subset(dataset, len(dataset), seed=42) is dataset
+
+    first = train._select_dev_subset(dataset, 3, seed=42)
+    second = train._select_dev_subset(dataset, 3, seed=42)
+    assert len(first) == 3 and first.indices == second.indices
+    assert first.dataset.documents is dataset.documents

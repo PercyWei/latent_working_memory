@@ -1,6 +1,7 @@
 """Train the Stage 1 projector from a Qwen3-ICAE checkpoint."""
 
 import argparse
+from importlib import import_module
 import json
 import os
 import random
@@ -15,13 +16,12 @@ from zoneinfo import ZoneInfo
 import torch
 from torch import distributed as dist
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DataLoader, DistributedSampler, Subset
 from transformers import get_cosine_schedule_with_warmup, set_seed
 
 from .. import validate_name
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .data import SYSTEM_PROMPTS, AntiBiasCollator, AntiBiasQADataset
-from .model import AntiBiasICAE
 from .tracking import DEFAULT_SWANLAB_PROJECT, Exp5SwanLabTracker
 
 METRICS = ("loss", "task_loss", "iso_loss", "proj_scale_mean", "proj_r_bias", "proj_iso_cos2")
@@ -75,6 +75,9 @@ def parse_args():
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--eval-steps", type=int, default=100)
+    parser.add_argument(
+        "--max-dev-samples", type=int, help="Cap dev QA count via deterministic in-memory sampling"
+    )
     parser.add_argument("--save-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -102,6 +105,8 @@ def parse_args():
         parser.error("batch, step intervals, training steps and max-grad-norm must be positive")
     if args.warmup_docs < 1 or args.lr_warmup_steps < 0:
         parser.error("warmup-docs must be positive and lr-warmup-steps nonnegative")
+    if args.max_dev_samples is not None and args.max_dev_samples < 1:
+        parser.error("--max-dev-samples must be positive")
     if args.swanlab_mode != "disabled" and not (
         args.swanlab_project.strip() and (args.swanlab_group or "").strip()
     ):
@@ -112,6 +117,13 @@ def parse_args():
         except ValueError as error:
             parser.error(f"--run-name: {error}")
     return args
+
+
+def _select_dev_subset(dataset, max_samples, seed):
+    if max_samples is None or max_samples >= len(dataset):
+        return dataset
+    indices = sorted(random.Random(seed).sample(range(len(dataset)), max_samples))
+    return Subset(dataset, indices)
 
 
 def _batches(loader, sampler):
@@ -191,6 +203,8 @@ def train(args, device, rank, world_size):
             else f"{args.proj_mode}_{args.train_mode}_{timestamp}"
         )
     validate_name(args.run_name)
+    AntiBiasICAE = import_module(f"{__package__}.model").AntiBiasICAE
+
     output = (args.output_dir or EXPERIMENT_ARTIFACT_ROOT / "runs" / args.run_name).resolve()
     set_seed(args.seed)
     model = AntiBiasICAE.from_pretrained(
@@ -234,7 +248,8 @@ def train(args, device, rank, world_size):
     tracking = nullcontext()
     if rank == 0:
         dev = AntiBiasQADataset(args.validation_file, **data_options)
-        dev_loader = DataLoader(dev, batch_size=args.batch_size, collate_fn=collator)
+        dev_eval = _select_dev_subset(dev, args.max_dev_samples, args.seed)
+        dev_loader = DataLoader(dev_eval, batch_size=args.batch_size, collate_fn=collator)
         output.mkdir(parents=True, exist_ok=True)
         if any(output.iterdir()):
             raise FileExistsError(f"Training output directory is not empty: {output}")
@@ -243,6 +258,7 @@ def train(args, device, rank, world_size):
             "output_dir": output,
             "world_size": world_size,
             "compression_rate": icae.mean_compression_rate,
+            "dev_samples": len(dev_eval),
             "projector": asdict(model.projector.config),
         }
         (output / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n")
@@ -255,9 +271,10 @@ def train(args, device, rank, world_size):
             tags=args.swanlab_tag,
             run_id=args.swanlab_run_id,
         )
+        dev_label = f"{len(dev_eval)}/{len(dev)}" if len(dev_eval) < len(dev) else str(len(dev))
         print(
             f"Train | {args.run_name} | {len(dataset)} QA / {len(dataset.documents)} docs | "
-            f"dev {len(dev)} QA | {sum(param.numel() for param in parameters):,} trainable | {output}",
+            f"dev {dev_label} QA | {sum(param.numel() for param in parameters):,} trainable | {output}",
             flush=True,
         )
         if args.proj_mode != "plain_mlp" and not args.no_warmup_ema:
