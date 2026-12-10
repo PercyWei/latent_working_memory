@@ -335,6 +335,74 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
         lm.main([*common, "--data", str(lm_data)])
 
 
+def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch):
+    native_rows = [
+        {
+            "id": f"2hop__{i}",
+            "question": f"Where is landmark {i}?",
+            "answer": "Cairo",
+            "answer_aliases": ["Cairo city"],
+            "answerable": True,
+            "paragraphs": [
+                {"idx": 10, "title": "Distractor", "paragraph_text": "Unrelated note.", "is_supporting": False},
+                {"idx": 20, "title": "Fact A", "paragraph_text": "Landmark is by the Nile.", "is_supporting": True},
+                {"idx": 30, "title": "Fact B", "paragraph_text": "The Nile passes through Cairo.", "is_supporting": True},
+            ],
+            "question_decomposition": [
+                {"id": 1, "question": "River?", "answer": "Nile", "paragraph_support_idx": 20},
+                {"id": 2, "question": "City?", "answer": "Cairo", "paragraph_support_idx": 30},
+            ],
+        }
+        for i in range(2)
+    ]
+    prepared_rows = [
+        {
+            "id": row["id"],
+            "source": "musique",
+            "question": row["question"],
+            "answer": row["answer"],
+            "answer_aliases": row["answer_aliases"],
+            "paragraphs": [{"title": p["title"], "text": p["paragraph_text"]} for p in row["paragraphs"]],
+            "native_paragraph_count": len(row["paragraphs"]),
+            "supporting_indices": [1, 2],
+            "hop_order": [1, 2],
+        }
+        for row in native_rows
+    ]
+    native_data = tmp_path / "musique_ans_v1.0_dev.jsonl"
+    prepared_data = tmp_path / "prepared/qa.jsonl"
+    prepared_data.parent.mkdir(parents=True, exist_ok=True)
+    write_rows(native_data, native_rows)
+    write_rows(prepared_data, prepared_rows)
+
+    common = ["--checkpoint", str(stage_a_checkpoint), "--device", "cpu", "--max-new-tokens", "5"]
+    native_out = qa.main([*common, "--data", str(native_data)])
+    prepared_out = qa.main([*common, "--data", str(prepared_data), "--output-id", "prepared-ref"])
+
+    assert native_out == tmp_path / "stage-a-run/eval/global_step_3/musique_ans_v1.0_dev"
+    native_summary = assert_products(native_out, "qa", "# QA 生成样例\n\n")
+    prepared_summary = assert_products(prepared_out, "qa", "# QA 生成样例\n\n")
+    assert native_summary["by_source"].keys() == {"musique"}
+    assert native_summary["overall"] == pytest.approx(prepared_summary["overall"], rel=1e-5, abs=1e-5)
+    assert read_rows(native_out / "details.jsonl") == pytest.approx(
+        read_rows(prepared_out / "details.jsonl"), rel=1e-5, abs=1e-5,
+    )
+
+    def reject_model_load(*args, **kwargs):
+        pytest.fail("model loaded before input validation")
+
+    unanswerable = tmp_path / "unanswerable.jsonl"
+    write_rows(unanswerable, [{**native_rows[0], "answerable": False}])
+    unsupported = tmp_path / "unsupported.jsonl"
+    write_rows(unsupported, [{"id": "bad-1", "paragraphs": [{"title": "A", "text": "B"}]}])
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "load", reject_model_load)
+        with pytest.raises(ValueError, match="unanswerable MuSiQue question"):
+            qa.main([*common, "--data", str(unanswerable), "--output-id", "bad-unanswerable"])
+        with pytest.raises(ValueError, match="unsupported QA row format"):
+            qa.main([*common, "--data", str(unsupported), "--output-id", "bad-format"])
+
+
 @pytest.mark.parametrize("attention", ["sdpa", "eager"])
 @pytest.mark.parametrize("wrap_memory", [True, False])
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])

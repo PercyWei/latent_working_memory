@@ -15,6 +15,7 @@ from latent_working_memory.v3_1_1.io import write_json
 
 from ..chunking import honest_ecr
 from ..preparation.bucketing import score_coarse_answer
+from ..preparation.qa_pool import _native
 from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
 from ..scoring import score_answer
 from ..training.samples import pack_qa
@@ -34,6 +35,32 @@ from ._common import (
 def default_qa_output_id(data_path: str | Path) -> str:
     path = Path(data_path).expanduser().resolve()
     return validate_output_id(path.parent.name if path.stem.casefold() == "qa" else path.stem)
+
+
+def _normalize_qa_row(row):
+    if "supporting_indices" in row:
+        return row
+    paragraphs = row.get("paragraphs")
+    if not (
+        isinstance(paragraphs, list)
+        and paragraphs
+        and all(isinstance(p, dict) and "paragraph_text" in p and "is_supporting" in p for p in paragraphs)
+    ):
+        raise ValueError(f"{row.get('id', '<unknown>')}: unsupported QA row format")
+    if row.get("answerable") is False:
+        raise ValueError(f"{row.get('id', '<unknown>')}: unanswerable MuSiQue question")
+    normalized_paragraphs, supports, hops, _ = _native(row, "musique")
+    return {
+        "id": str(row["id"]),
+        "source": str(row.get("source") or "musique"),
+        "question": row["question"],
+        "answer": row["answer"],
+        "answer_aliases": list(row.get("answer_aliases") or []),
+        "paragraphs": normalized_paragraphs,
+        "native_paragraph_count": len(normalized_paragraphs),
+        "supporting_indices": supports,
+        "hop_order": hops,
+    }
 
 
 def _decode_prediction(tokenizer, tokens, eos_ids):
@@ -122,12 +149,14 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     first_row = next(rows, None)
     if first_row is None:
         raise ValueError(f"no QA samples in {data_path}")
+    first_row = _normalize_qa_row(first_row)
     model, tokenizer, config, step = load_eval_model(checkpoint, device, allowed_stages=("stage0", "stage_a"))
     read_mode = "causal" if config.stage == "stage0" else "block_prefill"
     indexed_rows = ((i, row) for i, row in enumerate(chain((first_row,), rows)) if i % world == rank)
 
     def prepare(item):
         index, row = item
+        row = _normalize_qa_row(row)
         sample = pack_qa(
             row, tokenizer, config, args.max_tokens, multihop_index=0,
             seed=config.seed + index, dispersion_ratio=0.9,
