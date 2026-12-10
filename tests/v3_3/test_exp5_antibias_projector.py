@@ -1,6 +1,7 @@
 """Stage 1 geometry, data packing, and LongMemEval output contracts."""
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,11 @@ from peft import LoraConfig, get_peft_model
 
 from benchmarks.io import write_json, write_jsonl
 from latent_working_memory.v3_3.exploration import score_subset
-from latent_working_memory.v3_3.exploration.exp5_antibias_projector import eval_bridge, summarize
+from latent_working_memory.v3_3.exploration.exp5_antibias_projector import (
+    eval_bridge,
+    summarize,
+    tracking,
+)
 from latent_working_memory.v3_3.exploration.exp5_antibias_projector.data import (
     AntiBiasCollator,
     AntiBiasQADataset,
@@ -254,6 +259,86 @@ def test_projector_checkpoint_round_trip(tmp_path):
     expected, _, _ = projector.eval()(slots + 1, torch.tensor([3]))
     actual, _, _ = loaded.eval()(slots + 1, torch.tensor([3]))
     torch.testing.assert_close(actual, expected)
+
+
+def test_swanlab_iso_loss_only_for_center_iso():
+    for mode in ("plain_mlp", "center_scale", "center_iso", "vocab_align"):
+        config = {"proj_mode": mode}
+        names = tracking.defined_metrics(config)
+        for split in ("train", "dev"):
+            row = {"split": split, "loss": 2, "task_loss": float("nan"), "iso_loss": 0.25}
+            iso_name = f"{split}/iso_loss"
+            expected = {f"{split}/loss": 2.0}
+            if mode == "center_iso":
+                expected[iso_name] = 0.25
+            assert (iso_name in names) == (mode == "center_iso")
+            assert tracking.format_swanlab_values(row, config) == expected
+
+
+def test_swanlab_replay_matches_live_worker_payloads(tmp_path, monkeypatch):
+    run_dir = tmp_path / "round1"
+    run_dir.mkdir()
+    config = {"train_mode": "projector_only", "proj_mode": "center_iso"}
+    rows = [
+        {"step": 10, "split": "train", "loss": 2, "proj_scale_mean": 135, "document_tokens": 200},
+        {"step": 10, "split": "dev", "loss": 1.5, "proj_scale_mean": 134, "iso_loss": 0.25},
+    ]
+    write_json(run_dir / "config.json", config)
+    write_jsonl(run_dir / "metrics.jsonl", rows)
+
+    worker_log = tmp_path / "worker.jsonl"
+    worker_script = """
+import json
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as log:
+    for index, line in enumerate(sys.stdin):
+        log.write(line)
+        reply = {"id": "stub", "mode": "offline", "url": None} if index == 0 else None
+        print(json.dumps(reply), flush=True)
+        if "finish" in json.loads(line):
+            break
+"""
+    popen = tracking.subprocess.Popen
+
+    def stub_worker(command, **kwargs):
+        assert command == [
+            tracking.ROOT / ".venv/bin/python",
+            "-m",
+            "reproductions.icae.tracking_worker",
+        ]
+        return popen([sys.executable, "-c", worker_script, str(worker_log)], **kwargs)
+
+    monkeypatch.setattr(tracking.subprocess, "Popen", stub_worker)
+    options = {"mode": "offline", "project": tracking.DEFAULT_SWANLAB_PROJECT, "group": "round1"}
+    with tracking.Exp5SwanLabTracker(run_dir, config, **options) as tracker:
+        for row in rows:
+            tracker.log_row(row)
+    live_payloads = [json.loads(line) for line in worker_log.read_text().splitlines()]
+
+    identity, num_rows = tracking.replay_run(run_dir, **options)
+    replay_payloads = [json.loads(line) for line in worker_log.read_text().splitlines()]
+    assert num_rows == len(rows)
+    assert identity == tracker.identity == json.loads((run_dir / "swanlab.json").read_text())
+    assert replay_payloads == live_payloads
+    assert replay_payloads[0]["config"] == {
+        **config,
+        "run_name": "round1",
+        "output_dir": str(run_dir),
+    }
+    assert replay_payloads[1:] == [
+        {"define": tracking.defined_metrics(config)},
+        {
+            "step": 10,
+            "values": {
+                "train/loss": 2.0,
+                "projector/scale_mean": 135.0,
+                "resources/document_tokens": 200.0,
+            },
+        },
+        {"step": 10, "values": {"dev/loss": 1.5, "dev/scale_mean": 134.0, "dev/iso_loss": 0.25}},
+        {"finish": "success"},
+    ]
 
 
 def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):

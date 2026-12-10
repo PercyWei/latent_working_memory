@@ -2,7 +2,7 @@
 
 创建时间：20261210 10:41:51 Asia/Shanghai
 
-最后修订时间：20261210 10:45:26 Asia/Shanghai
+最后修订时间：20261210 11:13:19 Asia/Shanghai
 
 使用 Qwen3-ICAE 微调 checkpoint，保持 `mem=128` 和 `cr=4`。`P0` 是零初始化残差 MLP，`P1` 加入 EMA 中心化和可学习模长，`P2` 再加入跨文档去共线损失，`P3` 用原始词表方向的矩校准中心化后的表示。训练和推理使用 BF16 与 FlashAttention 2，投影器的几何运算和统计量使用 FP32。
 
@@ -60,6 +60,27 @@ train_exp5 --run-name "r3-${winner}-joint_small-d" --train-mode joint_unfreeze \
 ```
 
 双卡时，用 `CUDA_VISIBLE_DEVICES=0,1 "$icae_python" -m torch.distributed.run --standalone --nproc-per-node=2 -m "$pkg.train"` 替换单卡 Python 入口。默认产物在 `$out/runs/<run_name>/`，包含 `config.json`、`metrics.jsonl` 和 `checkpoints/step-*/`。训练指标按 optimizer step 记录，token 计数包含正文和实际送入 Writer、Reader 的非填充 token。
+
+## SwanLab 实时记录与回放
+
+训练默认关闭 SwanLab。要在线记录，在训练命令末尾追加以下参数，并为同组对照使用相同的 `--swanlab-group`。
+
+```bash
+--swanlab-mode online \
+  --swanlab-project latent-working-memory-v3-3-exploration \
+  --swanlab-group exp5-round2
+```
+
+已完成的训练可用原有的 `config.json` 和 `metrics.jsonl` 回放，例如批量上传 Round 1。
+
+```bash
+.venv/bin/python -m "$pkg.tracking" \
+  --run-dir "$out"/runs/r1-* \
+  --swanlab-project latent-working-memory-v3-3-exploration \
+  --swanlab-group exp5-round1
+```
+
+实时和回放共用仓库根环境中的 SwanLab worker、面板和指标定义。run ID 和在线 URL 保存在各 run 目录的 `swanlab.json` 中。
 
 ## 评估与汇总
 

@@ -22,6 +22,7 @@ from .. import validate_name
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .data import SYSTEM_PROMPTS, AntiBiasCollator, AntiBiasQADataset
 from .model import AntiBiasICAE
+from .tracking import DEFAULT_SWANLAB_PROJECT, Exp5SwanLabTracker
 
 METRICS = ("loss", "task_loss", "iso_loss", "proj_scale_mean", "proj_r_bias", "proj_iso_cos2")
 TOKEN_COUNTS = ("document_tokens", "writer_tokens", "reader_tokens")
@@ -76,6 +77,13 @@ def parse_args():
     parser.add_argument("--eval-steps", type=int, default=100)
     parser.add_argument("--save-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--swanlab-mode", choices=("disabled", "offline", "online"), default="disabled"
+    )
+    parser.add_argument("--swanlab-project", default=DEFAULT_SWANLAB_PROJECT)
+    parser.add_argument("--swanlab-group")
+    parser.add_argument("--swanlab-tag", action="append", default=[])
+    parser.add_argument("--swanlab-run-id")
     args = parser.parse_args()
     if len(args.num_distractors) not in (1, 2):
         parser.error("--num-distractors takes one fixed count or two endpoints")
@@ -94,6 +102,10 @@ def parse_args():
         parser.error("batch, step intervals, training steps and max-grad-norm must be positive")
     if args.warmup_docs < 1 or args.lr_warmup_steps < 0:
         parser.error("warmup-docs must be positive and lr-warmup-steps nonnegative")
+    if args.swanlab_mode != "disabled" and not (
+        args.swanlab_project.strip() and (args.swanlab_group or "").strip()
+    ):
+        parser.error("SwanLab tracking requires non-empty --swanlab-project and --swanlab-group")
     if args.run_name is not None:
         try:
             validate_name(args.run_name)
@@ -219,6 +231,7 @@ def train(args, device, rank, world_size):
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     if not parameters:
         raise ValueError("This projector and train mode have no trainable parameters")
+    tracking = nullcontext()
     if rank == 0:
         dev = AntiBiasQADataset(args.validation_file, **data_options)
         dev_loader = DataLoader(dev, batch_size=args.batch_size, collate_fn=collator)
@@ -233,6 +246,15 @@ def train(args, device, rank, world_size):
             "projector": asdict(model.projector.config),
         }
         (output / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n")
+        tracking = Exp5SwanLabTracker(
+            output,
+            config,
+            mode=args.swanlab_mode,
+            project=args.swanlab_project,
+            group=args.swanlab_group,
+            tags=args.swanlab_tag,
+            run_id=args.swanlab_run_id,
+        )
         print(
             f"Train | {args.run_name} | {len(dataset)} QA / {len(dataset.documents)} docs | "
             f"dev {len(dev)} QA | {sum(param.numel() for param in parameters):,} trainable | {output}",
@@ -269,82 +291,88 @@ def train(args, device, rank, world_size):
     torch.cuda.reset_peak_memory_stats(device)
     peak_bytes = 0
 
-    for step in range(1, args.max_steps + 1):
-        started = perf_counter()
-        microbatches = [next(batches) for _ in range(args.gradient_accumulation_steps)]
-        questions = sum(len(batch["labels"]) for batch in microbatches)
-        optimizer.zero_grad(set_to_none=True)
-        doc_tokens = 0
-        memory_tokens = 0
-        reader_tokens = 0
-        for index, batch in enumerate(microbatches, 1):
-            size = len(batch["labels"])
-            sync = (
-                training_model.no_sync()
-                if distributed and index < len(microbatches)
-                else nullcontext()
-            )
-            with sync:
-                loss, values = _forward(training_model, batch, device)
-                (loss * (size / questions)).backward()
-            totals += values * size
-            doc_tokens += batch["document_tokens"]
-            memory_tokens += batch["segment_doc_ids"].numel() * icae.mem_size
-            reader_tokens += batch["prompt_answer_ids"].ne(icae.pad_token_id).sum().item()
-        counts[0] += questions
-        counts[1] += doc_tokens
-        counts[2] += doc_tokens + memory_tokens
-        counts[3] += reader_tokens
-        grad_norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm)
-        optimizer.step()
-        scheduler.step()
-
-        final = step == args.max_steps
-        report = step == 1 or step % args.logging_steps == 0 or final
-        evaluate = step % args.eval_steps == 0 or final
-        save = step % args.save_steps == 0 or final
-        if report or evaluate or save:
-            torch.cuda.synchronize(device)
-        seconds += perf_counter() - started
-        if report:
-            peak_bytes = max(peak_bytes, torch.cuda.max_memory_allocated(device))
-            peak = counts.new_tensor(peak_bytes)
-            if distributed:
-                dist.all_reduce(totals)
-                dist.all_reduce(counts)
-                dist.reduce(peak, dst=0, op=dist.ReduceOp.MAX)
-            if rank == 0:
-                for name, count in zip(TOKEN_COUNTS, counts[1:].tolist(), strict=True):
-                    seen_tokens[name] += count
-                metrics = dict(zip(METRICS, (totals / counts[0]).tolist(), strict=True))
-                metrics.update(
-                    **seen_tokens,
-                    step=step,
-                    split="train",
-                    lr=scheduler.get_last_lr()[0],
-                    grad_norm=grad_norm.item(),
-                    seconds_per_step=seconds / (step - logged_step),
-                    peak_allocated_gib=peak.item() / 2**30,
+    with tracking as tracker:
+        for step in range(1, args.max_steps + 1):
+            started = perf_counter()
+            microbatches = [next(batches) for _ in range(args.gradient_accumulation_steps)]
+            questions = sum(len(batch["labels"]) for batch in microbatches)
+            optimizer.zero_grad(set_to_none=True)
+            doc_tokens = 0
+            memory_tokens = 0
+            reader_tokens = 0
+            for index, batch in enumerate(microbatches, 1):
+                size = len(batch["labels"])
+                sync = (
+                    training_model.no_sync()
+                    if distributed and index < len(microbatches)
+                    else nullcontext()
                 )
-                _log(output, metrics)
-            totals.zero_()
-            counts.zero_()
-            seconds = 0.0
-            logged_step = step
-        if rank == 0:
-            if evaluate:
+                with sync:
+                    loss, values = _forward(training_model, batch, device)
+                    (loss * (size / questions)).backward()
+                totals += values * size
+                doc_tokens += batch["document_tokens"]
+                memory_tokens += batch["segment_doc_ids"].numel() * icae.mem_size
+                reader_tokens += batch["prompt_answer_ids"].ne(icae.pad_token_id).sum().item()
+            counts[0] += questions
+            counts[1] += doc_tokens
+            counts[2] += doc_tokens + memory_tokens
+            counts[3] += reader_tokens
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm)
+            optimizer.step()
+            scheduler.step()
+
+            final = step == args.max_steps
+            report = step == 1 or step % args.logging_steps == 0 or final
+            evaluate = step % args.eval_steps == 0 or final
+            save = step % args.save_steps == 0 or final
+            if report or evaluate or save:
+                torch.cuda.synchronize(device)
+            seconds += perf_counter() - started
+            if report:
                 peak_bytes = max(peak_bytes, torch.cuda.max_memory_allocated(device))
-                _log(output, {"step": step, "split": "dev", **_evaluate(model, dev_loader, device)})
-                torch.cuda.reset_peak_memory_stats(device)
-            if save:
-                _save_checkpoint(model, output, step)
-        if distributed and (evaluate or save):
-            dist.barrier()
+                peak = counts.new_tensor(peak_bytes)
+                if distributed:
+                    dist.all_reduce(totals)
+                    dist.all_reduce(counts)
+                    dist.reduce(peak, dst=0, op=dist.ReduceOp.MAX)
+                if rank == 0:
+                    for name, count in zip(TOKEN_COUNTS, counts[1:].tolist(), strict=True):
+                        seen_tokens[name] += count
+                    metrics = dict(zip(METRICS, (totals / counts[0]).tolist(), strict=True))
+                    metrics.update(
+                        **seen_tokens,
+                        step=step,
+                        split="train",
+                        lr=scheduler.get_last_lr()[0],
+                        grad_norm=grad_norm.item(),
+                        seconds_per_step=seconds / (step - logged_step),
+                        peak_allocated_gib=peak.item() / 2**30,
+                    )
+                    _log(output, metrics, tracker)
+                totals.zero_()
+                counts.zero_()
+                seconds = 0.0
+                logged_step = step
+            if rank == 0:
+                if evaluate:
+                    peak_bytes = max(peak_bytes, torch.cuda.max_memory_allocated(device))
+                    _log(
+                        output,
+                        {"step": step, "split": "dev", **_evaluate(model, dev_loader, device)},
+                        tracker,
+                    )
+                    torch.cuda.reset_peak_memory_stats(device)
+                if save:
+                    _save_checkpoint(model, output, step)
+            if distributed and (evaluate or save):
+                dist.barrier()
 
 
-def _log(output, metrics):
+def _log(output, metrics, tracker):
     with (output / "metrics.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(metrics) + "\n")
+    tracker.log_row(metrics)
     print(
         f"{metrics['split']} | step {metrics['step']} | loss {metrics['loss']:.4f} | "
         f"task {metrics['task_loss']:.4f} | iso {metrics['iso_loss']:.4f}",
