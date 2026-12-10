@@ -31,7 +31,7 @@
 
 ## 训练与恢复
 
-[五个配置模板](../../../configs/v3_3_1/) 采用 BF16 Qwen3-4B、每 512 tokens 对应 16 个粗 token 和注意力路由。每个 optimizer step 在每张卡上累积 8 个微批，每个微批 1 个样本。CUDA 模板使用 FlashAttention 2，方法参数和累积梯度为 FP32。CPU 加载使用 SDPA 替代 FlashAttention 2。
+[五个配置模板](../../../configs/v3_3_1/) 采用 BF16 Qwen3-4B、每 512 tokens 对应 16 个粗 token 和注意力路由。每个 optimizer step 在每张卡上累积 8 个微批，每个微批 1 个样本。CUDA 模板使用 FlashAttention 2，基座与 LoRA 前向/反传统一按 `compute.dtype` 计算，可训练参数与累积梯度保持 FP32。CPU 加载使用 SDPA 替代 FlashAttention 2。
 
 | 配置项 | 用途 |
 | --- | --- |

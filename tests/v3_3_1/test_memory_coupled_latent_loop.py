@@ -32,6 +32,7 @@ from latent_working_memory.v3_3_1 import (
     honest_ecr,
 )
 from latent_working_memory.v3_3_1 import attention
+from latent_working_memory.v3_3_1 import model as model_module
 from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
@@ -1025,3 +1026,63 @@ def test_latent_update_overwrite_and_append(mode):
     loss.backward()
     assert model.m6.weight.grad is not None and model.m6.weight.grad.norm() > 0
     assert model.m7.mlp[-1].weight.grad is not None and model.m7.mlp[-1].weight.grad.norm() > 0
+
+
+def test_bf16_compute_keeps_fp32_lora_weights_and_grads(monkeypatch):
+    model = tiny_model(
+        "stage_a", compute=ComputeConfig(dtype="bfloat16", attention_implementation="sdpa"),
+    ).train()
+    with torch.no_grad():
+        for layer in model._lora_layers:
+            assert layer.base_layer.weight.dtype == torch.bfloat16
+            assert layer.cast_input_dtype_enabled is False
+            assert set(layer.lora_variant) == {"encoder", "decoder"}
+            for name in layer.lora_A:
+                assert layer.lora_A[name].weight.dtype == torch.float32
+                assert layer.lora_B[name].weight.dtype == torch.float32
+                layer.lora_B[name].weight.normal_(std=0.05)
+
+    assert all(tensor.dtype == torch.float32 for tensor in model.trainable_state_dict().values())
+    TrainingEngine(model)
+
+    calls = []
+    real_linear = model_module.F.linear
+
+    def tracked_linear(input, weight, bias=None):
+        calls.append((input.dtype, weight.dtype))
+        return real_linear(input, weight, bias)
+
+    monkeypatch.setattr(model_module.F, "linear", tracked_linear)
+
+    sample = tiny_sample(2)
+    loss = model.forward_stage_a(sample)
+    loss.backward()
+
+    assert calls and all(pair == (torch.bfloat16, torch.bfloat16) for pair in calls)
+    for layer in model._lora_layers:
+        for param in (layer.lora_A["decoder"].weight, layer.lora_B["decoder"].weight):
+            assert param.dtype == torch.float32
+            assert param.grad is not None and param.grad.dtype == torch.float32
+            assert torch.isfinite(param.grad).all() and param.grad.abs().max() > 0
+
+    model.eval()
+    model._activate("encoder")
+    original_weight = model._lora_layers[0].base_layer.weight.detach().clone()
+    with torch.no_grad():
+        unmerged = model.encode_chunks(sample["chunks"])
+        model.backbone.merge_adapter(["encoder"], safe_merge=True)
+        assert model._lora_layers[0].base_layer.weight.dtype == torch.bfloat16
+        merged_safe = model.encode_chunks(sample["chunks"])
+        model.backbone.unmerge_adapter()
+        torch.testing.assert_close(
+            model._lora_layers[0].base_layer.weight, original_weight, atol=1e-3, rtol=2e-2,
+        )
+        model.backbone.merge_adapter(["encoder"], safe_merge=False)
+        merged_unsafe = model.encode_chunks(sample["chunks"])
+        model.backbone.unmerge_adapter()
+
+    torch.testing.assert_close(
+        model._lora_layers[0].base_layer.weight, original_weight, atol=1e-3, rtol=2e-2,
+    )
+    torch.testing.assert_close(merged_safe, unmerged, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(merged_unsafe, unmerged, atol=2e-2, rtol=2e-2)

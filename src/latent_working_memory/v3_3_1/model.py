@@ -12,7 +12,9 @@ import re
 import torch
 from peft import LoraConfig, get_peft_model
 from peft.tuners.lora import LoraLayer
+from peft.tuners.lora.variants import LoraVariant
 from torch import Tensor, nn
+from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from transformers import DynamicCache, Qwen3ForCausalLM
 
@@ -77,6 +79,35 @@ _ACTION = re.compile(
 )
 _BLOCK_PREFILL_STAGE_ERROR = "Block Attention prefill requires stage_a or later; stage0 uses causal generation"
 _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS = 28_000
+
+
+class _ComputeDtypeLoraVariant(LoraVariant):
+    """保持 LoRA 权重为 FP32，前向与反传统一按基座输出精度计算。"""
+
+    @staticmethod
+    def merge_safe(module, active_adapter, orig_weight):
+        return orig_weight + module.get_delta_weight(active_adapter).to(orig_weight.dtype)
+
+    @staticmethod
+    def merge_unsafe(module, active_adapter, orig_weight):
+        orig_weight.data += module.get_delta_weight(active_adapter).to(orig_weight.dtype)
+
+    @staticmethod
+    def unmerge(module, active_adapter, orig_weight):
+        return orig_weight.data - module.get_delta_weight(active_adapter).to(orig_weight.dtype)
+
+    @staticmethod
+    def forward(module, active_adapter, x, result, **kwargs):
+        lora_A = module.lora_A[active_adapter]
+        lora_B = module.lora_B[active_adapter]
+        dropout = module.lora_dropout[active_adapter]
+        scaling = module.scaling[active_adapter]
+        dtype = result.dtype
+        bias_a = lora_A.bias.to(dtype) if lora_A.bias is not None else None
+        bias_b = lora_B.bias.to(dtype) if lora_B.bias is not None else None
+        hidden = F.linear(dropout(x.to(dtype)), lora_A.weight.to(dtype), bias_a)
+        delta = F.linear(hidden, lora_B.weight.to(dtype), bias_b)
+        return result + delta * scaling
 
 
 class MemoryCoupledLatentLoopModel(nn.Module):
@@ -177,6 +208,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         self._lora_layers = [
             layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
         ]
+        variant = _ComputeDtypeLoraVariant()
+        for layer in self._lora_layers:
+            layer.cast_input_dtype_enabled = False
+            for name in layer.lora_A:
+                layer.lora_variant[name] = variant
         self._decoder_layer_loras = tuple(
             tuple(layer for layer in block.modules() if isinstance(layer, LoraLayer))
             for block in self.decoder.layers
