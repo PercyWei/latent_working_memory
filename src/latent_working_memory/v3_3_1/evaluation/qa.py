@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from html import escape
 from itertools import chain, islice
+import math
 import os
 from pathlib import Path
 import time
@@ -17,7 +18,6 @@ from benchmarks.judge_pool import DEFAULT_CONCURRENCY
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..chunking import honest_ecr
-from ..preparation.bucketing import score_coarse_answer
 from ..preparation.qa_pool import _native
 from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
 from ..scoring import score_answer
@@ -69,16 +69,30 @@ def _normalize_qa_row(row):
     }
 
 
-def _decode_prediction(tokenizer, tokens, eos_ids):
-    end = len(tokens)
-    while end and tokens[end - 1] in eos_ids:
-        end -= 1
-    return tokenizer.decode(tokens[:end], skip_special_tokens=True).strip()
+def _score_prediction(tokenizer, references, generated, logps, margins, eos_ids, prefix):
+    content_len = len(generated)
+    while content_len and generated[content_len - 1] in eos_ids:
+        content_len -= 1
+    prediction = tokenizer.decode(generated[:content_len], skip_special_tokens=True).strip()
+    f1, em = score_answer(prediction, references)
+    if content_len:
+        confidence = math.exp(sum(logps[:content_len]) / content_len)
+        margin = min(margins[:content_len])
+    else:
+        confidence = margin = 0.0
+    return {
+        f"{prefix}_prediction": prediction,
+        f"{prefix}_f1": f1,
+        f"{prefix}_em": em,
+        f"{prefix}_confidence": confidence,
+        f"{prefix}_margin": margin,
+    }
 
 
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
     samples = [sample for _, _, sample in batch]
     coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
+    eos_ids = model._stop_token_ids()
     stage0 = model.config.stage == "stage0"
     if stage0:
         decoded = model.causal_generate_batch(samples, coarse, max_new_tokens)
@@ -94,27 +108,25 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
             )
             for k, result in zip(expand_indices, expanded_decoded, strict=True):
                 gold_decoded[k] = result
-        eos_ids = model._stop_token_ids()
         model_config = model.config.model
 
     for k, ((index, row, sample), (generated, logps, margins)) in enumerate(zip(batch, decoded, strict=True)):
         references = [row["answer"], *row.get("answer_aliases", [])]
-        scored = score_coarse_answer(
-            model, tokenizer, row, None, None, generated, token_logps=logps, token_margins=margins,
-        )
         detail = {
             "index": index,
             "id": row["id"],
             "source": row["source"],
             "question": row["question"],
             "references": references,
-            **{f"zero_expand_{metric}": value for metric, value in scored.items()},
+            **_score_prediction(tokenizer, references, generated, logps, margins, eos_ids, "zero_expand"),
         }
         if not stage0:
+            gold_generated, gold_logps, gold_margins = gold_decoded[k]
+            detail.update(_score_prediction(
+                tokenizer, references, gold_generated, gold_logps, gold_margins, eos_ids, "gold_expand",
+            ))
             chunks = sample["chunks"]
             evidence = expanded_sets[k]
-            gold_expand_prediction = _decode_prediction(tokenizer, gold_decoded[k][0], eos_ids)
-            gold_expand_f1, gold_expand_em = score_answer(gold_expand_prediction, references)
             extra_tokens = len(sample.get("system_ids", ())) + 2 * int(model_config.wrapping.wrap_memory)
             zero_expand_ecr, gold_expand_ecr = (
                 honest_ecr(
@@ -125,8 +137,7 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
             )
             detail.update(
                 num_chunks=len(chunks), evidence_chunks=sorted(evidence),
-                zero_expand_ecr=zero_expand_ecr, gold_expand_prediction=gold_expand_prediction,
-                gold_expand_em=gold_expand_em, gold_expand_f1=gold_expand_f1, gold_expand_ecr=gold_expand_ecr,
+                zero_expand_ecr=zero_expand_ecr, gold_expand_ecr=gold_expand_ecr,
             )
         yield detail
 
@@ -137,11 +148,11 @@ def _summarize_qa(rows, *, stage="stage0"):
         **{metric: mean(rows, metric) for metric in (
             "zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin",
         )},
-        "zero_expand_easy_rate": mean(rows, "zero_expand_easy"),
     }
     if stage != "stage0":
         summary.update({metric: mean(rows, metric) for metric in (
-            "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+            "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_confidence", "gold_expand_margin",
+            "gold_expand_ecr",
         )})
     return summary
 

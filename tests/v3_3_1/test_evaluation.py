@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 from html import escape
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -206,6 +207,27 @@ def test_lm_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert_products(redirected, "lm", "# LM 生成样例")
 
 
+def test_score_qa_prediction_excludes_trailing_stop_tokens(local_model):
+    _, tokenizer, _ = local_model
+    content = tokenizer.encode(" AB", add_special_tokens=False)
+    stops = [tokenizer.convert_tokens_to_ids("X"), tokenizer.eos_token_id]
+    scored = qa._score_prediction(
+        tokenizer, ["AB"], [*content, *stops],
+        [math.log(0.8), math.log(0.25), math.log(0.625), -10.0, -10.0],
+        [0.3, 0.1, 0.9, 0.01, 0.01], set(stops), "gold_expand",
+    )
+    assert scored == pytest.approx({
+        "gold_expand_prediction": "AB", "gold_expand_f1": 1.0, "gold_expand_em": 1.0,
+        "gold_expand_confidence": 0.5, "gold_expand_margin": 0.1,
+    })
+    assert qa._score_prediction(
+        tokenizer, ["AB"], stops, [-10.0, -10.0], [0.01, 0.01], set(stops), "zero_expand",
+    ) == {
+        "zero_expand_prediction": "", "zero_expand_f1": 0.0, "zero_expand_em": 0.0,
+        "zero_expand_confidence": 0.0, "zero_expand_margin": 0.0,
+    }
+
+
 def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     step_dir = tmp_path / "stage0-run/eval/global_step_3"
     common = ["--checkpoint", str(stage0_checkpoint), "--device", "cpu"]
@@ -239,19 +261,18 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     metrics = ("zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin")
     for detail in details:
         assert detail.keys() == {
-            "index", "id", "source", "question", "references", "zero_expand_prediction", "zero_expand_easy", *metrics,
+            "index", "id", "source", "question", "references", "zero_expand_prediction", *metrics,
         }
         group = summary["by_source"][detail["source"]]
         assert group == {
             "samples": 1,
             **{metric: detail[metric] for metric in metrics},
-            "zero_expand_easy_rate": float(detail["zero_expand_easy"]),
         }
     assert summary["overall"] == pytest.approx({
         "samples": 2,
         **{
             metric: sum(group[metric] for group in summary["by_source"].values()) / 2
-            for metric in (*metrics, "zero_expand_easy_rate")
+            for metric in metrics
         },
     })
     qualitative = (output / "qualitative.md").read_text(encoding="utf-8")
@@ -317,7 +338,8 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
     assert actual["by_source"].keys() == ref["by_source"].keys() == {"hotpotqa", "musique"}
     metrics = {
         "samples", "zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin",
-        "zero_expand_easy_rate", "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+        "zero_expand_ecr", "gold_expand_em", "gold_expand_f1", "gold_expand_confidence",
+        "gold_expand_margin", "gold_expand_ecr",
     }
     for group, expected_group in zip(
         [actual["overall"], *actual["by_source"].values()],
@@ -333,15 +355,15 @@ def test_qa_main_stage_a_zero_and_gold_expand(tmp_path, stage_a_checkpoint, lm_d
         assert row.keys() == {
             "index", "id", "source", "question", "references", "num_chunks", "evidence_chunks",
             "zero_expand_prediction", "zero_expand_f1", "zero_expand_em", "zero_expand_confidence",
-            "zero_expand_margin", "zero_expand_easy", "zero_expand_ecr",
-            "gold_expand_prediction", "gold_expand_em", "gold_expand_f1", "gold_expand_ecr",
+            "zero_expand_margin", "zero_expand_ecr", "gold_expand_prediction", "gold_expand_em",
+            "gold_expand_f1", "gold_expand_confidence", "gold_expand_margin", "gold_expand_ecr",
         }
         assert row == pytest.approx(expected_row, rel=1e-5, abs=1e-5)
         assert row["num_chunks"] > 0
         assert row["evidence_chunks"] == sorted(set(row["evidence_chunks"]))
         if row["id"] == "qa-1":
             assert row["evidence_chunks"] == []
-            for key in ("prediction", "em", "f1", "ecr"):
+            for key in ("prediction", "em", "f1", "confidence", "margin", "ecr"):
                 assert row[f"gold_expand_{key}"] == row[f"zero_expand_{key}"]
         else:
             assert row["evidence_chunks"]

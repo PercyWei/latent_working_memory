@@ -46,12 +46,13 @@ QA_METRICS = {
     "zero_expand_f1": 0.2,
     "zero_expand_confidence": 0.7,
     "zero_expand_margin": 0.4,
-    "zero_expand_easy_rate": 0.0,
 }
 JUDGE_FIXTURE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_tokens": 128}
 
 
-def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
+def _write_eval(
+    directory, task, step, run, *, details=True, stage="stage0", gold_confidence=0.9, gold_margin=0.6,
+):
     if task == "lm":
         sources = ("fineweb", "wikipedia")
         summary_metrics = {**LM_METRICS, **AE_METRICS, "ae_gen_samples": 2}
@@ -66,24 +67,20 @@ def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
         sources = (
             ("musique",) if directory.name == "musique-dev-ext" else ("musique", "hotpotqa", "2wiki")
         )
-        summary_metrics = QA_METRICS
-        if run == "run2":
-            summary_metrics = dict(
-                QA_METRICS, zero_expand_em=1.0, zero_expand_f1=1.0, zero_expand_easy_rate=1.0
-            )
-        answer_metrics = summary_metrics.copy()
-        easy = bool(answer_metrics.pop("zero_expand_easy_rate"))
+        correct = run == "run2"
+        summary_metrics = dict(QA_METRICS, zero_expand_em=1.0, zero_expand_f1=1.0) if correct else QA_METRICS
         row = {
             "question": "Where was the answer found?",
             "references": ["Reference City", "Reference"],
-            "zero_expand_prediction": "Reference" if easy else f"Wrong city from {run}",
-            "zero_expand_easy": easy,
-            **answer_metrics,
+            "zero_expand_prediction": "Reference" if correct else f"Wrong city from {run}",
+            **summary_metrics,
         }
         if stage == "stage_a":
             stage_a_scores = {
-                "gold_expand_em": float(easy),
-                "gold_expand_f1": 1.0 if easy else 0.2,
+                "gold_expand_em": float(correct),
+                "gold_expand_f1": 1.0 if correct else 0.2,
+                "gold_expand_confidence": gold_confidence,
+                "gold_expand_margin": gold_margin,
                 "zero_expand_ecr": 8.0,
                 "gold_expand_ecr": 2.5,
             }
@@ -92,9 +89,8 @@ def _write_eval(directory, task, step, run, *, details=True, stage="stage0"):
                 **stage_a_scores,
                 "zero_expand_em": 0.0,
                 "zero_expand_f1": 0.2,
-                "zero_expand_easy": False,
                 "zero_expand_prediction": "Coarse prediction",
-                "gold_expand_prediction": "Reference City" if easy else f"Gold view from {run}",
+                "gold_expand_prediction": "Reference City" if correct else f"Gold view from {run}",
                 "num_chunks": 4,
                 "evidence_chunks": [1],
             })
@@ -267,9 +263,13 @@ def test_cached_reads_follow_summary_and_details_changes(tmp_path):
     {"samples": 1, "em": 0.0},
     {"samples": 1, "zero_expand_em": "invalid"},
     {"samples": 1, "causal": {"em": 0.0}, "prefill": {"em": 1.0}},
+    {"samples": 1, **QA_METRICS, "zero_expand_easy_rate": 0.0},
+    {"samples": 1, **QA_METRICS, "gold_expand_em": 1.0, "gold_expand_margin": 0.6},
+    {"samples": 1, **QA_METRICS, "gold_expand_em": 1.0, "gold_expand_confidence": 0.9},
 ])
 def test_discover_eval_entries_rejects_noncanonical_qa_summary(tmp_path, overall):
-    directory = _write_eval(tmp_path / "qa_test", "qa", 10, "run2")
+    stage = "stage_a" if "gold_expand_em" in overall else "stage0"
+    directory = _write_eval(tmp_path / "qa_test", "qa", 10, "run2", stage=stage)
     path = directory / "summary.json"
     summary = json.loads(path.read_text(encoding="utf-8"))
     summary["overall"] = overall
@@ -431,9 +431,8 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     app.sidebar.radio[0].set_value("qa").run()
     assert not app.exception
     qa_charts = _chart_specs(app)
-    assert len(qa_charts) == 5
     assert [spec["description"] for spec in qa_charts] == [
-        "零展开 EM", "零展开 F1", "零展开 Easy rate", "零展开 Confidence", "零展开 Margin",
+        "零展开 EM", "零展开 F1", "零展开 Confidence", "零展开 Margin",
     ]
     assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in qa_charts)
     assert [h.value for h in app.subheader] == ["问答质量与诊断", "汇总统计", "逐题回答合并对照"]
@@ -445,7 +444,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     qa_source = "qa-metrics-source:multihop-gold-qa"
     app.selectbox(qa_source).select("musique").run()
     assert not app.exception
-    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 5
+    assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 4
     app.selectbox(qa_source).select(None).run()
     assert not app.exception
     assert qa_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"] == lm_scale
@@ -455,11 +454,11 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert not app.exception
     qa_filtered_charts = _chart_specs(app)
     assert len(qa_filtered_charts) == 2
-    qa_bar_headings = ["问答 EM / F1", "粗读诊断"]
+    qa_bar_headings = ["问答 EM / F1", "置信度与边际（Confidence / Margin）"]
     assert [spec["description"] for spec in qa_filtered_charts] == qa_bar_headings
     assert [row["category"] for row in _chart_data(qa_filtered_charts[0])] == ["零展开 EM", "零展开 F1"]
     assert [row["category"] for row in _chart_data(qa_filtered_charts[1])] == [
-        "零展开 Easy rate", "零展开 Confidence", "零展开 Margin",
+        "零展开 Confidence", "零展开 Margin",
     ]
     assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in qa_filtered_charts)
     app.selectbox(qa_source).select("musique").run()
@@ -479,8 +478,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert QA_METRICS.keys() <= set(app.dataframe[0].value.columns)
     details = app.dataframe[1].value
     assert list(details.columns) == [
-        "run", "step", "zero_expand_em", "zero_expand_f1", "zero_expand_confidence",
-        "zero_expand_margin", "zero_expand_easy",
+        "run", "step", "zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin",
     ]
     assert details["run"].to_list() == ["run2", "run10"]
     qa_text = _rendered_text(app)
@@ -491,7 +489,8 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     ]
 
     status = next(widget for widget in app.selectbox if widget.label == "答题状态")
-    for option in ("仅看 easy", "仅看答错", "仅看分歧"):
+    assert status.options == ["全部", "仅看答错", "仅看分歧"]
+    for option in ("仅看答错", "仅看分歧"):
         status.select(option).run()
         assert not app.exception and any(widget.label == "题目" for widget in app.selectbox)
     status.select("全部").run()
@@ -530,10 +529,15 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
     assert not app.exception
     assert app.title[0].value == "v3.3.1 评估看板"
     charts = _chart_specs(app)
-    assert [spec["description"] for spec in charts] == ["问答 EM / F1", "粗读诊断", "有效压缩率（ECR）"]
+    assert [spec["description"] for spec in charts] == [
+        "问答 EM / F1", "置信度与边际（Confidence / Margin）", "有效压缩率（ECR）",
+    ]
     assert all(any(layer["mark"] == "bar" for layer in spec["layer"]) for spec in charts)
     assert [row["category"] for row in _chart_data(charts[0])] == [
         "真值展开 EM", "真值展开 F1", "零展开 EM", "零展开 F1",
+    ]
+    assert [row["category"] for row in _chart_data(charts[1])] == [
+        "真值展开 Confidence", "真值展开 Margin", "零展开 Confidence", "零展开 Margin",
     ]
     assert [row["category"] for row in _chart_data(charts[2])] == ["零展开 ECR", "真值展开 ECR"]
     ecr_bar = next(layer["encoding"] for layer in charts[2]["layer"] if layer["mark"] == "bar")
@@ -548,9 +552,10 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
     details = app.dataframe[1].value
     assert list(details.columns) == [
         "run", "step", "zero_expand_em", "zero_expand_f1", "zero_expand_confidence",
-        "zero_expand_margin", "zero_expand_easy", "gold_expand_em", "gold_expand_f1",
+        "zero_expand_margin", "gold_expand_em", "gold_expand_f1", "gold_expand_confidence", "gold_expand_margin",
         "zero_expand_ecr", "gold_expand_ecr",
     ]
+    assert details.loc[0, ["gold_expand_confidence", "gold_expand_margin"]].to_list() == [0.9, 0.6]
     assert details.loc[0, ["zero_expand_em", "gold_expand_em", "zero_expand_ecr", "gold_expand_ecr"]].to_list() == [
         0.0, 1.0, 8.0, 2.5,
     ]
@@ -563,7 +568,8 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
     charts = _chart_specs(app)
     assert [spec["description"] for spec in charts] == [
         "真值展开 EM", "真值展开 F1", "零展开 EM", "零展开 F1",
-        "零展开 Easy rate", "零展开 Confidence", "零展开 Margin", "零展开 ECR", "真值展开 ECR",
+        "真值展开 Confidence", "真值展开 Margin", "零展开 Confidence", "零展开 Margin",
+        "零展开 ECR", "真值展开 ECR",
     ]
     assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in charts)
 
@@ -571,6 +577,37 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
     for option in ("仅看答错", "仅看分歧"):
         status.select(option).run()
         assert not app.exception and any(widget.label == "题目" for widget in app.selectbox)
+
+
+def test_dashboard_renders_stage_a_with_null_gold_confidence_and_margin(tmp_path):
+    run = tmp_path / "run2/eval"
+    _write_eval(run / "global_step_100/qa_test", "qa", 100, "run2", stage="stage_a")
+    directory = _write_eval(
+        run / "global_step_200/qa_test", "qa", 200, "run2", stage="stage_a",
+        gold_confidence=None, gold_margin=None,
+    )
+    gold_metrics = ["gold_expand_confidence", "gold_expand_margin"]
+    entry, = dashboard.discover_eval_entries([directory])
+    assert all(entry["summary"]["overall"][metric] is None for metric in gold_metrics)
+
+    app = _app(directory)
+    assert not app.exception
+    confidence_bar = _chart_specs(app)[1]
+    assert confidence_bar["description"] == "置信度与边际（Confidence / Margin）"
+    assert [row["metric"] for row in _chart_data(confidence_bar)] == [
+        "zero_expand_confidence", "zero_expand_margin",
+    ]
+    assert app.dataframe[1].value[gold_metrics].isna().all().all()
+
+    app = _app(run)
+    assert not app.exception
+    charts = {chart["description"]: chart for chart in _chart_specs(app)}
+    for metric in ("Confidence", "Margin"):
+        assert [row["step"] for row in _chart_data(charts[f"真值展开 {metric}"])] == [100]
+        assert [row["step"] for row in _chart_data(charts[f"零展开 {metric}"])] == [100, 200]
+    details = app.dataframe[1].value
+    assert details["step"].to_list() == [200]
+    assert details[gold_metrics].isna().all().all()
 
 
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])

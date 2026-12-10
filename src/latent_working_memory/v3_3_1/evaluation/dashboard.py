@@ -67,10 +67,14 @@ LM_GEOMETRY_TRENDS = (
 )
 LM_TRENDS = (*LM_QUALITY_LOSS_TRENDS, *LM_GEOMETRY_TRENDS)
 QA_SCORES = {"zero_expand_em": "零展开 EM", "zero_expand_f1": "零展开 F1"}
-QA_DIAGNOSTICS = {
-    "zero_expand_easy_rate": "零展开 Easy rate",
+QA_CONFIDENCE = {
     "zero_expand_confidence": "零展开 Confidence",
     "zero_expand_margin": "零展开 Margin",
+}
+QA_STAGE_A_CONFIDENCE = {
+    "gold_expand_confidence": "真值展开 Confidence",
+    "gold_expand_margin": "真值展开 Margin",
+    **QA_CONFIDENCE,
 }
 QA_STAGE_A_SCORES = {
     "gold_expand_em": "真值展开 EM", "gold_expand_f1": "真值展开 F1", **QA_SCORES,
@@ -210,10 +214,19 @@ def discover_eval_entries(input_paths):
             or not isinstance(summary.get("output_id"), str)
             or any(not isinstance(summary.get(key), dict) for key in _SUMMARY_MAPPINGS)
             or not isinstance(summary["config"].get("encoding", {}), dict)
-            or (summary["task"] == "qa"
-                and not isinstance(summary["overall"].get("zero_expand_em"), (int, float)))
         ):
             continue
+        if summary["task"] == "qa":
+            overall = summary["overall"]
+            if (
+                not isinstance(overall.get("zero_expand_em"), (int, float))
+                or "zero_expand_easy_rate" in overall
+                or (
+                    "gold_expand_em" in overall
+                    and ("gold_expand_confidence" not in overall or "gold_expand_margin" not in overall)
+                )
+            ):
+                continue
         checkpoint = summary["checkpoint"]
         checkpoint_path = checkpoint.get("path") or ""
         if not isinstance(checkpoint_path, str):
@@ -465,6 +478,11 @@ def _render_qa_charts(entries, colors, history):
         {metric: label for metric, label in scores.items() if metric.startswith(view)}
         for view in views
     ]
+    confidence = QA_STAGE_A_CONFIDENCE if has_gold else QA_CONFIDENCE
+    confidence_by_view = [
+        {metric: label for metric, label in confidence.items() if metric.startswith(view)}
+        for view in views
+    ]
     with st.container(border=True):
         st.subheader("问答质量与诊断")
         stale = [f"{entry['run_name']} · step {entry['step']}" for entry in displayed if entry.get("judge_stale")]
@@ -472,7 +490,7 @@ def _render_qa_charts(entries, colors, history):
             st.warning(f"details.jsonl 与 Judge Accuracy 汇总不匹配，已跳过对应的裁判结果（{'、'.join(stale)}）。")
         source = _source_scope(sources, f"qa-metrics-source:{output_id}")
         if history:
-            metric_groups = [(metrics, True) for metrics in (*scores_by_view, QA_DIAGNOSTICS)]
+            metric_groups = [(metrics, True) for metrics in (*scores_by_view, *confidence_by_view)]
             if has_gold and has_ecr:
                 metric_groups.append((QA_ECR, False))
             for metrics, percent in metric_groups:
@@ -483,8 +501,8 @@ def _render_qa_charts(entries, colors, history):
             title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
             _bar_chart(title, _metric_points(entries, scores, source=source),
                        colors, scores.values(), percent=True)
-            _bar_chart("粗读诊断", _metric_points(entries, QA_DIAGNOSTICS, source=source),
-                       colors, QA_DIAGNOSTICS.values(), percent=True)
+            _bar_chart("置信度与边际（Confidence / Margin）", _metric_points(entries, confidence, source=source),
+                       colors, confidence.values(), percent=True)
             if has_ecr:
                 _bar_chart("有效压缩率（ECR）", _metric_points(entries, QA_ECR, source=source),
                            colors, QA_ECR.values(), percent=False)
@@ -664,8 +682,6 @@ def render_lm_samples(runs, *, output_id):
 def _qa_status_matches(rows, status):
     if status == "全部":
         return True
-    if status == "仅看 easy":
-        return any(row["zero_expand_easy"] for row in rows.values())
     if status == "仅看答错":
         return any(
             (row["gold_expand_em"] if "gold_expand_em" in row else row["zero_expand_em"]) == 0
@@ -706,7 +722,7 @@ def render_qa_samples(runs, *, output_id):
         if any("gold_expand_em" in _stats(entry) for entry in entries):
             error_help = "答错指至少一个 run 的 EM 为 0（有真值展开时使用真值展开 EM）。"
         status = status_col.selectbox(
-            "答题状态", ["全部", "仅看答错", "仅看分歧", "仅看 easy"],
+            "答题状态", ["全部", "仅看答错", "仅看分歧"],
             help=f"{error_help}分歧指不同 run 的预测文本或 EM 有差异。",
             key=f"qa-sample-status:{scope}",
         )
@@ -763,12 +779,13 @@ def render_qa_samples(runs, *, output_id):
                 "zero_expand_f1": answer["zero_expand_f1"],
                 "zero_expand_confidence": answer["zero_expand_confidence"],
                 "zero_expand_margin": answer["zero_expand_margin"],
-                "zero_expand_easy": answer["zero_expand_easy"],
             }
             if has_gold:
                 metrics.update({
                     "gold_expand_em": answer.get("gold_expand_em"),
                     "gold_expand_f1": answer.get("gold_expand_f1"),
+                    "gold_expand_confidence": answer.get("gold_expand_confidence"),
+                    "gold_expand_margin": answer.get("gold_expand_margin"),
                     "zero_expand_ecr": answer.get("zero_expand_ecr"),
                     "gold_expand_ecr": answer.get("gold_expand_ecr"),
                 })
