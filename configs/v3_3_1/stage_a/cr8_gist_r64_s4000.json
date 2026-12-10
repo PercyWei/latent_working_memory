@@ -22,11 +22,12 @@
       "router_layers": null,
       "latent_readout": "last_token",
       "latent_update": "overwrite",
-      "max_rounds": 3,
+      "max_rounds": 5,
       "halt_threshold": 0.5,
       "cum_prob_threshold": 0.8,
       "max_expand_per_round": 3,
-      "max_total_expanded": 6,
+      "max_expand_ratio_per_round": 0.2,
+      "max_total_expanded": null,
       "min_ecr": 0.0
     },
     "lora": {
@@ -56,7 +57,7 @@
     "attention_implementation": "flash_attention_2",
     "gradient_checkpointing": true,
     "encode_batch_size": 8,
-    "max_cached_expanded": 8
+    "max_cached_expanded": 12
   },
   "training": {
     "run": {

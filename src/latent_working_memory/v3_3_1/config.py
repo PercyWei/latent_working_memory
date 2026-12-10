@@ -100,11 +100,12 @@ class ExpansionConfig:
     router_layers: tuple[int, ...] | None = None
     latent_readout: str = "last_token"
     latent_update: str = "overwrite"
-    max_rounds: int = 3
+    max_rounds: int = 5
     halt_threshold: float = 0.5
     cum_prob_threshold: float = 0.8
     max_expand_per_round: int = 3
-    max_total_expanded: int = 6
+    max_expand_ratio_per_round: float | None = 0.2
+    max_total_expanded: int | None = None
     min_ecr: float = 0.0
 
     def __post_init__(self):
@@ -128,7 +129,10 @@ class ExpansionConfig:
         _number("halt_threshold", self.halt_threshold, maximum=1)
         _number("cum_prob_threshold", self.cum_prob_threshold, maximum=1, positive=True)
         _integer("max_expand_per_round", self.max_expand_per_round)
-        _integer("max_total_expanded", self.max_total_expanded, 0)
+        if self.max_expand_ratio_per_round is not None:
+            _number("max_expand_ratio_per_round", self.max_expand_ratio_per_round, maximum=1, positive=True)
+        if self.max_total_expanded is not None:
+            _integer("max_total_expanded", self.max_total_expanded, 0)
         _number("min_ecr", self.min_ecr)
 
 
@@ -190,7 +194,7 @@ class ComputeConfig:
     attention_implementation: str = "flash_attention_2"
     gradient_checkpointing: bool | str = True
     encode_batch_size: int = 4
-    max_cached_expanded: int = 8
+    max_cached_expanded: int = 12
 
     def __post_init__(self):
         _choice("dtype", self.dtype, ("bfloat16", "float32"))

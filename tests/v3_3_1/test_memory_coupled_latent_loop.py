@@ -227,7 +227,8 @@ def test_read_loops_and_ecr():
     model = tiny_model(
         encoding=EncodingConfig(num_coarse_tokens=2),
         expansion=ExpansionConfig(
-            cum_prob_threshold=1.0, max_expand_per_round=2, max_total_expanded=3,
+            cum_prob_threshold=1.0, max_expand_per_round=2,
+            max_expand_ratio_per_round=None, max_total_expanded=3,
         ),
         compute=ComputeConfig(
             dtype="float32", attention_implementation="sdpa", max_cached_expanded=1,
@@ -268,6 +269,34 @@ def test_read_loops_and_ecr():
         assert result["answer"] == ("OK" if status == "answer" else None)
         # Two unexpanded [id] labels remain, each with its actual encoded width.
         assert result["ecr"] == 11 / (4 + 2 * (3 + 2) + 6 + 2)
+
+
+@torch.no_grad()
+def test_select_respects_optional_total_cap_and_round_ratio():
+    model = tiny_model(
+        expansion=ExpansionConfig(
+            max_rounds=5, cum_prob_threshold=1.0, max_expand_per_round=2,
+            max_expand_ratio_per_round=None, max_total_expanded=None,
+        ),
+    ).eval()
+    model.m9.head.weight.zero_()
+    model.m9.head.bias.fill_(-20)
+    sample = tiny_sample(9)
+    memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+    result = model.read_loop(memory, sample["question_ids"], max_new_tokens=1)
+    rounds = result["expansions"]
+    assert tuple(map(len, rounds)) == (2, 2, 2, 2)
+    assert len({chunk for round_chunks in rounds for chunk in round_chunks}) == 8
+
+    model = tiny_model(
+        expansion=ExpansionConfig(
+            cum_prob_threshold=1.0, max_expand_per_round=3, max_expand_ratio_per_round=0.2,
+        ),
+    ).eval()
+    for num_chunks, expected in ((5, 1), (6, 2), (25, 3)):
+        sample = tiny_sample(num_chunks)
+        memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+        assert len(model._select(memory, set(), torch.zeros(num_chunks))) == expected
 
 
 @pytest.mark.parametrize("m2_type", ("mean_pool", "gist"))

@@ -656,6 +656,12 @@ def test_capped_dev_pool_validates_rows_beyond_limit(tmp_path, invalid):
         ({"num_latent_tokens": 0}, "num_latent_tokens"),
         ({"num_latent_tokens": 17}, "num_latent_tokens"),
         ({"latent_update": "replace"}, "latent_update"),
+        ({"max_total_expanded": -1}, "max_total_expanded"),
+        ({"max_total_expanded": True}, "max_total_expanded"),
+        ({"max_expand_ratio_per_round": 0}, "max_expand_ratio_per_round"),
+        ({"max_expand_ratio_per_round": -0.1}, "max_expand_ratio_per_round"),
+        ({"max_expand_ratio_per_round": 1.1}, "max_expand_ratio_per_round"),
+        ({"max_expand_ratio_per_round": True}, "max_expand_ratio_per_round"),
         ({"router_layers": []}, "router_layers must be None or a nonempty sequence"),
         ({"router_layers": [0, 0]}, "router_layers must have distinct indices"),
         ({"router_layers": [-1]}, "router layer index"),
@@ -668,6 +674,25 @@ def test_capped_dev_pool_validates_rows_beyond_limit(tmp_path, invalid):
 def test_expansion_config_validation(kwargs, message):
     with pytest.raises(ValueError, match=message):
         ExpansionConfig(**kwargs)
+
+
+def test_expansion_config_defaults():
+    expansion = ExpansionConfig()
+    assert expansion.max_rounds == 5
+    assert expansion.max_expand_per_round == 3
+    assert expansion.max_expand_ratio_per_round == 0.2
+    assert expansion.max_total_expanded is None
+    assert ComputeConfig().max_cached_expanded == 12
+
+
+@pytest.mark.parametrize("ratio,total", [(None, None), (0.35, 7)])
+def test_expansion_caps_config_json_round_trip(ratio, total):
+    expansion = ExpansionConfig(max_expand_ratio_per_round=ratio, max_total_expanded=total)
+    config = ExperimentConfig(model=ModelConfig(expansion=expansion))
+    payload = json.loads(json.dumps(config_to_dict(config)))
+    assert payload["model"]["expansion"]["max_expand_ratio_per_round"] == ratio
+    assert payload["model"]["expansion"]["max_total_expanded"] == total
+    assert config_from_dict(payload) == config
 
 
 def test_expansion_router_layers_json():

@@ -148,7 +148,7 @@ _ACTION = re.compile(
 )
 
 
-def verify_actions(text, supporting_indices, answers, max_rounds=3):
+def verify_actions(text, supporting_indices, answers, max_rounds=5):
     actions, expanded, offset = [], set(), 0
     has_reason = False
     text = text.strip()
@@ -177,7 +177,7 @@ def verify_actions(text, supporting_indices, answers, max_rounds=3):
 
 @torch.inference_mode()
 def synthesize_actions(
-    teacher, tokenizer, row, min_tokens=4096, max_tokens=16384, max_rounds=3, max_new_tokens=256
+    teacher, tokenizer, row, min_tokens=4096, max_tokens=16384, max_rounds=5, max_new_tokens=256
 ):
     parts = short_context(tokenizer, row, min_tokens, max_tokens, prefer_native=False)
     supports = set(row["supporting_indices"])

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
+import math
 import random
 import re
 
@@ -581,12 +582,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         return (
             0 <= j < len(memory.token_ids)
             and j not in expanded
-            and len(expanded) < expansion.max_total_expanded
+            and (expansion.max_total_expanded is None or len(expanded) < expansion.max_total_expanded)
             and (not expansion.min_ecr or self._ecr(memory, expanded | {j}) >= expansion.min_ecr)
         )
 
+    def _round_expand_cap(self, num_chunks: int) -> int:
+        expansion = self.config.model.expansion
+        cap = expansion.max_expand_per_round
+        if expansion.max_expand_ratio_per_round is not None:
+            ratio_cap = max(1, math.ceil(expansion.max_expand_ratio_per_round * num_chunks))
+            cap = min(cap, ratio_cap)
+        return cap
+
     def _select(self, memory, expanded, scores):
         expansion = self.config.model.expansion
+        round_cap = self._round_expand_cap(len(memory.token_ids))
         probs = scores.detach().softmax(0)
         selected, mass = set(), 0.0
         for j in probs.argsort(descending=True, stable=True).tolist():
@@ -594,10 +604,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 continue
             selected.add(j)
             mass += float(probs[j])
-            if (
-                mass >= expansion.cum_prob_threshold
-                or len(selected) >= expansion.max_expand_per_round
-            ):
+            if mass >= expansion.cum_prob_threshold or len(selected) >= round_cap:
                 break
         return tuple(sorted(selected))
 
