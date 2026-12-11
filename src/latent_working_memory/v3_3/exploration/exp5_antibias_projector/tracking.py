@@ -64,9 +64,9 @@ def defined_metrics(config):
     return [name for split in _METRIC_NAMES for name in _metric_names(split, config).values()]
 
 
-def format_swanlab_values(row, config):
+def format_metric_values(row, names):
     values = {}
-    for field, name in _metric_names(row["split"], config).items():
+    for field, name in names.items():
         if field in row:
             value = float(row[field])
             if math.isfinite(value):
@@ -74,7 +74,11 @@ def format_swanlab_values(row, config):
     return values
 
 
-class Exp5SwanLabTracker:
+def format_swanlab_values(row, config):
+    return format_metric_values(row, _metric_names(row["split"], config))
+
+
+class SwanLabTracker:
     def __init__(
         self,
         run_dir,
@@ -116,7 +120,7 @@ class Exp5SwanLabTracker:
             yield self
             return
 
-        metadata = build_swanlab_metadata(
+        metadata = self.build_metadata(
             self.config, project=self.project, group=self.group, tags=self.tags
         )
         command = [ROOT / ".venv/bin/python", "-m", "reproductions.icae.tracking_worker"]
@@ -150,7 +154,7 @@ class Exp5SwanLabTracker:
                         )
                     self.identity = {**metadata, **identity}
                     write_json(self.run_dir / "swanlab.json", self.identity)
-                    self._request({"define": defined_metrics(self.config)})
+                    self._request({"define": self.defined_metrics(self.config)})
                     yield self
                 except BaseException as error:
                     if worker.poll() is None:
@@ -169,39 +173,46 @@ class Exp5SwanLabTracker:
 
     def log_row(self, row):
         if self.worker is not None:
-            self._request({"step": row["step"], "values": format_swanlab_values(row, self.config)})
+            self._request({"step": row["step"], "values": self.format_values(row, self.config)})
+
+    @classmethod
+    def replay(cls, run_dir, *, mode="online", project=DEFAULT_SWANLAB_PROJECT, group, tags=(), run_id=None):
+        run_dir = Path(run_dir).expanduser()
+        config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        tracker = cls(
+            run_dir, config, mode=mode, project=project, group=group, tags=tags, run_id=run_id
+        )
+        num_rows = 0
+        with (run_dir / "metrics.jsonl").open(encoding="utf-8") as rows, tracker:
+            for line in rows:
+                tracker.log_row(json.loads(line))
+                num_rows += 1
+        return tracker.identity, num_rows
 
 
-def replay_run(
-    run_dir, *, mode="online", project=DEFAULT_SWANLAB_PROJECT, group, tags=(), run_id=None
-):
-    run_dir = Path(run_dir).expanduser()
-    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-    tracker = Exp5SwanLabTracker(
-        run_dir, config, mode=mode, project=project, group=group, tags=tags, run_id=run_id
-    )
-    num_rows = 0
-    with (run_dir / "metrics.jsonl").open(encoding="utf-8") as rows, tracker:
-        for line in rows:
-            tracker.log_row(json.loads(line))
-            num_rows += 1
-    return tracker.identity, num_rows
+class Exp5SwanLabTracker(SwanLabTracker):
+    build_metadata = staticmethod(build_swanlab_metadata)
+    defined_metrics = staticmethod(defined_metrics)
+    format_values = staticmethod(format_swanlab_values)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+replay_run = Exp5SwanLabTracker.replay
+
+
+def replay_cli(replay, description, argv=None):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--run-dir", type=Path, nargs="+", required=True)
     parser.add_argument("--swanlab-mode", choices=("online", "offline"), default="online")
     parser.add_argument("--swanlab-project", default=DEFAULT_SWANLAB_PROJECT)
     parser.add_argument("--swanlab-group", required=True)
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--swanlab-run-id")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.swanlab_run_id is not None and len(args.run_dir) != 1:
         parser.error("--swanlab-run-id requires a single --run-dir")
 
     for run_dir in args.run_dir:
-        identity, num_rows = replay_run(
+        identity, num_rows = replay(
             run_dir,
             mode=args.swanlab_mode,
             project=args.swanlab_project,
@@ -213,6 +224,10 @@ def main():
         if identity["url"]:
             summary += f" | {identity['url']}"
         print(summary, flush=True)
+
+
+def main():
+    replay_cli(replay_run, __doc__)
 
 
 if __name__ == "__main__":

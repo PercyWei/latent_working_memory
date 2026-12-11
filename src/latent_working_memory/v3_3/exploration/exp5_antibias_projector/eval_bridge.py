@@ -23,49 +23,35 @@ from ..exp4_causal_intervention.run import _recorded_predictions
 from ..results import generation_metrics
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .data import SYSTEM_PROMPTS
+from .model import load_icae_adapters
 from .projector import load_projector
 
 
 PHASE_DISTRACTORS = {"d0": 0, "dall": "all"}
 
 
-class ProjectedICAEBackend(ICAEBackend):
-    """在逐会话编码后投影记忆槽，并按检查点设置 reader adapter。"""
-
-    def __init__(self, adapter, projector):
-        super().__init__(adapter)
-        if (projector.config.mem_size, projector.config.hidden_size) != (
-            self.model.mem_size,
-            self.model.dim,
-        ):
-            raise ValueError("projector slot dimensions differ from the ICAE writer")
-        self.projector = projector.eval()
-
-    @classmethod
-    def from_checkpoint(cls, config, checkpoint):
+class TrainedICAEBackend(ICAEBackend):
+    @staticmethod
+    def _load_adapter(config, checkpoint, mem_size):
         # GPU 复现环境中的 ICAE 与训练共用同一套 adapter 读写契约。
         native = import_module("reproductions.icae.evaluation.model")
-        stage1 = import_module(f"{__package__}.model")
         system_prompt = SYSTEM_PROMPTS[config["system_prompt"]]
         adapter = native.load_adapter(
             Path(config["model_path"]).expanduser(),
             Path(config["checkpoint"]).expanduser(),
             "finetuned",
             config["compression_rate"],
-            config["projector"]["mem_size"],
+            mem_size,
             system_prompt,
         )
-        stage1.load_icae_adapters(
+        load_icae_adapters(
             adapter.model,
             checkpoint,
             config["reader_lora_r"],
             config["reader_lora_alpha"],
         )
         adapter.model.eval()
-        projector = load_projector(checkpoint, device=adapter.device)
-        if asdict(projector.config) != config["projector"]:
-            raise ValueError(f"{checkpoint}: projector configuration differs from the training run")
-        return cls(adapter, projector)
+        return adapter
 
     @contextmanager
     def read_mode(self):
@@ -79,6 +65,31 @@ class ProjectedICAEBackend(ICAEBackend):
             yield
         finally:
             peft_model.set_adapter("default")
+
+
+class ProjectedICAEBackend(TrainedICAEBackend):
+    """在逐会话编码后投影记忆槽，并按检查点设置 reader adapter。"""
+
+    def __init__(self, adapter, projector):
+        super().__init__(adapter)
+        if (projector.config.mem_size, projector.config.hidden_size) != (
+            self.model.mem_size,
+            self.model.dim,
+        ):
+            raise ValueError("projector slot dimensions differ from the ICAE writer")
+        self.projector = projector.eval()
+
+    @classmethod
+    def from_checkpoint(cls, config, checkpoint):
+        adapter = cls._load_adapter(config, checkpoint, config["projector"]["mem_size"])
+        projector = load_projector(checkpoint, device=adapter.device)
+        if asdict(projector.config) != config["projector"]:
+            raise ValueError(f"{checkpoint}: projector configuration differs from the training run")
+        return cls(adapter, projector)
+
+    @staticmethod
+    def checkpoint_metadata(config, checkpoint):
+        return {"projector": config["projector"], "projector_checkpoint": str(checkpoint)}
 
     def _encode_session(self, text):
         slots, tokens, length = super()._encode_session(text)
@@ -158,7 +169,7 @@ def _run_question(backend, oracle, sample, full, entry, condition):
 
 
 @torch.inference_mode()
-def run(args):
+def run(args, backend_type=ProjectedICAEBackend):
     started = perf_counter()
     run_dir = args.run_dir.expanduser().resolve()
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
@@ -178,10 +189,9 @@ def run(args):
         "checkpoint": original,
         "train_mode": config["train_mode"],
         "system_prompt": config["system_prompt"],
-        "projector": config["projector"],
         "compression": f"cr{config['compression_rate']}",
         "run_dir": str(run_dir),
-        "projector_checkpoint": str(checkpoint),
+        **backend_type.checkpoint_metadata(config, checkpoint),
         "phase": args.phase,
         "source": args.source,
         "distractors": PHASE_DISTRACTORS[args.phase],
@@ -218,7 +228,7 @@ def run(args):
                 for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
             )
             samples = full if args.source == "s" else oracle
-            backend = ProjectedICAEBackend.from_checkpoint(config, checkpoint)
+            backend = backend_type.from_checkpoint(config, checkpoint)
             with records.open("a", encoding="utf-8") as stream:
                 for index, qid in enumerate(ids, 1):
                     if qid not in completed:
@@ -245,14 +255,14 @@ def run(args):
     return directory
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def parse_eval_args(argv, output_root, description):
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--phase", required=True, choices=PHASE_DISTRACTORS)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
-    parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
+    parser.add_argument("--output-root", type=Path, default=output_root)
     parser.add_argument("--max-questions", type=int)
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--max-new-tokens", type=int, default=128)
@@ -262,7 +272,11 @@ def main(argv=None):
         value = getattr(args, name)
         if value is not None and value < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    return run(args)
+    return args
+
+
+def main(argv=None):
+    return run(parse_eval_args(argv, EXPERIMENT_ARTIFACT_ROOT, __doc__))
 
 
 if __name__ == "__main__":

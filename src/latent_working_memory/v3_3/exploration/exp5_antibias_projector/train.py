@@ -66,10 +66,19 @@ def parse_args():
     parser.add_argument("--abstention-prob", type=float, default=0.0)
     parser.add_argument("--system-prompt", choices=SYSTEM_PROMPTS, default="qa")
     parser.add_argument("--max-doc-tokens", type=int, default=1024)
+    add_training_arguments(parser, learning_rate=1e-4)
+    args = parser.parse_args()
+    validate_training_args(parser, args)
+    if args.warmup_docs < 1:
+        parser.error("--warmup-docs must be positive")
+    return args
+
+
+def add_training_arguments(parser, learning_rate):
     parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=1, help="Questions per device")
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--learning-rate", type=float, default=learning_rate)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--lr-warmup-steps", type=int, default=50)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -87,7 +96,9 @@ def parse_args():
     parser.add_argument("--swanlab-group")
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--swanlab-run-id")
-    args = parser.parse_args()
+
+
+def validate_training_args(parser, args):
     if len(args.num_distractors) not in (1, 2):
         parser.error("--num-distractors takes one fixed count or two endpoints")
     if (
@@ -103,8 +114,8 @@ def parse_args():
         <= 0
     ):
         parser.error("batch, step intervals, training steps and max-grad-norm must be positive")
-    if args.warmup_docs < 1 or args.lr_warmup_steps < 0:
-        parser.error("warmup-docs must be positive and lr-warmup-steps nonnegative")
+    if args.lr_warmup_steps < 0:
+        parser.error("--lr-warmup-steps must be nonnegative")
     if args.max_dev_samples is not None and args.max_dev_samples < 1:
         parser.error("--max-dev-samples must be positive")
     if args.swanlab_mode != "disabled" and not (
@@ -116,7 +127,6 @@ def parse_args():
             validate_name(args.run_name)
         except ValueError as error:
             parser.error(f"--run-name: {error}")
-    return args
 
 
 def _select_dev_subset(dataset, max_samples, seed):
@@ -397,8 +407,7 @@ def _log(output, metrics, tracker):
     )
 
 
-def main():
-    args = parse_args()
+def run_distributed(args, train_fn):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
@@ -406,10 +415,14 @@ def main():
     if world_size > 1:
         dist.init_process_group("nccl", device_id=device)
     try:
-        train(args, device, rank, world_size)
+        train_fn(args, device, rank, world_size)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def main():
+    run_distributed(parse_args(), train)
 
 
 if __name__ == "__main__":

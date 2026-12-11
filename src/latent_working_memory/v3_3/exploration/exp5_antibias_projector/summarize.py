@@ -62,7 +62,7 @@ def _exp4_anchors(path):
     return dict(anchors.values())
 
 
-def _report_row(name, row):
+def _report_row(name, row, extra_layer_metrics=()):
     condition = row["condition"]
     l0 = row["layer_slices"]["L0"] or {}
     l8 = row["layer_slices"]["L8+"] or {}
@@ -78,6 +78,7 @@ def _report_row(name, row):
         l0.get("ev_minus_di_eff"),
         row["l7_over_l6_q_norm"],
         l8.get("r_bias_soft"),
+        *((row["layer_slices"][layer] or {}).get(field) for _, layer, field in extra_layer_metrics),
     )
     return [
         name,
@@ -89,7 +90,7 @@ def _report_row(name, row):
     ]
 
 
-def _report(summary):
+def _report(summary, extra_layer_metrics=()):
     headers = [
         "条件",
         "D",
@@ -107,13 +108,15 @@ def _report(summary):
         "L0 证据−干扰 logit",
         "L7/L6 Q 模长比",
         "L8+ V 偏置比",
+        *(header for header, _, _ in extra_layer_metrics),
     ]
     lines = ["指标按题目等权汇总。破折号表示缺少观测。"]
     if summary["conditions"]:
         lines.extend(
             _table(
                 headers,
-                (_report_row(f"`{name}`", row) for name, row in summary["conditions"].items()),
+                (_report_row(f"`{name}`", row, extra_layer_metrics)
+                 for name, row in summary["conditions"].items()),
             )
         )
     else:
@@ -127,6 +130,7 @@ def _report(summary):
                     _report_row(
                         f"`{row['condition']['condition_name']}`（{Path(name).parent.name}）",
                         row,
+                        extra_layer_metrics,
                     )
                     for name, row in summary["anchors"].items()
                 ),
@@ -138,7 +142,7 @@ def _report(summary):
     return "\n".join(lines) + "\n"
 
 
-def summarize(root, exp4_summary=DEFAULT_EXP4_SUMMARY):
+def summarize(root, exp4_summary=DEFAULT_EXP4_SUMMARY, title_suffix="exp5_防偏投影器", extra_layer_metrics=()):
     """按评估条件汇总训练结果，可引入 exp4 Qwen3-ICAE 参照。"""
     root = Path(root).expanduser()
     eval_root = root / "eval"
@@ -165,8 +169,8 @@ def summarize(root, exp4_summary=DEFAULT_EXP4_SUMMARY):
     with run_lock(output):
         write_json(output / "summary.json", summary)
         path = output / "report.md"
-        body = _report(summary)
-        title, created = f"# {now[:8]}_exp5_防偏投影器", f"创建时间：{now}"
+        body = _report(summary, extra_layer_metrics)
+        title, created = f"# {now[:8]}_{title_suffix}", f"创建时间：{now}"
         if path.is_file():
             title, created, _, old_body = path.read_text(encoding="utf-8").split("\n\n", 3)
             if old_body == body:
@@ -180,18 +184,22 @@ def summarize(root, exp4_summary=DEFAULT_EXP4_SUMMARY):
     return summary
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
+def summary_cli(summarize_run, default_root, description, argv):
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    parser.add_argument("--root", type=Path, default=default_root)
     parser.add_argument("--exp4-summary", type=Path, default=DEFAULT_EXP4_SUMMARY)
     args = parser.parse_args(argv)
     started = perf_counter()
-    result = summarize(args.root, args.exp4_summary)
+    result = summarize_run(args.root, args.exp4_summary)
     print(
         f"LongMemEval | {len(result['conditions'])} 个条件 | "
         f"{args.root / 'report'} | {perf_counter() - started:.1f}s",
         flush=True,
     )
+
+
+def main(argv=None):
+    summary_cli(summarize, EXPERIMENT_ARTIFACT_ROOT, __doc__, argv)
 
 
 if __name__ == "__main__":

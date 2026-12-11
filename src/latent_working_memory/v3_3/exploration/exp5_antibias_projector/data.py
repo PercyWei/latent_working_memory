@@ -5,6 +5,7 @@ import json
 import math
 import random
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import torch
@@ -80,13 +81,19 @@ class AntiBiasQADataset(Dataset):
                 self.rows.append((document_index[document], row["prompt"], row["answer"]))
         if not self.rows:
             raise ValueError(f"{path}: no QA rows")
-        if len(self.documents) - 1 < self.max_distractors + int(abstention_prob > 0):
-            raise ValueError(f"{path}: too few distinct documents for the distractor setting")
-        self.document_ids = [
+        self._check_document_pool(path)
+        self.document_tokens = {}
+
+    @cached_property
+    def document_ids(self):
+        return [
             int.from_bytes(hashlib.blake2b(doc.encode(), digest_size=8).digest(), "big") >> 1
             for doc in self.documents
         ]
-        self.document_tokens = {}
+
+    def _check_document_pool(self, path):
+        if len(self.documents) - 1 < self.max_distractors + int(self.abstention_prob > 0):
+            raise ValueError(f"{path}: too few distinct documents for the distractor setting")
 
     def __len__(self):
         return len(self.rows)
@@ -104,40 +111,65 @@ class AntiBiasQADataset(Dataset):
             self.document_tokens[index] = tokens
         return self.document_tokens[index]
 
-    def __getitem__(self, index):
-        positive, prompt, answer = self.rows[index]
-        rng = random.Random(self.seed + self.epoch * len(self) + index)
+    def _sample_documents(self, positive, rng):
         count = rng.randint(self.min_distractors, self.max_distractors)
         abstain = rng.random() < self.abstention_prob
         sampled = rng.sample(range(len(self.documents) - 1), count + int(abstain))
         doc_indices = [item + (item >= positive) for item in sampled]
-        if abstain:
-            answer = self.abstention_answer
-        else:
-            doc_indices.insert(rng.randrange(count + 1), positive)
+        positive_pos = None if abstain else rng.randrange(count + 1)
+        if positive_pos is not None:
+            doc_indices.insert(positive_pos, positive)
+        return doc_indices, positive_pos
 
+    def __getitem__(self, index):
+        positive, prompt, answer = self.rows[index]
+        rng = random.Random(self.seed + self.epoch * len(self) + index)
+        doc_indices, positive_pos = self._sample_documents(positive, rng)
+        if positive_pos is None:
+            answer = self.abstention_answer
         documents = [self.encode_document(item) for item in doc_indices]
-        segment_doc_ids = []
-        for item, tokens in zip(doc_indices, documents, strict=True):
+        num_segments = []
+        for tokens in documents:
             # ICAE uses near-equal segments, split at this width.
             count = math.ceil(len(tokens) / self.segment_capacity)
             width = math.ceil(len(tokens) / count)
-            segment_doc_ids.extend([self.document_ids[item]] * math.ceil(len(tokens) / width))
+            num_segments.append(math.ceil(len(tokens) / width))
         reader_prompt = (
             self.template["reader_prefix_ids"]
-            + [self.first_mem_id] * (len(segment_doc_ids) * self.mem_size)
+            + [self.first_mem_id] * (sum(num_segments) * self.mem_size)
             + self.template["question_prefix_ids"]
             + self.tokenizer.encode(prompt, add_special_tokens=False)
             + self.template["answer_prefix_ids"]
         )
         targets = self.tokenizer.encode(answer, add_special_tokens=False)
         targets.append(self.tokenizer.eos_token_id)
+        reader_ids = reader_prompt + targets
         return {
             "documents": documents,
-            "segment_doc_ids": segment_doc_ids,
-            "prompt_answer_ids": reader_prompt + targets,
+            "prompt_answer_ids": reader_ids,
             "labels": [-100] * len(reader_prompt) + targets,
+            **self._reader_metadata(doc_indices, positive_pos, num_segments, len(reader_ids)),
         }
+
+    def _reader_metadata(self, doc_indices, positive_pos, num_segments, reader_length):
+        segment_doc_ids = []
+        for doc, count in zip(doc_indices, num_segments, strict=True):
+            segment_doc_ids.extend([self.document_ids[doc]] * count)
+        return {"segment_doc_ids": segment_doc_ids}
+
+
+def pack_qa_examples(examples, padding):
+    documents = [doc for example in examples for doc in example["documents"]]
+    lengths = [len(doc) for doc in documents]
+    batch = {
+        "input_ids": torch.tensor([token for doc in documents for token in doc]),
+        "document_lengths": lengths,
+        "document_tokens": sum(lengths),
+    }
+    for key, pad in padding:
+        rows = [torch.tensor(example[key]) for example in examples]
+        batch[key] = pad_sequence(rows, batch_first=True, padding_value=pad)
+    return batch
 
 
 @dataclass
@@ -145,17 +177,10 @@ class AntiBiasCollator:
     pad_token_id: int
 
     def __call__(self, examples):
-        documents = [doc for example in examples for doc in example["documents"]]
-        lengths = [len(doc) for doc in documents]
-        batch = {
-            "input_ids": torch.tensor([token for doc in documents for token in doc]),
-            "document_lengths": lengths,
-            "segment_doc_ids": torch.tensor(
-                [doc_id for example in examples for doc_id in example["segment_doc_ids"]]
-            ),
-            "document_tokens": sum(lengths),
-        }
-        for key, pad in (("prompt_answer_ids", self.pad_token_id), ("labels", -100)):
-            rows = [torch.tensor(example[key]) for example in examples]
-            batch[key] = pad_sequence(rows, batch_first=True, padding_value=pad)
+        batch = pack_qa_examples(
+            examples, (("prompt_answer_ids", self.pad_token_id), ("labels", -100))
+        )
+        batch["segment_doc_ids"] = torch.tensor(
+            [doc_id for example in examples for doc_id in example["segment_doc_ids"]]
+        )
         return batch

@@ -2,23 +2,16 @@
 
 import math
 from contextlib import contextmanager, nullcontext
+from importlib import import_module
 from pathlib import Path
 
 import torch
-from cut_cross_entropy import linear_cross_entropy
 from peft import LoraConfig
 from peft.tuners.lora import LoraLayer
 from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
-
-from reproductions.icae.source.icae.code.icae_v2.modeling_icae_multi_span import (
-    ICAE,
-    ModelArguments,
-    TrainingArguments,
-    adapter_config,
-)
 
 from .projector import (
     DecoupledAntiBiasProjector,
@@ -75,28 +68,32 @@ def load_icae_adapters(icae, directory, reader_lora_r=16, reader_lora_alpha=32):
     _cast_icae_adapters(icae)
 
 
-class AntiBiasICAE(nn.Module):
-    """在 ICAE 的 Writer 槽位与 Reader 输入之间插入防偏投影器。"""
+def _load_icae(model_path, base_checkpoint, device):
+    # 原生 ICAE 加载器位于带 FlashAttention 2 的独立 GPU 环境。
+    native = import_module("reproductions.icae.source.icae.code.icae_v2.modeling_icae_multi_span")
+    checkpoint = Path(base_checkpoint).expanduser()
+    lora = native.adapter_config()
+    model_args = native.ModelArguments(str(Path(model_path).expanduser()), lora_r=lora.r, train=False)
+    training_args = native.TrainingArguments(
+        output_dir=str(checkpoint.parent), bf16=True, report_to=[]
+    )
+    icae = native.ICAE(model_args, training_args, lora, mean_resizing=False)
+    icae.load_adapter_weights(checkpoint)
+    _cast_icae_adapters(icae)
+    return icae.to(device)
 
-    def __init__(
-        self, icae, projector, train_mode="projector_only", reader_lora_r=16, reader_lora_alpha=32
-    ):
+
+class AdapterICAE(nn.Module):
+    """共享 ICAE Writer 和 Reader 基座，并在重算时恢复各自的 adapter。"""
+
+    def __init__(self, icae, train_mode, reader_lora_r, reader_lora_alpha):
         super().__init__()
-        if train_mode not in {"projector_only", "encoder_projector", "joint_unfreeze"}:
-            raise ValueError(f"unsupported train mode: {train_mode}")
-        if (projector.config.hidden_size, projector.config.mem_size) != (icae.dim, icae.mem_size):
-            raise ValueError("projector shape must match ICAE writer slots")
         self.icae = icae
-        self.projector = projector
         self.train_mode = train_mode
         if train_mode == "joint_unfreeze":
             _add_reader_adapter(icae, reader_lora_r, reader_lora_alpha)
         _cast_icae_adapters(icae)
         icae.requires_grad_(False)
-        device = icae.memory_token_embed.weight.device
-        self.projector.to(device=device)
-        if self.projector.mlp is not None:
-            self.projector.mlp.bfloat16()
         if train_mode != "projector_only":
             for parameter in _adapter_parameters(icae, "default").values():
                 parameter.requires_grad_(True)
@@ -114,38 +111,6 @@ class AntiBiasICAE(nn.Module):
                 "context_fn": self._checkpoint_contexts,
             }
         )
-        self.train()
-
-    @classmethod
-    def from_pretrained(
-        cls,
-        model_path,
-        base_checkpoint,
-        device="cuda",
-        train_mode="projector_only",
-        reader_lora_r=16,
-        reader_lora_alpha=32,
-        **projector_options,
-    ):
-        """加载已有 Qwen3-ICAE 微调权重并初始化投影器。"""
-        checkpoint = Path(base_checkpoint).expanduser()
-        lora = adapter_config()
-        model_args = ModelArguments(str(Path(model_path).expanduser()), lora_r=lora.r, train=False)
-        training_args = TrainingArguments(
-            output_dir=str(checkpoint.parent), bf16=True, report_to=[]
-        )
-        icae = ICAE(model_args, training_args, lora, mean_resizing=False)
-        icae.load_adapter_weights(checkpoint)
-        _cast_icae_adapters(icae)
-        icae.to(device)
-
-        config = ProjectorConfig(hidden_size=icae.dim, mem_size=icae.mem_size, **projector_options)
-        vocab_stats = ()
-        if config.proj_mode in {"vocab_align", "whiten_scale", "whiten_iso"}:
-            weight = icae.icae.get_base_model().get_input_embeddings().weight[: icae.pad_token_id]
-            vocab_stats = compute_vocab_direction_stats(weight, config.proj_eps)
-        projector = DecoupledAntiBiasProjector(config, *vocab_stats)
-        return cls(icae, projector, train_mode, reader_lora_r, reader_lora_alpha)
 
     @property
     def _base(self):
@@ -204,6 +169,82 @@ class AntiBiasICAE(nn.Module):
             )
         return hidden[:, -icae.mem_size :]
 
+    def _answer_loss(self, hidden, labels, reader_mask):
+        targets = labels[:, 1:]
+        supervised = targets.ne(-100) & reader_mask[:, 1:]
+        rows, positions = supervised.nonzero(as_tuple=True)
+        activations, targets = hidden[rows, positions], targets[rows, positions]
+        # PAD 是首个扩展 ID，交叉熵归一化只覆盖基座词表。
+        head = self._base.lm_head
+        vocab_size = self.icae.pad_token_id
+        weights = head.weight[:vocab_size]
+        bias = head.bias[:vocab_size] if head.bias is not None else None
+        if activations.device.type == "cuda":
+            cce = import_module("cut_cross_entropy")
+            losses = cce.linear_cross_entropy(
+                activations, weights, targets, bias=bias, reduction="none", impl="cce_exact"
+            )
+        else:
+            losses = F.cross_entropy(
+                F.linear(activations, weights, bias).float(), targets, reduction="none"
+            )
+        return (losses / supervised.sum(dim=1)[rows]).sum() / labels.size(0)
+
+    def save_checkpoint(self, directory):
+        """按训练模式保存 Writer 和 Reader 的适配器参数。"""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        for role, adapter_name in self._trained_adapters():
+            weights = {
+                name: parameter.detach().cpu().contiguous()
+                for name, parameter in _adapter_parameters(self.icae, adapter_name).items()
+            }
+            save_file(weights, str(directory / f"{role}_adapter.safetensors"))
+
+    def _trained_adapters(self):
+        if self.train_mode != "projector_only":
+            yield "writer", "default"
+        if self.train_mode == "joint_unfreeze":
+            yield "reader", "reader"
+
+
+class AntiBiasICAE(AdapterICAE):
+    """在 ICAE 的 Writer 槽位与 Reader 输入之间插入防偏投影器。"""
+
+    def __init__(
+        self, icae, projector, train_mode="projector_only", reader_lora_r=16, reader_lora_alpha=32
+    ):
+        if train_mode not in {"projector_only", "encoder_projector", "joint_unfreeze"}:
+            raise ValueError(f"unsupported train mode: {train_mode}")
+        if (projector.config.hidden_size, projector.config.mem_size) != (icae.dim, icae.mem_size):
+            raise ValueError("projector shape must match ICAE writer slots")
+        super().__init__(icae, train_mode, reader_lora_r, reader_lora_alpha)
+        self.projector = projector.to(device=icae.memory_token_embed.weight.device)
+        if self.projector.mlp is not None:
+            self.projector.mlp.bfloat16()
+        self.train()
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_path,
+        base_checkpoint,
+        device="cuda",
+        train_mode="projector_only",
+        reader_lora_r=16,
+        reader_lora_alpha=32,
+        **projector_options,
+    ):
+        """加载已有 Qwen3-ICAE 微调权重并初始化投影器。"""
+        icae = _load_icae(model_path, base_checkpoint, device)
+        config = ProjectorConfig(hidden_size=icae.dim, mem_size=icae.mem_size, **projector_options)
+        vocab_stats = ()
+        if config.proj_mode in {"vocab_align", "whiten_scale", "whiten_iso"}:
+            weight = icae.icae.get_base_model().get_input_embeddings().weight[: icae.pad_token_id]
+            vocab_stats = compute_vocab_direction_stats(weight, config.proj_eps)
+        projector = DecoupledAntiBiasProjector(config, *vocab_stats)
+        return cls(icae, projector, train_mode, reader_lora_r, reader_lora_alpha)
+
     def _read(self, embeddings, mask):
         adapter_names = ["reader"] if self.train_mode == "joint_unfreeze" else []
         with self._use_adapters(adapter_names):
@@ -230,36 +271,13 @@ class AntiBiasICAE(nn.Module):
         reader_mask = prompt_answer_ids.ne(icae.pad_token_id)
         hidden = self._read(embeddings, reader_mask)
 
-        targets = labels[:, 1:]
-        supervised = targets.ne(-100) & reader_mask[:, 1:]
-        rows, positions = supervised.nonzero(as_tuple=True)
-        activations, targets = hidden[rows, positions], targets[rows, positions]
-        # PAD 是首个扩展 ID，交叉熵归一化只覆盖基座词表。
-        head = self._base.lm_head
-        weights = head.weight[: icae.pad_token_id]
-        bias = head.bias[: icae.pad_token_id] if head.bias is not None else None
-        if activations.device.type == "cuda":
-            losses = linear_cross_entropy(
-                activations, weights, targets, bias=bias, reduction="none", impl="cce_exact"
-            )
-        else:
-            losses = F.cross_entropy(
-                F.linear(activations, weights, bias).float(), targets, reduction="none"
-            )
-        task_loss = (losses / supervised.sum(dim=1)[rows]).sum() / labels.size(0)
+        task_loss = self._answer_loss(hidden, labels, reader_mask)
         loss = task_loss + self.projector.config.proj_iso_weight * iso_loss
         return {"loss": loss, "task_loss": task_loss, "iso_loss": iso_loss, "stats": stats}
 
     def save_checkpoint(self, directory):
-        """保存投影器和当前训练范式更新的适配器参数。"""
-        directory = Path(directory)
-        save_projector(directory, self.projector)
-        for role, adapter_name in self._trained_adapters():
-            weights = {
-                name: parameter.detach().cpu().contiguous()
-                for name, parameter in _adapter_parameters(self.icae, adapter_name).items()
-            }
-            save_file(weights, str(directory / f"{role}_adapter.safetensors"))
+        save_projector(Path(directory), self.projector)
+        super().save_checkpoint(directory)
 
     def load_checkpoint(self, directory):
         """将同一训练范式的 checkpoint 加载至现有模型。"""
@@ -275,9 +293,3 @@ class AntiBiasICAE(nn.Module):
             raise ValueError(f"{directory}: projector configuration does not match the model")
         self.projector.load_state_dict(projector.state_dict(), strict=True)
         load_icae_adapters(self.icae, directory)
-
-    def _trained_adapters(self):
-        if self.train_mode != "projector_only":
-            yield "writer", "default"
-        if self.train_mode == "joint_unfreeze":
-            yield "reader", "reader"
