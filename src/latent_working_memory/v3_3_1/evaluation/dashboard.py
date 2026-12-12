@@ -191,14 +191,14 @@ def _load_judge_summary(directory, has_details):
 
 def discover_eval_entries(input_paths):
     """扫描评估摘要，按逐题产物的哈希验证裁判汇总。"""
+    excluded_dirs = {".locks", "backup"}
     directories = set()
     for input_path in input_paths:
         root = _resolve_input(input_path)
-        if ".locks" in root.parts:
+        if excluded_dirs.intersection(root.parts):
             continue
         for current, children, files in walk(root):
-            if ".locks" in children:
-                children.remove(".locks")
+            children[:] = [name for name in children if name not in excluded_dirs]
             if "summary.json" in files:
                 directories.add(Path(current).resolve())
 
