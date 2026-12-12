@@ -882,7 +882,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             rotated_kv = prepare_context_kv(self.decoder, view.units)
             view.units.clear()
             if len(views) == 1:
-                return rotated_kv, ctx_lens
+                return list(rotated_kv), ctx_lens
             if not padded_kv:
                 padded_kv = [
                     (
@@ -899,8 +899,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     def _decode_views(self, views, prompts, max_new_tokens):
         padded_kv, ctx_lens = self._pad_contexts(views)
-        cache = DynamicCache(padded_kv) if padded_kv else DynamicCache()
-        del padded_kv
+        # DynamicCache 初始化时会拷贝每层 KV，逐层移交以免同时保留两份完整上下文。
+        cache = DynamicCache(padded_kv.pop(0) for _ in range(len(padded_kv)))
         return self._greedy_decode_batch(
             prompts, max_new_tokens, self._stop_token_ids(), cache, ctx_lens, score=True,
         )
