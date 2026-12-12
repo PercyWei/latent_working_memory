@@ -1,6 +1,6 @@
-"""MuSiQue 的多参考答案口径，用于样本分桶与在线验证。"""
+"""MuSiQue 的多参考答案评分与分组统计。"""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import re
 import string
 
@@ -23,3 +23,20 @@ def score_answer(prediction, references):
         f1 = max(f1, 2 * common / size if size else 1.0)
         em = max(em, same)
     return f1, em
+
+
+def summarize_qa_groups(rows, summarize):
+    """各评分方式共用题目划分。MuSiQue 的跳数来自原题 ID，和分块后的证据数量无关。"""
+    by_source = defaultdict(list)
+    by_hops = defaultdict(list)
+    for row in rows:
+        by_source[row["source"]].append(row)
+        if match := re.match(r"^([234])hop", str(row["id"])):
+            by_hops[match[1]].append(row)
+    result = {
+        "overall": summarize(rows),
+        "by_source": {source: summarize(group) for source, group in sorted(by_source.items())},
+    }
+    if sum(map(len, by_hops.values())) == len(rows):
+        result["by_hops"] = {hops: summarize(group) for hops, group in sorted(by_hops.items())}
+    return result

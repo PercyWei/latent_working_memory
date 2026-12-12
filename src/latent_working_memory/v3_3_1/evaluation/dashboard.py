@@ -1,4 +1,4 @@
-"""本地比较 v3.3.1 Stage 0 的 LM 与 QA 及 Stage A 的 QA 独立评估结果。"""
+"""本地比较 v3.3.1 的 LM 与 Stage 0、A、B 的 QA 独立评估结果。"""
 
 import argparse
 from colorsys import hls_to_rgb
@@ -13,8 +13,10 @@ import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
     GROUPED_BAR_CONFIG,
+    dashboard_section,
     grouped_bar_x_encoding,
     grouped_bar_x_offset_encoding,
+    interactive_bar_chart_spec,
     interactive_line_chart_spec,
     reference_rule_layer,
     render_vega_chart,
@@ -66,22 +68,19 @@ LM_GEOMETRY_TRENDS = (
     ("intra_chunk_cos", "块内余弦相似度", False, ()),
 )
 LM_TRENDS = (*LM_QUALITY_LOSS_TRENDS, *LM_GEOMETRY_TRENDS)
-QA_SCORES = {"zero_expand_em": "零展开 EM", "zero_expand_f1": "零展开 F1"}
-QA_CONFIDENCE = {
-    "zero_expand_confidence": "零展开 Confidence",
-    "zero_expand_margin": "零展开 Margin",
+QA_VIEWS = {"zero_expand": "零展开", "gold_expand": "真值展开", "adaptive_expand": "自主展开"}
+QA_SCORES = {"judge_acc": "Judge Acc", "em": "EM", "f1": "F1"}
+QA_METRICS = {**QA_SCORES, "ecr": "ECR"}
+QA_CONFIDENCE = {"confidence": "Confidence", "margin": "Margin"}
+QA_ROUTING = {
+    "evidence_recall": "证据召回",
+    "evidence_precision": "证据精确率",
+    "all_evidence_recall": "全覆盖率",
+    "avg_rounds": "平均轮数",
+    "avg_expanded_chunks": "平均块数",
+    "zero_round_rate": "零轮率",
+    "max_round_rate": "达上限率",
 }
-QA_STAGE_A_CONFIDENCE = {
-    "gold_expand_confidence": "真值展开 Confidence",
-    "gold_expand_margin": "真值展开 Margin",
-    **QA_CONFIDENCE,
-}
-QA_STAGE_A_SCORES = {
-    "gold_expand_em": "真值展开 EM", "gold_expand_f1": "真值展开 F1", **QA_SCORES,
-}
-QA_JUDGE_SCORES = {"zero_expand_judge_acc": "零展开 Judge Acc"}
-QA_STAGE_A_JUDGE_SCORES = {"gold_expand_judge_acc": "真值展开 Judge Acc", **QA_JUDGE_SCORES}
-QA_ECR = {"zero_expand_ecr": "零展开 ECR", "gold_expand_ecr": "真值展开 ECR"}
 
 
 def parse_args(argv=None):
@@ -291,11 +290,12 @@ def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65)
     return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
 
 
-def _stats(entry, source=None):
+def _stats(entry, source=None, hops=None):
+    key, group = ("by_hops", hops) if hops is not None else ("by_source", source)
     summary = entry["summary"]
-    stats = summary["overall"] if source is None else summary["by_source"].get(source, {})
+    stats = summary["overall"] if group is None else summary[key].get(group, {})
     if judge_summary := entry.get("judge_summary"):
-        judge_stats = judge_summary["overall"] if source is None else judge_summary["by_source"].get(source)
+        judge_stats = judge_summary["overall"] if group is None else judge_summary.get(key, {}).get(group)
         if isinstance(judge_stats, dict):
             return {
                 **stats,
@@ -460,52 +460,69 @@ def _render_lm_charts(entries, colors, history):
 
 def _render_qa_charts(entries, colors, history):
     displayed = history or entries
-    sources = _sources(displayed)
     output_id = entries[0]["output_id"]
     present = {metric for entry in displayed for metric in _stats(entry)}
-    has_gold = "gold_expand_em" in present
-    has_ecr = not present.isdisjoint(QA_ECR)
-    has_judge = any(metric.endswith("_judge_acc") for metric in present)
-    scores = QA_STAGE_A_SCORES if has_gold else QA_SCORES
-    if has_judge:
-        judge_scores = QA_STAGE_A_JUDGE_SCORES if has_gold else QA_JUDGE_SCORES
-        scores = {
-            **{metric: label for metric, label in judge_scores.items() if not history or metric in present},
-            **scores,
-        }
-    views = ("gold_expand", "zero_expand") if has_gold else ("zero_expand",)
-    scores_by_view = [
-        {metric: label for metric, label in scores.items() if metric.startswith(view)}
-        for view in views
-    ]
-    confidence = QA_STAGE_A_CONFIDENCE if has_gold else QA_CONFIDENCE
-    confidence_by_view = [
-        {metric: label for metric, label in confidence.items() if metric.startswith(view)}
-        for view in views
-    ]
-    with st.container(border=True):
-        st.subheader("问答质量与诊断")
+    views = [view for view in reversed(QA_VIEWS) if f"{view}_em" in present]
+    adaptive = "adaptive_expand" in views
+
+    def metrics_by_view(labels):
+        return [
+            {f"{view}_{key}": f"{QA_VIEWS[view]} {label}"
+             for key, label in labels.items() if f"{view}_{key}" in present}
+            for view in views
+        ]
+
+    with dashboard_section("问答质量与诊断"):
         stale = [f"{entry['run_name']} · step {entry['step']}" for entry in displayed if entry.get("judge_stale")]
         if stale:
             st.warning(f"details.jsonl 与 Judge Accuracy 汇总不匹配，已跳过对应的裁判结果（{'、'.join(stale)}）。")
-        source = _source_scope(sources, f"qa-metrics-source:{output_id}")
+        source = _source_scope(_sources(displayed), f"qa-metrics-source:{output_id}")
+        scores = metrics_by_view(QA_SCORES)
+        confidence = metrics_by_view(QA_CONFIDENCE)
+        ecr = {f"{view}_ecr": f"{QA_VIEWS[view]} ECR" for view in QA_VIEWS if f"{view}_ecr" in present}
         if history:
-            metric_groups = [(metrics, True) for metrics in (*scores_by_view, *confidence_by_view)]
-            if has_gold and has_ecr:
-                metric_groups.append((QA_ECR, False))
-            for metrics, percent in metric_groups:
-                specs = [(metric, label, percent, ()) for metric, label in metrics.items()]
-                _render_trend_grid(history, specs, colors, source=source, columns=len(metrics))
-        else:
-            scores = {metric: label for metrics in scores_by_view for metric, label in metrics.items()}
-            title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
-            _bar_chart(title, _metric_points(entries, scores, source=source),
-                       colors, scores.values(), percent=True)
-            _bar_chart("置信度与边际（Confidence / Margin）", _metric_points(entries, confidence, source=source),
-                       colors, confidence.values(), percent=True)
-            if has_ecr:
-                _bar_chart("有效压缩率（ECR）", _metric_points(entries, QA_ECR, source=source),
-                           colors, QA_ECR.values(), percent=False)
+            if adaptive:
+                metric = st.segmented_control(
+                    "趋势指标", [k for k in QA_METRICS if any(f"{v}_{k}" in present for v in views)],
+                    format_func=QA_METRICS.__getitem__, default="em", required=True,
+                    key=f"qa-trend:{output_id}",
+                )
+                specs = [
+                    (f"{v}_{metric}", f"{QA_VIEWS[v]} {QA_METRICS[metric]}", metric != "ecr", ())
+                    for v in views if f"{v}_{metric}" in present
+                ]
+                _render_trend_grid(history, specs, colors, source=source, columns=len(specs))
+                return
+            for metrics in [*scores, *confidence, ecr]:
+                if metrics:
+                    specs = [(metric, label, metrics is not ecr, ()) for metric, label in metrics.items()]
+                    _render_trend_grid(history, specs, colors, source=source, columns=len(metrics))
+            return
+
+        has_judge = any(metric.endswith("_judge_acc") for metric in present)
+        title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
+        scores = {k: v for group in scores for k, v in group.items()}
+        if adaptive:
+            # 三种读取模式共享质量图，量纲不同的 ECR 和辅助诊断汇入下方表格。
+            scores = {k: v.removesuffix(" Acc") for k, v in scores.items()}
+            rows = _metric_points(entries, scores, source=source)
+            if rows:
+                render_vega_chart(rows, interactive_bar_chart_spec(
+                    x={"field": "category", "type": "nominal", "sort": list(scores.values()),
+                       "axis": {"title": None, "labelAngle": 0}},
+                    y=_y_encoding(rows, True), colors=colors, series_field="run",
+                    tooltip=_metric_tooltip(True), description=title, height=220,
+                ))
+            return
+
+        confidence = {k: v for group in confidence for k, v in group.items()}
+        _bar_chart(title, _metric_points(entries, scores, source=source),
+                   colors, scores.values(), percent=True)
+        _bar_chart("置信度与边际（Confidence / Margin）", _metric_points(entries, confidence, source=source),
+                   colors, confidence.values(), percent=True)
+        if ecr:
+            _bar_chart("有效压缩率（ECR）", _metric_points(entries, ecr, source=source),
+                       colors, ecr.values(), percent=False)
 
 
 def _select_entries_by_step(runs, *, key_prefix):
@@ -528,18 +545,64 @@ def _select_entries_by_step(runs, *, key_prefix):
     ]
 
 
+def _render_qa_tables(entries, source):
+    comparisons, routing = [], []
+    for entry in entries:
+        stats = _stats(entry, source)
+        run = {"运行": entry["run_name"], "步数": entry["step"]}
+        for view, label in reversed(QA_VIEWS.items()):
+            if f"{view}_em" in stats:
+                comparisons.append({
+                    **run, "模式": label, "题数": stats["samples"],
+                    **{name: stats[f"{view}_{key}"]
+                       for key, name in (QA_METRICS | QA_CONFIDENCE).items()
+                       if f"{view}_{key}" in stats},
+                })
+        if "adaptive_expand_em" not in stats:
+            continue
+        # 分跳汇总跨来源，不能与单一来源的筛选结果混用。
+        hops = sorted(entry["summary"].get("by_hops", {})) if source is None else []
+        for hop in [None, *hops]:
+            values = _stats(entry, source, hop)
+            routing.append({
+                **run, "范围": f"{hop}-hop" if hop else source or "总体", "题数": values["samples"],
+                **{name: values[f"adaptive_expand_{key}"]
+                   for key, name in (QA_METRICS | QA_ROUTING).items()
+                   if f"adaptive_expand_{key}" in values},
+            })
+    columns = {
+        label: st.column_config.NumberColumn(format="percent", step=0.0001)
+        for label in (QA_SCORES | QA_CONFIDENCE | QA_ROUTING).values()
+    }
+    columns["ECR"] = st.column_config.NumberColumn(format="%.2f×")
+    columns["证据精确率"] = st.column_config.NumberColumn(
+        format="percent", step=0.0001, help="仅统计至少展开过一个块的题目。",
+    )
+    for column in ("平均轮数", "平均块数"):
+        columns[column] = st.column_config.NumberColumn(format="%.2f")
+    st.dataframe(comparisons, hide_index=True, column_config=columns)
+    if routing:
+        st.markdown("**自主展开 · 证据覆盖与停机**")
+        if len({row["运行"] for row in routing}) == 1:
+            st.caption(f"{routing[0]['运行']} · step {routing[0]['步数']}")
+            columns.update({"运行": None, "步数": None})
+        st.dataframe(routing, hide_index=True, column_config=columns)
+
+
 def _render_statistics(runs, *, task, output_id):
-    with st.container(border=True):
-        st.subheader("汇总统计")
+    with dashboard_section("汇总统计"):
         entries = _select_entries_by_step(runs, key_prefix=f"stats-step:{task}:{output_id}")
         source = _source_scope(_sources(entries), f"stats-source:{task}:{output_id}")
-        rows = []
-        for entry in entries:
-            rows.append({
-                "run": entry["run_name"], "step": entry["step"],
-                **_encoding_settings(entry["summary"]["config"]), **_stats(entry, source),
-            })
-        st.dataframe(rows, hide_index=True)
+        if any("adaptive_expand_em" in entry["summary"]["overall"] for entry in entries):
+            _render_qa_tables(entries, source)
+        else:
+            st.dataframe([
+                {
+                    "run": entry["run_name"], "step": entry["step"],
+                    **_encoding_settings(entry["summary"]["config"]), **_stats(entry, source),
+                }
+                for entry in entries
+            ], hide_index=True)
 
         with st.expander("评估配置与目录"):
             for entry in entries:
@@ -684,46 +747,74 @@ def _qa_status_matches(rows, status):
         return True
     if status == "仅看答错":
         return any(
-            (row["gold_expand_em"] if "gold_expand_em" in row else row["zero_expand_em"]) == 0
+            next(row[f"{v}_em"] for v in reversed(QA_VIEWS) if f"{v}_em" in row) == 0
             for row in rows.values()
         )
     return len({
-        (row["zero_expand_prediction"], row["zero_expand_em"],
-         row.get("gold_expand_prediction"), row.get("gold_expand_em"))
-        for row in rows.values()
+        (row[f"{v}_prediction"], row[f"{v}_em"])
+        for row in rows.values() for v in QA_VIEWS if f"{v}_prediction" in row
     }) > 1
 
 
-def _show_qa_prediction(answer, judgment, view):
+def _show_qa_prediction(answer, judgment, view, compact=False):
     st.code(answer[f"{view}_prediction"] or "（空回答）", language=None, wrap_lines=True)
+    if compact:
+        scores = [f"EM {answer[f'{view}_em']:.0f}", f"F1 {answer[f'{view}_f1']:.1%}"]
+        if (ecr := answer.get(f"{view}_ecr")) is not None:
+            scores.append(f"ECR {ecr:.2f}×")
+        confidence = [
+            f"{label} {value:.2%}" for key, label in QA_CONFIDENCE.items()
+            if (value := answer.get(f"{view}_{key}")) is not None
+        ]
+        st.caption(" · ".join(scores), help=" · ".join(confidence) or None)
     correct = judgment.get(f"{view}_judge_correct")
     if correct is not None:
-        verdict = "正确" if correct else "错误"
-        st.caption(f"裁判判定 {verdict}")
-        st.code(judgment[f"{view}_judge_reason"], language=None, wrap_lines=True)
+        verdict = "裁判判定正确" if correct else "裁判判定错误"
+        if compact:
+            with st.expander(verdict):
+                st.text(judgment[f"{view}_judge_reason"])
+        else:
+            st.caption(verdict)
+            st.code(judgment[f"{view}_judge_reason"], language=None, wrap_lines=True)
+
+
+def _show_qa_comparison(answer, judgment):
+    views = [v for v in reversed(QA_VIEWS) if f"{v}_prediction" in answer]
+    for column, view in zip(st.columns(len(views), border=True), views, strict=True):
+        with column:
+            st.markdown(f"**{QA_VIEWS[view]}**")
+            _show_qa_prediction(answer, judgment, view, compact=True)
+    if "adaptive_expand_expansions" in answer:
+        rounds = answer["adaptive_expand_expansions"]
+        trace = " → ".join(map(str, rounds)) or "未展开"
+        st.caption(
+            f"块编号从 0 开始 · 真值 {answer['evidence_chunks']} · 自主展开 {trace}"
+        )
 
 
 def render_qa_samples(runs, *, output_id):
-    with st.container(border=True):
-        st.subheader("逐题回答合并对照")
+    with dashboard_section("逐题回答合并对照"):
         entries = _select_entries_by_step(runs, key_prefix=f"qa-samples-step:qa:{output_id}")
         groups = _group_details(entries)
         if not groups:
             return
         scope = output_id
         references = {key: next(iter(rows.values())) for key, rows in groups.items()}
-        source_col, status_col, query_col = st.columns([1, 2, 2])
-        source = source_col.selectbox(
-            "题目来源", [None, *sorted({key[0] for key in groups})],
-            format_func=lambda value: value if value is not None else "全部",
-            key=f"qa-sample-source:{scope}",
-        )
-        error_help = "答错指至少一个预测的 EM 为 0。"
-        if any("gold_expand_em" in _stats(entry) for entry in entries):
-            error_help = "答错指至少一个 run 的 EM 为 0（有真值展开时使用真值展开 EM）。"
+        sources = sorted({key[0] for key in groups})
+        source = None
+        if len(sources) > 1:
+            source_col, status_col, query_col = st.columns([1, 2, 2])
+            source = source_col.selectbox(
+                "题目来源", [None, *sources],
+                format_func=lambda value: value if value is not None else "全部",
+                key=f"qa-sample-source:{scope}",
+            )
+        else:
+            status_col, query_col = st.columns([1, 2])
         status = status_col.selectbox(
             "答题状态", ["全部", "仅看答错", "仅看分歧"],
-            help=f"{error_help}分歧指不同 run 的预测文本或 EM 有差异。",
+            help="答错指任一运行的主模式 EM 为 0，依次优先自主展开、真值展开、零展开。"
+                 "分歧指不同运行或模式的预测文本或 EM 有差异。",
             key=f"qa-sample-status:{scope}",
         )
         query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
@@ -748,6 +839,7 @@ def render_qa_samples(runs, *, output_id):
             run: "\n".join(row["references"]) for run, row in selected.items()
         })
         has_gold = any("gold_expand_em" in answer for answer in selected.values())
+        has_adaptive = any("adaptive_expand_em" in answer for answer in selected.values())
         judgments = {}
         for entry in entries:
             run = entry["run_name"]
@@ -766,6 +858,10 @@ def render_qa_samples(runs, *, output_id):
                 continue
             answer = selected[run]
             judgment = judgments.get(run, {})
+            if has_adaptive:
+                st.caption(f"{run} · step {entry['step']}")
+                _show_qa_comparison(answer, judgment)
+                continue
             has_gold_prediction = "gold_expand_prediction" in answer
             st.caption(f"{run} · 零展开" if has_gold_prediction else run)
             _show_qa_prediction(answer, judgment, "zero_expand")
@@ -794,7 +890,8 @@ def render_qa_samples(runs, *, output_id):
                 if has_gold:
                     metrics["gold_expand_judge_correct"] = judgment.get("gold_expand_judge_correct")
             table.append(metrics)
-        st.dataframe(table, hide_index=True)
+        if table:
+            st.dataframe(table, hide_index=True)
 
 
 def main(argv=None):

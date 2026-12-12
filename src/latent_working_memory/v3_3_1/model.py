@@ -533,18 +533,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if any(j < 0 or j >= len(memory.token_ids) for j in wanted):
             raise ValueError("expanded chunk index out of range")
         missing = [j for j in wanted if j not in memory.expanded_kv]
-        raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
-        use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
-        fine_kv = prefill_units(
-            self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
-            use_checkpoint=use_ckpt,
-            step_context=lambda index=None: self._adapter_scope("decoder", index),
-            checkpoint_keep_layers=(
-                self._checkpoint_keep_layers(len(raw) * max((len(u) for u in raw), default=0))
-                if use_ckpt else 0
-            ),
-        )
-        memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
+        if missing:
+            raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
+            use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
+            fine_kv = prefill_units(
+                self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
+                use_checkpoint=use_ckpt,
+                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                checkpoint_keep_layers=(
+                    self._checkpoint_keep_layers(len(raw) * max(map(len, raw))) if use_ckpt else 0
+                ),
+            )
+            memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
         columns, remaining = [], []
@@ -575,21 +575,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         q = self._embed(ids)
         return torch.cat((self.m4.mem_end, q)) if self.m4.wrap_memory else q
 
+    def _latent_prefix(self, prefix, previous):
+        latent = self.m6.weight
+        if previous is not None:
+            latent = latent + self.m7(previous[0])
+            if self.config.model.expansion.latent_update == "overwrite":
+                prefix = prefix[:-len(latent)]
+        return torch.cat((prefix, latent))
+
     def _decision(self, memory, expanded, prefix, previous, use_latent=True):
         if not self._has_latent_controller:
             raise RuntimeError("_decision requires a latent controller")
         expansion = self.config.model.expansion
         k = expansion.num_latent_tokens
         if use_latent:
-            latent = self.m6.weight
-            if previous is not None:
-                latent = latent + self.m7(previous[0])
-            base = (
-                prefix[:-k]
-                if previous is not None and expansion.latent_update == "overwrite"
-                else prefix
-            )
-            prefix = torch.cat((base, latent))
+            prefix = self._latent_prefix(prefix, previous)
         view = self._view(memory, expanded)
         if not torch.is_grad_enabled() and view.rotated_kv is None:
             view.rotated_kv = prepare_context_kv(self.decoder, view.units)
@@ -685,29 +685,30 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             score=True, action=action,
         )[0]
 
+    def _pad_prompts(self, prompts, ctx_lens):
+        dtype = self.decoder.embed_tokens.weight.dtype
+        if len(prompts) == 1:
+            return prompts[0][None].to(dtype), None
+        prompt = pad_sequence(prompts, batch_first=True, padding_side="left").to(dtype)
+        ctx_max, q_max = max(ctx_lens), prompt.size(1)
+        ctx_lengths = self._ids(ctx_lens)[:, None]
+        q_lengths = self._ids([len(row) for row in prompts])[:, None]
+        query_mask = torch.arange(q_max, device=self.device) >= q_max - q_lengths
+        context_mask = torch.arange(ctx_max, device=self.device) >= ctx_max - ctx_lengths
+        return prompt, torch.cat((context_mask, query_mask), dim=1)
+
     def _greedy_decode_batch(
         self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False, action=False,
     ):
         batch_size = len(prompts)
         budgets = [max_new_tokens] * batch_size if isinstance(max_new_tokens, int) else max_new_tokens
-        dtype = self.decoder.embed_tokens.weight.dtype
+        prompt, attention_mask = self._pad_prompts(prompts, ctx_lens)
         ctx_max = max(ctx_lens)
-        if batch_size == 1:
-            prompt = prompts[0][None].to(dtype)
-            attention_mask = None
-            cache_position = torch.arange(ctx_max, ctx_max + prompt.size(1), device=self.device)
+        cache_position = torch.arange(ctx_max, ctx_max + prompt.size(1), device=self.device)
+        if attention_mask is None:
             position_ids = cache_position[None]
         else:
-            prompt = pad_sequence(prompts, batch_first=True, padding_side="left").to(dtype)
-            q_max = prompt.size(1)
-            ctx_lengths = self._ids(ctx_lens)[:, None]
-            q_lengths = self._ids([len(row) for row in prompts])[:, None]
-            q_positions = torch.arange(q_max, device=self.device) - (q_max - q_lengths)
-            query_mask = q_positions >= 0
-            context_mask = torch.arange(ctx_max, device=self.device) >= ctx_max - ctx_lengths
-            attention_mask = torch.cat((context_mask, query_mask), dim=1)
-            position_ids = (ctx_lengths + q_positions).masked_fill(~query_mask, 0)
-            cache_position = torch.arange(ctx_max, ctx_max + q_max, device=self.device)
+            position_ids = (attention_mask.long().cumsum(-1)[:, ctx_max:] - 1).clamp_min(0)
 
         inputs = {"inputs_embeds": prompt}
         tokens = [[] for _ in prompts]
@@ -804,35 +805,29 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 self._view(memory, expanded), self._question(sample["question_ids"]), max_new_tokens,
             )]
 
+        return self.generate_from_memories(
+            self.prefill_memory_batch(samples, coarse_list, skip_sets=expanded_list),
+            samples, max_new_tokens, expanded_list,
+        )
+
+    @torch.inference_mode()
+    def prefill_memory_batch(self, samples, coarse, skip_sets=None):
+        """批量预填系统提示和粗块，多种读取方式共享同一份 Pre-RoPE KV。"""
         self._activate("decoder")
-        coarse_kv = {}
+        coarse_kv = [[None] * len(sample["chunks"]) for sample in samples]
         coarse_slots = (
-            (i, j, coarse_list[i][j])
-            for i, sample in enumerate(samples)
-            for j in range(len(sample["chunks"]))
-            if j not in expanded_list[i]
+            (i, j, slot)
+            for i, slots in enumerate(coarse)
+            for j, slot in enumerate(slots)
+            if skip_sets is None or j not in skip_sets[i]
         )
         while batch := list(islice(coarse_slots, 256)):
             caches = prefill_units(
                 self.decoder, [self.m4.coarse(c) for _, _, c in batch],
                 [self.m4.coarse_drop_prefix] * len(batch),
             )
-            coarse_kv.update(zip(((i, j) for i, j, _ in batch), caches, strict=True))
-            del caches
-        fine_kv = {}
-        fine_slots = (
-            (i, j, chunk.token_ids)
-            for i, sample in enumerate(samples)
-            for j, chunk in enumerate(sample["chunks"])
-            if j in expanded_list[i]
-        )
-        while batch := list(islice(fine_slots, 32)):
-            caches = prefill_units(
-                self.decoder, [self.m4.fine(self._embed(ids)) for _, _, ids in batch],
-                [self.m4.fine_drop_prefix] * len(batch),
-            )
-            fine_kv.update(zip(((i, j) for i, j, _ in batch), caches, strict=True))
-            del caches
+            for (i, j, _), cache in zip(batch, caches, strict=True):
+                coarse_kv[i][j] = cache
 
         systems = [tuple(sample.get("system_ids", ())) for sample in samples]
         system_kv = {}
@@ -843,30 +838,56 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     system = torch.cat((system, self.m4.mem_start))
                 system_kv[sys_ids] = prefill_units(self.decoder, [system])
 
-        unit_groups = [
-            [
-                *system_kv.get(sys_ids, ()),
-                *(
-                    fine_kv[(i, j)] if j in expanded_list[i] else coarse_kv[(i, j)]
-                    for j in range(len(sample["chunks"]))
-                ),
-            ]
-            for i, (sample, sys_ids) in enumerate(zip(samples, systems, strict=True))
+        return [
+            ContextMemory(
+                tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in sample["chunks"]),
+                system_kv.get(sys_ids, []), caches,
+                slots if isinstance(self.m8, SimilarityRouter) else None,
+                (0,) * len(caches), False,
+            )
+            for sample, sys_ids, slots, caches in zip(samples, systems, coarse, coarse_kv, strict=True)
         ]
-        del coarse_kv, fine_kv, system_kv
-        ctx_lens = [sum(unit[0][0].size(2) for unit in units) for units in unit_groups]
+
+    def _prefill_views(self, memories, expanded_sets):
+        # 各轮只预填新增的原文块。切换到真值视图时，仅保留仍需读取的展开块。
+        for memory, expanded in zip(memories, expanded_sets, strict=True):
+            for j in memory.expanded_kv.keys() - expanded:
+                del memory.expanded_kv[j]
+        missing = (
+            (memory, j)
+            for memory, expanded in zip(memories, expanded_sets, strict=True)
+            for j in sorted(expanded) if j not in memory.expanded_kv
+        )
+        while batch := list(islice(missing, 32)):
+            ids = [m.token_ids[j] for m, j in batch]
+            embedded = self._embed(torch.cat(ids)).split(list(map(len, ids)))
+            caches = prefill_units(
+                self.decoder, [self.m4.fine(block) for block in embedded],
+                [self.m4.fine_drop_prefix] * len(batch),
+            )
+            for (memory, j), cache in zip(batch, caches, strict=True):
+                memory.expanded_kv[j] = cache
+        return [
+            self._view(memory, expanded)
+            for memory, expanded in zip(memories, expanded_sets, strict=True)
+        ]
+
+    def _pad_contexts(self, views):
+        ctx_lens = [sum(unit[0][0].size(2) for unit in view.units) for view in views]
         ctx_max = max(ctx_lens)
         padded_kv = []
-        for row, (units, length) in enumerate(zip(unit_groups, ctx_lens, strict=True)):
+        for row, (view, length) in enumerate(zip(views, ctx_lens, strict=True)):
             if not length:
                 continue
-            rotated_kv = prepare_context_kv(self.decoder, units)
-            units.clear()
+            rotated_kv = prepare_context_kv(self.decoder, view.units)
+            view.units.clear()
+            if len(views) == 1:
+                return rotated_kv, ctx_lens
             if not padded_kv:
                 padded_kv = [
                     (
-                        k.new_zeros((len(samples), k.size(1), ctx_max, k.size(3))),
-                        v.new_zeros((len(samples), v.size(1), ctx_max, v.size(3))),
+                        k.new_zeros((len(views), k.size(1), ctx_max, k.size(3))),
+                        v.new_zeros((len(views), v.size(1), ctx_max, v.size(3))),
                     )
                     for k, v in rotated_kv
                 ]
@@ -874,13 +895,102 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 dst_k[row, :, -length:] = k[0]
                 dst_v[row, :, -length:] = v[0]
             del rotated_kv, k, v
+        return padded_kv, ctx_lens
+
+    def _decode_views(self, views, prompts, max_new_tokens):
+        padded_kv, ctx_lens = self._pad_contexts(views)
         cache = DynamicCache(padded_kv) if padded_kv else DynamicCache()
         del padded_kv
-
-        prompts = [self._question(sample["question_ids"]) for sample in samples]
         return self._greedy_decode_batch(
             prompts, max_new_tokens, self._stop_token_ids(), cache, ctx_lens, score=True,
         )
+
+    @torch.inference_mode()
+    def generate_from_memories(self, memories, samples, max_new_tokens, expanded_sets=None):
+        expanded = [set() for _ in samples] if expanded_sets is None else expanded_sets
+        views = self._prefill_views(memories, expanded)
+        del memories
+        prompts = [self._question(sample["question_ids"]) for sample in samples]
+        return self._decode_views(views, prompts, max_new_tokens)
+
+    def _decision_batch(self, memories, expanded_sets, prefixes):
+        views = self._prefill_views(memories, expanded_sets)
+        padded_kv, ctx_lens = self._pad_contexts(views)
+        prompts, mask = self._pad_prompts(prefixes, ctx_lens)
+        expansion = self.config.model.expansion
+        k = expansion.num_latent_tokens
+        rows = k if expansion.latent_readout != "last_token" else 1
+        # 粗块内容列随左填充右移。补齐的列只用于并行计算，选块前按实际块数截断。
+        ctx_max = max(ctx_lens)
+        columns = pad_sequence([
+            self._ids(view.columns) + (ctx_max - length)
+            for view, length in zip(views, ctx_lens, strict=True)
+        ], batch_first=True)
+        hidden, slices = suffix_forward(
+            self.decoder, (), prompts, self.router_layers,
+            torch.arange(prompts.size(1) - rows, prompts.size(1), device=self.device),
+            columns, rotated_kv=padded_kv, attention_mask=mask,
+        )
+        del padded_kv
+        z = hidden[:, -k:]
+        if isinstance(self.m8, InnerAttentionRouter):
+            scores = self.m8(slices, max(len(view.remaining) for view in views))
+        else:
+            scores = [
+                self.m8(z[i:i + 1], memory.coarse[view.remaining])[0]
+                for i, (memory, view) in enumerate(zip(memories, views, strict=True))
+            ]
+        full_scores = []
+        for score, view, memory in zip(scores, views, memories, strict=True):
+            full = score.new_full((len(memory.token_ids),), -torch.inf)
+            full[self._ids(view.remaining)] = score[:len(view.remaining)]
+            full_scores.append(full)
+        return z, full_scores, (self.m9(z).sigmoid() >= expansion.halt_threshold).tolist()
+
+    @torch.inference_mode()
+    def read_loop_batch(self, memories, samples, max_new_tokens=32):
+        """随停机缩小决策批次，所有样本保留最后的 latent 前缀并合批作答。"""
+        if not self._has_latent_controller:
+            raise RuntimeError("read_loop_batch requires a latent controller")
+        prefixes = [self._question(sample["question_ids"]) for sample in samples]
+        previous = [None] * len(samples)
+        expanded = [set() for _ in samples]
+        traces = [[] for _ in samples]
+        active = list(range(len(samples)))
+        max_rounds = self.config.model.expansion.max_rounds
+        for r in range(max_rounds):
+            for i in active:
+                prefixes[i] = self._latent_prefix(prefixes[i], previous[i])
+            # 终轮和已展开全部块的样本不再选块，作答前向会重读最后的前缀。
+            active = [i for i in active if len(expanded[i]) < len(memories[i].token_ids)]
+            if not active or r + 1 == max_rounds:
+                break
+            z, scores, stopped = self._decision_batch(
+                [memories[i] for i in active], [expanded[i] for i in active],
+                [prefixes[i] for i in active],
+            )
+            continuing = []
+            for row, i in enumerate(active):
+                if stopped[row]:
+                    continue
+                added = self._select(memories[i], expanded[i], scores[row])
+                if added:
+                    expanded[i].update(added)
+                    traces[i].append(added)
+                    previous[i] = z[row:row + 1]
+                    continuing.append(i)
+            active = continuing
+        views = self._prefill_views(memories, expanded)
+        decoded = self._decode_views(views, prefixes, max_new_tokens)
+        return [
+            {
+                "token_ids": ids, "logps": logps, "margins": margins,
+                "expansions": tuple(trace), "ecr": self._ecr(memory, selected),
+            }
+            for (ids, logps, margins), trace, memory, selected in zip(
+                decoded, traces, memories, expanded, strict=True,
+            )
+        ]
 
     @torch.no_grad()
     def read_loop(self, memory, question_ids, max_new_tokens=32):

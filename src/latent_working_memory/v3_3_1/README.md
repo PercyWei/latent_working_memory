@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261210 21:10:18 Asia/Shanghai
+最后修订时间：20261212 20:29:24 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -16,7 +16,7 @@
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
-| `evaluation/` | 独立评估 Stage 0 checkpoint。`lm` 记录写入几何、交错续写和 AE 重构指标，`qa` 评估单一 `causal` 读取模式的零展开问答，`dashboard` 在本地比较各 run 的评估指标、逐样本重构和逐题回答。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B，`judge` 逐题判分，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
@@ -69,7 +69,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 
 ## 推理与计量
 
-Stage 0 的零展开 QA 将粗表示与 ChatML 拼成单一因果前缀，由 `eval_qa.sh` 生成 `causal` 指标并在 `dashboard.sh` 中展示。Stage A 起使用 Block Attention 预填，Stage B、Stage B-Explicit 和 Stage C 支持循环读取。
+Stage 0 的零展开 QA 将粗表示与 ChatML 拼成单一因果前缀，由 `eval_qa.sh` 生成 `causal` 指标并在 `dashboard.sh` 中展示。Stage A 起使用 Block Attention 预填。Stage A 的独立评估包括零展开和真值展开。Stage B 再增加自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。详情见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
 
 ```python
 import torch
@@ -80,6 +80,6 @@ with torch.inference_mode():
     result = model.read_loop(memory, question_ids, max_new_tokens=32)
 ```
 
-同一份 memory 可用于同一模型版本下的多个问题。每个问题从零展开开始，`expansions` 依次记录每轮新增的块。显式分支用 `prefill_memory(..., explicit=True)` 生成带编号的粗块，再调 `explicit_read_loop`，返回答案文本和动作终止状态。解码采用贪心选词，每个生成步重算当前短后缀。
+同一份 memory 可用于同一模型版本下的多个问题。每个问题从零展开开始，`expansions` 依次记录每轮新增的块。显式分支用 `prefill_memory(..., explicit=True)` 生成带编号的粗块，再调 `explicit_read_loop`，返回答案文本和动作终止状态。答案生成采用贪心解码并增量复用 KV 缓存。
 
 ECR 分子为原历史 token 数。分母按本次视图计算，包含系统前缀、可见的包裹 token 和编号、未展开的粗块以及展开原文。问题、latent token 和生成答案属于读取后缀。ephemeral sink 的 KV 在块预填后丢弃，分母按保留的 KV 和记忆结束 token 计数。`model.expansion` 的展开数和最低 ECR 约束当前问题的选择。`compute.max_cached_expanded` 限制可跨次复用的原文 KV 数，超出容量的块再次读取时会局部重算。

@@ -102,6 +102,7 @@ def prefill_units(
         mask = hidden.new_full((hidden.size(1), hidden.size(1)), -torch.inf).triu(1)[None, None]
     caches = [[] for _ in units]
     copy_cache = not torch.is_grad_enabled()
+    uniform = copy_cache and len(units) > 1 and len(set(spans)) == 1
     ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
         last = index + 1 == len(decoder.layers)
@@ -129,11 +130,19 @@ def prefill_units(
             if use_checkpoint and index < ckpt_until
             else layer_step(hidden)
         )
-        for row, (start, end) in enumerate(spans):
-            key = k_pre[row : row + 1, :, start:end]
-            value = v[row : row + 1, :, start:end]
-            # 推理时释放 ephemeral sink 和 padding 的底层存储。
-            caches[row].append((key.clone(), value.clone()) if copy_cache else (key, value))
+        if uniform:
+            # 等长粗块整批移除 sink，每层只需两次拷贝，避免逐块启动 CUDA 内核。
+            start, end = spans[0]
+            keys = k_pre[:, :, start:end].contiguous().split(1)
+            values = v[:, :, start:end].contiguous().split(1)
+            for cache, key, value in zip(caches, keys, values, strict=True):
+                cache.append((key, value))
+        else:
+            for row, (start, end) in enumerate(spans):
+                key = k_pre[row : row + 1, :, start:end]
+                value = v[row : row + 1, :, start:end]
+                # 推理时释放 ephemeral sink 和 padding 的底层存储。
+                caches[row].append((key.clone(), value.clone()) if copy_cache else (key, value))
     return [tuple(layers) for layers in caches]
 
 
@@ -166,6 +175,7 @@ def suffix_forward(
     use_checkpoint=False,
     step_context=_null_step_context,
     checkpoint_keep_layers: int = 0,
+    attention_mask=None,
 ):
     """短后缀读取共享上下文。列偏置只作用于 context，路由概率保留完整分母。"""
     hidden = suffix.to(decoder.embed_tokens.weight.dtype)
@@ -179,23 +189,31 @@ def suffix_forward(
         cosine, sine = decoder.rotary_emb(hidden, positions[None])
         suffix_cos, suffix_sin = cosine[:, context_length:], sine[:, context_length:]
         context_cos, context_sin = cosine[:, None, :context_length], sine[:, None, :context_length]
-    else:
+    elif attention_mask is None:
         suffix_cos, suffix_sin = decoder.rotary_emb(hidden, positions[None, context_length:])
+    else:
+        # 批量推理时上下文和问题分别左填充。RoPE 使用每条样本实际可见的位置。
+        suffix_positions = attention_mask.long().cumsum(-1)[:, context_length:] - 1
+        suffix_cos, suffix_sin = decoder.rotary_emb(hidden, suffix_positions.clamp_min(0))
     bias = None if context_bias is None else F.pad(context_bias.float(), (0, length))
     backend = decoder.config._attn_implementation
-    offset_sdpa_mask = backend == "sdpa" and context_length > 0 and length > 1
+    offset_sdpa_mask = backend == "sdpa" and (
+        (context_length > 0 and length > 1) or attention_mask is not None
+    )
     future = None
     if bias is not None or router_layers or backend == "eager" or offset_sdpa_mask:
         future = positions[None, :] > positions[context_length:, None]
-    mask = None
+    mask = attention_mask
     is_causal = backend == "flash_attention_2" or (backend == "sdpa" and context_length == 0)
     if bias is None:
         interface = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
-        if backend == "eager":
-            mask = hidden.new_zeros((1, 1, length, len(positions))).masked_fill_(future, -torch.inf)
-        elif offset_sdpa_mask:
+        if backend == "eager" or offset_sdpa_mask:
             # 带上下文的 SDPA 需要右下对齐掩码。
             mask = ~future[None, None]
+            if attention_mask is not None:
+                mask = mask & attention_mask[:, None, None, :]
+            if backend == "eager":
+                mask = hidden.new_zeros(mask.shape).masked_fill_(~mask, -torch.inf)
     slices = {}
     ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
@@ -238,8 +256,17 @@ def suffix_forward(
                         q_r = q[:, :, readout_rows, :].unflatten(1, groups)
                         r_scores = torch.einsum("bhgqd,bhkd->bhgqk", q_r.float(), k.float())
                         r_scores = r_scores * attention.scaling
-                        r_probs = r_scores.masked_fill(future[readout_rows], -torch.inf).softmax(-1)
-                        router_slice = r_probs.flatten(1, 2)[..., coarse_columns]
+                        invalid = future[readout_rows]
+                        if attention_mask is not None:
+                            invalid = invalid | ~attention_mask[:, None, None, None, :]
+                        r_probs = r_scores.masked_fill(invalid, -torch.inf).softmax(-1).flatten(1, 2)
+                        if coarse_columns.ndim == 1:
+                            router_slice = r_probs[..., coarse_columns]
+                        else:
+                            columns = coarse_columns[:, None, None, :].expand(
+                                -1, r_probs.size(1), r_probs.size(2), -1,
+                            )
+                            router_slice = r_probs.gather(-1, columns)
                 next_hidden = _finish_layer(layer, h, attended)
                 return (next_hidden, router_slice) if route else next_hidden
 

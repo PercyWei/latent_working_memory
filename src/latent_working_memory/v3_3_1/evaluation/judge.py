@@ -1,19 +1,20 @@
 """为已完成的 QA 评估计算 Judge Accuracy。"""
 
 import argparse
-from collections import defaultdict
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
-import re
 
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer, judge_system_prompt
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
 
+from ..scoring import summarize_qa_groups
 
-VIEW_ORDER = ("zero_expand", "gold_expand")
+
+VIEW_ORDER = ("zero_expand", "gold_expand", "adaptive_expand")
 JUDGE_BENCHMARK = "musique"
 
 
@@ -69,7 +70,12 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
         if len({(row["source"], row["id"]) for row in details}) != total:
             raise ValueError(f"{directory}: details contain duplicate (source, id) pairs")
 
-        views = VIEW_ORDER if any("gold_expand_prediction" in row for row in details) else VIEW_ORDER[:1]
+        if any("adaptive_expand_prediction" in row for row in details):
+            views = VIEW_ORDER
+        elif any("gold_expand_prediction" in row for row in details):
+            views = VIEW_ORDER[:2]
+        else:
+            views = VIEW_ORDER[:1]
         for view in views:
             if any(f"{view}_prediction" not in row for row in details):
                 raise ValueError(f"{directory}: details lack {view}_prediction for one or more questions")
@@ -114,18 +120,7 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
             return row
 
         score_pending(total, rows, details_path, f"v3_3_1:{directory.name}", concurrency, judge_row)
-        by_source = defaultdict(list)
-        by_hops = defaultdict(list)
-        for row in rows.values():
-            by_source[row["source"]].append(row)
-            if match := re.match(r"^([234])hop", row["id"]):
-                by_hops[match[1]].append(row)
-        result = {
-            **config, "overall": _summarize(rows.values(), views),
-            "by_source": {source: _summarize(group, views) for source, group in sorted(by_source.items())},
-        }
-        if sum(map(len, by_hops.values())) == total:
-            result["by_hops"] = {hops: _summarize(group, views) for hops, group in sorted(by_hops.items())}
+        result = {**config, **summarize_qa_groups(rows.values(), partial(_summarize, views=views))}
         write_json(summary_path, result)
         return result
 
