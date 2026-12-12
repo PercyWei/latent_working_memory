@@ -756,15 +756,17 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     @torch.inference_mode()
     def causal_generate_batch(
-        self, samples, coarse_list, max_new_tokens=32, *, score=True,
+        self, samples, coarse_list, max_new_tokens=32, *, expanded_sets=None, score=True,
     ) -> list[tuple[list[int], list[float], list[float]]]:
         if not samples:
             return []
         if max_new_tokens < 1:
             return [([], [], []) for _ in samples]
+        if expanded_sets is None:
+            expanded_sets = [()] * len(samples)
         prompts = [
-            self._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse)[0]
-            for sample, coarse in zip(samples, coarse_list, strict=True)
+            self._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse, expanded)[0]
+            for sample, coarse, expanded in zip(samples, coarse_list, expanded_sets, strict=True)
         ]
         try:
             with self.backbone.disable_adapter():
@@ -1108,7 +1110,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return sum(len(c.token_ids) for start, end in raw_spans for c in chunks[start:end])
         raise ValueError("stage 0 requires ntp or ae")
 
-    def _stage0_inputs(self, sample, coarse):
+    def _stage0_inputs(self, sample, coarse, expanded=()):
         chunks = sample["chunks"]
         segments = []
         labels = []
@@ -1149,8 +1151,17 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if len(coarse) != len(chunks):
                 raise ValueError("coarse length does not match chunks")
             append(self._embed(sample.get("system_ids", ())))
-            if len(coarse):
-                append_coarse_span(coarse)
+            # 真值展开沿用 Stage 0 的交错格式，只在连续粗块两侧加记忆边界。
+            start = 0
+            for j in sorted(expanded):
+                if not 0 <= j < len(chunks):
+                    raise ValueError("expanded chunk index out of range")
+                if start < j:
+                    append_coarse_span(coarse[start:j])
+                append(self._embed(chunks[j].token_ids))
+                start = j + 1
+            if start < len(coarse):
+                append_coarse_span(coarse[start:])
             append(self._embed(sample["question_ids"]))
             append(self._embed(sample["answer_ids"]), sample["answer_ids"])
         return torch.cat(segments).to(self.decoder.embed_tokens.weight.dtype), torch.cat(labels)

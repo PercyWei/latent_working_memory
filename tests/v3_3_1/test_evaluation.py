@@ -262,10 +262,14 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert list(summary["by_source"]) == ["hotpotqa", "musique"]
     details = read_rows(output / "details.jsonl")
     assert [detail["id"] for detail in details] == ["m1", "h1"]
-    metrics = ("zero_expand_em", "zero_expand_f1", "zero_expand_confidence", "zero_expand_margin")
+    metrics = {
+        f"{view}_{metric}" for view in ("zero_expand", "gold_expand")
+        for metric in ("em", "f1", "confidence", "margin", "ecr")
+    }
     for detail in details:
         assert detail.keys() == {
-            "index", "id", "source", "question", "references", "zero_expand_prediction", *metrics,
+            "index", "id", "source", "question", "references", "num_chunks", "evidence_chunks",
+            "zero_expand_prediction", "gold_expand_prediction", *metrics,
         }
         group = summary["by_source"][detail["source"]]
         assert group == {
@@ -280,9 +284,9 @@ def test_qa_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
         },
     })
     qualitative = (output / "qualitative.md").read_text(encoding="utf-8")
-    assert qualitative.count("\n生成\n\n<pre>") == 2
     for detail in details:
-        assert f"\n生成\n\n<pre>{escape(detail['zero_expand_prediction'])}</pre>" in qualitative
+        assert f"\n零展开生成\n\n<pre>{escape(detail['zero_expand_prediction'])}</pre>" in qualitative
+        assert f"\n真值展开生成\n\n<pre>{escape(detail['gold_expand_prediction'])}</pre>" in qualitative
 
     ext_output = step_dir / "musique-dev-ext"
     assert qa.main([*common, "--data", str(ext)]) == ext_output
@@ -458,7 +462,6 @@ def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch)
 def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_model, monkeypatch):
     checkpoint = request.getfixturevalue(checkpoint_fixture)
     _, tokenizer, _ = local_model
-    has_gold = checkpoint_fixture == "stage_a_checkpoint"
     question_ids = ["4hop__0", "2hop__1", "3hop__2"]
     data = tmp_path / "musique_ans_v1.0_dev.jsonl"
     write_rows(data, [
@@ -493,8 +496,7 @@ def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_
     monkeypatch.setattr(judge, "judge_answer", judge_answer)
     output = qa.main(["--checkpoint", str(checkpoint), "--data", str(data), "--device", "cpu"])
     expected_calls = [(question_id, "Cairo") for question_id in question_ids]
-    if has_gold:
-        expected_calls.extend((question_id, "Paris") for question_id in question_ids[1:])
+    expected_calls.extend((question_id, "Paris") for question_id in question_ids[1:])
     assert sorted(calls) == sorted(expected_calls)
     assert {path.name for path in output.iterdir()} == {
         "summary.json", "details.jsonl", "qualitative.md",
@@ -508,28 +510,21 @@ def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_
     ]
     assert all(row["zero_expand_judge_correct"] is True for row in details)
     assert all(row["zero_expand_judge_reason"] == "Graded Cairo." for row in details)
-    if has_gold:
-        assert [row["gold_expand_judge_correct"] for row in details] == [True, False, False]
-        assert details[0]["gold_expand_judge_reason"] == details[0]["zero_expand_judge_reason"]
-    else:
-        assert all("gold_expand_judge_correct" not in row for row in details)
+    assert [row["gold_expand_judge_correct"] for row in details] == [True, False, False]
+    assert details[0]["gold_expand_judge_reason"] == details[0]["zero_expand_judge_reason"]
 
     config = json.loads((output / "judge_config.json").read_text(encoding="utf-8"))
     summary = json.loads((output / "judge_summary.json").read_text(encoding="utf-8"))
     assert config == {
         "task": "qa", "benchmark": "musique", "model": JUDGE_MODEL, **JUDGE_OPTIONS,
         "system_prompt": judge_system_prompt("musique"),
-        "views": ["zero_expand", "gold_expand"] if has_gold else ["zero_expand"],
+        "views": ["zero_expand", "gold_expand"],
         "details_sha256": hashlib.sha256((output / "details.jsonl").read_bytes()).hexdigest(),
     }
     assert {key: summary[key] for key in config} == config
-    overall = {"samples": 3, "zero_expand_judge_acc": 1.0}
-    one_question = {"samples": 1, "zero_expand_judge_acc": 1.0}
-    other_source = {"samples": 2, "zero_expand_judge_acc": 1.0}
-    if has_gold:
-        overall["gold_expand_judge_acc"] = 1 / 3
-        one_question["gold_expand_judge_acc"] = 1.0
-        other_source["gold_expand_judge_acc"] = 0.0
+    overall = {"samples": 3, "zero_expand_judge_acc": 1.0, "gold_expand_judge_acc": 1 / 3}
+    one_question = {"samples": 1, "zero_expand_judge_acc": 1.0, "gold_expand_judge_acc": 1.0}
+    other_source = {"samples": 2, "zero_expand_judge_acc": 1.0, "gold_expand_judge_acc": 0.0}
     assert summary["overall"] == overall
     assert list(summary["by_source"]) == ["musique", "musique-dev-ext"]
     assert summary["by_source"] == {"musique": one_question, "musique-dev-ext": other_source}

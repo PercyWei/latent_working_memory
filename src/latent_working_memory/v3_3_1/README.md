@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261212 20:29:24 Asia/Shanghai
+最后修订时间：20261213 00:52:56 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -69,7 +69,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 
 ## 推理与计量
 
-Stage 0 的零展开 QA 将粗表示与 ChatML 拼成单一因果前缀，由 `eval_qa.sh` 生成 `causal` 指标并在 `dashboard.sh` 中展示。Stage A 起使用 Block Attention 预填。Stage A 的独立评估包括零展开和真值展开。Stage B 再增加自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。详情见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
+独立 QA 评估在 Stage 0、A、B 均包含零展开与真值展开。Stage 0 将粗表示、展开的证据原文和 ChatML 拼成单一因果前缀，使用冻结的基座解码。Stage A 起使用 Block Attention 预填和 decoder LoRA。Stage B 再增加自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。详情见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
 
 ```python
 import torch

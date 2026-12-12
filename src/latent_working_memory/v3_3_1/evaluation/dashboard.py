@@ -290,6 +290,26 @@ def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65)
     return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
 
 
+def _chart_legend(entries, run_indices):
+    # 图例按阶段和池化方式排序，颜色仍按全部运行的固定索引分配。
+    pooling_order = {"gist": 0, "mean_pool": 1}
+
+    def order(entry):
+        pooling = entry["summary"]["config"].get("encoding", {}).get("pooling_type")
+        return entry["stage"] or "", pooling_order.get(pooling, 2), natural_key(entry["run_name"])
+
+    groups = {}
+    colors = {}
+    for entry in sorted(entries, key=order):
+        name = entry["run_name"]
+        groups.setdefault(entry["stage"], []).append(name)
+        colors[name] = run_color(run_indices[name])
+    return {
+        "series_field": "run", "colors": colors, "legend_groups": list(groups.values()),
+        "legend_max_cols": max(map(len, groups.values())),
+    }
+
+
 def _stats(entry, source=None, hops=None):
     key, group = ("by_hops", hops) if hops is not None else ("by_source", source)
     summary = entry["summary"]
@@ -349,24 +369,36 @@ def _metric_tooltip(percent):
     ]
 
 
-def _bar_chart(title, rows, colors, categories, percent=False, references=(), height=230):
-    st.markdown(f"**{title}**")
+def _bar_chart(title, rows, legend, categories, percent=False, references=(), height=230, compact=False):
+    if not compact:
+        st.markdown(f"**{title}**")
     if not rows:
         st.caption("当前范围暂无可绘制的指标。")
         return
+    x = {
+        "field": "category", "type": "nominal", "sort": list(categories),
+        "axis": {"title": None, "labelAngle": 0},
+    }
+    if compact or len(legend["legend_groups"]) > 1:
+        render_vega_chart(rows, interactive_bar_chart_spec(
+            **legend, x=x, y=_y_encoding(rows, percent), y_references=references,
+            tooltip=_metric_tooltip(percent), description=title, height=height,
+        ))
+        return
+    colors = legend["colors"]
     domain = list(colors)
     position = {
-        "x": grouped_bar_x_encoding({
-            "field": "category", "type": "nominal", "sort": list(categories),
-            "axis": {"title": None, "labelAngle": 0},
-        }),
+        "x": grouped_bar_x_encoding(x),
         "xOffset": grouped_bar_x_offset_encoding({"field": "run", "type": "nominal", "sort": domain}),
         "y": _y_encoding(rows, percent),
     }
     color = {
         "field": "run", "type": "nominal",
         "scale": {"domain": domain, "range": list(colors.values())},
-        "legend": {"orient": "top", "title": None, "values": domain, "labelLimit": 0},
+        "legend": {
+            "orient": "top", "direction": "horizontal", "title": None,
+            "values": domain, "labelLimit": 0,
+        },
     }
     tooltip = _metric_tooltip(percent)
     render_vega_chart(rows, {
@@ -393,7 +425,7 @@ def _bar_chart(title, rows, colors, categories, percent=False, references=(), he
     })
 
 
-def _trend_chart(title, rows, colors, percent=False, references=()):
+def _trend_chart(title, rows, legend, percent=False, references=()):
     st.markdown(f"**{title}**")
     if not rows:
         st.caption("当前范围暂无可绘制的指标。")
@@ -403,8 +435,7 @@ def _trend_chart(title, rows, colors, percent=False, references=()):
             x={"field": "step", "type": "quantitative", "title": "Checkpoint step",
                "scale": {"zero": False}, "axis": {"format": "d", "tickMinStep": 1}},
             y=_y_encoding(rows, percent),
-            colors=colors,
-            series_field="run",
+            **legend,
             tooltip=_metric_tooltip(percent),
             y_references=references,
         ),
@@ -422,43 +453,43 @@ def _source_scope(sources, key, label="查看范围"):
     )
 
 
-def _render_trend_grid(history, specs, colors, *, source=None, columns=2):
+def _render_trend_grid(history, specs, legend, *, source=None, columns=2):
     for start in range(0, len(specs), columns):
         for column, (metric, title, percent, references) in zip(
             st.columns(columns), specs[start : start + columns], strict=False
         ):
             with column:
                 rows = _metric_points(history, {metric: title}, source=source)
-                _trend_chart(title, rows, colors, percent=percent, references=references)
+                _trend_chart(title, rows, legend, percent=percent, references=references)
 
 
-def _render_lm_charts(entries, colors, history):
+def _render_lm_charts(entries, legend, history):
     sources = _sources(history or entries)
     output_id = entries[0]["output_id"]
     with st.container(border=True):
         st.subheader("质量与损失")
         source = _source_scope(sources, f"lm-quality-source:{output_id}")
         if history:
-            _render_trend_grid(history, LM_QUALITY_LOSS_TRENDS, colors, source=source)
+            _render_trend_grid(history, LM_QUALITY_LOSS_TRENDS, legend, source=source)
         else:
             _bar_chart("恢复率与 AE 质量", _metric_points(entries, LM_QUALITY, source=source),
-                       colors, LM_QUALITY.values(), percent=True, references=(0, 1))
+                       legend, LM_QUALITY.values(), percent=True, references=(0, 1))
             _bar_chart("损失对比（NLL，越低越好）", _metric_points(entries, LM_LOSSES, source=source),
-                       colors, LM_LOSSES.values())
+                       legend, LM_LOSSES.values())
 
     with st.container(border=True):
         st.subheader("写入几何")
         source = _source_scope(sources, f"lm-geometry-source:{output_id}")
         if history:
-            _render_trend_grid(history, LM_GEOMETRY_TRENDS, colors, source=source)
+            _render_trend_grid(history, LM_GEOMETRY_TRENDS, legend, source=source)
         else:
             for column, (title, metrics, references) in zip(st.columns(3), LM_GEOMETRY, strict=True):
                 with column:
-                    _bar_chart(title, _metric_points(entries, metrics, source=source), colors, metrics.values(),
+                    _bar_chart(title, _metric_points(entries, metrics, source=source), legend, metrics.values(),
                                references=references, height=165)
 
 
-def _render_qa_charts(entries, colors, history):
+def _render_qa_charts(entries, legend, history):
     displayed = history or entries
     output_id = entries[0]["output_id"]
     present = {metric for entry in displayed for metric in _stats(entry)}
@@ -491,12 +522,12 @@ def _render_qa_charts(entries, colors, history):
                     (f"{v}_{metric}", f"{QA_VIEWS[v]} {QA_METRICS[metric]}", metric != "ecr", ())
                     for v in views if f"{v}_{metric}" in present
                 ]
-                _render_trend_grid(history, specs, colors, source=source, columns=len(specs))
+                _render_trend_grid(history, specs, legend, source=source, columns=len(specs))
                 return
             for metrics in [*scores, *confidence, ecr]:
                 if metrics:
                     specs = [(metric, label, metrics is not ecr, ()) for metric, label in metrics.items()]
-                    _render_trend_grid(history, specs, colors, source=source, columns=len(metrics))
+                    _render_trend_grid(history, specs, legend, source=source, columns=len(metrics))
             return
 
         has_judge = any(metric.endswith("_judge_acc") for metric in present)
@@ -505,24 +536,18 @@ def _render_qa_charts(entries, colors, history):
         if adaptive:
             # 三种读取模式共享质量图，量纲不同的 ECR 和辅助诊断汇入下方表格。
             scores = {k: v.removesuffix(" Acc") for k, v in scores.items()}
-            rows = _metric_points(entries, scores, source=source)
-            if rows:
-                render_vega_chart(rows, interactive_bar_chart_spec(
-                    x={"field": "category", "type": "nominal", "sort": list(scores.values()),
-                       "axis": {"title": None, "labelAngle": 0}},
-                    y=_y_encoding(rows, True), colors=colors, series_field="run",
-                    tooltip=_metric_tooltip(True), description=title, height=220,
-                ))
+            _bar_chart(title, _metric_points(entries, scores, source=source),
+                       legend, scores.values(), percent=True, height=220, compact=True)
             return
 
         confidence = {k: v for group in confidence for k, v in group.items()}
         _bar_chart(title, _metric_points(entries, scores, source=source),
-                   colors, scores.values(), percent=True)
+                   legend, scores.values(), percent=True)
         _bar_chart("置信度与边际（Confidence / Margin）", _metric_points(entries, confidence, source=source),
-                   colors, confidence.values(), percent=True)
+                   legend, confidence.values(), percent=True)
         if ecr:
             _bar_chart("有效压缩率（ECR）", _metric_points(entries, ecr, source=source),
-                       colors, ecr.values(), percent=False)
+                       legend, ecr.values(), percent=False)
 
 
 def _select_entries_by_step(runs, *, key_prefix):
@@ -948,11 +973,11 @@ def main(argv=None):
     multiple_steps = any(len(by_step) > 1 for by_step in selected.values())
     latest = [by_step[max(by_step)] for by_step in selected.values()]
     history = [entry for by_step in selected.values() for entry in by_step.values()] if multiple_steps else []
-    colors = {name: run_color(run_indices[name]) for name in selected}
+    legend = _chart_legend(latest, run_indices)
     if task == "lm":
-        _render_lm_charts(latest, colors, history)
+        _render_lm_charts(latest, legend, history)
     else:
-        _render_qa_charts(latest, colors, history)
+        _render_qa_charts(latest, legend, history)
     _render_statistics(selected, task=task, output_id=output_id)
     if task == "lm":
         render_lm_samples(selected, output_id=output_id)

@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261213 00:23:56 Asia/Shanghai
+最后修订时间：20261213 00:52:56 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -93,7 +93,7 @@ data/
 | :--- | :--- | :--- |
 | Stage 0（训练与在线验证） | `data/v3-3-1/lm/{train,dev}.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.3（Stage 0）` |
 | Stage 0（独立 LM 评估） | `data/v3-3-1/lm/test.jsonl` | `3.4（独立 LM 测试集）` |
-| Stage 0（独立零展开 QA 评估） | `data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue-dev-ext 扩长评测集）` |
+| Stage 0（独立 QA 评估） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue 原版与扩长版）` |
 | Stage A（训练与在线验证） | 复用 `lm/{train,dev}.jsonl`，新增 `instruct/{train,dev}.jsonl` 与 `multihop-gold-qa/{train,dev}.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
 | Stage B / B-Explicit / Stage C | 复用 Stage A 数据，按需附加展开增益旁表。E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | `4.3（展开增益与动作轨迹）` |
 | 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为展开增益打分输入） | `3.3（可选：Pure-LOO）` |
@@ -279,11 +279,11 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.s
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。Stage 0 的 `summary.json` 中 `read_mode` 为 `causal`，每题保存一条生成结果。QA 默认以去掉扩展名的文件名作为 `output-id`。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。QA 默认以去掉扩展名的文件名作为 `output-id`。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
-本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
+本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh
@@ -378,7 +378,9 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.7 独立 QA 评估
 
-`eval_qa.sh` 按 checkpoint 阶段选择读取模式，固定每题的分块和问题提示。Stage 0 只做零展开。Stage A 和 B 采用 `block_prefill`，每题的两种对照都直接生成答案。Stage B 额外运行自主循环。
+`eval_qa.sh` 对 Stage 0、A、B 均执行零展开和真值展开，同题共享分块、粗表示和问题提示。Stage B 额外运行自主循环。
+
+Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时用原文 token 原位替换证据块，沿用预训练的交错格式，每段连续粗块按 `wrap_memory` 配置添加一对记忆边界。Stage A 和 B 使用 `block_prefill` 与 decoder LoRA。跨阶段的分数差异同时包含读取方式与训练的影响。
 
 | 模式 | 读取方式 |
 | --- | --- |
@@ -398,6 +400,6 @@ done
 
 每批结果写入 `details.rank<N>.jsonl`。全部进程完成后，按输入顺序合并为 `details.jsonl`。其中 `evidence_chunks` 为真值块，`adaptive_expand_expansions` 按轮记录新增块号，从 0 编号，空数组表示零轮作答。汇总按总体、来源和 MuSiQue 题目 ID 的 2/3/4 跳分组。看板把三种回答并列展示，分跳与路由诊断共用一张表。
 
-- 各模式报告 EM、F1、Confidence、Margin 和 Judge Accuracy。Stage A、B 还报告有效压缩率 ECR，按最终混合视图计算。零轮自主作答保留 latent 前缀，与直接零展开的输入不同。
+- 各模式报告 EM、F1、Confidence、Margin、Judge Accuracy 和有效压缩率 ECR。ECR 按最终混合视图计算，计入系统提示与实际使用的边界。零轮自主作答保留 latent 前缀，与直接零展开的输入不同。
 - 自主展开按逐题所选块并集与标注证据块的交集计算召回率、精确率和全部覆盖率，再对题目取平均。无证据标注时跳过两项召回统计，未展开时跳过精确率统计。平均展开轮数、平均展开块数、零轮率与达上限率均以全部题目为分母。最后一次决策必须作答，实际展开上限为 `max_rounds - 1`。
 - Judge 默认开启，同题相同预测只评分一次。若需将 GPU 推理和评分分开调度，推理加 `--no-llm-as-judge`，完成后执行 `bash src/latent_working_memory/v3_3_1/scripts/eval_qa_judge.sh --run-dir <结果目录>`。中断续评时加 `--resume`。同步到本地看板时一并复制 `judge_summary.json` 和 `judge_details.jsonl`。
