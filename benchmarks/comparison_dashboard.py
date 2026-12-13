@@ -185,7 +185,7 @@ def run_comparison(title, load_runs, scope_labels, score_panels, show_tables, sh
     try:
         available = prepare_runs(load_runs(paths.items()))
         for run in available:
-            if run["summary"]["benchmark"] not in scope_labels:
+            if run["scope"] not in scope_labels:
                 raise ValueError(f"{run['alias']} 的 benchmark 与当前看板不一致。")
     except (OSError, KeyError, ValueError) as error:
         st.error(f"无法比较评估结果。{error}")
@@ -194,7 +194,7 @@ def run_comparison(title, load_runs, scope_labels, score_panels, show_tables, sh
     st.caption("按方法、checkpoint / 模型及评估设置勾选；图表、统计表和逐题回答同步更新。")
     selected = []
     for scope, scope_label in scope_labels.items():
-        scope_runs = [run for run in available if run["summary"]["benchmark"] == scope]
+        scope_runs = [run for run in available if run["scope"] == scope]
         if not scope_runs:
             continue
         with st.container(border=True):
@@ -229,6 +229,6 @@ def run_comparison(title, load_runs, scope_labels, score_panels, show_tables, sh
         selected = [run for run in available if run["directory"] in selected_directories]
         with st.container(border=True):
             st.header("逐题结果")
-            if len({run["summary"]["benchmark"] for run in selected}) > 1:
+            if len({run["scope"] for run in selected}) > 1:
                 st.caption("对照上方各数据设置中已勾选运行的同一道题。")
             show_answers(selected)

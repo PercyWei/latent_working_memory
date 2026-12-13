@@ -112,6 +112,7 @@ def read_prefixes(model, caches, prefix_lengths, suffix_embeddings, budgets, eos
     mask = torch.cat((prefix_mask, query_mask), dim=1)
     pos = (lengths[:, None] + query_mask.long().cumsum(1) - 1).masked_fill_(~query_mask, 0)
     generated = [[] for _ in budgets]
+    stop_ids = (eos_id,) if isinstance(eos_id, int) else eos_id
     active = set(range(len(budgets)))
     consumed = width
     # 原始基座保留原生 LM forward 内的 logit 变换。部分架构提供只投影末位的接口。
@@ -132,7 +133,7 @@ def read_prefixes(model, caches, prefix_lengths, suffix_embeddings, budgets, eos
             if i not in active or consumed < pending_ends[i]:
                 continue
             generated[i].append(token)
-            reason = ("eos" if token == eos_id else
+            reason = ("eos" if token in stop_ids else
                       "max_new_tokens" if len(generated[i]) == budgets[i] else None)
             if reason:
                 complete(i, {"generated_token_ids": generated[i], "stop_reason": reason})

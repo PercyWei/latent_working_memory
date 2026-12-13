@@ -29,7 +29,7 @@ def _encode_document(history, questions, builder, model_window):
 
 class FullContextLoCoMo:
     def __init__(self, tokenizer, model, generation, model_window, device, mixed_precision=False,
-                 system_prompt=QA_SYSTEM_PROMPT, prefill_chunk_size=None):
+                 system_prompt=QA_SYSTEM_PROMPT, prefill_chunk_size=None, encode_document=_encode_document):
         self.tokenizer = tokenizer
         self.prompt = QAInputBuilder(tokenizer, qa_input_format(tokenizer), system_prompt)
         self.model = model
@@ -38,10 +38,11 @@ class FullContextLoCoMo:
         self.device = device
         self.mixed_precision = mixed_precision
         self.prefill_chunk_size = prefill_chunk_size
+        self.encode_document = encode_document
 
     @torch.no_grad()
     def prepare_contexts(self, documents):
-        encoded = [_encode_document(history, questions, self.prompt, self.model_window)
+        encoded = [self.encode_document(history, questions, self.prompt, self.model_window)
                    for history, questions in documents]
         ids = [torch.tensor(prefix, device=self.device) for prefix, _ in encoded]
         if self.device.type == "cuda":
@@ -77,7 +78,7 @@ class FullContextLoCoMo:
                           self.generation.eos_token_id, completed, native_logits=True)
 
 
-def load_adapter(settings, prefill_chunk_size=None):
+def load_adapter(settings, prefill_chunk_size=None, encode_document=_encode_document):
     device = torch.device("cuda", 0)
     tokenizer, model, generation = load_model(settings["model"], settings["seed"], device)
     if qa_input_format(tokenizer) != settings["input_format"]:
@@ -85,4 +86,4 @@ def load_adapter(settings, prefill_chunk_size=None):
     return FullContextLoCoMo(tokenizer, model, generation, settings["model_window"], device,
                             mixed_precision=settings["model"]["mixed_precision"],
                             system_prompt=settings.get("system_prompt", QA_SYSTEM_PROMPT),
-                            prefill_chunk_size=prefill_chunk_size)
+                            prefill_chunk_size=prefill_chunk_size, encode_document=encode_document)

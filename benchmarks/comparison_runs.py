@@ -59,6 +59,8 @@ def scope_name(summary):
         return "S"
     if benchmark == "longmemeval_oracle":
         return "Oracle"
+    if benchmark == "musique" and summary["settings"].get("input_variant") == "v331-ext":
+        return "dev-ext"
     if benchmark in ("qasper", "musique"):
         return summary["split"]
     return benchmark
@@ -75,6 +77,7 @@ def prepare_runs(runs):
         method = summary["method"]
         method_order.setdefault(method, len(method_order))
         item = {**run, "alias": run["label"], "method": method,
+                "scope": run.get("scope", summary["benchmark"]),
                 "checkpoint_id": checkpoint_id, "checkpoint": checkpoint,
                 "setting_sort": values, "setting": setting}
         prepared.append(item)

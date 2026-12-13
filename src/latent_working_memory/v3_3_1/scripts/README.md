@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261213 00:52:56 Asia/Shanghai
+最后修订时间：20261213 11:17:22 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -279,11 +279,13 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.s
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。QA 默认以去掉扩展名的文件名作为 `output-id`。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。MuSiQue 原版 `musique_ans_v1.0_dev.jsonl` 的默认 `output-id` 为 `musique_dev`。其他 QA 数据默认取去掉扩展名的文件名。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
 本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
+
+扫描默认根目录时，看板也会读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下的[同题 Full Context 基线](../../full_context/README.md#4-musique-ans)。`official` 对应 `musique_dev`，`v331-ext` 对应 `musique-dev-ext`，两者都要求 seed 42、生成上限 32。基线用灰色标识，全文按无压缩记为 1×，不占用 checkpoint 步数。指定其他路径时，可通过同一 `--input` 同时传入训练 run 和基线结果目录。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh
@@ -387,6 +389,9 @@ Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时�
 | `zero_expand` | 仅读取粗表示 |
 | `gold_expand` | 一次性展开全部标注证据块，作为阅读能力对照 |
 | `adaptive_expand` | 从空集起步，基于问题、上下文和 latent 状态自主选块、停机、作答。推理时不提供真值证据索引和参考答案 |
+
+- **原版 `musique_dev`** 采用[公共 MuSiQue 协议](../../../../benchmarks/musique/README.md#评估约定)，全部候选按官方顺序拼接，分块前不筛选、不重排。超出正文预算时直接报错。分块完成后才映射真值证据，用于真值展开和指标计算。
+- **扩长版 `musique-dev-ext`** 保留支撑段优先的选段和证据分散策略，按配置种子加题目原始序号确定段落排列。
 
 以下示例对原始和扩长的 MuSiQue 各评估完整 2,417 题。上下文预算为 32,768 token，答案最多生成 32 个 token。`--batch-size` 按单卡计，长上下文需要为原文块和批内最长混合视图的 KV 预留显存。
 

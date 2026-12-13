@@ -407,41 +407,31 @@ def test_qa_main_native_musique_jsonl(tmp_path, stage_a_checkpoint, monkeypatch)
         }
         for i in range(2)
     ]
-    prepared_rows = [
-        {
-            "id": row["id"],
-            "source": "musique",
-            "question": row["question"],
-            "answer": row["answer"],
-            "answer_aliases": row["answer_aliases"],
-            "paragraphs": [{"title": p["title"], "text": p["paragraph_text"]} for p in row["paragraphs"]],
-            "native_paragraph_count": len(row["paragraphs"]),
-            "supporting_indices": [1, 2],
-            "hop_order": [1, 2],
-        }
-        for row in native_rows
-    ]
     native_data = tmp_path / "musique_ans_v1.0_dev.jsonl"
-    prepared_data = tmp_path / "multihop-gold-qa/dev.jsonl"
-    prepared_data.parent.mkdir(parents=True, exist_ok=True)
     write_rows(native_data, native_rows)
-    write_rows(prepared_data, prepared_rows)
+    contexts = []
+    encode = MemoryCoupledLatentLoopModel.encode_chunks_batch
 
+    def record_context(model, chunk_groups):
+        for chunks in chunk_groups:
+            contexts.append(model.tokenizer.decode([token for chunk in chunks for token in chunk.token_ids]))
+        return encode(model, chunk_groups)
+
+    monkeypatch.setattr(MemoryCoupledLatentLoopModel, "encode_chunks_batch", record_context)
     common = [
         "--checkpoint", str(stage_a_checkpoint), "--device", "cpu", "--max-new-tokens", "5",
         "--no-llm-as-judge",
     ]
     native_out = qa.main([*common, "--data", str(native_data)])
-    prepared_out = qa.main([*common, "--data", str(prepared_data), "--output-id", "prepared-ref"])
 
-    assert native_out == tmp_path / "stage-a-run/eval/global_step_3/musique_ans_v1.0_dev"
+    assert native_out == tmp_path / "stage-a-run/eval/global_step_3/musique_dev"
     native_summary = assert_products(native_out, "qa", "# QA 生成样例\n\n")
-    prepared_summary = assert_products(prepared_out, "qa", "# QA 生成样例\n\n")
     assert native_summary["by_source"].keys() == {"musique"}
-    assert native_summary["overall"] == pytest.approx(prepared_summary["overall"], rel=1e-5, abs=1e-5)
-    assert read_rows(native_out / "details.jsonl") == pytest.approx(
-        read_rows(prepared_out / "details.jsonl"), rel=1e-5, abs=1e-5,
-    )
+    assert contexts == [
+        "Title: Distractor\nUnrelated note.\n\nTitle: Fact A\nLandmark is by the Nile.\n\n"
+        "Title: Fact B\nThe Nile passes through Cairo."
+    ] * len(native_rows)
+    assert all(row["evidence_chunks"] for row in read_rows(native_out / "details.jsonl"))
 
     def reject_model_load(*args, **kwargs):
         pytest.fail("model loaded before input validation")

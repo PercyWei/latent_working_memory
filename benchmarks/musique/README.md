@@ -2,7 +2,7 @@
 
 创建时间：20261127 15:58:00 Asia/Shanghai
 
-最后修订时间：20261204 00:05:00 Asia/Shanghai
+最后修订时间：20261213 11:17:22 Asia/Shanghai
 
 MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。本目录维护 MuSiQue-Ans v1.0 的读取、答案生成调度、本地 Answer F1／EM 评分及结果展示。[原论文](https://aclanthology.org/2022.tacl-1.31/) · [官方仓库](https://github.com/StonyBrookNLP/musique)
 
@@ -14,14 +14,16 @@ MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。�
 
 - **数据范围**：使用 MuSiQue-Ans 开发集的全部可回答问题。划分选择见[公共 benchmark 指南](../README.md)。通过 `bash benchmarks/scripts/download_benchmarks.sh --benchmark musique` 下载原始数据至 `data/raw/musique/`，并自动在 `data/benchmarks/musique/` 下建立相对软链接。
 - **上下文**：按原始顺序拼接每题全部候选段落的标题和正文，以空行分隔，保留支持段落和干扰段落。dev 每题含 17–20 个段落。问题分解用于统计跳数，参考答案及别名用于评分。
-- **答案生成**：每题独立准备正文状态并贪心作答，默认最多生成 128 个新 token，提示要求仅输出简洁答案。各题上下文准备和回答可按批并行执行。
+- **答案生成**：每题独立准备正文状态并贪心作答，提示要求仅输出简洁答案。各题上下文准备和回答可按批并行执行。
 - **续评方式**：沿用原数据、模型和生成设置，复用已完成并评分的逐题结果，补齐剩余问题。
+
+[Full Context](../../src/latent_working_memory/full_context/README.md#4-musique-ans) 与 v3.3.1 统一使用 32 个新 token 的默认生成上限和同一套问答提示。原版 `musique_dev` 按官方顺序拼接 `Title: <标题>\n<正文>`，段间用两个换行符分隔，真值证据不参与选段和排列。扩长版 `musique-dev-ext` 复用 v3.3.1 的选段和证据分散策略。看板按评估集分别核对数据指纹、展示汇总，按题号、问题与参考答案对齐逐题结果。
 
 ## 公共接口
 
 | 接口 | 约定 |
 |---|---|
-| `load_musique(split, data_dir)` | 按官方顺序读取问题、完整候选上下文、参考答案及跳数，保留原始题号 |
+| `load_musique(split, data_dir, input_variant="official")` | 默认按官方顺序读取完整候选正文，扩长版保留分卡前的行号和原始段落 |
 | `load_adapter(settings)` | 根据方法配置加载模型，返回实现 `DocumentAdapter` 的适配器 |
 | `prepare_contexts(documents)` | 为本批每题的候选上下文准备独立状态。输入为 `(正文, 问题列表)`，每份正文对应当前一题，题目仅含推理所需信息 |
 | `answer_batch(states, questions, complete)` | 从各题对应的状态并行回答，完成一题即回调 `complete`，空回答按官方规则计分 |
@@ -37,7 +39,7 @@ MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。�
 | `--output-root` | 输出根目录，默认值由接入方提供 |
 | `--output-id` | 结果目录名，默认值见[产物与指标](#产物与指标) |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
-| `--max-new-tokens` | 每题最多生成的新 token 数，默认 `128` |
+| `--max-new-tokens` | 每题最多生成的新 token 数，Full Context 默认 `32`，其他接入方法默认 `128` |
 | `--no-llm-as-judge` | 跳过 Judge Accuracy，生成答案并计算官方 Answer F1／EM |
 
 ## 问答评分
@@ -76,7 +78,7 @@ bash benchmarks/musique/scripts/dashboard.sh --run-file path/to/runs.txt
 
 看板按方法、checkpoint／模型和评估设置分组，默认全选。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序和评估参数数值排序。勾选会同步更新图表、统计和逐题对照。
 
-主图分别比较 MuSiQue dev 总体和各跳数的 Answer F1、Answer EM、Judge Accuracy。逐题区可按跳数筛选并查看裁判的判定理由。参与比较的运行须使用相同数据和评分器，逐题结果按题号核对问题、跳数及参考答案。
+主图分别比较 MuSiQue dev 总体和各跳数的 Answer F1、Answer EM、Judge Accuracy。逐题区可按跳数筛选并查看裁判的判定理由。同一输入协议内的运行须使用相同数据和评分器，逐题结果按题号核对问题、跳数及参考答案。
 
 ### 方法看板接入
 

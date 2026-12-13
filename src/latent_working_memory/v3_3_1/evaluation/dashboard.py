@@ -1,4 +1,4 @@
-"""本地比较 v3.3.1 的 LM 与 Stage 0、A、B 的 QA 独立评估结果。"""
+"""本地比较 v3.3.1 的 LM、QA 独立评估结果及同题 Full Context 基线。"""
 
 import argparse
 from colorsys import hls_to_rgb
@@ -25,6 +25,12 @@ from latent_working_memory.dashboard_charts import (
 
 
 DEFAULT_INPUT_ROOT = Path("artifacts/v3-3-1")
+FULL_CONTEXT_ROOT = Path("artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507")
+FULL_CONTEXT = "Full Context"
+FULL_CONTEXT_VARIANTS = {
+    "official": ("musique_dev", "musique"),
+    "v331-ext": ("musique-dev-ext", "musique-dev-ext"),
+}
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 PAGE_TITLE = "v3.3.1 评估看板"
 TASK_LABELS = {"lm": "LM 评估", "qa": "QA 评估"}
@@ -68,7 +74,10 @@ LM_GEOMETRY_TRENDS = (
     ("intra_chunk_cos", "块内余弦相似度", False, ()),
 )
 LM_TRENDS = (*LM_QUALITY_LOSS_TRENDS, *LM_GEOMETRY_TRENDS)
-QA_VIEWS = {"zero_expand": "零展开", "gold_expand": "真值展开", "adaptive_expand": "自主展开"}
+QA_VIEWS = {
+    "zero_expand": "零展开", "gold_expand": "真值展开", "adaptive_expand": "自主展开",
+    "full_context": "全文",
+}
 QA_SCORES = {"judge_acc": "Judge Acc", "em": "EM", "f1": "F1"}
 QA_METRICS = {**QA_SCORES, "ecr": "ECR"}
 QA_CONFIDENCE = {"confidence": "Confidence", "margin": "Margin"}
@@ -87,7 +96,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--input", type=Path, nargs="+", action="extend", default=[], metavar="DIRECTORY",
-        help=f"一个或多个总产物、训练 run、评估 checkpoint 或结果目录（默认 {DEFAULT_INPUT_ROOT}）",
+        help=f"一个或多个产物目录，默认扫描 {DEFAULT_INPUT_ROOT} 和 {FULL_CONTEXT_ROOT}",
     )
     args = parser.parse_args(argv)
     args.input = args.input or [DEFAULT_INPUT_ROOT]
@@ -97,6 +106,14 @@ def parse_args(argv=None):
 def _resolve_input(path):
     path = Path(path).expanduser()
     return (path if path.exists() else PROJECT_ROOT / path).resolve()
+
+
+def _scan_paths(input_paths):
+    paths = list(dict.fromkeys(_resolve_input(path) for path in input_paths))
+    baseline = _resolve_input(FULL_CONTEXT_ROOT)
+    if _resolve_input(DEFAULT_INPUT_ROOT) in paths and baseline.is_dir() and baseline not in paths:
+        paths.append(baseline)
+    return paths
 
 
 def natural_key(value):
@@ -169,11 +186,32 @@ def _file_sha256(signature):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def _load_judge_summary(directory, has_details):
+def _full_context_groups(metrics, source):
+    """将公共 MuSiQue 的总体与分跳指标映射到独立的全文模式。"""
+    def scores(row):
+        if metrics["metric"] == "judge_accuracy":
+            return {"full_context_judge_acc": row["score"]}
+        return {
+            "samples": row["samples"], "full_context_em": row["exact_match"],
+            "full_context_f1": row["score"], "full_context_ecr": 1.0,
+        }
+
+    overall = scores(metrics)
+    return {
+        "task": "qa", "overall": overall, "by_source": {source: overall},
+        "by_hops": {str(row["hops"]): scores(row) for row in metrics["groups"] if row["samples"]},
+    }
+
+
+def _load_judge_summary(directory, has_details, full_context_source=None):
     try:
         summary = _load_summary(_signature(directory / "judge_summary.json"))
     except OSError:
         return None, False
+    if full_context_source and isinstance(summary, dict):
+        if summary.get("benchmark") != "musique" or summary.get("metrics", {}).get("metric") != "judge_accuracy":
+            return None, False
+        summary = {**summary, **_full_context_groups(summary["metrics"], full_context_source)}
     if (
         not isinstance(summary, dict) or summary.get("task") != "qa"
         or not isinstance(summary.get("overall"), dict) or not isinstance(summary.get("by_source"), dict)
@@ -193,8 +231,7 @@ def discover_eval_entries(input_paths):
     """扫描评估摘要，按逐题产物的哈希验证裁判汇总。"""
     excluded_dirs = {".locks", "backup"}
     directories = set()
-    for input_path in input_paths:
-        root = _resolve_input(input_path)
+    for root in _scan_paths(input_paths):
         if excluded_dirs.intersection(root.parts):
             continue
         for current, children, files in walk(root):
@@ -208,8 +245,37 @@ def discover_eval_entries(input_paths):
             summary = _load_summary(_signature(directory / "summary.json"))
         except OSError:
             continue
+        if not isinstance(summary, dict):
+            continue
+        has_details = (directory / "details.jsonl").is_file()
+        if summary.get("method") == "full-context":
+            settings = summary.get("settings", {})
+            variant = settings.get("input_variant")
+            if (
+                summary.get("benchmark") != "musique" or summary.get("split") != "dev"
+                or variant not in FULL_CONTEXT_VARIANTS
+                or settings.get("seed") != 42 or settings.get("max_new_tokens") != 32
+                or Path(settings["model"]["model_name_or_path"]).name != FULL_CONTEXT_ROOT.name
+                or summary.get("metrics", {}).get("metric") != "answer_f1"
+            ):
+                continue
+            output_id, source = FULL_CONTEXT_VARIANTS[variant]
+            judge_summary, judge_stale = _load_judge_summary(directory, has_details, source)
+            entries.append({
+                "directory": directory, "task": "qa", "output_id": output_id,
+                "run_name": FULL_CONTEXT, "step": None, "stage": None,
+                "full_context_source": source,
+                "summary": {
+                    "config": settings, "inputs": summary["data"],
+                    **_full_context_groups(summary["metrics"], source),
+                },
+                "has_details": has_details, "judge_summary": judge_summary, "judge_stale": judge_stale,
+                "has_judge_details": (directory / "judge_details.jsonl").is_file(),
+                "config_tag": FULL_CONTEXT_ROOT.name,
+            })
+            continue
         if (
-            not isinstance(summary, dict) or summary.get("task") not in ("lm", "qa")
+            summary.get("task") not in ("lm", "qa")
             or not isinstance(summary.get("output_id"), str)
             or any(not isinstance(summary.get(key), dict) for key in _SUMMARY_MAPPINGS)
             or not isinstance(summary["config"].get("encoding", {}), dict)
@@ -218,7 +284,8 @@ def discover_eval_entries(input_paths):
         if summary["task"] == "qa":
             overall = summary["overall"]
             if (
-                not isinstance(overall.get("zero_expand_em"), (int, float))
+                summary["output_id"] == "musique_ans_v1.0_dev"
+                or not isinstance(overall.get("zero_expand_em"), (int, float))
                 or "zero_expand_easy_rate" in overall
                 or (
                     "gold_expand_em" in overall
@@ -236,7 +303,6 @@ def discover_eval_entries(input_paths):
             continue
         output_id = summary["output_id"]
         task = summary["task"]
-        has_details = (directory / "details.jsonl").is_file()
         judge_summary, judge_stale = (
             _load_judge_summary(directory, has_details) if task == "qa" else (None, False)
         )
@@ -276,12 +342,19 @@ def load_details(directory):
         return []
 
 
-def load_judge_details(directory):
+def load_judge_details(directory, full_context_source=None):
     path = Path(directory).resolve() / "judge_details.jsonl"
     try:
         rows = _load_details_cached(_signature(path))
     except FileNotFoundError:
         return {}
+    if full_context_source:
+        return {
+            (full_context_source, row["question_id"]): {
+                "full_context_judge_correct": row["correct"], "full_context_judge_reason": row["reason"],
+            }
+            for row in rows
+        }
     return {(row["source"], row["id"]): row for row in rows}
 
 
@@ -303,7 +376,7 @@ def _chart_legend(entries, run_indices):
     for entry in sorted(entries, key=order):
         name = entry["run_name"]
         groups.setdefault(entry["stage"], []).append(name)
-        colors[name] = run_color(run_indices[name])
+        colors[name] = "#888888" if entry["step"] is None else run_color(run_indices[name])
     return {
         "series_field": "run", "colors": colors, "legend_groups": list(groups.values()),
         "legend_max_cols": max(map(len, groups.values())),
@@ -326,6 +399,11 @@ def _stats(entry, source=None, hops=None):
 
 def _sources(entries):
     return sorted({source for entry in entries for source in entry["summary"]["by_source"]}, key=natural_key)
+
+
+def _run_label(entry):
+    name = entry["run_name"]
+    return name if entry["step"] is None else f"{name} · step {entry['step']}"
 
 
 def _metric_points(entries, metrics, source=None):
@@ -362,7 +440,7 @@ def _y_encoding(rows, percent):
 def _metric_tooltip(percent):
     return [
         {"field": "run", "type": "nominal", "title": "运行"},
-        {"field": "step", "type": "quantitative", "title": "Checkpoint step", "format": "d"},
+        {"field": "step", "type": "nominal", "title": "Checkpoint step"},
         {"field": "source", "type": "nominal", "title": "来源"},
         {"field": "metric", "type": "nominal", "title": "指标"},
         {"field": "value", "type": "quantitative", "title": "数值", "format": ".3%" if percent else ".5g"},
@@ -495,6 +573,7 @@ def _render_qa_charts(entries, legend, history):
     present = {metric for entry in displayed for metric in _stats(entry)}
     views = [view for view in reversed(QA_VIEWS) if f"{view}_em" in present]
     adaptive = "adaptive_expand" in views
+    baseline = next((entry for entry in entries if entry["step"] is None), None)
 
     def metrics_by_view(labels):
         return [
@@ -504,7 +583,7 @@ def _render_qa_charts(entries, legend, history):
         ]
 
     with dashboard_section("问答质量与诊断"):
-        stale = [f"{entry['run_name']} · step {entry['step']}" for entry in displayed if entry.get("judge_stale")]
+        stale = [_run_label(entry) for entry in displayed if entry.get("judge_stale")]
         if stale:
             st.warning(f"details.jsonl 与 Judge Accuracy 汇总不匹配，已跳过对应的裁判结果（{'、'.join(stale)}）。")
         source = _source_scope(_sources(displayed), f"qa-metrics-source:{output_id}")
@@ -512,14 +591,18 @@ def _render_qa_charts(entries, legend, history):
         confidence = metrics_by_view(QA_CONFIDENCE)
         ecr = {f"{view}_ecr": f"{QA_VIEWS[view]} ECR" for view in QA_VIEWS if f"{view}_ecr" in present}
         if history:
-            if adaptive:
+            if adaptive or baseline:
+                # 全文结果没有训练步数，只作为同指标的水平参考线。
+                views = [view for view in views if view != "full_context"]
                 metric = st.segmented_control(
                     "趋势指标", [k for k in QA_METRICS if any(f"{v}_{k}" in present for v in views)],
                     format_func=QA_METRICS.__getitem__, default="em", required=True,
                     key=f"qa-trend:{output_id}",
                 )
+                reference = _stats(baseline, source).get(f"full_context_{metric}") if baseline else None
                 specs = [
-                    (f"{v}_{metric}", f"{QA_VIEWS[v]} {QA_METRICS[metric]}", metric != "ecr", ())
+                    (f"{v}_{metric}", f"{QA_VIEWS[v]} {QA_METRICS[metric]}", metric != "ecr",
+                     (reference,) if reference is not None else ())
                     for v in views if f"{v}_{metric}" in present
                 ]
                 _render_trend_grid(history, specs, legend, source=source, columns=len(specs))
@@ -533,8 +616,8 @@ def _render_qa_charts(entries, legend, history):
         has_judge = any(metric.endswith("_judge_acc") for metric in present)
         title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
         scores = {k: v for group in scores for k, v in group.items()}
-        if adaptive:
-            # 三种读取模式共享质量图，量纲不同的 ECR 和辅助诊断汇入下方表格。
+        if adaptive or baseline:
+            # 各读取模式共享质量图，量纲不同的 ECR 和辅助诊断汇入下方表格。
             scores = {k: v.removesuffix(" Acc") for k, v in scores.items()}
             _bar_chart(title, _metric_points(entries, scores, source=source),
                        legend, scores.values(), percent=True, height=220, compact=True)
@@ -583,7 +666,8 @@ def _render_qa_tables(entries, source):
                        for key, name in (QA_METRICS | QA_CONFIDENCE).items()
                        if f"{view}_{key}" in stats},
                 })
-        if "adaptive_expand_em" not in stats:
+        view = "full_context" if entry["step"] is None else "adaptive_expand"
+        if f"{view}_em" not in stats:
             continue
         # 分跳汇总跨来源，不能与单一来源的筛选结果混用。
         hops = sorted(entry["summary"].get("by_hops", {})) if source is None else []
@@ -591,25 +675,31 @@ def _render_qa_tables(entries, source):
             values = _stats(entry, source, hop)
             routing.append({
                 **run, "范围": f"{hop}-hop" if hop else source or "总体", "题数": values["samples"],
-                **{name: values[f"adaptive_expand_{key}"]
+                **{name: values[f"{view}_{key}"]
                    for key, name in (QA_METRICS | QA_ROUTING).items()
-                   if f"adaptive_expand_{key}" in values},
+                   if f"{view}_{key}" in values},
             })
     columns = {
         label: st.column_config.NumberColumn(format="percent", step=0.0001)
         for label in (QA_SCORES | QA_CONFIDENCE | QA_ROUTING).values()
     }
     columns["ECR"] = st.column_config.NumberColumn(format="%.2f×")
+    columns["步数"] = st.column_config.NumberColumn(format="%d")
     columns["证据精确率"] = st.column_config.NumberColumn(
         format="percent", step=0.0001, help="仅统计至少展开过一个块的题目。",
     )
     for column in ("平均轮数", "平均块数"):
         columns[column] = st.column_config.NumberColumn(format="%.2f")
+    if all(entry["step"] is None for entry in entries):
+        columns["步数"] = None
     st.dataframe(comparisons, hide_index=True, column_config=columns)
     if routing:
-        st.markdown("**自主展开 · 证据覆盖与停机**")
-        if len({row["运行"] for row in routing}) == 1:
-            st.caption(f"{routing[0]['运行']} · step {routing[0]['步数']}")
+        runs = {row["运行"] for row in routing}
+        title = "分跳对照与自主展开诊断" if FULL_CONTEXT in runs else "自主展开 · 证据覆盖与停机"
+        st.markdown("**全文分跳统计**" if runs == {FULL_CONTEXT} else f"**{title}**")
+        if len(runs) == 1:
+            if routing[0]["步数"] is not None:
+                st.caption(f"{routing[0]['运行']} · step {routing[0]['步数']}")
             columns.update({"运行": None, "步数": None})
         st.dataframe(routing, hide_index=True, column_config=columns)
 
@@ -618,7 +708,7 @@ def _render_statistics(runs, *, task, output_id):
     with dashboard_section("汇总统计"):
         entries = _select_entries_by_step(runs, key_prefix=f"stats-step:{task}:{output_id}")
         source = _source_scope(_sources(entries), f"stats-source:{task}:{output_id}")
-        if any("adaptive_expand_em" in entry["summary"]["overall"] for entry in entries):
+        if any(entry["step"] is None or "adaptive_expand_em" in entry["summary"]["overall"] for entry in entries):
             _render_qa_tables(entries, source)
         else:
             st.dataframe([
@@ -632,14 +722,15 @@ def _render_statistics(runs, *, task, output_id):
         with st.expander("评估配置与目录"):
             for entry in entries:
                 summary = entry["summary"]
-                st.markdown(f"**{entry['run_name']} · step {entry['step']}**")
+                st.markdown(f"**{_run_label(entry)}**")
                 st.text(str(entry["directory"]))
-                configuration = {key: summary[key] for key in ("checkpoint", "config", "inputs")}
+                configuration = {key: summary[key] for key in ("checkpoint", "config", "inputs") if key in summary}
                 if judge_summary := entry.get("judge_summary"):
                     configuration["judge"] = {
                         key: value for key, value in judge_summary.items()
                         if key not in (
                             "task", "benchmark", "system_prompt", "details_sha256", "overall", "by_source", "by_hops",
+                            "metrics",
                         )
                     }
                 st.json(configuration, expanded=False)
@@ -658,10 +749,32 @@ def _group_details(entries):
             continue
         if not rows:
             missing.append(run)
-        for row in rows:
+        for index, row in enumerate(rows):
+            if source := entry.get("full_context_source"):
+                row = {
+                    "source": source, "index": index, "id": row["question_id"],
+                    "question": row["question"], "references": row["references"],
+                    "full_context_prediction": row["predicted_answer"],
+                    "full_context_em": row["exact_match"], "full_context_f1": row["score"],
+                    "full_context_ecr": 1.0,
+                }
             groups.setdefault((row["source"], row["id"]), {})[run] = row
     if missing:
         st.info(f"这些 run 缺少可用的 details.jsonl（{'、'.join(missing)}）。")
+    # 公共评估和各阶段分别保存题目。相同 ID 但题面或参考答案不同的结果不能并排。
+    mismatches = []
+    for key, answers in groups.items():
+        if baseline := answers.get(FULL_CONTEXT):
+            if any(row["question"] != baseline["question"] or row["references"] != baseline["references"]
+                   for row in answers.values()):
+                mismatches.append(key)
+    if mismatches:
+        st.warning(
+            f"已跳过 {len(mismatches)} 道与 Full Context 的问题或参考答案不一致的题目"
+            f"（首个 ID 为 {mismatches[0][1]}）。"
+        )
+        for key in mismatches:
+            del groups[key]
     return groups
 
 
@@ -838,7 +951,7 @@ def render_qa_samples(runs, *, output_id):
             status_col, query_col = st.columns([1, 2])
         status = status_col.selectbox(
             "答题状态", ["全部", "仅看答错", "仅看分歧"],
-            help="答错指任一运行的主模式 EM 为 0，依次优先自主展开、真值展开、零展开。"
+            help="答错指任一运行的主模式 EM 为 0，基线使用全文，其他运行依次优先自主展开、真值展开、零展开。"
                  "分歧指不同运行或模式的预测文本或 EM 有差异。",
             key=f"qa-sample-status:{scope}",
         )
@@ -864,13 +977,13 @@ def render_qa_samples(runs, *, output_id):
             run: "\n".join(row["references"]) for run, row in selected.items()
         })
         has_gold = any("gold_expand_em" in answer for answer in selected.values())
-        has_adaptive = any("adaptive_expand_em" in answer for answer in selected.values())
+        compact = any("adaptive_expand_em" in answer or "full_context_em" in answer for answer in selected.values())
         judgments = {}
         for entry in entries:
             run = entry["run_name"]
             if run in selected and entry.get("judge_summary") and entry["has_judge_details"]:
                 try:
-                    if judgment := load_judge_details(entry["directory"]).get(sample):
+                    if judgment := load_judge_details(entry["directory"], entry.get("full_context_source")).get(sample):
                         judgments[run] = judgment
                 except (OSError, ValueError) as error:
                     st.warning(f"{run} 的 judge_details.jsonl 读取失败（{error}）。")
@@ -883,8 +996,8 @@ def render_qa_samples(runs, *, output_id):
                 continue
             answer = selected[run]
             judgment = judgments.get(run, {})
-            if has_adaptive:
-                st.caption(f"{run} · step {entry['step']}")
+            if compact:
+                st.caption(_run_label(entry))
                 _show_qa_comparison(answer, judgment)
                 continue
             has_gold_prediction = "gold_expand_prediction" in answer
@@ -921,7 +1034,7 @@ def render_qa_samples(runs, *, output_id):
 
 def main(argv=None):
     args = parse_args(argv)
-    paths = list(dict.fromkeys(_resolve_input(path) for path in args.input))
+    paths = _scan_paths(args.input)
     st.set_page_config(page_title=PAGE_TITLE, layout="wide")
     st.title(PAGE_TITLE)
 
@@ -937,9 +1050,8 @@ def main(argv=None):
         st.info("未找到 LM 或 QA 评估结果。请检查扫描路径，或先运行 eval_lm.sh / eval_qa.sh。")
         return
 
-    run_indices = {
-        name: index for index, name in enumerate(sorted({entry["run_name"] for entry in entries}, key=natural_key))
-    }
+    checkpoint_runs = {entry["run_name"] for entry in entries if entry["step"] is not None}
+    run_indices = {name: index for index, name in enumerate(sorted(checkpoint_runs, key=natural_key))}
     tasks = [task for task in TASK_LABELS if any(entry["task"] == task for entry in entries)]
     if len(tasks) > 1:
         task = st.sidebar.radio("评估任务", tasks, format_func=TASK_LABELS.__getitem__)
@@ -958,7 +1070,14 @@ def main(argv=None):
     runs = {}
     for entry in task_entries:
         if entry["output_id"] == output_id:
-            runs.setdefault(entry["run_name"], {}).setdefault(entry["step"], entry)
+            by_step = runs.setdefault(entry["run_name"], {})
+            if entry["step"] is None and None in by_step:
+                st.error(
+                    f"{output_id} 检测到多份 Full Context 结果，请用 --input 只指定一份基线参与比较。"
+                    f"冲突目录为 {by_step[None]['directory']} 和 {entry['directory']}。"
+                )
+                return
+            by_step.setdefault(entry["step"], entry)
     st.sidebar.header("运行筛选")
     selected = {}
     for name, by_step in runs.items():

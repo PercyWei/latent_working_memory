@@ -21,7 +21,7 @@ def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
                         default=Path(__file__).resolve().parents[2] / "data/benchmarks/musique")
     add_output_arguments(parser, output_root, checkpoint_layout)
     parser.add_argument("--batch-size-per-gpu", type=int, default=1, help="每卡批处理数，默认 1")
-    parser.add_argument("--max-new-tokens", type=int, default=128, help="每题生成预算，默认 128")
+    parser.add_argument("--max-new-tokens", type=int, default=128, help="每题生成预算，默认 %(default)s")
     parser.add_argument("--resume", action="store_true", help="沿用原配置和已评分的逐题结果，补齐剩余题目")
     add_judge_arguments(parser)
 
@@ -76,13 +76,13 @@ def summarize_scores(rows):
 def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
     directory = evaluation_directory(args, f"musique/{args.split}", output_name, checkpoint_name)
     devices = resolve_generation_devices(args)
-    samples = load_musique(args.split, args.benchmark_data)
+    samples = load_musique(args.split, args.benchmark_data, settings.get("input_variant", "official"))
     config = {
         "benchmark": "musique", "split": args.split, "method": method,
-        "settings": {**settings, "system_prompt": SYSTEM_PROMPT, "question_format": QUESTION_FORMAT,
+        "settings": {"system_prompt": SYSTEM_PROMPT, "question_format": QUESTION_FORMAT, **settings,
                      "decoding": "greedy", "max_new_tokens": args.max_new_tokens},
         "adapter": {"module": load_adapter.__module__, "factory": load_adapter.__name__},
-        "data": musique_data_identity(samples, args.benchmark_data, args.split),
+        "data": musique_data_identity(samples, args.benchmark_data, args.split, settings),
         "scoring": {"metric": "answer_f1", "source_commit": EVALUATOR_REVISION},
     }
     if not args.resume:

@@ -2,7 +2,7 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261128 15:18:06 Asia/Shanghai
+最后修订时间：20261213 11:17:22 Asia/Shanghai
 
 Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans 和 RULER。[公共数据准备](../../../benchmarks/README.md)
 
@@ -109,24 +109,25 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 
 ### 4. MuSiQue-Ans
 
-| 完整评估脚本参数 | 用途与默认值 |
-|---|---|
-| `--benchmark-data` | 默认 `data/benchmarks/musique` |
-| `--split` | 仅支持 `dev`（默认） |
-| `--max-new-tokens` | 每题最多生成的 token 数，默认 `128` |
-| `--no-llm-as-judge` | 跳过 Judge Accuracy，只计算官方 Answer F1／EM |
+用 `--input-variant` 选择评估集。两者均覆盖 MuSiQue-Ans v1.0 完整 dev 的 2,417 题，默认贪心生成至多 32 个 token。`--benchmark-data` 指向文件所在目录，`--max-new-tokens` 指定生成上限。
 
-- **评估范围**：使用 MuSiQue-Ans v1.0 的完整 dev 划分，共 2,417 道题。[评估协议与数据下载](../../../benchmarks/musique/README.md#评估约定)
-- **推理方式**：按题分配 GPU，每题读取全部候选段落并独立生成回答。
-- **评分口径**：在本地逐题计算官方 Answer F1 与 EM，汇总总体和各推理跳数的平均分。
-- **产物保存**：评估结果默认写入 `<output_root>/eval/<model_name>/musique_<split>/`。
+| 输入协议 | 数据文件 | 默认 `output_id` |
+|---|---|---|
+| `official`（默认） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` | `musique_dev` |
+| `v331-ext` | `data/v3-3-1/musique-dev-ext/dev.jsonl` | `musique-dev-ext` |
+
+- 原版严格按[官方候选段落顺序](../../../benchmarks/musique/README.md#评估约定)读取全部标题和正文。真值标注不参与正文构造。正文超过 32,768 token 时直接报错。
+- 扩长版复用 [v3.3.1 独立 QA 评估](../v3_3_1/scripts/README.md#47-独立-qa-评估)的选段和排列。正文预算为 32,768 token，分块上限为 512 token，证据分散参数为 0.9。种子为 `--seed`（默认 42）加分卡前从 0 开始的题目序号。
+- 两种输入均与 v3.3.1 共用系统提示、正文格式和问题模板。基座以全局因果注意力读取原文，每次最多预填 4,096 个 token，前段 KV 持续可见。模型和 tokenizer 的结束 token 均可终止生成。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_musique.sh \
-  --split dev \
-  --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --batch-size-per-gpu 2
+for variant in official v331-ext; do
+  CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_musique.sh \
+    --input-variant "$variant" --batch-size-per-gpu 2
+done
 ```
+
+按题分卡，按原始题序保存预测并统计总体和 2、3、4 跳的 EM、F1 与 Judge Accuracy。加 `--no-llm-as-judge` 可只计算 EM 和 F1。续评在原命令后加 `--resume`，沿用同一输入协议、数据、模型和生成设置。公共看板按评估集分组展示。
 
 ## 三、RULER 评估
 

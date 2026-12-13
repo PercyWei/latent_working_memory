@@ -217,16 +217,15 @@ def _pack_actions(actions, paragraph_chunks):
     return packed
 
 
-def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
-    """优先保留所有支撑段，按完整段落填充剩余预算，映射段级监督至块。"""
-    enc = config.model.encoding
-    width, min_width = enc.max_chunk_tokens, enc.min_chunk_tokens
+def qa_context_chunks(
+    row, tokenizer, max_tokens, seed, dispersion_ratio, multihop_index=0,
+    max_chunk_tokens=512, min_chunk_tokens=None,
+):
+    """保留支撑段，填入干扰段并排布分块，同时记录各段正文的字符区间。"""
     selected = _select_qa_paragraphs(row, tokenizer, max_tokens, seed + multihop_index)
-    support = row["supporting_indices"]
-    if dispersion_ratio is None:
-        dispersion_ratio = config.training.data.dispersion_ratio
     paragraph_order = _order_qa_paragraphs(
-        selected, set(support), multihop_index, width, dispersion_ratio, seed,
+        selected, set(row["supporting_indices"]), multihop_index, max_chunk_tokens,
+        dispersion_ratio, seed,
     )
     parts, spans = [], {}
     cursor = 0
@@ -235,8 +234,27 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
         spans[j] = (cursor, cursor + len(rendered.rstrip("\n")))
         parts.append(rendered)
         cursor += len(rendered)
-    text = "".join(parts)
-    chunks = chunk_text(text, tokenizer, max_chunk_tokens=width, min_chunk_tokens=min_width)
+    chunks = chunk_text(
+        "".join(parts), tokenizer, max_chunk_tokens=max_chunk_tokens, min_chunk_tokens=min_chunk_tokens,
+    )
+    return chunks, spans
+
+
+def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
+    """按当前阶段的分块设置构造问答样本，映射段级监督至块。"""
+    enc = config.model.encoding
+    if dispersion_ratio is None:
+        dispersion_ratio = config.training.data.dispersion_ratio
+    chunks, spans = qa_context_chunks(
+        row, tokenizer, max_tokens, seed, dispersion_ratio, multihop_index,
+        enc.max_chunk_tokens, enc.min_chunk_tokens,
+    )
+    return qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+
+
+def qa_sample_from_chunks(row, tokenizer, config, chunks, spans):
+    """正文和分块固定后，将真值段落映射到对应块。"""
+    support = row["supporting_indices"]
     overlap_sizes = {
         j: {
             i: overlap for i, chunk in enumerate(chunks)

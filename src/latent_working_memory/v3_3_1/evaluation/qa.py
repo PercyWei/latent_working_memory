@@ -16,13 +16,14 @@ import torch.distributed as dist
 
 from benchmarks.judge_launch import add_judge_arguments
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY
+from benchmarks.musique.data import SPLIT_FILES, official_context
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..chunking import honest_ecr
+from ..chunking import chunk_text, honest_ecr
 from ..preparation.qa_pool import _native
 from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
 from ..scoring import score_answer, summarize_qa_groups
-from ..training.samples import pack_qa
+from ..training.samples import ContextBudgetError, chat_prompt, pack_qa, qa_context_chunks, qa_sample_from_chunks
 from ._common import (
     add_common_arguments,
     base_summary,
@@ -36,8 +37,15 @@ from ._common import (
 from .judge import VIEW_ORDER, score_qa_run
 
 
+MAX_CONTEXT_TOKENS = 32768
+FULL_CONTEXT_CHUNK_TOKENS = 512
+DISPERSION_RATIO = 0.9
+
+
 def default_qa_output_id(data_path: str | Path) -> str:
     path = Path(data_path).expanduser().resolve()
+    if path.name == SPLIT_FILES["dev"]:
+        return "musique_dev"
     if path.stem.casefold() in {"qa", "train", "dev", "test"}:
         return validate_output_id(path.parent.name)
     return validate_output_id(path.stem)
@@ -55,18 +63,31 @@ def _normalize_qa_row(row):
         raise ValueError(f"{row.get('id', '<unknown>')}: unsupported QA row format")
     if row.get("answerable") is False:
         raise ValueError(f"{row.get('id', '<unknown>')}: unanswerable MuSiQue question")
-    normalized_paragraphs, supports, hops, _ = _native(row, "musique")
+    context = official_context(paragraphs)
+    _, supports, hops, _ = _native(row, "musique")
     return {
         "id": str(row["id"]),
         "source": str(row.get("source") or "musique"),
         "question": row["question"],
         "answer": row["answer"],
         "answer_aliases": list(row.get("answer_aliases") or []),
-        "paragraphs": normalized_paragraphs,
-        "native_paragraph_count": len(normalized_paragraphs),
+        "official_context": context,
         "supporting_indices": supports,
         "hop_order": hops,
     }
+
+
+def extended_context_qa_ids(row, tokenizer, index, seed=42):
+    """扩长版按原始零基行号排段，返回系统提示与全文前缀、问题后缀。"""
+    chunks, _ = qa_context_chunks(
+        row, tokenizer, MAX_CONTEXT_TOKENS, seed + index, DISPERSION_RATIO,
+        max_chunk_tokens=FULL_CONTEXT_CHUNK_TOKENS,
+    )
+    prompt = chat_prompt(tokenizer, row["question"])
+    prefix = prompt["system_ids"]
+    for chunk in chunks:
+        prefix.extend(chunk.token_ids)
+    return prefix, prompt["question_ids"]
 
 
 def _score_prediction(tokenizer, references, generated, logps, margins, eos_ids, prefix):
@@ -224,10 +245,23 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     def prepare(item):
         index, row = item
         row = _normalize_qa_row(row)
-        sample = pack_qa(
-            row, tokenizer, config, args.max_tokens, multihop_index=0,
-            seed=config.seed + index, dispersion_ratio=0.9,
-        )
+        if "official_context" in row:
+            text, spans = row["official_context"]
+            enc = config.model.encoding
+            chunks = chunk_text(
+                text, tokenizer, max_chunk_tokens=enc.max_chunk_tokens, min_chunk_tokens=enc.min_chunk_tokens,
+            )
+            length = sum(len(chunk.token_ids) for chunk in chunks)
+            if length > args.max_tokens:
+                raise ContextBudgetError(
+                    f"{row['id']}: official MuSiQue context ({length}) exceeds --max-tokens {args.max_tokens}"
+                )
+            sample = qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+        else:
+            sample = pack_qa(
+                row, tokenizer, config, args.max_tokens,
+                seed=config.seed + index, dispersion_ratio=DISPERSION_RATIO,
+            )
         return index, row, sample
 
     # 每批写入逐题结果。各进程均完成后，才按输入顺序合并并发布汇总。
@@ -303,7 +337,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
     add_common_arguments(parser)
     parser.add_argument("--data", required=True)
     parser.add_argument("--max-samples", type=int)
-    parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument("--max-tokens", type=int, default=MAX_CONTEXT_TOKENS)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--batch-size", type=int, default=8)
     add_judge_arguments(parser)

@@ -116,7 +116,9 @@ def run_dashboard(method, title, render_memory=None, argv=None):
             for path in directory.glob("*/summary.json"):
                 summary = json.loads(path.read_text(encoding="utf-8"))
                 task = summary["benchmark"]
-                if task in ("qasper", "musique"):
+                if task == "musique":
+                    task = musique.task_key(summary)
+                elif task == "qasper":
                     task = f"{task}/{summary['split']}"
                 if summary["method"] != method or task not in task_labels:
                     raise ValueError(f"{path.parent} 中的方法或任务与 {title} 不一致。")

@@ -9,7 +9,18 @@ from benchmarks.dashboard_data import load_details, load_judge_results, show_jud
 from benchmarks.musique.data import SPLIT_FILES
 
 
-TASK_LABELS = {f"musique/{split}": f"MuSiQue · {split}" for split in SPLIT_FILES}
+TASK_LABELS = {
+    **{f"musique/{split}": f"MuSiQue · {split}" for split in SPLIT_FILES},
+    "musique/dev/v331-ext": "MuSiQue · dev 扩长版",
+}
+
+
+def task_key(summary):
+    task = f"musique/{summary['split']}"
+    variant = summary["settings"].get("input_variant", "official")
+    if variant != "official":
+        task += f"/{variant}"
+    return task
 
 
 def comparison_panels(metrics):
@@ -25,21 +36,21 @@ def comparison_panels(metrics):
 
 
 def load_runs(runs):
-    """读取一组（展示标签，已评分的划分目录），按 question_id 对齐。"""
+    """按输入协议核对数据指纹，跨协议的逐题对照仍须按 question_id 对齐。"""
     loaded = []
-    identity = None
+    identities = {}
     for label, directory in runs:
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
         if summary["benchmark"] != "musique" or summary["metrics"]["metric"] != "answer_f1":
             raise ValueError(f"{label} 需要 MuSiQue Answer F1 结果。")
         data = summary["data"]
-        if summary["split"] not in SPLIT_FILES or data["split"] != summary["split"]:
+        task = task_key(summary)
+        if task not in TASK_LABELS or data["split"] != summary["split"]:
             raise ValueError(f"{label} 需要 MuSiQue dev 的评分结果。")
         source = (summary["split"], data["filename"], data["source_release"], data["fingerprint"],
                   summary["scoring"]["source_commit"])
-        if identity is not None and source != identity:
+        if identities.setdefault(task, source) != source:
             raise ValueError("参与比较的运行需要使用相同的 MuSiQue 划分、数据和评分器。")
-        identity = source
         path = directory / "details.jsonl"
         rows = load_details(path, path.stat().st_mtime_ns)
         records = {row["question_id"]: row for row in rows}
@@ -55,8 +66,8 @@ def load_runs(runs):
             ):
                 raise ValueError(f"{label} 的题目、推理跳数或参考答案与其他运行不一致。")
         judge = load_judge_results(directory, "musique", records.keys())
-        loaded.append({"label": label, "directory": directory, "summary": summary, "records": records,
-                       "judge": judge})
+        loaded.append({"label": label, "scope": task, "directory": directory, "summary": summary,
+                       "records": records, "judge": judge})
     return loaded
 
 
@@ -106,13 +117,18 @@ def show_runs(runs):
     except (OSError, KeyError, ValueError) as error:
         st.error(str(error))
         return
+    tasks = {run["scope"] for run in loaded}
+    if len(tasks) > 1:
+        task = st.selectbox("评估任务", [key for key in TASK_LABELS if key in tasks],
+                            format_func=TASK_LABELS.__getitem__)
+        loaded = [run for run in loaded if run["scope"] == task]
     show_judge_accuracy_chart(loaded)
     show_scores(loaded)
     show_answers(loaded)
 
 
 def main(argv=None):
-    run_comparison("MuSiQue", load_runs, {"musique": "MuSiQue · dev"},
+    run_comparison("MuSiQue", load_runs, TASK_LABELS,
                    comparison_panels, show_scores, show_answers, argv)
 
 
