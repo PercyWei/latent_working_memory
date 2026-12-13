@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261213 11:17:22 Asia/Shanghai
+最后修订时间：20261213 14:59:06 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -285,7 +285,9 @@ LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用�
 
 本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
-扫描默认根目录时，看板也会读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下的[同题 Full Context 基线](../../full_context/README.md#4-musique-ans)。`official` 对应 `musique_dev`，`v331-ext` 对应 `musique-dev-ext`，两者都要求 seed 42、生成上限 32。基线用灰色标识，全文按无压缩记为 1×，不占用 checkpoint 步数。指定其他路径时，可通过同一 `--input` 同时传入训练 run 和基线结果目录。
+扫描默认根目录时，看板也会读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下的[同题 Full Context 基线](../../full_context/README.md#4-musique-ans)。原版（`official`）对应 `musique_dev`，扩长版（`v331-ext`）对应 `musique-dev-ext`。看板按评估配置识别 seed 42、生成上限为 32 或 128 tokens 的结果。两档默认全选，图例在 Stage 0 前共用一行，32 用浅灰、128 用深灰。全文 ECR 为 1×，多 checkpoint 趋势图中以水平线显示，逐题区并排展示两档回答和 Judge 判定。
+
+指定其他路径时，可通过同一 `--input` 同时传入训练 run 和基线结果目录。同一评估集的每档生成上限只选一份结果。
 
 ```bash
 bash src/latent_working_memory/v3_3_1/scripts/dashboard.sh

@@ -120,6 +120,7 @@ def _legend_layout(
     max_cols: int,
     series_field: str,
     legend_groups: Sequence[Sequence[str]] | None = None,
+    min_cols: int = 1,
 ) -> tuple[int, list[dict]]:
     max_cols = max(1, max_cols)
     groups = [domain]
@@ -133,17 +134,18 @@ def _legend_layout(
     per_tier_infos = {label: [] for label in domain}
     max_y_extent = 0
     for _, budget_px in LEGEND_TIERS:
-        if len(groups) > 1:
+        if len(groups) > 1 or min_cols > 1:
             cap = min(max_cols, max(len(group) for group in groups))
+            floor = min(cap, max(1, min_cols))
             uniform_cols = next(
                 (
-                    cols for cols in range(cap, 0, -1)
+                    cols for cols in range(cap, floor, -1)
                     if all(
                         _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / cols
                         for label in domain
                     )
                 ),
-                1,
+                floor,
             )
             rows = [
                 (group[start : start + uniform_cols], uniform_cols, ROW_GAP if start else GROUP_GAP)
@@ -169,9 +171,7 @@ def _legend_layout(
             if row_idx:
                 cursor += gap
             max_text_px = max(budget_px / slot_cols - ITEM_OVERHEAD_PX, 80.0)
-            row_lines = [
-                _wrap_label(label, max_text_px) if slot_cols == 1 else [label] for label in row
-            ]
+            row_lines = [_wrap_label(label, max_text_px) for label in row]
             max_lines = max(len(lines) for lines in row_lines)
             box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
             y0, y1 = cursor, cursor + box_h
@@ -215,8 +215,9 @@ def _interactive_legend_group(
     point_style: dict,
     rule_mark: dict | None = None,
     legend_groups: Sequence[Sequence[str]] | None = None,
+    legend_min_cols: int = 1,
 ) -> dict:
-    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field, legend_groups)
+    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field, legend_groups, legend_min_cols)
     x_legend = {
         "field": "_legend_x0",
         "type": "quantitative",
@@ -382,7 +383,9 @@ def interactive_line_chart_spec(
     dim_opacity: float = 0.12,
     x_references: Sequence[float | int] = (),
     y_references: Sequence[float | int] = (),
+    y_reference_rows: Sequence[dict] = (),
     legend_max_cols: int = 4,
+    legend_min_cols: int = 1,
     legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
     """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
@@ -421,6 +424,7 @@ def interactive_line_chart_spec(
             "tooltip": None,
         },
         legend_groups=legend_groups,
+        legend_min_cols=legend_min_cols,
     )
     line_encoding = {
         "x": x,
@@ -440,6 +444,17 @@ def interactive_line_chart_spec(
         + [reference_rule_layer("x", value) for value in x_references]
         + [line_layer]
     )
+    if y_reference_rows:
+        # 无横坐标的基线与折线共用颜色、悬停和图例显隐。
+        rule_encoding = {k: v for k, v in line_encoding.items() if k != "x"}
+        if tooltip is not None:
+            rule_encoding["tooltip"] = [t for t in tooltip if t.get("field") != x.get("field")]
+        plot_layers.insert(-1, {
+            "data": {"values": list(y_reference_rows)},
+            "transform": line_layer["transform"],
+            "mark": {"type": "rule", "strokeDash": [4, 4], "strokeWidth": 2},
+            "encoding": rule_encoding,
+        })
     plot_group = {"layer": plot_layers}
     return {
         "height": height,
@@ -543,6 +558,7 @@ def interactive_bar_chart_spec(
     dim_opacity: float = 0.12,
     y_references: Sequence[float | int] = (),
     legend_max_cols: int = 4,
+    legend_min_cols: int = 1,
     description: str | None = None,
     legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
@@ -564,6 +580,7 @@ def interactive_bar_chart_spec(
         {"color": color_enc},
         {"shape": "square", "size": 70},
         legend_groups=legend_groups,
+        legend_min_cols=legend_min_cols,
     )
     x_offset = grouped_bar_x_offset_encoding({"field": series_field, "type": "nominal", "sort": domain})
     opacity = _hover_opacity_expr(series_field, dim_opacity)
