@@ -578,7 +578,7 @@ def _render_qa_charts(entries, legend, history):
     displayed = history or entries
     output_id = entries[0]["output_id"]
     present = {metric for entry in displayed for metric in _stats(entry)}
-    views = [view for view in reversed(QA_VIEWS) if f"{view}_em" in present]
+    views = [view for view in reversed(QA_VIEWS) if view != "full_context" and f"{view}_em" in present]
     adaptive = "adaptive_expand" in views
     baselines = [entry for entry in entries if entry["step"] is None]
 
@@ -594,13 +594,29 @@ def _render_qa_charts(entries, legend, history):
         if stale:
             st.warning(f"details.jsonl 与 Judge Accuracy 汇总不匹配，已跳过对应的裁判结果（{'、'.join(stale)}）。")
         source = _source_scope(_sources(displayed), f"qa-metrics-source:{output_id}")
+        has_judge = any(metric.endswith("_judge_acc") for metric in present)
+        title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
+        if not history and (adaptive or baselines):
+            # 展开模式决定横轴分组，全文柱始终读取原始基线指标。
+            rows, categories = [], []
+            for view in views or [None]:
+                prefix = f"{QA_VIEWS[view]} " if view else ""
+                modes = ("full_context", view) if view else ("full_context",)
+                for key, label in QA_SCORES.items():
+                    category = prefix + label.removesuffix(" Acc")
+                    metrics = {f"{mode}_{key}": category for mode in modes}
+                    if points := _metric_points(entries, metrics, source):
+                        categories.append(category)
+                        rows.extend(points)
+            _bar_chart(title, rows, legend, categories, percent=True, height=220, compact=True)
+            return
+
         scores = metrics_by_view(QA_SCORES)
         confidence = metrics_by_view(QA_CONFIDENCE)
         ecr = {f"{view}_ecr": f"{QA_VIEWS[view]} ECR" for view in QA_VIEWS if f"{view}_ecr" in present}
         if history:
             if adaptive or baselines:
                 # 全文结果没有训练步数，只作为同指标的水平参考线。
-                views = [view for view in views if view != "full_context"]
                 metric = st.segmented_control(
                     "趋势指标", [k for k in QA_METRICS if any(f"{v}_{k}" in present for v in views)],
                     format_func=QA_METRICS.__getitem__, default="em", required=True,
@@ -620,16 +636,7 @@ def _render_qa_charts(entries, legend, history):
                     _render_trend_grid(history, specs, legend, source=source, columns=len(metrics))
             return
 
-        has_judge = any(metric.endswith("_judge_acc") for metric in present)
-        title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
         scores = {k: v for group in scores for k, v in group.items()}
-        if adaptive or baselines:
-            # 各读取模式共享质量图，量纲不同的 ECR 和辅助诊断汇入下方表格。
-            scores = {k: v.removesuffix(" Acc") for k, v in scores.items()}
-            _bar_chart(title, _metric_points(entries, scores, source=source),
-                       legend, scores.values(), percent=True, height=220, compact=True)
-            return
-
         confidence = {k: v for group in confidence for k, v in group.items()}
         _bar_chart(title, _metric_points(entries, scores, source=source),
                    legend, scores.values(), percent=True)
