@@ -35,7 +35,7 @@ def lclm_input_format(tokenizer, mode="compressed"):
             memory_end_id=tokenizer.convert_tokens_to_ids(MEMORY_END),
             memory_placeholder_id=tokenizer.convert_tokens_to_ids(MEMORY_PLACEHOLDER),
         )
-    elif mode != "pure_text":
+    elif mode != "full_context":
         raise ValueError(f"unknown LCLM mode: {mode}")
     settings["base_vocab_size"] = base_vocab_size(tokenizer)
     return settings
@@ -151,8 +151,8 @@ class LCLMLoCoMo(_LCLMReader):
         return contexts
 
 
-class LCLMPureTextLoCoMo(_LCLMReader):
-    mode = "pure_text"
+class LCLMFullContextLoCoMo(_LCLMReader):
+    mode = "full_context"
     compression_ratio = 1
 
     @torch.inference_mode()

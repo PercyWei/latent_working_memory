@@ -27,7 +27,7 @@ from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe impor
 from latent_working_memory.v3_3.exploration.probe import _region_map
 from reproductions.lclm.evaluation import model
 from reproductions.lclm.evaluation.locomo_adapter import (
-    LCLMLoCoMo, LCLMPureTextLoCoMo, MEMORY_END, MEMORY_PLACEHOLDER, MEMORY_START, lclm_input_format,
+    LCLMLoCoMo, LCLMFullContextLoCoMo, MEMORY_END, MEMORY_PLACEHOLDER, MEMORY_START, lclm_input_format,
 )
 from reproductions.lclm.source.lclm.latent_context import LCLM, LCLMProcessor
 from test_exp3_soft_token_geometry import strict_json, write_longmemeval_fixture
@@ -64,8 +64,8 @@ def tiny_adapter(mode, ratio=8):
         attn_implementation="eager", max_position_embeddings=2048,
     )
     decoder = Qwen3ForCausalLM(config).eval()
-    if mode == "pure_text":
-        return LCLMPureTextLoCoMo(decoder, tokenizer, settings, system_prompt="QA")
+    if mode == "full_context":
+        return LCLMFullContextLoCoMo(decoder, tokenizer, settings, system_prompt="QA")
     writer = tiny_tokenizer(writer=True)
     processor = LCLMProcessor(tokenizer, writer, compression_ratio=ratio)
     lclm = LCLM(
@@ -163,8 +163,8 @@ def test_backend_rejects_wrong_number_of_projected_slots(monkeypatch):
 
 
 @torch.inference_mode()
-def test_pure_text_matches_template_and_assigns_separators_once():
-    adapter = tiny_adapter("pure_text")
+def test_full_context_matches_template_and_assigns_separators_once():
+    adapter = tiny_adapter("full_context")
     backend = LCLMBackend(adapter)
     sessions = {2: "AB", 0: "CDE", 1: "XY"}
     order = [2, 0, 1]
@@ -174,7 +174,7 @@ def test_pure_text_matches_template_and_assigns_separators_once():
     spans = {2: (0, 2), 0: (3, 6), 1: (7, 9)}
     assert history.evidence_spans == {2: (0, 2), 0: (3, 6)}
     assert history.metadata == {
-        "mode": "pure_text", "encoder_tokens": 9, "memory_tokens": 9, "compression_ratio": 1,
+        "mode": "full_context", "encoder_tokens": 9, "memory_tokens": 9, "compression_ratio": 1,
         "session_token_spans": spans, "session_slot_spans": spans,
     }
     assert history.distractor_ids == backend.tokenizer.encode("XY", add_special_tokens=False)
@@ -197,7 +197,7 @@ def test_pure_text_matches_template_and_assigns_separators_once():
         backend.encode(sessions, order, {2, 0}, {})
 
 
-@pytest.fixture(params=["compressed", "pure_text"])
+@pytest.fixture(params=["compressed", "full_context"])
 def lclm_cli(request, tmp_path, monkeypatch):
     mode = request.param
     checkpoint = tmp_path / "lclm.v1"
@@ -223,7 +223,7 @@ def lclm_cli(request, tmp_path, monkeypatch):
         "--method", "lclm", "--checkpoint", str(checkpoint),
         "--benchmark-data", str(tmp_path), "--output-root", str(root),
     ]
-    if mode == "pure_text":
+    if mode == "full_context":
         args.extend(["--lclm-mode", mode])
     return args, root, mode
 
@@ -257,7 +257,7 @@ def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, modul
     [plan_path] = root.rglob("plan.json")
     run = plan_path.parent
     plan = strict_json(plan_path.read_text())
-    compression = "cr8" if mode == "compressed" else "pure_text"
+    compression = "cr8" if mode == "compressed" else "full_context"
     assert plan["model"] == "Qwen3-4B-Instruct-2507"
     assert plan["method"] == "lclm" and plan["checkpoint"] == run.parent.name == "lclm.v1"
     assert plan["compression"] == compression and run.name.startswith(compression + "_")
@@ -297,7 +297,7 @@ def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, modul
         assert geometry["conditions"].keys() == names and len(report["geometry"]) == 1
         assert geometry["vocab_baseline"]["tokens"] == len(printable) + 3
         hidden = geometry["conditions"]["s_dall_full"]["hidden"][0]["regions"]["evidence_soft"]
-        assert (hidden["mean_cosine_vs_text"] is None) == (mode == "pure_text")
+        assert (hidden["mean_cosine_vs_text"] is None) == (mode == "full_context")
         assert hidden["fold_mean_cosine"] is not None
         assert {row["fold"] for row in rows["s_dall_full"]} == {0, 1}
 
@@ -324,7 +324,7 @@ def test_locomo_default_m0(tmp_path, monkeypatch, lclm_cli):
 @pytest.mark.parametrize("args,flag", [
     (["--method", "sdcc"], "--model-path"),
     (["--method", "icae"], "--model-path"),
-    (["--method", "sdcc", "--model-path", "tiny", "--lclm-mode", "pure_text"], "--lclm-mode"),
+    (["--method", "sdcc", "--model-path", "tiny", "--lclm-mode", "full_context"], "--lclm-mode"),
     (["--method", "lclm", "--ratio", "0.25"], "--ratio"),
 ])
 def test_method_specific_flags(module, args, flag, monkeypatch, capsys):

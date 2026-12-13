@@ -21,6 +21,6 @@
 - [Encoder](source/lclm/latent_context/encoder.py) 将正文分成宽度为 `W` 的无重叠窗口，在窗内做因果注意力。从每窗首个有效 token 开始按 `C` 个一组取均值，末组按有效长度求均值。`W` 是 `C` 的整数倍，长度 `N` 的正文总共产生 `ceil(N / C)` 个槽。输入不额外追加 EOS。
 - [LCLM](source/lclm/latent_context/model.py) 的 `_project_latent_embeddings_synced` 用 [Adapter](source/lclm/latent_context/adapter.py) 将各篇正文投影到解码器嵌入空间。带注意力的投影在篇内计算。`adapter_type` 支持 `mlp`、`mlp_attn` 和 `attn_mlp`，注意力层数由 `num_adapter_layers` 指定。
 - [评估适配器](evaluation/locomo_adapter.py) 用聊天模板中的 `<|memory_start|><|memory|><|memory_end|>` 确定替换边界，以整篇投影槽替换中间占位符。系统提示、问题与生成起始均由解码器读取。公共评估预填至 `<|memory_end|>`，诊断将该标记作为问题后缀的第一项。两条路径保留相同的输入顺序和绝对位置。
-- `pure_text` 直接使用所选 checkpoint 的解码器。两种模式的生成词表均截止于三个记忆控制 token 中的最小 ID。公共评估的纯文本路径按完整聊天分词切分共享前缀，诊断则单独对拼接后的正文分词，以便将 offset 映射回各场会话。
+- `full_context` 直接使用所选 checkpoint 的解码器。两种模式的生成词表均截止于三个记忆控制 token 中的最小 ID。公共评估的纯文本路径按完整聊天分词切分共享前缀，诊断则单独对拼接后的正文分词，以便将 offset 映射回各场会话。
 
 [使用说明](README.md) · [公共评估测试](../../tests/test_lclm_reproduction.py) · [诊断测试](../../tests/v3_3/test_lclm_exploration.py)

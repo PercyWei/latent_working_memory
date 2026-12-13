@@ -199,8 +199,8 @@ def _report(summary):
         "模板拒答按归一化文本精确匹配。超窗数分别依据最后一次前向的实际位置和计划生成预算统计。"
         "破折号表示该项没有观测。",
     ]
-    if any(run["condition"].get("lclm_mode") == "pure_text" for run in runs.values()):
-        lines.extend(("", "LCLM pure_text 用正文 token 作为记忆位置。平均软槽列计入全部正文 token，"
+    if any(run["condition"].get("lclm_mode") == "full_context" for run in runs.values()):
+        lines.extend(("", "LCLM full_context 用正文 token 作为记忆位置。平均软槽列计入全部正文 token，"
                           "R_bias 与长度校准也使用这些位置。"))
     names = {"answerable": "可答", "guard": "拒答护栏", "locomo": "LoCoMo"}
     headings = ["子断言 1 · 长度扫描与证据切片", "子断言 2 · 注意力及等长位置对照",

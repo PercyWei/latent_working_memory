@@ -67,7 +67,7 @@ source /data/envs/icae-v2/bin/activate
 bash benchmarks/scripts/download_benchmarks.sh --benchmark locomo
 ```
 
-四种方法均接入[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。每段对话按时间顺序准备一次共享前缀，再独立回答所属问题；QA 系统提示和问题留在读出端。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `pure_text_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
+四种方法均接入[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。每段对话按时间顺序准备一次共享前缀，再独立回答所属问题；QA 系统提示和问题留在读出端。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `full_context_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
 
 | 产物 | 内容 |
 |---|---|

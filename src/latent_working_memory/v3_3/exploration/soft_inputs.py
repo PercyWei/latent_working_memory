@@ -17,7 +17,7 @@ class SoftHistory:
     def session_position_spans(self):
         """分区统计须覆盖所有物理位置。纯文本中独立分隔符归前一场，正文区间保持原值。"""
         spans = self.metadata["session_slot_spans"]
-        if self.metadata.get("mode") != "pure_text":
+        if self.metadata.get("mode") != "full_context":
             return spans
         ranges = session_slot_spans(spans.values(), len(self.slots), 1, left_padded=False)
         return dict(zip(spans, ranges, strict=True))
@@ -76,7 +76,7 @@ def assemble_input(history, sink, suffix, reader_embedding, control=False):
     """生成绝对半开区间。共槽边界归证据，反事实仅替换剩余干扰槽。"""
     slots = history.slots
     spans = history.evidence_spans
-    if history.metadata.get("mode") == "pure_text":
+    if history.metadata.get("mode") == "full_context":
         spans = history.session_position_spans()
     evidence = merged_spans(spans[k] for k in history.evidence_spans)
     distractor = []

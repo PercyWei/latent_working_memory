@@ -27,7 +27,7 @@
 
 ## exp1–3 的模型与题池
 
-`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`pure_text` 直接使用该解码器读正文，只运行 `full` 条件。ICAE 和 SDCC 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
+`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE 和 SDCC 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
 
 LongMemEval 默认从清单的 `answerable[checkpoint]` 取题。显式传入 `--pool-checkpoint` 可让不同 checkpoint 使用同一份可答题号。题池键和实际加载的 checkpoint 分别记录，产物目录按实际 checkpoint 与压缩设置命名。
 

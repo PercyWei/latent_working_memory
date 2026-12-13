@@ -39,7 +39,7 @@ class DiagnosticParser(argparse.ArgumentParser):
         self.add_argument("--method", required=True, choices=["icae", "sdcc", "lclm"])
         self.add_argument("--model-path", type=Path, help="ICAE 和 SDCC 必填，LCLM 自带解码器")
         self.add_argument("--checkpoint", required=True, type=Path)
-        self.add_argument("--lclm-mode", choices=["compressed", "pure_text"], default="compressed")
+        self.add_argument("--lclm-mode", choices=["compressed", "full_context"], default="compressed")
         self.add_argument("--pool-checkpoint", help="LongMemEval 可答题池名称，默认使用当前 checkpoint")
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
 
@@ -49,7 +49,7 @@ class DiagnosticParser(argparse.ArgumentParser):
             if args.model_path is None:
                 self.error(f"--model-path is required for {args.method}")
             if args.lclm_mode != "compressed":
-                self.error("--lclm-mode pure_text requires --method lclm")
+                self.error("--lclm-mode full_context requires --method lclm")
         if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
             self.error("--ratio requires SDCC and a retention fraction in (0, 1]")
         return args
@@ -66,8 +66,8 @@ def diagnostic_settings(args):
         settings["pool_checkpoint"] = validate_name(args.pool_checkpoint)
     if args.method == "lclm":
         settings["lclm_mode"] = args.lclm_mode
-        if args.lclm_mode == "pure_text":
-            compression = "pure_text"
+        if args.lclm_mode == "full_context":
+            compression = "full_context"
         else:
             config = args.checkpoint.expanduser() / "model_config.json"
             ratio = json.loads(config.read_text(encoding="utf-8"))["compression_ratio"]
@@ -98,6 +98,6 @@ def load_question_pool(manifest, settings, max_questions=None):
 
 
 def diagnostic_variants(settings, distractors):
-    if distractors == 0 or settings.get("lclm_mode") == "pure_text":
+    if distractors == 0 or settings.get("lclm_mode") == "full_context":
         return ("full",)
     return ("full", "text")

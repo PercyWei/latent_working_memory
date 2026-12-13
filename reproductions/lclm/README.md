@@ -24,7 +24,7 @@ hf download "latent-context/$name" --local-dir "$checkpoint"
 | 模式 | 正文输入 | 运行名与统计 |
 |---|---|---|
 | `compressed`（默认） | 编码器只读完整正文，按窗口做因果编码和均值池化。投影槽置于 `<|memory_start|>` 与 `<|memory_end|>` 之间 | `cr4`、`cr8` 或 `cr16`。正文长 `N`，倍率 `C`，记忆占 `ceil(N/C)` 个位置 |
-| `pure_text` | 仅加载同一 checkpoint 的解码器，直接读取完整正文，不加记忆标记 | `pure_text`。实际倍率为 1，`checkpoint_compression_ratio` 仍记录原倍率 |
+| `full_context` | 仅加载同一 checkpoint 的解码器，直接读取完整正文，不加记忆标记 | `full_context`。实际倍率为 1，`checkpoint_compression_ratio` 仍记录原倍率 |
 
 两种模式都使用解码器聊天模板、任务对应的系统提示和贪心解码。生成时只保留三个记忆控制 token 中最小 ID 之前的词表，官方权重的上界为 `151669`（不含）。正文、模板、问题和回答预算合计超出解码器位置窗口时会报错。压缩模式按投影后的序列长度计算。
 
@@ -39,7 +39,7 @@ done
 
 export CUDA_VISIBLE_DEVICES=0
 scripts=reproductions/lclm/scripts
-for mode in compressed pure_text; do
+for mode in compressed full_context; do
   args=(--checkpoint "$checkpoint" --mode "$mode" --batch-size-per-gpu 1)
   bash "$scripts/eval_locomo.sh" "${args[@]}" --no-llm-as-judge
   bash "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_oracle
@@ -89,12 +89,12 @@ uv run --frozen python -m "$pkg.build_subset" --append --output "$manifest" \
   --oracle-details "$eval_dir/cr8_longmemeval_oracle/details.jsonl"
 ```
 
-诊断采用 `--method lclm --lclm-mode compressed|pure_text`，默认 `compressed`。省略 `--model-path` 时模型名记作 `Qwen3-4B-Instruct-2507`，权重始终来自 `--checkpoint`。ICAE 和 SDCC 仍需传入 `--model-path`，`--ratio` 仅供 SDCC 指定保留比例。
+诊断采用 `--method lclm --lclm-mode compressed|full_context`，默认 `compressed`。省略 `--model-path` 时模型名记作 `Qwen3-4B-Instruct-2507`，权重始终来自 `--checkpoint`。ICAE 和 SDCC 仍需传入 `--model-path`，`--ratio` 仅供 SDCC 指定保留比例。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-for mode in compressed pure_text; do
+for mode in compressed full_context; do
   args=(--method lclm --checkpoint "$checkpoint" --lclm-mode "$mode"
         --manifest "$manifest" --pool-checkpoint "$name" --levels 0 all)
   python -u -m "$pkg.exp1_collapse_mechanism.step1" "${args[@]}"

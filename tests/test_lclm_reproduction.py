@@ -26,7 +26,7 @@ from benchmarks.output import evaluation_directory
 from latent_working_memory.prompts import qa_input_format
 from reproductions.lclm.evaluation import dashboard, locomo_adapter, model
 from reproductions.lclm.evaluation.locomo_adapter import (
-    MEMORY_END, MEMORY_PLACEHOLDER, MEMORY_START, LCLMLoCoMo, LCLMPureTextLoCoMo,
+    MEMORY_END, MEMORY_PLACEHOLDER, MEMORY_START, LCLMLoCoMo, LCLMFullContextLoCoMo,
     base_vocab_size, lclm_input_format, summarize_metrics,
 )
 from reproductions.lclm.source.lclm.latent_context import Adapter, LCLM, LCLMProcessor
@@ -40,7 +40,7 @@ CONFIG = {
     "encoder_mask_type": "causal", "boundary_overlap": 0, "adapter_type": "mlp",
 }
 TASKS = ("locomo", "longmemeval", "qasper", "musique")
-MODES = ("compressed", "pure_text")
+MODES = ("compressed", "full_context")
 
 
 def test_upstream_inference_sources():
@@ -107,8 +107,8 @@ def tiny_config(tokenizer):
 def make_reader(tokenizer, mode):
     decoder = Qwen3ForCausalLM(tiny_config(tokenizer)).eval()
     fmt = lclm_input_format(tokenizer, mode)
-    if mode == "pure_text":
-        return LCLMPureTextLoCoMo(decoder, tokenizer, fmt, 7, "QA")
+    if mode == "full_context":
+        return LCLMFullContextLoCoMo(decoder, tokenizer, fmt, 7, "QA")
     processor = LCLMProcessor(tokenizer, tokenizer, compression_ratio=4)
     bridge = LCLM(
         decoder, tokenizer, Qwen3Model(tiny_config(tokenizer)), tokenizer, processor,
@@ -124,7 +124,7 @@ def test_memory_markers_are_atomic_and_excluded_from_both_vocabularies(tokenizer
     assert lclm_input_format(tokenizer) == dict(
         base, memory_start_id=start, memory_end_id=end, memory_placeholder_id=placeholder,
     )
-    assert lclm_input_format(tokenizer, "pure_text") == base
+    assert lclm_input_format(tokenizer, "full_context") == base
     with pytest.raises(ValueError, match="mode"):
         lclm_input_format(tokenizer, "invalid")
     with monkeypatch.context() as patch:
@@ -302,14 +302,14 @@ def test_checkpoint_files_and_argument_contract(checkpoint, capsys):
             configure(checkpoint)
         assert component in capsys.readouterr().err
         if component in ("encoder", "adapter/adapter.safetensors"):
-            settings = configure(checkpoint, "--mode", "pure_text")
+            settings = configure(checkpoint, "--mode", "full_context")
             assert settings["checkpoint_files"] == {
                 **file_identity(checkpoint / "model_config.json"), **file_identity(checkpoint / "decoder"),
             }
         moved.rename(path)
     (checkpoint / "model_config.json").write_text(json.dumps({**CONFIG, "pooling": "eos"}))
     with pytest.raises(SystemExit):
-        configure(checkpoint, "--mode", "pure_text")
+        configure(checkpoint, "--mode", "full_context")
     assert "pooling" in capsys.readouterr().err
 
 
@@ -345,7 +345,7 @@ def test_local_loading_and_strict_adapter_weights(checkpoint, tokenizer, monkeyp
     assert reader.mode == mode and reader.prefill_chunk_size == 5
     assert reader.prompt.system_prompt == "custom"
     assert not reader.decoder.training and not any(p.requires_grad for p in reader.decoder.parameters())
-    if mode == "pure_text":
+    if mode == "full_context":
         encoder.assert_not_called()
         tokens.assert_called_once_with(checkpoint / "decoder", local_files_only=True)
         return
@@ -374,7 +374,7 @@ def test_benchmark_entry_points(checkpoint, task, mode, monkeypatch):
     run = Mock()
     monkeypatch.setattr(entry, "run_evaluation", run)
     argv = ["--checkpoint", str(checkpoint)]
-    if mode == "pure_text":
+    if mode == "full_context":
         argv.extend(["--mode", mode])
     entry.main(argv)
     run.assert_called_once()
@@ -386,7 +386,7 @@ def test_benchmark_entry_points(checkpoint, task, mode, monkeypatch):
     options = run.call_args.kwargs
     if task == "locomo":
         assert options["summarize_method"] is summarize_metrics
-    name = "cr4" if mode == "compressed" else "pure_text"
+    name = "cr4" if mode == "compressed" else "full_context"
     assert options["output_name"] == name and options["checkpoint_name"] == checkpoint.name
     suffix = {"locomo": "locomo", "longmemeval": "longmemeval_s_cleaned",
               "qasper": "qasper/test", "musique": "musique/dev"}[task]
@@ -396,7 +396,7 @@ def test_benchmark_entry_points(checkpoint, task, mode, monkeypatch):
 
 def test_checkpoint_and_comparison_dashboards(tmp_path, monkeypatch):
     runs = []
-    for mode, ratio, sort, label in [("pure_text", 1, (1, 0), "pure_text"),
+    for mode, ratio, sort, label in [("full_context", 1, (1, 0), "full_context"),
                                      ("compressed", 4, (0, 4), "cr4")]:
         directory = tmp_path / label
         directory.mkdir()
@@ -408,7 +408,7 @@ def test_checkpoint_and_comparison_dashboards(tmp_path, monkeypatch):
         runs.append({"directory": directory, "summary": summary, "label": label})
         assert comparison_runs.run_identity(summary) == (str(tmp_path), tmp_path.name, sort, label)
     compared = comparison_runs.prepare_runs(runs)
-    assert [row["setting"] for row in compared] == ["cr4", "pure_text"]
+    assert [row["setting"] for row in compared] == ["cr4", "full_context"]
     assert compared[0]["color"] != compared[1]["color"]
     st = MagicMock()
     monkeypatch.setattr(checkpoint_dashboard, "st", st)
@@ -418,7 +418,7 @@ def test_checkpoint_and_comparison_dashboards(tmp_path, monkeypatch):
     checkpoint_dashboard.run_dashboard("lclm", "LCLM", dashboard.show_memory, ["--output-dir", str(tmp_path)])
     available, method, task, has_settings = select.call_args.args
     assert (method, task, has_settings) == ("lclm", "locomo", True)
-    assert [row["setting"] for row in available] == [("compressed", 4), ("pure_text", 1)]
+    assert [row["setting"] for row in available] == [("compressed", 4), ("full_context", 1)]
     dashboard.show_memory(compared)
     overview, details = (c.args[0] for c in st.dataframe.call_args_list)
     assert [row["平均保留比例 (%)"] for row in overview] == [25, 100]

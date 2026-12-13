@@ -207,8 +207,8 @@ def _report(summary):
     ]
     if not summary["conditions"]:
         lines.extend(("", "尚无已完成的运行。"))
-    if any(item["condition"].get("lclm_mode") == "pure_text" for item in summary["conditions"].values()):
-        lines.extend(("", "LCLM pure_text 在原始正文上划分证据区与干扰区，仅测量 full 条件，"
+    if any(item["condition"].get("lclm_mode") == "full_context" for item in summary["conditions"].values()):
+        lines.extend(("", "LCLM full_context 在原始正文上划分证据区与干扰区，仅测量 full 条件，"
                           "与 text 对照相关的几何指标留空。"))
     for item in summary["conditions"].values():
         lines.extend(("", f"## {_condition_label(item['condition'])}", "",

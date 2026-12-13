@@ -10,12 +10,12 @@ from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 from benchmarks.locomo.records import file_identity
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.lclm.source.lclm.latent_context import LCLM, LCLMProcessor
-from .locomo_adapter import LCLMLoCoMo, LCLMPureTextLoCoMo, lclm_input_format
+from .locomo_adapter import LCLMLoCoMo, LCLMFullContextLoCoMo, lclm_input_format
 
 
 def add_arguments(parser):
     parser.add_argument("--checkpoint", type=Path, required=True, help="自包含的本地 LCLM checkpoint 目录")
-    parser.add_argument("--mode", choices=("compressed", "pure_text"), default="compressed",
+    parser.add_argument("--mode", choices=("compressed", "full_context"), default="compressed",
                         help="使用记忆槽或直接读取完整正文，默认 compressed")
     parser.add_argument("--max-encode-batch-size", type=int, default=32,
                         help="编码器每批最多处理的窗口数，默认 32，0 表示不分批")
@@ -89,7 +89,7 @@ def configuration(parser, args):
 
 
 def output_name(settings):
-    return "pure_text" if settings["mode"] == "pure_text" else f"cr{settings['compression_ratio']}"
+    return "full_context" if settings["mode"] == "full_context" else f"cr{settings['compression_ratio']}"
 
 
 def load_adapter(settings):
@@ -104,8 +104,8 @@ def load_adapter(settings):
                   device_map={"": 0})
     decoder = AutoModelForCausalLM.from_pretrained(checkpoint / "decoder", **kwargs)
     system_prompt = settings.get("system_prompt", QA_SYSTEM_PROMPT)
-    if settings["mode"] == "pure_text":
-        return LCLMPureTextLoCoMo(decoder.requires_grad_(False).eval(), decoder_tokenizer, input_format,
+    if settings["mode"] == "full_context":
+        return LCLMFullContextLoCoMo(decoder.requires_grad_(False).eval(), decoder_tokenizer, input_format,
                                   settings["prefill_chunk_size"], system_prompt)
 
     encoder = AutoModel.from_pretrained(checkpoint / "encoder", **kwargs)
