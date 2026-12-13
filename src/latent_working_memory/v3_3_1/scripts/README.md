@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261213 14:59:06 Asia/Shanghai
+最后修订时间：20261213 16:06:34 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -349,12 +349,20 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.4 Stage C：端到端协同训练
 
-沿用 Stage B 的问答数据与可选展开增益旁表，从 Stage B checkpoint 启动训练。
+[联合训练](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_full.json)（`full`）与[冻结压缩器对照](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c1-frozen-comp.json)（`c1_frozen_comp`）均从 `mean-pool_cr8-r64-bs64-s1600_stage-b_20261211` 的 `global_step_1600` 初始化。两份配置已指定 checkpoint、Stage B 使用的训练与验证增益旁表、相同的随机种子和 SwanLab 分组。通用模板 `stage_c.json` 需要另配模型规格和路径。
+
+两组均使用 8× 压缩、LoRA r64 / α128、每卡微批 1、累积 16 次。四卡全局 batch 为 64，训练 1,000 步，每 100 步验证、每 200 步保存。双卡运行时将两份配置的 `gradient_accumulation_steps` 同步设为 32 可保持全局 batch。学习率按 M1、M3/M4、M5、M6–M9 分别设为 `1e-5`、`2e-5`、`5e-6`、`5e-5`。对照组冻结 M1–M3。
+
+以下示例在已指定四张可用卡时依次运行两组。硬展开与停机规则见[训练数据说明](../preparation/README.md#stage-c压缩端与读取端端到端协同)，损失与监控指标见[包说明](../README.md#训练与恢复)。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
-  --config <stage_c.json> --run-id <run_stagec> \
-  --init-checkpoint artifacts/v3-3-1/<run_stageb>/train/checkpoints/global_step_1000/state.pt
+export CUDA_VISIBLE_DEVICES=1,3,5,7
+export LWM_ALLOWED_PHYSICAL_GPUS="$CUDA_VISIBLE_DEVICES"
+for control in full c1-frozen-comp; do
+  bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+    --config "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_${control}.json" \
+    --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_$(TZ=Asia/Shanghai date +%Y%m%d)" || break
+done
 ```
 
 ### 4.5 中断续训

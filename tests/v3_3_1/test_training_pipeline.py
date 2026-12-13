@@ -506,7 +506,7 @@ def _assert_training_data_paths(data, qa_dataset=None):
 def test_stage_templates_round_trip():
     paths = sorted(Path("configs/v3_3_1").glob("*.json"))
     assert {path.stem for path in paths} == set(STAGES)
-    wrapping_lrs = {"stage0": 2e-4, "stage_a": 5e-5, "stage_c": 1e-4}
+    wrapping_lrs = {"stage0": 2e-4, "stage_a": 5e-5, "stage_c": 2e-5}
     for path in paths:
         config = load_config(path)
         payload = config_to_dict(config)

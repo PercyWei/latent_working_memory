@@ -512,9 +512,11 @@ class StageCObjectiveConfig:
     instruct_ratio: float = 0.15
     no_expand_min_prob: float = 0.75
     no_expand_max_gain: float = 0.10
+    self_expand_prob: float = 0.5
     route_weight: float = 1.0
     halt_weight: float = 0.5
-    reg_weight: float = 0.25
+    zero_expand_weight: float = 0.25
+    instruct_weight: float = 0.25
     halt_pos_weight: float = 1.0
     loo_temperature: float = 1.0
     gate_temperature: float = 1.0
@@ -534,7 +536,9 @@ class StageCObjectiveConfig:
         _validate_mix(self)
         _validate_no_expand_thresholds(self)
         _validate_routing_loss(self)
-        _number("reg_weight", self.reg_weight)
+        _number("self_expand_prob", self.self_expand_prob, maximum=1)
+        _number("zero_expand_weight", self.zero_expand_weight)
+        _number("instruct_weight", self.instruct_weight)
         _number("gate_temperature", self.gate_temperature, positive=True)
         _number("gate_temp_end", self.gate_temp_end, positive=True)
         _integer("candidate_pool_size", self.candidate_pool_size)
@@ -576,9 +580,9 @@ _LR_DEFAULTS = {
     "stage_b": {"decoder_lora_lr": 1e-5, "latent_lr": 1e-4, "router_halt_lr": 2e-4},
     "stage_b_explicit": {"decoder_lora_lr": 1e-5},
     "stage_c": {
-        "encoder_lora_lr": 5e-5,
-        "encoder_module_lr": 1e-4,
-        "wrapping_lr": 1e-4,
+        "encoder_lora_lr": 1e-5,
+        "encoder_module_lr": 2e-5,
+        "wrapping_lr": 2e-5,
         "decoder_lora_lr": 5e-6,
         "latent_lr": 5e-5,
         "router_halt_lr": 5e-5,

@@ -265,6 +265,8 @@ class TrainingEngine(BaseEngine):
         stage = self.config.stage
         training = self.config.training
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss", "ntp_loss", "ae_loss")
+        if stage == "stage_c":
+            keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         for sample in self._local_samples(batches):
             assert sample is not None
@@ -294,9 +296,9 @@ class TrainingEngine(BaseEngine):
             dist.all_reduce(totals)
         values = totals.tolist()
         self._normalizer = values[0][1]
-        per_key_mean = {"ntp_loss", "ae_loss"}
+        # Stage C 的分项只在实际产生该损失的样本上取均值，反传仍以全局样本数归一化。
         metrics = {
-            key: total / (count if key in per_key_mean else self._normalizer)
+            key: total / (count if stage in {"stage0", "stage_c"} else self._normalizer)
             for key, (total, count) in zip(keys, values, strict=True)
             if count
         }
@@ -332,7 +334,10 @@ class TrainingEngine(BaseEngine):
         data = TensorDict({}, batch_size=[])
         data.set_non_tensor("microbatches", batches)
         with self.train_mode():
-            return self.train_batch(data, loss_function=None)["metrics"]
+            metrics = self.train_batch(data, loss_function=None)["metrics"]
+        if self.config.stage == "stage_c":
+            metrics.update(self._grad_metrics)
+        return metrics
 
     def optimizer_zero_grad(self):
         self.optimizer.zero_grad(set_to_none=True)
@@ -361,9 +366,22 @@ class TrainingEngine(BaseEngine):
 
     def optimizer_step(self):
         self._synchronize_gradients()
-        norm = torch.nn.utils.clip_grad_norm_(
-            self.parameters, self.config.training.optimizer.gradient_clip, error_if_nonfinite=True
-        )
+        limit = self.config.training.optimizer.gradient_clip
+        if self.config.stage == "stage_c":
+            # 分别统计写入端和读取端的裁剪前范数，合并后只执行一次全局裁剪。
+            grads = {"writer_grad_norm": [], "reader_grad_norm": []}
+            for group in self.optimizer.param_groups:
+                writer = group["name"] in {"m1", "m2", "m3"}
+                target = grads["writer_grad_norm" if writer else "reader_grad_norm"]
+                target.extend(p.grad for p in group["params"] if p.grad is not None)
+            norms = {key: torch.nn.utils.get_total_norm(g) for key, g in grads.items() if g}
+            norm = torch.nn.utils.get_total_norm(norms.values(), error_if_nonfinite=True)
+            torch.nn.utils.clip_grads_with_norm_(self.parameters, limit, norm)
+            norms["grad_clip_coef"] = (limit / (norm + 1e-6)).clamp(max=1.0)
+            norm, *values = torch.stack((norm, *norms.values())).tolist()
+            self._grad_metrics = dict(zip(norms, values, strict=True))
+        else:
+            norm = torch.nn.utils.clip_grad_norm_(self.parameters, limit, error_if_nonfinite=True)
         self.optimizer.step()
         self.scheduler.step()
         self.completed_steps += 1

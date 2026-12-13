@@ -314,7 +314,10 @@ class MixedSampleCursor:
             if "lm" in self.order and (not has_zero_qa or rng.random() < 0.5):
                 row = self._take("lm")
                 if materialize:
-                    return continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
+                    sample = continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
+                    if stage == "stage_c":
+                        sample["is_continuation"] = True
+                    return sample
                 return None
             if has_instruct_ctx and (not has_no_expand or rng.random() < 0.5):
                 row = self._take("instruct_ctx")
@@ -371,6 +374,9 @@ class MixedSampleCursor:
             sample["evidence"] = []
             if "actions" in sample:
                 sample["actions"] = sample["actions"][-1:]
+        elif stage == "stage_c":
+            # 每次抽样只决定一次整条硬轨迹的策略，不消耗分片游标的随机流。
+            sample["self_expand"] = random.Random(sample_seed + 1).random() < objective.self_expand_prob
         elif stage == "stage_a":
             other = sorted(set(range(len(sample["chunks"]))) - set(sample["evidence"]))
             extra_rng = random.Random(sample_seed + 1)

@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261213 00:52:56 Asia/Shanghai
+最后修订时间：20261213 16:06:34 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -57,9 +57,19 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | `stage_a` | 固定写入端，按 `training.data.length_curriculum` 的 4K → 16K → 32K 适配含证据展开的阅读视图，同时训练零展开与原生阅读。 |
 | `stage_b` | 按跳序学习路由与覆盖停机。教师展开占前 `training.objective.b1_ratio` 比例的步数（默认 40%），自选概率随后线性增至 `max_self_prob`（默认 0.8），并混入证据置空的 `no_expand` 样本。 |
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
-| `stage_c` | 解冻写入端，软门控温度从 1.0 退火至 0.4。QA 用 GradCache 重算证据和难负例，零展开正则重算所有块，原生样本直接训练 M5。 |
+| `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。软门控仅用于作答，温度从 1.0 退火至 0.4。 |
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+
+**Stage C 的训练目标**适用于 [CR8 联合训练与冻结压缩器对照](scripts/README.md#44-stage-c端到端协同训练)。三类任务的负对数似然（NLL）先在每条样本的目标 token 上取均值，按下表加权后再对全局批次的样本取均值。路由 KL 和停机 BCE 分别在各自有监督的轮次上取均值。
+
+| 任务 | 单样本损失 | `full` 的梯度路径 |
+| --- | --- | --- |
+| 主 QA | 答案 NLL + `route_weight` × 路由 KL + `halt_weight` × 停机 BCE，默认权重为 1.0 和 0.5 | GradCache 重算全部证据块和最多 4 个粗表示梯度范数最大的非证据块 |
+| 零展开阅读 | `zero_expand_weight` × NLL，默认 0.25 | 全部压缩块反传，绕过路由和停机头 |
+| 通用指令 | `instruct_weight` × NLL，默认 0.25 | 直接训练 M5 |
+
+Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的样本上统计未加权均值，零展开另按 `zero_expand_lm_loss` 和 `zero_expand_qa_loss` 拆分续写与问答。`train/writer_grad_norm`、`train/reader_grad_norm` 分别记录全局归约后、裁剪前的写入端（M1–M3）和读取端（M4–M9）梯度范数。冻结端无梯度时省略对应指标。两端共用一次全局裁剪，阈值为 1.0，实际缩放系数见 `train/grad_clip_coef`。
 
 `prepare_expand_gain.sh` 用 Stage A checkpoint 计算真值答案在零展开与证据展开时的平均对数概率，输出逐行对齐的分数旁表。Stage B、B-Explicit 和 C 根据旁表在内存划分 `no_expand` 和 `need_expand`。零展开阅读可采样 LM 续写、含 `context` 的压缩指令问答（`instruct_ctx`）和 `no_expand` QA。`prepare_ecot.sh` 独立生成并校验显式动作轨迹。阈值与用法见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)和[运行指南](scripts/README.md#4-分阶段训练与恢复)。
 

@@ -734,10 +734,10 @@ def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
 
 
 def test_c2_blocks_route_gradients():
-    # With raw KV for all candidates, answer CE reaches C only through the soft gate.
+    # The first decision gates all candidates, the second supervises hard coverage only.
     for control in ("full", "c2_no_route_grad"):
         model = tiny_model(
-            expansion=ExpansionConfig(max_rounds=1),
+            expansion=ExpansionConfig(max_rounds=2),
             objective=StageCObjectiveConfig(
                 attribution_control=control, halt_weight=0.0, route_weight=0.0,
             ),
@@ -753,7 +753,7 @@ def test_c2_blocks_route_gradients():
 
 @pytest.mark.parametrize(
     ("control", "expected_m7_rows", "expected_m9_rows"),
-    [("full", [3], [3, 3]), ("c3_single_step_q", [], [1])],
+    [("full", [3, 3], [3, 3, 3]), ("c3_single_step_q", [], [1])],
 )
 @torch.no_grad()
 def test_stage_c_decision_readout(control, expected_m7_rows, expected_m9_rows):

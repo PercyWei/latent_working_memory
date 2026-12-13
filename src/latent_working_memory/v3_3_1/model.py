@@ -583,7 +583,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 prefix = prefix[:-len(latent)]
         return torch.cat((prefix, latent))
 
-    def _decision(self, memory, expanded, prefix, previous, use_latent=True):
+    def _decision(self, memory, expanded, prefix, previous, use_latent=True, halt_only=False):
         if not self._has_latent_controller:
             raise RuntimeError("_decision requires a latent controller")
         expansion = self.config.model.expansion
@@ -598,14 +598,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self.decoder,
             view.units,
             prefix[None],
-            self.router_layers,
-            torch.arange(len(prefix) - rows, len(prefix), device=self.device),
-            self._ids(view.columns),
+            () if halt_only else self.router_layers,
+            None if halt_only else torch.arange(len(prefix) - rows, len(prefix), device=self.device),
+            None if halt_only else self._ids(view.columns),
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=lambda index=None: self._adapter_scope("decoder", index),
         )
         z = hidden[:, -k:] if use_latent else hidden[:, -1:]
+        if halt_only:
+            return prefix, z, None, self.m9(z)[0]
         if isinstance(self.m8, InnerAttentionRouter):
             scores = self.m8(slices, len(view.remaining))[0]
         else:
@@ -1260,15 +1262,20 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         single = control == "c3_single_step_q"
         route_only = control == "c4_route_only"
         use_pool = stage_c and not route_only and not single
+        self_expand = label_free_gate or (stage_c and sample.get("self_expand", False))
+        p_self = 0.0 if stage_c else sample.get("self_probability", 0.0)
         prefix, z = self._question(sample["question_ids"]), None
         expanded, routes, halts, targets = set(), [], [], []
         gates = None
         for r in range(expansion.max_rounds):
-            prefix, z, scores, halt = self._decision(
-                decision, expanded, prefix, z, use_latent=not single
-            )
             remaining = [j for j in evidence if j not in expanded]
-            if remaining and not label_free_gate:
+            last = r + 1 == expansion.max_rounds
+            # 收齐证据或到达决策上限时，Stage C 只读停机头，省去路由注意力切片。
+            halt_only = stage_c and not single and (last or (not remaining and not label_free_gate))
+            prefix, z, scores, halt = self._decision(
+                decision, expanded, prefix, z, use_latent=not single, halt_only=halt_only
+            )
+            if remaining and not label_free_gate and not halt_only:
                 routes.append(
                     routing_kl(
                         scores, remaining, sample.get("loo_scores"), objective.loo_temperature
@@ -1281,34 +1288,36 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 return objective.route_weight * route
             halts.append(halt)
             targets.append(not remaining)
-            last = r + 1 == expansion.max_rounds
             terminal = (
                 (not remaining)
                 if not label_free_gate
                 else bool(halt.detach().sigmoid() >= expansion.halt_threshold)
             )
-            if use_pool and (last or terminal or (len(remaining) == 1 and not label_free_gate)):
-                if remaining or label_free_gate:
-                    pool = self._candidate_pool(
-                        scores, set(range(n)) - expanded, remaining, label_free_gate
-                    )
-                    if pool:
-                        log_g = ((scores[pool] / self.gate_temperature).softmax(0) + 1e-8).log()
-                        gates = dict(zip(pool, log_g, strict=True))
-                        expanded.update(pool)
-                break
             if last or terminal:
                 break
-            p_self = sample.get("self_probability", 0.0)
-            if label_free_gate or (p_self and random.random() < p_self):
+            if self_expand or (p_self and random.random() < p_self):
                 added = self._select(decision, expanded, scores)
             else:
                 added = [j for j in remaining if self._permitted(decision, expanded, j)][:1]
             if not added:
                 break
+            if use_pool and (
+                r + 2 == expansion.max_rounds or (not label_free_gate and len(remaining) == 1)
+            ):
+                # 软池只影响本轮答案。下一硬态只监督停机，不能把候选池当成已读证据。
+                pool = self._candidate_pool(scores, set(range(n)) - expanded, remaining, label_free_gate)
+                log_g = ((scores[pool] / self.gate_temperature).softmax(0) + 1e-8).log()
+                gates = dict(zip(pool, log_g, strict=True))
+                if supervised_halt:
+                    hard = expanded.union(added)
+                    _, _, _, next_halt = self._decision(decision, hard, prefix, z, halt_only=True)
+                    halts.append(next_halt)
+                    targets.append(hard.issuperset(evidence))
+                break
             expanded.update(added)
+        answer_blocks = expanded.union(gates) if gates else expanded
         answer_memory = decision
-        if stop_route and len(expanded) < n:
+        if stop_route and len(answer_blocks) < n:
             # 重用同一份 M5 dropout，使 C-2 与 full 的前向值及后续随机流一致。
             after_decision = capture_rng(self.device) if replay else None
             try:
@@ -1319,7 +1328,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 if replay:
                     restore_rng(after_decision, self.device)
             answer_memory.expanded_kv = decision.expanded_kv
-        answer = self._answer(answer_memory, expanded, prefix, sample["answer_ids"], gates)
+        answer = self._answer(answer_memory, answer_blocks, prefix, sample["answer_ids"], gates)
+        if stage_c:
+            answer = answer / len(sample["answer_ids"])
         route = torch.stack(routes).mean() if routes else answer.new_zeros(())
         halt = (
             halting_loss(torch.stack(halts), targets, objective.halt_pos_weight)
@@ -1361,26 +1372,31 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return self.m6.weight.new_zeros(())
         if kind == "general_instruct":
             answer = self._native(sample)
-            if metrics is not None:
-                metrics["reg_loss"] = answer.detach()
-            return stage_c_loss(kind, answer, None, None, objective)
-        if coarse is None and memory is None:
-            coarse = self.encode_chunks(sample["chunks"])
-        if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
-            coarse = coarse.detach()
-        if kind == "qa_collab":
-            return self._collaborate(sample, coarse, True, metrics, memory)
-        if kind != "zero_expand_reg":
-            raise ValueError(f"unexpected Stage C microbatch {kind!r}")
-        if memory is None:
-            memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
         else:
-            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
-        answer = self._answer(
-            memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
-        )
+            if coarse is None and memory is None:
+                coarse = self.encode_chunks(sample["chunks"])
+            if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
+                coarse = coarse.detach()
+            if kind == "qa_collab":
+                return self._collaborate(sample, coarse, True, metrics, memory)
+            if kind != "zero_expand_reg":
+                raise ValueError(f"unexpected Stage C microbatch {kind!r}")
+            if memory is None:
+                memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
+            else:
+                memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
+            answer = self._answer(
+                memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
+            )
+        answer = answer / len(sample["answer_ids"])
         if metrics is not None:
             metrics["reg_loss"] = answer.detach()
+            if kind == "general_instruct":
+                metrics["instruct_loss"] = answer.detach()
+            else:
+                metrics["zero_expand_loss"] = answer.detach()
+                key = "zero_expand_lm_loss" if sample.get("is_continuation") else "zero_expand_qa_loss"
+                metrics[key] = answer.detach()
         return stage_c_loss(kind, answer, None, None, objective)
 
     def forward_stage_b_explicit(self, sample, coarse=None, memory=None):
