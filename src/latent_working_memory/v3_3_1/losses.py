@@ -98,3 +98,18 @@ def inter_chunk_cosine_similarity(coarse):
         raise ValueError("inter-chunk cosine requires at least two chunks")
     vectors = F.normalize(coarse.float().mean(dim=1), dim=-1)
     return (vectors.sum(0).square().sum() - vectors.square().sum()) / (n * (n - 1))
+
+
+@torch.no_grad()
+def coarse_diagnostics(coarse):
+    """单个文档内逐块去除 token 均值。秩和 RMS 按块平均，余弦按块对平均。"""
+    x = coarse.float()
+    mean = x.mean(dim=1, keepdim=True)
+    residual = x - mean
+    return {
+        "effective_rank": coarse_effective_rank(x).item(),
+        "centered_effective_rank": coarse_effective_rank(residual).item(),
+        "mean_rms": mean.square().mean(dim=(1, 2)).sqrt().mean().item(),
+        "residual_rms": residual.square().mean(dim=(1, 2)).sqrt().mean().item(),
+        "inter_chunk_cos": inter_chunk_cosine_similarity(x).item() if len(x) > 1 else None,
+    }

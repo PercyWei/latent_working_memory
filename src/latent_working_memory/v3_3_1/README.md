@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261213 16:06:34 Asia/Shanghai
+最后修订时间：20261214 00:14:32 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -15,8 +15,8 @@
 | `model.py` | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
-| `training/` | 计划与启动、可恢复混合采样、在线分片验证、SwanLab 和本地逐步指标。 |
-| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B，`judge` 逐题判分，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
+| `training/` | 计划与启动、可恢复混合采样、在线分片验证、写入端梯度诊断、SwanLab 和本地逐步指标。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
@@ -76,6 +76,24 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 加载前一阶段已有的方法权重，新增参数使用当前阶段的初始化值。Stage B 到 Stage C 继承 latent 控制器的结构配置，展开与停机策略可单独设置。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，要求实验配置和进程数一致，并恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
 
 `training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各训练和验证数据池的样本数。验证数据超过上限时，按 `(source, group)` 确定性分层抽样。Stage 0 模板的验证上限为 `200`。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机（`halt/no_expand_r0_rate`、`halt/need_expand_r0_rate` 和 `halt/avg_rounds`）、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
+
+### Stage C 写入端诊断
+
+[诊断命令](scripts/README.md#c2-暂停与写入端诊断)在固定的两道 `need_expand` 训练题（教师与自主各一）、一道 `no_expand` 题和一条 LM 续写上测量。按 QA 比例和自主采样概率给两道主任务题分配权重，零展开两项均分零展开采样比例。当前配置下，四条样本的权重依次为 0.30、0.30、0.125 和 0.125，另乘各项原损失权重。普通指令不经过写入端。探针未覆盖主 QA 中的免展开样本和带上下文的指令问答，不能据此推算实际训练批次的梯度占比。探针独立于训练微批，保留训练游标、随机流与参数梯度，只用于比较相同样本上的变化。
+
+`writer_gradients.jsonl` 每行包含步数、实际训练设置 `control`、门控温度、样本及重算块索引、M1 与 M3 的统计。各项在所有进程上先合并参数梯度，再计算裁剪前的 L2 范数（`norm`）和两两余弦（`cosine`）。零向量的余弦记为 `null`。
+
+| 记录 | 含义 |
+| --- | --- |
+| `direct`、`gate`、`latent` | 答案损失分别经未展开块的直接阅读、Soft Gate、作答前缀回传。门控之前的跨轮路径计入 `gate`。 |
+| `route`、`halt` | 路由 KL 与停机 BCE。 |
+| `zero_qa`、`zero_lm` | 零展开问答与续写，重算全部块。 |
+| `full`、`c2` | 当前权重下两种回传规则的总梯度，均包含零展开，分别用各自的 QA 合计梯度选择重算块。`control` 决定训练实际采用哪种规则。 |
+| `full_dense` | 在 Full 的稀疏重算结果上补回未选块的梯度，估计全块梯度。遗漏块每批至多重算 16 块，保留已选块的训练批宽。 |
+
+前七项使用 Full 的同一次前向，QA 分项固定使用 Full 选出的证据块和最多四个难负例。`relative_sum_error` 是七项之和与 `full` 的差范数除以 `full` 的范数。分项和联合反传可能因 BF16 舍入出现差异。C2 轨迹上的 `full` 表示当前权重下若允许决策梯度回传会产生的梯度，不能代替历史 Full 运行的实测记录。
+
+[交叉替换评估](scripts/README.md#m1-与-m3-交叉替换)固定 Stage B 的 M4–M9。QA 记录零展开 EM、F1 与逐题词元平均 NLL。QA 和 LM 共同统计 M3 投影前后的有效秩、块内去均值有效秩、块均值与残差的 RMS，均按块平均。不同块均值间的余弦先在文档内对块对求均值，再对含至少两块的文档平均。
 
 ## 推理与计量
 

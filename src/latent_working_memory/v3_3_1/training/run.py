@@ -14,7 +14,7 @@ from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v3_1_1.training.run import _execute
 from latent_working_memory.v4_1.execution import run_lock
 from ..config import load_config, save_config
-from .train import checkpoint_file
+from .train import add_execution_args, checkpoint_file, execution_end_step
 
 
 def _now():
@@ -30,6 +30,7 @@ def main(argv=None):
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint")
+    add_execution_args(parser)
     args = parser.parse_args(argv)
     if args.resume != bool(args.checkpoint):
         parser.error("--resume and --checkpoint must be used together")
@@ -84,6 +85,9 @@ def main(argv=None):
     plan = run_dir / "plan"
     output = run_dir / "train"
     with run_lock(run_dir, exclusive=True):
+        if args.resume:
+            config = load_config(plan / "config.json")
+        end_step = execution_end_step(config, args.stop_at_step, args.writer_grad_every)
         if not args.resume:
             if run_dir.exists() and any(run_dir.iterdir()):
                 raise FileExistsError(f"run directory already contains data: {run_dir}")
@@ -104,6 +108,10 @@ def main(argv=None):
         ]
         if args.resume:
             command.extend(["--resume", "--checkpoint", str(checkpoint)])
+        if args.stop_at_step is not None:
+            command.extend(["--stop-at-step", str(args.stop_at_step)])
+        if args.writer_grad_every is not None:
+            command.extend(["--writer-grad-every", str(args.writer_grad_every)])
         status = {
             "action": "resume" if args.resume else "train",
             "command": command,
@@ -127,7 +135,8 @@ def main(argv=None):
                 raise SystemExit(error.returncode) from error
             raise
         else:
-            status.update(status="finished", return_code=0)
+            paused = end_step < config.training.loop.total_steps
+            status.update(status="paused" if paused else "finished", return_code=0)
         finally:
             status["finished_at"] = _now().isoformat(timespec="seconds")
             write_json(path, status)

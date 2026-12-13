@@ -28,14 +28,32 @@ def _restore_metrics(path, checkpoint_step):
         os.fsync(stream.fileno())
 
 
+def _append_metrics(stream, step, values):
+    row = json.dumps({"step": step, **values}, allow_nan=False).encode() + b"\n"
+    if stream.write(row) != len(row):
+        raise OSError("incomplete training metric write")
+    os.fsync(stream.fileno())
+
+
 @contextmanager
 def tracking_run(config, output_dir, device, world_size, resume_step=None):
     """仅由 rank 0 打开。每条 JSONL 用一次 O_APPEND 写入，在保存 checkpoint 前落盘。"""
     settings = config.training.swanlab
     loop = config.training.loop
     metrics = output_dir / "metrics.jsonl"
+    gradients = output_dir / "writer_gradients.jsonl"
     if resume_step is not None:
         _restore_metrics(metrics, resume_step)
+        # 梯度诊断仅在指定步追加，恢复时即使关闭诊断也须截去未提交的尾部。
+        if gradients.exists():
+            with gradients.open("r+b") as stream:
+                offset = 0
+                for line in stream:
+                    if not line.endswith(b"\n") or json.loads(line)["step"] > resume_step:
+                        stream.truncate(offset)
+                        os.fsync(stream.fileno())
+                        break
+                    offset += len(line)
     with ExitStack() as stack:
         run = None
         if settings.tracking:
@@ -102,11 +120,13 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
             metrics.open("xb" if resume_step is None else "ab", buffering=0)
         )
 
-        def record(step, values):
-            row = json.dumps({"step": step, **values}, allow_nan=False).encode() + b"\n"
-            if stream.write(row) != len(row):
-                raise OSError("incomplete training metric write")
-            os.fsync(stream.fileno())
+        def record(step, values=None, writer_metrics=None):
+            if writer_metrics is not None:
+                with gradients.open("ab", buffering=0) as output:
+                    _append_metrics(output, step, writer_metrics)
+            if values is None:
+                return
+            _append_metrics(stream, step, values)
             if run is not None:
                 rng = capture_rng(device)
                 try:

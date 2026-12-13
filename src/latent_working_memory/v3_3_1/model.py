@@ -383,7 +383,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return 0
         return min(len(self.decoder.layers), _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS // total_tokens)
 
-    def encode_chunks(self, chunks, chunk_indices=None):
+    def encode_chunks(self, chunks, chunk_indices=None, pooled=None):
+        """可选的 pooled 列表按编码批次收集投影前的表示，供写入诊断复用。"""
         encoding, compute = self.config.model.encoding, self.config.compute
         if not chunks or any(len(c.token_ids) > encoding.max_chunk_tokens for c in chunks):
             raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
@@ -417,9 +418,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     self.decoder, raw, indices, gist, use_ckpt,
                     step_context=lambda index=None: self._adapter_scope("encoder", index),
                 )
-                if gist is not None:
-                    return self.m3(encoded)
-                return self.m3(torch.stack([self.m2(h) for h in encoded]))
+                features = encoded if gist is not None else torch.stack([self.m2(h) for h in encoded])
+                if pooled is not None:
+                    pooled.append(features.detach())
+                return self.m3(features)
             selected = [chunks[j] for j in indices]
             result = []
             for start in range(0, len(selected), width):
@@ -434,10 +436,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     )
                 else:
                     hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
-                pooled = torch.stack(
+                features = torch.stack(
                     [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
                 )
-                result.append(self.m3(pooled))
+                if pooled is not None:
+                    pooled.append(features.detach())
+                result.append(self.m3(features))
             return torch.cat(result)
 
     def encode_chunks_batch(self, chunk_groups: Sequence[Sequence[Chunk]]) -> list[Tensor]:
@@ -1231,12 +1235,16 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         negatives = [j for j in ranked if j not in remaining]
         return (positives + negatives)[:limit]
 
-    def _collaborate(self, sample, coarse=None, stage_c=False, metrics=None, memory=None):
+    def _collaborate(self, sample, coarse=None, stage_c=False, metrics=None, memory=None, probe_writer=False):
         if not self._has_latent_controller:
             raise RuntimeError("_collaborate requires a latent controller")
         objective = self.config.training.objective
         expansion = self.config.model.expansion
         control = objective.attribution_control if stage_c else None
+        if probe_writer:
+            # 同一条 Full 轨迹拆出 C2 保留的直接梯度与被截断的决策梯度。
+            control = "full"
+            edges = {}
         label_free_gate = control == "c4_soft_gate_only"
         supervised_halt = "evidence" in sample or not label_free_gate
         evidence = list(sample["evidence"]) if supervised_halt else []
@@ -1307,6 +1315,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 # 软池只影响本轮答案。下一硬态只监督停机，不能把候选池当成已读证据。
                 pool = self._candidate_pool(scores, set(range(n)) - expanded, remaining, label_free_gate)
                 log_g = ((scores[pool] / self.gate_temperature).softmax(0) + 1e-8).log()
+                if probe_writer:
+                    edges["gate"] = (log_g, log_g.detach().requires_grad_())
+                    log_g = edges["gate"][1]
                 gates = dict(zip(pool, log_g, strict=True))
                 if supervised_halt:
                     hard = expanded.union(added)
@@ -1328,6 +1339,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 if replay:
                     restore_rng(after_decision, self.device)
             answer_memory.expanded_kv = decision.expanded_kv
+        if probe_writer:
+            # 只拆开进入答案的边，保留先前轮次经 latent 到门控/路由/停机的原图。
+            edges["latent"] = (prefix, prefix.detach().requires_grad_())
+            prefix = edges["latent"][1]
         answer = self._answer(answer_memory, answer_blocks, prefix, sample["answer_ids"], gates)
         if stage_c:
             answer = answer / len(sample["answer_ids"])
@@ -1337,6 +1352,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if supervised_halt
             else answer.new_zeros(())
         )
+        if probe_writer:
+            return answer, route, halt, edges
         if metrics is not None:
             metrics["ans_loss"] = answer.detach()
             if routes:

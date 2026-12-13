@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261213 16:06:34 Asia/Shanghai
+最后修订时间：20261214 00:13:43 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -364,6 +364,32 @@ for control in full c1-frozen-comp; do
     --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_$(TZ=Asia/Shanghai date +%Y%m%d)" || break
 done
 ```
+
+#### C2 暂停与写入端诊断
+
+[双卡 C2 配置](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c2-no-route-grad.json)与双卡 Full 试训共用 Stage B 起点、批次和调度。每卡微批 1，累积 32 次，全局 batch 64，编码批宽 64。C2 截断决策图回到压缩表示的梯度，保留未展开块的直接作答和零展开梯度。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c2-no-route-grad.json \
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-c2-no-route-grad_$(TZ=Asia/Shanghai date +%Y%m%d)" \
+  --stop-at-step 50 --writer-grad-every 5
+```
+
+`--stop-at-step 50` 指定本次启动的绝对停止步数。学习率和门控温度继续采用 1,000 步计划，前 50 步为学习率预热。第 50 步运行 dev、保存完整的 `train/checkpoints/global_step_50/state.pt`，并把 `train/status.json` 标记为 `paused`。完成全部计划后才写入 `train/summary.json`。续训时省略暂停点会运行至第 1,000 步，若要继续采样梯度，需再次传入 `--writer-grad-every 5`。
+
+`--writer-grad-every 5` 在新运行初始化和每 5 步更新后追加 `train/writer_gradients.jsonl`。适用于 Full 和 C2 的独立分块、均值池化、编码器 dropout 为 0 的设置。每次使用相同的四条训练样本与随机种子，详见[分项梯度口径](../README.md#stage-c-写入端诊断)。
+
+#### M1 与 M3 交叉替换
+
+Full 保存 checkpoint 后，用同源 Stage B 的验证集和读取端评估四种组合。以下命令自动从 Full 的 `training.run.init_checkpoint` 读取 Stage B。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 uv run -m latent_working_memory.v3_3_1.evaluation.writer_swap \
+  --checkpoint artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-full_20261213/train/checkpoints/global_step_200
+```
+
+输出位于 Full 的 `eval/global_step_200/writer-swap/`。每个样本在 `details.jsonl` 中仅占一行，`summary.json` 的 `overall` 按 `m1_b` / `m1_full` 和 `m3_b` / `m3_full` 组织。比较单个模块时固定另一模块。若要改用其他输出名，传入 `--output-id`。重跑并替换已有结果须显式传入 `--overwrite`。
 
 ### 4.5 中断续训
 

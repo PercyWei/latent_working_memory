@@ -21,6 +21,22 @@ from .config import config_from_dict, config_to_dict
 from .training.samples import ntp_span_indices
 
 
+def writer_replay_indices(sample, gradients, objective):
+    """按合并后的粗表示梯度筛选，所有诊断分项共用这一组块。"""
+    indices = list(range(len(gradients)))
+    if sample["kind"] != "qa_collab":
+        return indices
+    label_free = objective.attribution_control == "c4_soft_gate_only"
+    positives = set() if label_free else set(sample["evidence"])
+    count = objective.num_hard_negatives + (objective.candidate_pool_size if label_free else 0)
+    if len(positives) + count >= len(indices):
+        return indices
+    negatives = [j for j in indices if j not in positives]
+    norms = gradients[negatives].float().flatten(1).norm(dim=1)
+    top = norms.argsort(descending=True, stable=True)[:count]
+    return sorted(positives.union(negatives[i] for i in top.tolist()))
+
+
 class TrainingEngine(BaseEngine):
     def __init__(self, model, device=None):
         self.device = initialize_device(device or next(model.parameters()).device)
@@ -145,12 +161,6 @@ class TrainingEngine(BaseEngine):
         chunks = sample["chunks"]
         replay = self.config.model.lora.encoder.dropout > 0
         contextualized = self.config.model.encoding.mask_type == "chunk_contextualized"
-        label_free = objective.attribution_control == "c4_soft_gate_only"
-        positives = set(sample["evidence"]) if kind == "qa_collab" and not label_free else set()
-        top_count = objective.num_hard_negatives
-        if label_free:
-            top_count += objective.candidate_pool_size
-        sparse = kind == "qa_collab" and len(positives) + top_count < len(chunks)
         batch_size = self.config.compute.encode_batch_size
         states = []
         with torch.no_grad():
@@ -174,12 +184,7 @@ class TrainingEngine(BaseEngine):
         if gradients is None:
             return value
 
-        selected = list(range(len(chunks)))
-        if sparse:
-            negatives = [j for j in selected if j not in positives]
-            norms = gradients[negatives].float().flatten(1).norm(dim=1)
-            top = norms.argsort(descending=True, stable=True)[:top_count]
-            selected = sorted(positives.union(negatives[i] for i in top.tolist()))
+        selected = writer_replay_indices(sample, gradients, objective)
 
         # Pass 3 重放只影响重算。下一样本继续使用 Pass 2 结束时的随机流。
         after_reader = capture_rng(self.device) if replay else None
@@ -188,7 +193,7 @@ class TrainingEngine(BaseEngine):
                 if replay:
                     restore_rng(states[0], self.device)
                     outputs = self.model.encode_chunks(chunks)
-                    if sparse:
+                    if len(selected) < len(chunks):
                         upstream = torch.zeros_like(gradients)
                         upstream[selected] = gradients[selected]
                     else:

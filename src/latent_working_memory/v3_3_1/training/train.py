@@ -18,6 +18,7 @@ from ..model import MemoryCoupledLatentLoopModel
 from .data import MixedSampleCursor
 from .dev import validate
 from .tracking import tracking_run
+from .writer_grad import writer_gradients, writer_probe_samples
 
 
 def _fmt_duration(seconds):
@@ -44,6 +45,37 @@ def checkpoint_file(path):
     return path
 
 
+def add_execution_args(parser):
+    parser.add_argument(
+        "--stop-at-step", type=int, help="在指定的全局优化步验证、保存并暂停，沿用计划中的完整调度",
+    )
+    parser.add_argument(
+        "--writer-grad-every", type=int, help="在初始化时和每隔指定优化步数记录固定样本的写入端分项梯度",
+    )
+
+
+def execution_end_step(config, stop_at_step, writer_grad_every):
+    total = config.training.loop.total_steps
+    if stop_at_step is not None and not 1 <= stop_at_step <= total:
+        raise ValueError(f"--stop-at-step must be in [1, {total}]")
+    if writer_grad_every is not None:
+        if writer_grad_every <= 0:
+            raise ValueError("--writer-grad-every must be positive")
+        model = config.model
+        if (
+            config.stage != "stage_c"
+            or config.training.objective.attribution_control not in {"full", "c2_no_route_grad"}
+            or model.encoding.pooling_type != "mean_pool"
+            or model.encoding.mask_type != "chunk_independent"
+            or model.lora.encoder.dropout != 0
+        ):
+            raise ValueError(
+                "--writer-grad-every requires Stage C full or c2_no_route_grad with "
+                "mean_pool, chunk_independent and zero encoder dropout"
+            )
+    return total if stop_at_step is None else stop_at_step
+
+
 @contextmanager
 def _primary_io(engine):
     """rank 0 的磁盘或跟踪错误须在所有进程进入下一次梯度归约前传达。"""
@@ -61,11 +93,15 @@ def _primary_io(engine):
         raise RuntimeError(f"primary training output failed: {status[0]}") from error
 
 
-def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoint=None):
+def train(
+    plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoint=None,
+    stop_at_step=None, writer_grad_every=None,
+):
     """单进程可直接调用。多卡由 torchrun 设置 rank 并启动相同的函数。"""
     plan_dir = Path(plan_dir).expanduser().resolve()
     config = load_config(plan_dir / "config.json")
     run, loop = config.training.run, config.training.loop
+    end_step = execution_end_step(config, stop_at_step, writer_grad_every)
     output_dir = plan_dir.parent / "train"
     if run.run_id is not None:
         run_dir = Path(run.output_root).expanduser().resolve() / run.run_id
@@ -84,10 +120,13 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         ]
         if not steps or checkpoint.parent.name != f"global_step_{max(steps)}":
             raise ValueError("resume the latest complete checkpoint to preserve later steps")
+        if stop_at_step is not None and stop_at_step <= max(steps):
+            raise ValueError("--stop-at-step must exceed the resumed checkpoint step")
     elif any(
         (output_dir / name).exists()
         for name in (
             "metrics.jsonl",
+            "writer_gradients.jsonl",
             "checkpoints",
             "summary.json",
             "swanlab.json",
@@ -110,7 +149,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         print(
             f"[train] stage={config.stage} run={plan_dir.parent.name} pooling={enc.pooling_type} "
             f"m={enc.num_coarse_tokens} world={world_size} eff_batch={eff_batch} "
-            f"steps={loop.total_steps} out={output_dir}",
+            f"steps={loop.total_steps} end_step={end_step} out={output_dir}",
             flush=True,
         )
     set_seed(config.seed)
@@ -149,6 +188,8 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
 
     with ExitStack() as stack:
         stack.callback(cursor.close)
+        if writer_grad_every is not None:
+            writer_samples = writer_probe_samples(cursor, engine)
         with _primary_io(engine) as primary:
             if primary:
                 if init_checkpoint is not None:
@@ -163,11 +204,16 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                         engine.completed_steps if resume else None,
                     )
                 )
+        if writer_grad_every is not None and not resume:
+            writer_metrics = writer_gradients(engine, writer_samples)
+            with _primary_io(engine) as primary:
+                if primary:
+                    record(0, writer_metrics=writer_metrics)
         run_start = time.perf_counter()
         start_step = engine.completed_steps
         step_time_total = dev_time_total = 0.0
         dev_runs = 0
-        while engine.completed_steps < loop.total_steps:
+        while engine.completed_steps < end_step:
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
@@ -175,6 +221,9 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
             started = time.perf_counter()
             scalars = engine.step(cursor.next_step(engine.world_size, engine.rank))
             step = engine.completed_steps
+            writer_metrics = None
+            if writer_grad_every is not None and step % writer_grad_every == 0:
+                writer_metrics = writer_gradients(engine, writer_samples)
             values = {f"train/{name}": value for name, value in scalars.items()}
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -197,12 +246,12 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                 values["resources/peak_memory_gib"] = mem_gib
             step_time_total += step_s
             avg_step = step_time_total / (step - start_step)
-            rem_steps = loop.total_steps - step
+            rem_steps = end_step - step
             rem_devs = (
                 sum(
                     1
-                    for s in range(step + 1, loop.total_steps + 1)
-                    if s % loop.dev_every == 0 or s == loop.total_steps
+                    for s in range(step + 1, end_step + 1)
+                    if s % loop.dev_every == 0 or s == end_step
                 )
                 if cursor.dev_pools
                 else 0
@@ -231,7 +280,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                     f"eta={_fmt_duration(eta)}",
                     flush=True,
                 )
-            final = step == loop.total_steps
+            final = step == end_step
             if cursor.dev_pools and (step % loop.dev_every == 0 or final):
                 if is_primary:
                     print(
@@ -265,7 +314,7 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
                     )
             with _primary_io(engine) as primary:
                 if primary:
-                    record(step, values)
+                    record(step, values, writer_metrics)
             if final or step % loop.save_every == 0:
                 ckpt_started = time.perf_counter()
                 checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict())
@@ -284,9 +333,12 @@ def train(plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoin
         with _primary_io(engine) as primary:
             if primary:
                 stack.close()
-                write_json(output_dir / "summary.json", summary)
+                finished = engine.completed_steps == loop.total_steps
+                if finished:
+                    write_json(output_dir / "summary.json", summary)
                 print(
-                    f"[train] done: step={engine.completed_steps}/{loop.total_steps} "
+                    f"[train] {'done' if finished else 'paused'}: "
+                    f"step={engine.completed_steps}/{loop.total_steps} "
                     f"ckpt={checkpoint} total={_fmt_duration(time.perf_counter() - setup_start)}",
                     flush=True,
                 )
@@ -299,6 +351,7 @@ def main(argv=None):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint")
     parser.add_argument("--init-checkpoint")
+    add_execution_args(parser)
     args = parser.parse_args(argv)
     try:
         return train(**vars(args))
