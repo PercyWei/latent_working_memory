@@ -14,24 +14,34 @@ class SoftHistory:
     distractor_ids: list[int]  # 同一题选入干扰会话的普通正文 token，使用读端词表
     metadata: dict
 
+    def session_position_spans(self):
+        """分区统计须覆盖所有物理位置。纯文本中独立分隔符归前一场，正文区间保持原值。"""
+        spans = self.metadata["session_slot_spans"]
+        if self.metadata.get("mode") != "pure_text":
+            return spans
+        ranges = session_slot_spans(spans.values(), len(self.slots), 1, left_padded=False)
+        return dict(zip(spans, ranges, strict=True))
 
-def session_tokenization(tokenizer, texts, writer_eos_id):
-    """一次分词整篇正文。用实际 offset（含边界处 BPE 合并）反查各会话。"""
+
+def session_tokenization(tokenizer, texts, writer_eos_id=None):
+    """整篇分词后按 offset 反查各会话。仅 SDCC 使用写端特殊标记和末尾 EOS。"""
     text = "\n\n".join(texts)
-    encoded = tokenizer(text, add_special_tokens=True, return_offsets_mapping=True)
+    encoded = tokenizer(text, add_special_tokens=writer_eos_id is not None, return_offsets_mapping=True)
     ids = encoded["input_ids"]
     body = [(i, a, b) for i, (a, b) in enumerate(encoded["offset_mapping"]) if b > a]
     starts = [a for _, a, _ in body]
     ends = [b for _, _, b in body]
-    if ids[-1] != writer_eos_id:
+    if writer_eos_id is not None and ids[-1] != writer_eos_id:
         ids.append(writer_eos_id)
     body_spans = []
     cursor = 0
     for session in texts:
         end = cursor + len(session)
-        first = body[bisect_right(ends, cursor)][0]
-        last = body[bisect_left(starts, end) - 1][0] + 1
-        body_spans.append((first, last))
+        first = bisect_right(ends, cursor)
+        stop = bisect_left(starts, end)
+        if first >= stop:
+            raise ValueError("each session must contain at least one body token")
+        body_spans.append((body[first][0], body[stop - 1][0] + 1))
         cursor = end + 2
     return ids, body_spans
 
@@ -65,7 +75,10 @@ def merged_spans(spans):
 def assemble_input(history, sink, suffix, reader_embedding, control=False):
     """生成绝对半开区间。共槽边界归证据，反事实仅替换剩余干扰槽。"""
     slots = history.slots
-    evidence = merged_spans(history.evidence_spans.values())
+    spans = history.evidence_spans
+    if history.metadata.get("mode") == "pure_text":
+        spans = history.session_position_spans()
+    evidence = merged_spans(spans[k] for k in history.evidence_spans)
     distractor = []
     previous = 0
     for start, end in evidence:

@@ -1,4 +1,4 @@
-"""ICAE-ft 的逐场记忆缓存与 SDCC 的整篇双向编码。"""
+"""ICAE-ft 逐场缓存、SDCC 整篇双向编码及 LCLM 压缩与纯文本诊断。"""
 
 from contextlib import nullcontext
 from importlib import import_module
@@ -141,18 +141,99 @@ class SDCCBackend:
         return assemble_input(history, sink, suffix, embed, control)
 
 
-def load_backend(method, model_path, checkpoint):
-    model_path, checkpoint = Path(model_path).expanduser(), Path(checkpoint).expanduser()
-    if method not in {"icae", "sdcc"}:
+class LCLMBackend:
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.decoder = adapter.decoder
+        self.tokenizer = adapter.decoder_tokenizer
+        self.eos_id = self.tokenizer.eos_token_id
+        self.vocab_size = adapter.vocab_size
+        self.special_ids = set(self.tokenizer.all_special_ids)
+
+    def read_mode(self):
+        return nullcontext()
+
+    @torch.inference_mode()
+    def encode(self, sessions, order, core, cache, ratio=None):
+        if ratio is not None:
+            raise ValueError("LCLM compression ratio is fixed by the checkpoint")
+        adapter = self.adapter
+        compressed = adapter.mode == "compressed"
+        tokenizer = adapter.embed_tokenizer if compressed else self.tokenizer
+        ids, bodies = session_tokenization(tokenizer, [sessions[i] for i in order])
+        length = len(ids)
+        token_spans = dict(zip(order, bodies, strict=True))
+        distractor_ids = []
+        for key, (start, end) in token_spans.items():
+            if key not in core:
+                tokens = (self.tokenizer.encode(sessions[key], add_special_tokens=False)
+                          if compressed else ids[start:end])
+                distractor_ids.extend(i for i in tokens if i < self.vocab_size and i not in self.special_ids)
+
+        pool = adapter.compression_ratio
+        if compressed:
+            slots = adapter.encode_history_ids(ids)
+            if len(slots) != (length + pool - 1) // pool:
+                raise ValueError("LCLM projected slot count disagrees with its pooling geometry")
+            # 编码窗宽是池化宽度的整数倍，末窗也从首个有效 token 开始分组。
+            ranges = session_slot_spans(bodies, length, pool, left_padded=False)
+            spans = dict(zip(order, ranges, strict=True))
+        else:
+            if length >= self.decoder.config.max_position_embeddings:
+                raise ValueError(f"LCLM document fills decoder window: {length} positions")
+            slots = self.decoder.get_input_embeddings()(torch.tensor(ids, device=self.decoder.device))
+            spans = token_spans
+
+        metadata = {
+            "memory_tokens": len(slots), "encoder_tokens": length,
+            "compression_ratio": pool, "mode": adapter.mode,
+            "session_token_spans": token_spans, "session_slot_spans": spans,
+        }
+        if compressed:
+            metadata["encoder_window_size"] = adapter.encoder_window_size
+        return SoftHistory(slots, {k: spans[k] for k in order if k in core},
+                           distractor_ids, metadata)
+
+    @torch.inference_mode()
+    def prepare(self, history, question_prompt, max_new_tokens, control=False):
+        adapter = self.adapter
+        if adapter.mode == "compressed":
+            sink_ids = adapter.sink_ids
+            # 公共评估把 memory_end 一起预填，诊断将它归入问题后缀，绝对位置不变。
+            prefix_length = len(sink_ids) + len(history.slots) + 1
+            question = adapter.question_ids((None, prefix_length), question_prompt, max_new_tokens)
+            suffix_ids = [adapter.end_id, *question]
+        else:
+            parts = adapter.prompt.parts()
+            sink_ids = self.tokenizer.encode(parts.prefix, add_special_tokens=False)
+            suffix_ids = self.tokenizer.encode(question_prompt + parts.suffix, add_special_tokens=False)
+            length = len(sink_ids) + len(history.slots) + len(suffix_ids) + max_new_tokens
+            window = self.decoder.config.max_position_embeddings
+            if length > window:
+                raise ValueError(f"LCLM reader needs {length} positions (window {window})")
+            control = False
+        embed = self.decoder.get_input_embeddings()
+        sink = embed(torch.tensor(sink_ids, device=self.decoder.device))
+        suffix = embed(torch.tensor(suffix_ids, device=self.decoder.device))
+        return assemble_input(history, sink, suffix, embed, control)
+
+
+def load_backend(method, model_path, checkpoint, lclm_mode="compressed"):
+    if method not in {"icae", "sdcc", "lclm"}:
         raise ValueError(f"unknown diagnostic method: {method}")
-    # ICAE 和 SDCC 使用独立的 GPU 复现环境，按所选方法加载原生模型。
-    load_adapter = import_module(f"reproductions.{method}.evaluation.model").load_adapter
+    checkpoint = Path(checkpoint).expanduser()
+    # 各方法使用独立的 GPU 复现环境，按所选方法加载原生模型。
+    model = import_module(f"reproductions.{method}.evaluation.model")
+    if method == "lclm":
+        settings = model.checkpoint_settings(checkpoint, lclm_mode)
+        return LCLMBackend(model.load_adapter(settings))
+    model_path = Path(model_path).expanduser()
     if method == "icae":
-        return ICAEBackend(load_adapter(model_path, checkpoint, "finetuned", 4, 128))
+        return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", 4, 128))
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     settings = {
         "model_path": str(model_path), "checkpoint": str(checkpoint), "compress_ratio_scale": 0.0,
         "input_format": sdcc_input_format(tokenizer, config["placeholder_token_id"]),
     }
-    return SDCCBackend(load_adapter(settings))
+    return SDCCBackend(model.load_adapter(settings))

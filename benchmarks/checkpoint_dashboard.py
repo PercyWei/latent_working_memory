@@ -107,6 +107,7 @@ def run_dashboard(method, title, render_memory=None, argv=None):
         "icae": ("fixed_mem_size", "mean_compression_rate"),
         "autocompressors": ("segment_length",),
         "sdcc": ("compress_ratio_scale",),
+        "lclm": ("mode", "compression_ratio"),
         "full-context": (),
     }[method]
     settings = set()

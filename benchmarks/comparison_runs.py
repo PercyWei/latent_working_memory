@@ -37,6 +37,12 @@ def run_identity(summary):
         checkpoint = settings["checkpoint"]
         values = (settings["compress_ratio_scale"],)
         setting = f"scale{values[0]:g}"
+    elif method == "lclm":
+        checkpoint = settings["checkpoint"]
+        if settings["mode"] == "pure_text":
+            values, setting = (1, 0), "pure_text"
+        else:
+            values, setting = (0, settings["compression_ratio"]), f"cr{settings['compression_ratio']}"
     elif method in ("lact", "e2-ttt"):
         checkpoint = settings["checkpoint"]
         values, setting = (), ""

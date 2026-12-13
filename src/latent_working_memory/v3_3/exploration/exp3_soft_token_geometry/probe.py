@@ -535,7 +535,7 @@ def assign_disjoint_session_spans(history, order, core, regions):
             labels[start - offset:end - offset] = label
     assert (labels >= 0).all(), "soft regions must cover the history"
 
-    source_spans = history.metadata["session_slot_spans"]
+    source_spans = history.session_position_spans()
     segmented = "session_encoder_tokens" in history.metadata
     assigned = torch.zeros_like(labels, dtype=torch.bool)
     sessions = {}
@@ -555,7 +555,8 @@ def assign_disjoint_session_spans(history, order, core, regions):
 
 @torch.inference_mode()
 def prepare_session_aligned_text_control(history, texts, order, core, tokenizer, special_ids,
-                                         reader_embedding, sink, suffix, session_spans):
+                                         reader_embedding, sink, suffix, session_spans,
+                                         vocab_size=None):
     prefix, suffix, regions = assemble_input(history, sink, suffix, reader_embedding)
     for session in order:
         span = session_spans[session]
@@ -563,7 +564,10 @@ def prepare_session_aligned_text_control(history, texts, order, core, tokenizer,
         if session in core or not n:
             continue
         source = tokenizer.encode(texts[session], add_special_tokens=False, truncation=False)
-        tokens = [token for token in source if token not in special_ids] or source
+        tokens = [token for token in source if token not in special_ids
+                  and (vocab_size is None or token < vocab_size)]
+        if not tokens and vocab_size is None:
+            tokens = source
         if not tokens:
             raise ValueError(f"no text tokens for distractor session {session}")
         ids = torch.tensor(

@@ -2,7 +2,7 @@
 
 创建时间：20261126 10:49:01 Asia/Shanghai
 
-最后修订时间：20261204 00:05:00 Asia/Shanghai
+最后修订时间：20261213 16:02:05 Asia/Shanghai
 
 本目录维护 LongMemEval 的数据读取、按题生成、问答评分和结果格式。[官方仓库](https://github.com/xiaowu0162/LongMemEval) · [清洗版数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f)
 
@@ -50,7 +50,7 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 | `--split` | 选择 S 或 Oracle，默认 `longmemeval_s_cleaned` |
 | `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/longmemeval`（通过软链接指向 `data/raw/longmemeval/`，也可直接传 `data/raw/longmemeval`） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
-| `--output-id` | 结果目录名；Full-context 默认 `<split>`，ICAE、AutoCompressors 和 SDCC 默认 `<压缩设置>_<split>`，其他方法默认 `<output_name>_<YYYYMMDD-HHMM>` |
+| `--output-id` | 结果目录名；Full-context 默认 `<split>`，ICAE、AutoCompressors、SDCC 和 LCLM 默认 `<压缩设置>_<split>`，其他方法默认 `<output_name>_<YYYYMMDD-HHMM>` |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
 | `--max-new-tokens` | 每题最多生成的新 token 数，默认 `128` |
 | `--resume` | 沿用原运行进度，默认关闭。续评时可调整 GPU 数和每卡批量 |
@@ -70,7 +70,7 @@ OPENAI_BASE_URL=https://api.openai.com/v1
 
 ## 产物与指标
 
-ICAE、AutoCompressors 和 SDCC 写入 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 为 `<压缩设置>_<split>`，例如 `mem128_cr4_longmemeval_s_cleaned`。Full-context 写入 `<output-root>/eval/<model_name>/<output-id>/`，`model_name` 取 `--model-path` 指向的目录名，默认 ID 为 `<split>`。显式指定 `--output-id` 时以该值作为完整目录名；在相同命令后加 `--resume` 即可续评，自定义 ID 须沿用原值。其他方法写入 `<output-root>/eval/<output-id>/<split>/`，续评时指定原 ID。
+ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 为 `<压缩设置>_<split>`，例如 `mem128_cr4_longmemeval_s_cleaned`。Full-context 写入 `<output-root>/eval/<model_name>/<output-id>/`，`model_name` 取 `--model-path` 指向的目录名，默认 ID 为 `<split>`。显式指定 `--output-id` 时以该值作为完整目录名；在相同命令后加 `--resume` 即可续评，自定义 ID 须沿用原值。其他方法写入 `<output-root>/eval/<output-id>/<split>/`，续评时指定原 ID。
 
 | 文件 | 内容 |
 |---|---|

@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261204 00:05:00 Asia/Shanghai
+最后修订时间：20261213 16:02:05 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER 和 MuSiQue 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -218,19 +218,19 @@ RULER 与 LoCoMo 的评估用法见各方法文档：
 
 ### 公共 LoCoMo 评估
 
-Full-context、ICAE v2 和 v3.1.1 的公共接口与使用说明见 [LoCoMo 文档](locomo/README.md)。
+各方法共用 [LoCoMo 评估接口](locomo/README.md)。[LCLM](../reproductions/lclm/README.md) 支持压缩和纯文本两种模式。
 
 ### 公共 LongMemEval 评估
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LaCT、E²-TTT 和 In-Place TTT 均提供 `scripts/eval_longmemeval.sh`。[使用说明](longmemeval/README.md) · [裁判配置](longmemeval/README.md#问答评分)
+Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LaCT、E²-TTT 和 In-Place TTT 均提供 `scripts/eval_longmemeval.sh`。[使用说明](longmemeval/README.md) · [裁判配置](longmemeval/README.md#问答评分)
 
 ### 公共 QASPER 评估
 
-Full-context、ICAE v2、AutoCompressors 和 SDCC 均通过 `scripts/eval_qasper.sh` 评估 test。[公共协议与续评参数](qasper/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md)
+Full-context、ICAE v2、AutoCompressors、SDCC 和 LCLM 均通过 `scripts/eval_qasper.sh` 评估 test。[公共协议与续评参数](qasper/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md)
 
 ### 公共 MuSiQue 评估
 
-Full-context、ICAE v2、AutoCompressors 和 SDCC 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md)
+Full-context、ICAE v2、AutoCompressors、SDCC 和 LCLM 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md)
 
 ### Judge Accuracy
 

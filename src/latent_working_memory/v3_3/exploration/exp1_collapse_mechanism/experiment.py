@@ -1,8 +1,6 @@
 """三步实验的输入、对照与逐题解码调度。"""
 
-import argparse
 from dataclasses import replace
-import json
 import math
 from pathlib import Path
 
@@ -14,7 +12,7 @@ from benchmarks.longmemeval.data import format_history, format_question, load_lo
 from benchmarks.scoring import score_sample
 
 from . import EXPERIMENT_ARTIFACT_ROOT
-from .. import checkpoint_name, model_name
+from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool
 from ..backends import load_backend
 from ..build_subset import DEFAULT_SUBSET, SINGLE_SESSION_TYPES, assemble_sessions
 from ..probe import decode, prefill
@@ -23,7 +21,7 @@ from ..soft_inputs import compare_evidence, isolate_evidence
 
 
 def common_parser(description, step, levels):
-    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    parser = DiagnosticParser(description)
     parser.set_defaults(
         step=step,
         benchmark="longmemeval",
@@ -32,13 +30,9 @@ def common_parser(description, step, levels):
         demean_soft_values=False,
         unclamped_ratio=False,
     )
-    parser.add_argument("--method", required=True, choices=["icae", "sdcc"])
-    parser.add_argument("--model-path", required=True, type=Path)
-    parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--benchmark-data", type=Path, help="所选 benchmark 的数据目录")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
-    parser.add_argument("--ratio", type=float, help="SDCC 固定保留比例，默认 scale=0 动态预测")
     parser.add_argument(
         "--levels",
         nargs="+",
@@ -66,24 +60,15 @@ def _run_settings(args):
         raise ValueError("gamma must be finite and nonnegative; scan values must be distinct")
     if args.start_layer < 0 or (args.m0 is not None and args.m0 < 1):
         raise ValueError("start_layer must be nonnegative and m0 positive")
-    if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
-        raise ValueError("ratio must be a positive SDCC retention fraction at most one")
     budget = args.max_new_tokens
     if budget is None:
         budget = 50 if args.benchmark == "locomo" else 128
     if budget < 1:
         raise ValueError("max_new_tokens must be positive")
-    compression = "cr4" if args.method == "icae" else "dynamic"
-    if args.ratio is not None:
-        compression = f"ratio{args.ratio:g}"
     return {
+        **diagnostic_settings(args),
         "benchmark": args.benchmark,
-        "method": args.method,
-        "checkpoint": checkpoint_name(args.method, args.checkpoint),
-        "model": model_name(args.model_path),
         "step": args.step,
-        "compression": compression,
-        "ratio": args.ratio,
         "start_layer": args.start_layer,
         "clamp_ratio": not args.unclamped_ratio,
         "demean": args.demean_soft_values,
@@ -151,11 +136,11 @@ def _generate(backend, prepared, cache, condition, m0, reference):
 
 def _long_condition(args, backend, output, settings, sample, item, order, distractors, source,
                     baseline_history, history):
-    modes = ["full"]
+    modes = ("full",)
     if args.step == 1 and args.ratio is not None and distractors != 0:
-        modes.append("slice")
-    if args.step == 2 and distractors != 0:
-        modes.append("text")
+        modes = ("full", "slice")
+    if args.step == 2:
+        modes = diagnostic_variants(settings, distractors)
     m0 = args.m0 or (128 if args.method == "icae" else len(baseline_history.slots))
     for mode in modes:
         view = isolate_evidence(history) if mode == "slice" else history
@@ -194,15 +179,7 @@ def _long_condition(args, backend, output, settings, sample, item, order, distra
 def run_longmemeval(args):
     settings = _run_settings(args)
     data = args.benchmark_data or Path("data/benchmarks/longmemeval")
-    subset = json.loads(args.manifest.read_text(encoding="utf-8"))
-    checkpoint = settings["checkpoint"]
-    pools = subset["answerable"]
-    if checkpoint not in pools:
-        raise ValueError(
-            f"{args.manifest}: no answerable pool for checkpoint {checkpoint!r}. "
-            f"Available checkpoints: {sorted(pools)}"
-        )
-    ids = list(pools[checkpoint])
+    subset, ids = load_question_pool(args.manifest, settings)
     if args.step != 2:
         ids += subset["guards"]
     oracle, full = (
@@ -226,7 +203,7 @@ def run_longmemeval(args):
     elif args.source == "oracle" and "all" in levels and args.position == "chronological":
         source_levels.append(("s", ["all"]))
     output = _output(args, settings, data, ids)
-    backend = load_backend(args.method, args.model_path, args.checkpoint)
+    backend = load_backend(args.method, args.model_path, args.checkpoint, args.lclm_mode)
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):
             entry = subset["questions"][qid]
@@ -277,7 +254,7 @@ def run_locomo(args):
     data = args.benchmark_data or Path("data/benchmarks/locomo")
     samples = load_samples("locomo", data)
     output = _output(args, settings, data, [s.id for s in samples])
-    backend = load_backend(args.method, args.model_path, args.checkpoint)
+    backend = load_backend(args.method, args.model_path, args.checkpoint, args.lclm_mode)
     m0 = args.m0 or (128 if args.method == "icae" else 256)
     with torch.autocast("cuda", enabled=False):
         for group in conversations(samples):

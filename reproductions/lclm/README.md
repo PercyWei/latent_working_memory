@@ -1,0 +1,133 @@
+# 20261213_LCLM 基线复现与双层诊断
+
+创建时间：20261213 16:00:21 Asia/Shanghai
+
+最后修订时间：20261213 16:00:21 Asia/Shanghai
+
+Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在四个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
+
+## 环境与权重
+
+从 Linux x86-64 GPU 服务器的项目根目录执行以下 Bash 命令。安装器读取用户的 uv 配置，在 `~/envs/lclm` 创建 Python 3.11 环境，按[固定依赖](requirements-eval.txt)从 `~/wheels/` 复用 PyTorch 2.8.0+cu128 和 FlashAttention 2.8.3，缺失时下载对应的预编译 wheel。推理采用 BF16、FlashAttention 2，关闭全局 autocast。环境目录和镜像配置见[公共说明](../README.md#评估环境)。
+
+```bash
+bash reproductions/setup_eval_env.sh lclm
+source ~/envs/lclm/bin/activate
+
+name=0.6b-4b-LCLM-8x
+checkpoint="$HOME/models/reproductions/lclm/$name"
+hf download "latent-context/$name" --local-dir "$checkpoint"
+```
+
+可将 `name` 换成 `0.6b-4b-LCLM-4x` 或 `0.6b-4b-LCLM-16x`。每个倍率对应独立的自包含 checkpoint。两种模式均从本地读取 `model_config.json` 和 `decoder/`（含 tokenizer），`compressed` 还需要 `encoder/`（含 tokenizer）和 `adapter/adapter.safetensors`。
+
+| 模式 | 正文输入 | 运行名与统计 |
+|---|---|---|
+| `compressed`（默认） | 编码器只读完整正文，按窗口做因果编码和均值池化。投影槽置于 `<|memory_start|>` 与 `<|memory_end|>` 之间 | `cr4`、`cr8` 或 `cr16`。正文长 `N`，倍率 `C`，记忆占 `ceil(N/C)` 个位置 |
+| `pure_text` | 仅加载同一 checkpoint 的解码器，直接读取完整正文，不加记忆标记 | `pure_text`。实际倍率为 1，`checkpoint_compression_ratio` 仍记录原倍率 |
+
+两种模式都使用解码器聊天模板、任务对应的系统提示和贪心解码。生成时只保留三个记忆控制 token 中最小 ID 之前的词表，官方权重的上界为 `151669`（不含）。正文、模板、问题和回答预算合计超出解码器位置窗口时会报错。压缩模式按投影后的序列长度计算。
+
+## 公共评估
+
+数据通过[公共入口](../../benchmarks/README.md)准备。下例使用 8× 权重，分别执行压缩和纯文本评估。LoCoMo、QASPER 和 MuSiQue-Ans 示例只计算官方指标，去掉 `--no-llm-as-judge` 可启用默认的 Judge Accuracy。LongMemEval 在生成后自动调用项目主环境评分，须按[裁判配置](../../benchmarks/longmemeval/README.md#问答评分)设置凭据。
+
+```bash
+for task in locomo longmemeval qasper musique; do
+  bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
+done
+
+export CUDA_VISIBLE_DEVICES=0
+scripts=reproductions/lclm/scripts
+for mode in compressed pure_text; do
+  args=(--checkpoint "$checkpoint" --mode "$mode" --batch-size-per-gpu 1)
+  bash "$scripts/eval_locomo.sh" "${args[@]}" --no-llm-as-judge
+  bash "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_oracle
+  bash "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_s_cleaned
+  bash "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
+  bash "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
+done
+```
+
+| 任务 | 评估口径 | 默认输出 ID 后缀 |
+|---|---|---|
+| [LoCoMo](../../benchmarks/locomo/README.md) | 类别 1–4，最多生成 50 tokens，按题平均官方 F1 | `locomo` |
+| [LongMemEval](../../benchmarks/longmemeval/README.md) | S（默认）或 Oracle，按题计算裁判准确率 | `longmemeval_s_cleaned` 或 `longmemeval_oracle` |
+| [QASPER](../../benchmarks/qasper/README.md) | test，官方 Answer F1 | `qasper_test` |
+| [MuSiQue-Ans v1.0](../../benchmarks/musique/README.md) | test 无公开标签，使用完整 dev 的 2,417 题，报告 Answer F1 和 EM | `musique_dev` |
+
+同一正文的各题复用只读前缀 KV 缓存。纯文本评估对完整聊天输入分词，把跨过正文末尾的 BPE token 留给逐题后缀。LoCoMo 的 `mean_memory_tokens` 和 `mean_retention_ratio` 按对话等权汇总，后者为各段记忆位置数与正文 token 数之比的均值。
+
+| 公共参数 | 用途 |
+|---|---|
+| `--max-encode-batch-size` | 默认每次最多前向 32 个编码窗口，0 表示一次处理全部窗口。仅压缩模式使用 |
+| `--prefill-chunk-size` | 解码器按块预填共享前缀，默认每块 4,096 个位置 |
+| `--batch-size-per-gpu` | 默认每卡 1 题。指定 `CUDA_VISIBLE_DEVICES=0,1` 时两张卡各加载一套模型 |
+| `--benchmark-data` | 默认读取 `data/benchmarks/<任务>/` |
+| `--max-new-tokens` | LongMemEval、QASPER 和 MuSiQue-Ans 默认 128 |
+| `--output-root`、`--output-id` | 默认写入 `artifacts/reproductions/lclm/eval/<checkpoint 目录名>/<模式或倍率>_<任务后缀>/`，显式 ID 替换末级目录名 |
+| `--resume` | 在原命令后追加，沿用同一配置和输出目录续评 |
+
+评估配置、逐题记录和汇总分别见 `evaluation_config.json`、`details.jsonl` 和 `summary.json`。看板的 `--output-dir` 可接收多个 checkpoint 目录。同一 checkpoint 下按压缩倍率升序展示，纯文本对照排在最后。
+
+```bash
+eval_dir="artifacts/reproductions/lclm/eval/$name"
+bash reproductions/lclm/scripts/dashboard.sh --output-dir "$eval_dir"
+```
+
+## 统一诊断
+
+[诊断后端](../../src/latent_working_memory/v3_3/exploration/backends.py) 复用上述模型与模板。LongMemEval 从清单的 `answerable` 按 checkpoint 目录名选择可答题池。比较两种模式时，可直接共用 8× 压缩版 Oracle 判对的题目。跨倍率对照用 `--pool-checkpoint` 固定同一个题池键，运行目录仍保留实际 checkpoint 名。切换题池后如果输出路径相同，请用 `--output-root` 区分。
+
+下例从已评分的 Oracle 结果构造题池。`--append` 保留已有清单中的其他 checkpoint。已有目标题池时直接使用该清单即可。
+
+```bash
+pkg=latent_working_memory.v3_3.exploration
+out=artifacts/v3-3/exploration
+manifest="$out/subset.json"
+uv run --frozen python -m "$pkg.build_subset" --append --output "$manifest" \
+  --oracle-details "$eval_dir/cr8_longmemeval_oracle/details.jsonl"
+```
+
+诊断采用 `--method lclm --lclm-mode compressed|pure_text`，默认 `compressed`。省略 `--model-path` 时模型名记作 `Qwen3-4B-Instruct-2507`，权重始终来自 `--checkpoint`。ICAE 和 SDCC 仍需传入 `--model-path`，`--ratio` 仅供 SDCC 指定保留比例。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
+export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+for mode in compressed pure_text; do
+  args=(--method lclm --checkpoint "$checkpoint" --lclm-mode "$mode"
+        --manifest "$manifest" --pool-checkpoint "$name" --levels 0 all)
+  python -u -m "$pkg.exp1_collapse_mechanism.step1" "${args[@]}"
+  python -u -m "$pkg.exp1_collapse_mechanism.step2" "${args[@]}"
+  python -u -m "$pkg.exp1_collapse_mechanism.step3" "${args[@]}" --gamma 0 1
+  python -u -m "$pkg.exp2_shallow_norm_decomp.run" "${args[@]}"
+  python -u -m "$pkg.exp3_soft_token_geometry.run" "${args[@]}"
+done
+```
+
+| 实验 | 对照与统计 |
+|---|---|
+| [exp1 生成退化](../../src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/README.md) | Step 1 扫描干扰量，Step 2 逐层读出，Step 3 校准。LCLM 的 `m0` 默认取同题、同来源、零干扰的记忆长度。Step 3 另可传 `--benchmark locomo --levels all`，此时默认 `m0=256` |
+| [exp2 浅层模长分解](../../src/latent_working_memory/v3_3/exploration/exp2_shallow_norm_decomp/README.md) | 测量问题末位的逐层注意力输出、残差与相对零干扰基线的漂移 |
+| [exp3 软槽几何](../../src/latent_working_memory/v3_3/exploration/exp3_soft_token_geometry/README.md) | 按题分折，统计各区域的隐藏状态、归一化表示和 K/V 几何，额外生成 `geometry.json` |
+
+诊断按顺序用双换行连接会话，关闭额外特殊标记，按整篇分词的 offset 记录每场正文的左闭右开区间。压缩时 `sink_or_system` 以 `<|memory_start|>` 结尾，`question_suffix` 从 `<|memory_end|>` 开始。`evidence_soft` 与 `distractor_soft` 互斥覆盖中间区域，跨会话共槽优先归证据。纯文本的 `session_token_spans` 和 `session_slot_spans` 保留原始正文区间，四区统计把单独的分隔符归给前一会话。
+
+非零干扰时，压缩模式的 exp1 Step 2、exp2 和 exp3 在 `full` 外增加等长普通文本替换对照 `text`。纯文本只保留 `full`，与 `text` 配对的统计留空。逐次运行的 `plan.json` 记录题号及设置，逐条件的 `condition.json`、`records.jsonl` 保存条件和原始读出。exp1 的 `predictions.jsonl` 可按[子集裁判说明](../../src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/README.md)评分。下列命令在各实验的 `report/` 下生成 `summary.json` 和 `report.md`。
+
+```bash
+uv run --frozen python -m "$pkg.exp1_collapse_mechanism.summarize_results" \
+  --input-root "$out/exp1_collapse_mechanism"
+uv run --frozen python -m "$pkg.exp2_shallow_norm_decomp.summarize" \
+  --input-root "$out/exp2_shallow_norm_decomp"
+uv run --frozen python -m "$pkg.exp3_soft_token_geometry.summarize" \
+  --input-root "$out/exp3_soft_token_geometry"
+```
+
+## CPU 验证
+
+微型 Qwen3、上游 LCLM 编码器和本地 tokenizer 可验证评估输入、词表截断、跨窗口槽映射、诊断产物和汇总。该检查无需下载模型或调用裁判。
+
+```bash
+uv run --frozen pytest tests/test_lclm_reproduction.py tests/v3_3/test_lclm_exploration.py -q
+```

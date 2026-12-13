@@ -2,7 +2,7 @@
 
 创建时间：20261126 16:09:15 Asia/Shanghai
 
-最后修订时间：20261204 00:05:00 Asia/Shanghai
+最后修订时间：20261213 16:02:05 Asia/Shanghai
 
 QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3 测试集的读取、按论文生成回答、本地 Answer F1 评分及结果展示。[原论文](https://aclanthology.org/2021.naacl-main.365/) · [官方数据（CC BY 4.0）](https://huggingface.co/datasets/allenai/qasper)
 
@@ -36,7 +36,7 @@ QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3
 | `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/qasper`（通过软链接指向 `data/raw/qasper/qasper-test-v0.3.json`，也可直接传 `data/raw/qasper`） |
 | `--split` | `test`（默认） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
-| `--output-id` | 结果目录名；Full-context 默认 `qasper_test`，ICAE、AutoCompressors 和 SDCC 默认 `<压缩设置>_qasper_test` |
+| `--output-id` | 结果目录名；Full-context 默认 `qasper_test`，ICAE、AutoCompressors、SDCC 和 LCLM 默认 `<压缩设置>_qasper_test` |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
 | `--max-new-tokens` | 每题最多生成的新 token 数，默认 `128` |
 | `--no-llm-as-judge` | 跳过 Judge Accuracy，生成答案并计算官方 Answer F1 |
@@ -49,7 +49,7 @@ QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3
 
 ## 产物与指标
 
-ICAE、AutoCompressors 和 SDCC 写入 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 为 `<压缩设置>_qasper_test`，例如 `seg2048_qasper_test`。Full-context 写入 `<output-root>/eval/<model_name>/<output-id>/`，`model_name` 取 `--model-path` 指向的目录名，默认 ID 为 `qasper_test`。显式指定 `--output-id` 时以该值作为完整目录名；在相同命令后加 `--resume` 即可续评，自定义 ID 须沿用原值。
+ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 为 `<压缩设置>_qasper_test`，例如 `seg2048_qasper_test`。Full-context 写入 `<output-root>/eval/<model_name>/<output-id>/`，`model_name` 取 `--model-path` 指向的目录名，默认 ID 为 `qasper_test`。显式指定 `--output-id` 时以该值作为完整目录名；在相同命令后加 `--resume` 即可续评，自定义 ID 须沿用原值。
 
 | 文件 | 内容 |
 |---|---|

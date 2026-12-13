@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261209 11:28:48 Asia/Shanghai
+最后修订时间：20261213 16:02:05 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入、探针和子集清单。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -18,12 +18,18 @@
 | 模块 | 职责 |
 |---|---|
 | `__init__.py` | 定义四个物理区域，解析并校验模型、checkpoint 和实验目录名 |
-| `backends.py` | 加载 ICAE 与 SDCC，封装各自的压缩和解码协议 |
+| `backends.py` | 加载 ICAE、SDCC 和 LCLM，封装各自的编码与解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
 | `build_subset.py` | 按 checkpoint 分层抽取可答题，生成共用护栏与干扰顺序，按 S / Oracle 数据来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
 | `results.py` | 计算生成行为指标并持久化逐条件结果 |
 | `score_subset.py` | 对 LongMemEval 子集逐条件执行官方裁判 |
+
+## exp1–3 的模型与题池
+
+`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`pure_text` 直接使用该解码器读正文，只运行 `full` 条件。ICAE 和 SDCC 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
+
+LongMemEval 默认从清单的 `answerable[checkpoint]` 取题。显式传入 `--pool-checkpoint` 可让不同 checkpoint 使用同一份可答题号。题池键和实际加载的 checkpoint 分别记录，产物目录按实际 checkpoint 与压缩设置命名。
 
 ## 构造共用子集
 

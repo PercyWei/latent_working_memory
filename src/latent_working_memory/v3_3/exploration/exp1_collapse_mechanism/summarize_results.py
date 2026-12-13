@@ -199,6 +199,9 @@ def _report(summary):
         "模板拒答按归一化文本精确匹配。超窗数分别依据最后一次前向的实际位置和计划生成预算统计。"
         "破折号表示该项没有观测。",
     ]
+    if any(run["condition"].get("lclm_mode") == "pure_text" for run in runs.values()):
+        lines.extend(("", "LCLM pure_text 用正文 token 作为记忆位置。平均软槽列计入全部正文 token，"
+                          "R_bias 与长度校准也使用这些位置。"))
     names = {"answerable": "可答", "guard": "拒答护栏", "locomo": "LoCoMo"}
     headings = ["子断言 1 · 长度扫描与证据切片", "子断言 2 · 注意力及等长位置对照",
                 "子断言 3 · 注意力校准与跨基准复核"]
@@ -232,8 +235,8 @@ def _report(summary):
                      *[_fmt(s["deep_" + k]) for k in LAYER_METRICS],
                      f"{_fmt(s['mean_hidden_pair_cosine'])} ({s['hidden_pairs']})"]
                     for name, label, group, s in entries if s["layers"]])
-            lines.extend(("", "注意力区间沿用读端物理位置。文本对照的干扰区已替换为普通词，"
-                          "R_bias 仅统计实际软槽。LoCoMo 的干扰区列表示全部软槽。"))
+            lines.extend(("", "注意力区间沿用读端物理位置。text 对照用普通词替换干扰区，"
+                          "R_bias 只统计证据区。LoCoMo 的干扰区列表示全部记忆位置。"))
         categories = [(label, cat) for _, label, _, s in entries
                       for cat in s.get("official_locomo", {}).get("groups", [])]
         if categories:

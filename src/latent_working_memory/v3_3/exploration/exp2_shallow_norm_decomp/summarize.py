@@ -220,6 +220,8 @@ def _report(summary):
         if pair_rows:
             _table(lines, ["条件", "层", "区域", "有效/全部配对", "输出倍率", "因子乘积倍率",
                            "Δln B", "Δln G", "Δln C", "Top 1", "Top 4"], pair_rows)
+        elif all(item["condition"].get("lclm_mode") == "pure_text" for item in conditions.values()):
+            lines.append("pure_text 直接使用原始正文，仅测量 full 条件。")
         else:
             lines.append("目标层暂无同时完成的 full / text 观测。")
 
