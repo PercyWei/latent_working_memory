@@ -2,9 +2,9 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261213 16:02:05 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
-根层保存跨实验共用的后端、输入、探针和子集清单。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
+根层保存跨实验共用的后端、输入构造、探针和题池管理代码。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
 | 实验 | 完整名称 | 研究目的 | 使用说明 | 产物路径 |
 |---|---|---|---|---|
@@ -17,10 +17,10 @@
 
 | 模块 | 职责 |
 |---|---|
-| `__init__.py` | 定义四个物理区域，解析并校验模型、checkpoint 和实验目录名 |
+| `__init__.py` | 定义四个物理区域，解析模型和目录名，读取并校验 LongMemEval 对齐文件与题池 |
 | `backends.py` | 加载 ICAE、SDCC 和 LCLM，封装各自的编码与解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
-| `build_subset.py` | 按 checkpoint 分层抽取可答题，生成共用护栏与干扰顺序，按 S / Oracle 数据来源组装历史 |
+| `build_subset.py` | 对齐 Oracle 与 S 的全部题目，生成共用护栏与干扰顺序，按 checkpoint 分层抽取可答题，按来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
 | `results.py` | 计算生成行为指标并持久化逐条件结果 |
 | `score_subset.py` | 对 LongMemEval 子集逐条件执行官方裁判 |
@@ -29,15 +29,33 @@
 
 `--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE 和 SDCC 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
 
-LongMemEval 默认从清单的 `answerable[checkpoint]` 取题。显式传入 `--pool-checkpoint` 可让不同 checkpoint 使用同一份可答题号。题池键和实际加载的 checkpoint 分别记录，产物目录按实际 checkpoint 与压缩设置命名。
+LongMemEval 默认读取当前 checkpoint 的可答题池。ICAE 取权重文件名去掉扩展名，SDCC 和 LCLM 取 checkpoint 目录名。用 `--pool-checkpoint <名称>` 可让不同模型共用指定题池，运行目录仍按实际 checkpoint 与压缩设置命名。
 
-## 构造共用子集
+## 构造 LongMemEval 对齐文件与题池
 
-从仓库根目录运行。每个 checkpoint 使用对应的 Oracle 判分文件，可重复传入 `--oracle-details`。向既有清单增加 checkpoint 时使用 `--append`。标准评估路径自动提供 checkpoint 名，其他布局使用 `<checkpoint>=<path>`。
+构造和实验入口共用两个路径参数，默认目录为 `artifacts/v3-3/exploration/`。
+
+| 参数 | 默认目录下的文件 | 内容 |
+|---|---|---|
+| `--alignment` | `longmemeval_alignment.json` | `questions` 保存全部 Oracle 题目与 S 的会话配对、日期和干扰排列。`date_audit` 汇总全量日期审计。`guard_pool_size` 记录所有 `_abs` 候选数，`guards` 保存共用的 20 道护栏题号 |
+| `--pools-dir` | `pools/<checkpoint>.json` | 每个 checkpoint 独立保存从 Oracle 判对的可答题中分层抽取的 80 道题号（`answerable`）、数量（`answerable_count`）、分层统计（`strata`）和判分来源（`oracle_details`） |
+
+从仓库根目录运行。省略 `--oracle-details` 时只构造或复用对齐文件。有判分结果后可直接运行第二条命令，对齐文件缺失时会一并生成。
 
 ```bash
-uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset \
-  --benchmark-data data/benchmarks/longmemeval --seed 42 \
-  --oracle-details artifacts/reproductions/icae/eval/mistral_7b_ft_icae/mem128_cr4_longmemeval_oracle/details.jsonl \
-  --output artifacts/v3-3/exploration/subset.json
+pkg=latent_working_memory.v3_3.exploration
+root=artifacts/v3-3/exploration
+lme=(--alignment "$root/longmemeval_alignment.json" --pools-dir "$root/pools")
+
+uv run --frozen python -m "$pkg.build_subset" "${lme[@]}" \
+  --benchmark-data data/benchmarks/longmemeval --seed 42
+
+uv run --frozen python -m "$pkg.build_subset" "${lme[@]}" \
+  --oracle-details artifacts/reproductions/icae/eval/mistral_7b_ft_icae/mem128_cr4_longmemeval_oracle/details.jsonl
 ```
+
+`--oracle-details` 可重复传入，每个 checkpoint 仅指定一次。标准路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动提取 checkpoint 名，其他布局用 `<checkpoint>=<path>` 显式命名。新增 checkpoint 时只传对应的判分文件。
+
+两类文件都记录 `seed`（默认 42）和 `data_fingerprints`（Oracle、S 原始文件各自的 SHA-256）。复用对齐文件时，构造器核对种子和本地数据指纹。实验入口要求题池与对齐文件的种子、指纹一致，跨机器使用时无需访问 `oracle_details` 的原始路径。
+
+已存在的目标题池默认拒绝覆盖。`--overwrite` 会重建对齐文件和本次指定的题池，其他题池保持原样。更换种子或数据后，需为所有要使用的 checkpoint 重新构造题池。

@@ -223,8 +223,6 @@ def test_tracking_registers_and_formats_only_enabled_metrics():
 
 def test_eval_bridge_and_summary_with_exp4_anchors(tmp_path, monkeypatch):
     write_longmemeval_fixture(tmp_path)
-    manifest = tmp_path / "subset.json"
-    write_json(manifest, {**json.loads(manifest.read_text()), "guards": []})
     run_dir = tmp_path / "runs/v2"
     checkpoint = run_dir / "checkpoints/step-000001"
     model = VDSICAE(TinyICAE(), "joint_unfreeze", 2, 4)
@@ -240,9 +238,11 @@ def test_eval_bridge_and_summary_with_exp4_anchors(tmp_path, monkeypatch):
     adapter = SimpleNamespace(model=icae, decoder=model._base, eos_id=2, prefix_ids=[1],
                               token_tensor=lambda ids: torch.tensor([ids]), question_ids=lambda _: [8, 9])
     monkeypatch.setattr(eval_bridge.VDSICAEBackend, "_load_adapter", staticmethod(lambda *a: adapter))
-    args = ["--run-dir", str(run_dir), "--phase", "dall", "--manifest", str(manifest),
-            "--benchmark-data", str(tmp_path), "--output-root", str(tmp_path), "--max-questions", "1",
-            "--chunk-size", "4", "--max-new-tokens", "2"]
+    args = ["--run-dir", str(run_dir), "--phase", "dall",
+            "--alignment", str(tmp_path / "longmemeval_alignment.json"),
+            "--pools-dir", str(tmp_path / "pools"), "--benchmark-data", str(tmp_path),
+            "--output-root", str(tmp_path), "--max-questions", "1", "--chunk-size", "4",
+            "--max-new-tokens", "2"]
     directory = eval_bridge.main(args)
     assert eval_bridge.main([*args, "--resume"]) == directory and icae.icae.active_adapter == "default"
     first = summarize.summarize(tmp_path, exp4_summary=None)["conditions"]["v2/dall_s"]

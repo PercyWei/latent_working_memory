@@ -13,9 +13,16 @@ import torch
 from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.longmemeval.data import load_longmemeval
 
-from .. import checkpoint_name, model_name, validate_name
+from .. import (
+    add_longmemeval_pool_args,
+    checkpoint_name,
+    load_question_pool,
+    model_name,
+    pool_path,
+    validate_name,
+)
 from ..backends import ICAEBackend
-from ..build_subset import DEFAULT_SUBSET, assemble_sessions
+from ..build_subset import assemble_sessions
 from ..exp4_causal_intervention.basis import prepare_question
 from ..exp4_causal_intervention.interventions import PRESETS
 from ..exp4_causal_intervention.probe import decode_with_diagnostics
@@ -176,11 +183,13 @@ def run(args, backend_type=ProjectedICAEBackend):
     checkpoint = _latest_checkpoint(run_dir)
     run_name = validate_name(config["run_name"])
     directory = args.output_root.expanduser() / "eval" / run_name / f"{args.phase}_{args.source}"
-    subset = json.loads(args.manifest.expanduser().read_text(encoding="utf-8"))
     original = checkpoint_name("icae", config["checkpoint"])
-    ids = [*subset["answerable"][original], *subset["guards"]][: args.max_questions]
-    if not ids or len(set(ids)) != len(ids):
-        raise ValueError(f"{args.manifest}: expected nonempty, unique question IDs")
+    alignment, answerable_ids = load_question_pool(
+        args.alignment, args.pools_dir, {"checkpoint": original}
+    )
+    ids = [*answerable_ids, *alignment["guards"]][: args.max_questions]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{original}: answerable and guard question IDs overlap")
     condition = {
         "benchmark": "longmemeval",
         "method": "icae",
@@ -196,7 +205,8 @@ def run(args, backend_type=ProjectedICAEBackend):
         "source": args.source,
         "distractors": PHASE_DISTRACTORS[args.phase],
         "question_ids": ids,
-        "manifest": str(args.manifest.expanduser().resolve()),
+        "alignment": str(args.alignment.expanduser().resolve()),
+        "pool": str(pool_path(args.pools_dir, original).resolve()),
         "benchmark_data": str(args.benchmark_data.expanduser().resolve()),
         "chunk_size": args.chunk_size,
         "max_new_tokens": args.max_new_tokens,
@@ -204,7 +214,7 @@ def run(args, backend_type=ProjectedICAEBackend):
     print(
         f"LongMemEval | {run_name} | {args.phase}/{args.source} | {len(ids)} 题 | {checkpoint.name}"
     )
-    print(f"清单 {args.manifest} | 输出 {directory}", flush=True)
+    print(f"对齐文件 {condition['alignment']} | 题池 {condition['pool']} | 输出 {directory}", flush=True)
     directory.mkdir(parents=True, exist_ok=True)
     with run_lock(directory):
         metadata = directory / "condition.json"
@@ -237,7 +247,7 @@ def run(args, backend_type=ProjectedICAEBackend):
                             oracle[qid],
                             samples[qid],
                             full[qid],
-                            subset["questions"][qid],
+                            alignment["questions"][qid],
                             condition,
                         )
                         stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
@@ -260,7 +270,7 @@ def parse_eval_args(argv, output_root, description):
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--phase", required=True, choices=PHASE_DISTRACTORS)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
+    add_longmemeval_pool_args(parser)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=output_root)
     parser.add_argument("--max-questions", type=int)

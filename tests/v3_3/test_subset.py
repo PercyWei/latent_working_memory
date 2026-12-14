@@ -1,17 +1,29 @@
-"""诊断子集在原生两种日期轴上的抽样与会话级对齐。"""
+"""LongMemEval 全量会话对齐、独立题池及实验读取契约。"""
 
 from collections import Counter
 import copy
+import hashlib
 import json
-import sys
+from pathlib import Path
 
 import pytest
 
-from benchmarks.longmemeval.data import QUESTION_TYPES, format_history, load_longmemeval
+from benchmarks.longmemeval.data import (
+    LONGMEMEVAL_FILES, QUESTION_TYPES, format_history, load_longmemeval,
+)
+from latent_working_memory.v3_3.exploration import (
+    DEFAULT_ALIGNMENT,
+    DEFAULT_POOLS_DIR,
+    DiagnosticParser,
+    load_question_pool,
+    pool_path,
+)
 from latent_working_memory.v3_3.exploration.build_subset import (
     _pair_sessions,
     assemble_sessions,
-    build_subset,
+    build_alignment,
+    build_pool,
+    longmemeval_fingerprints,
     main,
 )
 
@@ -34,6 +46,28 @@ def row(qid, kind, sessions, answer_ids):
 
 def write_rows(path, rows):
     path.write_text(json.dumps(rows), encoding="utf-8")
+
+
+def write_question_pool(directory, checkpoint, answerable, questions, guards=()):
+    """为小模型实验写入共享对齐文件和指定 checkpoint 的题池。"""
+    alignment = directory / "longmemeval_alignment.json"
+    pools_dir = directory / "pools"
+    pools_dir.mkdir(exist_ok=True)
+    metadata = {
+        "seed": 42,
+        "data_fingerprints": {"longmemeval_oracle": "a" * 64, "longmemeval_s_cleaned": "b" * 64},
+    }
+    write_rows(alignment, {
+        **metadata, "guard_pool_size": len(guards), "guards": guards,
+        "date_audit": {}, "questions": questions,
+    })
+    counts = Counter(questions[qid]["question_type"] for qid in answerable)
+    write_rows(pools_dir / f"{checkpoint}.json", {
+        **metadata, "checkpoint": checkpoint, "answerable": list(answerable),
+        "answerable_count": len(answerable), "strata": {"pool": counts, "selected": counts},
+        "oracle_details": "/other-machine/details.jsonl",
+    })
+    return alignment, pools_dir
 
 
 @pytest.fixture
@@ -72,92 +106,227 @@ def scored_benchmark(tmp_path):
     return paths, pools
 
 
-def test_independent_strata_shared_guards_and_deterministic_manifest(tmp_path, scored_benchmark):
-    paths, pools = scored_benchmark
-    manifest = build_subset(tmp_path, paths)
-    assert manifest == build_subset(tmp_path, dict(reversed(paths.items())))
-    assert set(manifest["intersection"]) == pools[SDCC] & pools[MISTRAL] & pools[QWEN]
-    for checkpoint, quotas in ((SDCC, [32, 16, 12, 8, 6, 6]), (MISTRAL, [13, 20, 3, 24, 7, 13])):
-        sampled = manifest["answerable"][checkpoint]
-        assert len(set(sampled)) == len(sampled) == 80
-        assert set(sampled) <= pools[checkpoint]
-        assert Counter(manifest["questions"][q]["question_type"] for q in sampled) == dict(
-            zip(QUESTION_TYPES, quotas, strict=True)
-        )
-    assert manifest["guard_pool_size"] == 30
-    assert len(set(manifest["guards"])) == len(manifest["guards"]) == 20
-    assert all("_abs" in q for q in manifest["guards"])
-    assert "An unrelated conversation" not in json.dumps(manifest)
-    assert manifest["date_audit"] == {
+def test_alignment_covers_entire_benchmark_and_fingerprints_raw_bytes(tmp_path, scored_benchmark):
+    fingerprints = {
+        name: hashlib.sha256((tmp_path / filename).read_bytes()).hexdigest()
+        for name, filename in LONGMEMEVAL_FILES.items()
+    }
+    assert longmemeval_fingerprints(tmp_path) == fingerprints
+    alignment = build_alignment(tmp_path)
+    assert alignment == build_alignment(str(tmp_path))
+    assert set(alignment) == {
+        "seed", "data_fingerprints", "guard_pool_size", "guards", "date_audit", "questions",
+    }
+    assert alignment["seed"] == 42
+    assert alignment["data_fingerprints"] == fingerprints
+    assert alignment["guard_pool_size"] == 30
+    guards = alignment["guards"]
+    assert len(guards) == 20 and guards == sorted(set(guards))
+    assert all("_abs" in qid for qid in guards)
+    oracle = json.loads((tmp_path / "longmemeval_oracle.json").read_text())
+    assert list(alignment["questions"]) == sorted(r["question_id"] for r in oracle)
+    assert all(entry["core"] == [1] and entry["distractors"] == [0]
+               for entry in alignment["questions"].values())
+    assert "An unrelated conversation" not in json.dumps(alignment)
+    assert alignment["date_audit"] == {
         "questions": 270, "core_sessions": 270, "changed_question_dates": 0,
         "changed_core_dates": 0, "changed_core_order_questions": 0,
     }
-    paths[SDCC].write_text("", encoding="utf-8")
-    with pytest.raises(ValueError, match="missing Oracle judgments"):
-        build_subset(tmp_path, paths)
 
 
-def test_append_via_cli_preserves_existing_pools_and_adds_only_new_questions(
-    tmp_path, scored_benchmark, monkeypatch,
-):
-    paths, pools = scored_benchmark
-    expected = build_subset(tmp_path, paths)
-    output = tmp_path / "subset.json"
-    cli = ["build_subset", "--benchmark-data", str(tmp_path), "--output", str(output)]
-    monkeypatch.setattr(sys, "argv", [*cli, "--oracle-details", f"{SDCC}={paths[SDCC]}"])
-    main()
-    original = json.loads(output.read_text())
-    assert original["intersection"] == sorted(pools[SDCC])
-    assert original["details"] == {SDCC: str(paths[SDCC])}
-
-    # 已有题的排序和配对来自落盘清单，追加时即使原裁判文件离线也应保留。
-    original["guards"].reverse()
-    original["answerable"][SDCC].reverse()
-    old_qid = original["guards"][0]
-    original["questions"][old_qid]["question_dates"]["s"] = "2023/04/12"
-    write_rows(output, original)
-    paths[SDCC].unlink()
-    monkeypatch.setattr(sys, "argv", [
-        *cli, "--append", "--oracle-details", str(paths[MISTRAL]),
-        "--oracle-details", f"{QWEN}={paths[QWEN]}",
-    ])
-    main()
-    appended = json.loads(output.read_text())
-    assert appended["guards"] == original["guards"]
-    for field in ("details", "strata", "answerable"):
-        assert appended[field][SDCC] == original[field][SDCC]
-        for checkpoint in (MISTRAL, QWEN):
-            assert appended[field][checkpoint] == expected[field][checkpoint]
-    assert appended["intersection"] == expected["intersection"]
-    assert appended["date_audit"] == original["date_audit"]
-    assert appended["questions"] == expected["questions"] | original["questions"]
+def test_pool_samples_each_checkpoint_independently(tmp_path, scored_benchmark):
+    paths, correct = scored_benchmark
+    alignment = build_alignment(tmp_path)
+    types = {qid: entry["question_type"] for qid, entry in alignment["questions"].items()}
+    for checkpoint, quotas in ((SDCC, [32, 16, 12, 8, 6, 6]), (MISTRAL, [13, 20, 3, 24, 7, 13])):
+        pool = build_pool(tmp_path, checkpoint, paths[checkpoint])
+        selected = pool["answerable"]
+        assert len(selected) == 80 and selected == sorted(set(selected))
+        assert set(selected) <= correct[checkpoint]
+        assert Counter(types[q] for q in selected) == dict(zip(QUESTION_TYPES, quotas, strict=True))
+        assert pool == {
+            "checkpoint": checkpoint, "seed": 42, "data_fingerprints": alignment["data_fingerprints"],
+            "answerable_count": 80, "answerable": selected,
+            "strata": {
+                "pool": dict(Counter(types[q] for q in correct[checkpoint])),
+                "selected": dict(zip(QUESTION_TYPES, quotas, strict=True)),
+            },
+            "oracle_details": str(paths[checkpoint].resolve()),
+        }
 
 
-def test_rejects_duplicate_names_and_mismatched_append_metadata(
-    tmp_path, scored_benchmark, monkeypatch, capsys,
-):
+def test_fixed_seed_preserves_guard_and_checkpoint_samples(tmp_path, scored_benchmark):
     paths, _ = scored_benchmark
-    output = tmp_path / "subset.json"
-    cli = ["build_subset", "--benchmark-data", str(tmp_path), "--output", str(output)]
-    inferred = ["--oracle-details", str(paths[SDCC])]
-    monkeypatch.setattr(sys, "argv", [*cli, *inferred, "--oracle-details", f"{SDCC}={paths[QWEN]}"])
+    assert build_alignment(tmp_path, seed=123, guard_count=5)["guards"] == [
+        "0.44_abs", "1.43_abs", "2.41_abs", "4.41_abs", "4.44_abs",
+    ]
+    pool = build_pool(tmp_path, SDCC, paths[SDCC], seed=123, answerable_count=8)
+    assert pool["answerable_count"] == 8
+    assert pool["answerable"] == ["0.32", "0.36", "0.4", "1.11", "1.6", "2.1", "3.8", "4.0"]
+
+
+def test_builders_reject_invalid_counts_names_and_unpaired_data(tmp_path, scored_benchmark):
+    paths, _ = scored_benchmark
+    with pytest.raises(ValueError, match="cannot draw 31 guards"):
+        build_alignment(tmp_path, guard_count=31)
+    with pytest.raises(ValueError, match="cannot draw 101 answerable"):
+        build_pool(tmp_path, SDCC, paths[SDCC], answerable_count=101)
+    with pytest.raises(ValueError, match="directory name"):
+        build_pool(tmp_path, "../other", paths[SDCC])
+    full = tmp_path / "longmemeval_s_cleaned.json"
+    write_rows(full, json.loads(full.read_text())[1:])
+    with pytest.raises(ValueError, match="question IDs differ"):
+        build_alignment(tmp_path)
+
+
+def test_build_pool_requires_complete_unique_oracle_judgments(tmp_path, scored_benchmark):
+    paths, _ = scored_benchmark
+    details = paths[SDCC]
+    first, rest = details.read_text().split("\n", 1)
+    details.write_text(rest)
+    with pytest.raises(ValueError, match="missing Oracle judgments"):
+        build_pool(tmp_path, SDCC, details)
+    details.write_text(first + "\n" + first + "\n" + rest)
+    with pytest.raises(ValueError, match="duplicate"):
+        build_pool(tmp_path, SDCC, details)
+    invalid = json.loads(first)
+    invalid["metadata"]["question_date"] = "2024/01/01"
+    details.write_text(json.dumps(invalid) + "\n" + rest)
+    with pytest.raises(ValueError, match="date differs from Oracle"):
+        build_pool(tmp_path, SDCC, details)
+
+
+@pytest.fixture
+def build_cli(tmp_path):
+    alignment = tmp_path / "shared" / "longmemeval_alignment.json"
+    pools_dir = tmp_path / "pools"
+    args = [
+        "--benchmark-data", str(tmp_path), "--alignment", str(alignment), "--pools-dir", str(pools_dir),
+    ]
+    return args, alignment, pools_dir
+
+
+def test_cli_alignment_only_then_independent_pools(tmp_path, scored_benchmark, build_cli):
+    paths, _ = scored_benchmark
+    args, alignment, pools_dir = build_cli
+    main(args)
+    assert json.loads(alignment.read_text()) == build_alignment(tmp_path)
+    assert not pools_dir.exists()
+    # 改用紧凑 JSON，确保后续复用不会重写内容。
+    write_rows(alignment, json.loads(alignment.read_text()))
+    original = alignment.read_bytes()
+    main([*args, "--oracle-details", f"{SDCC}={paths[SDCC]}"])
+    target = pools_dir / f"{SDCC}.json"
+    saved = target.read_bytes()
+    assert json.loads(saved) == build_pool(tmp_path, SDCC, paths[SDCC])
+    paths[SDCC].unlink()
+    main([*args, "--oracle-details", str(paths[MISTRAL]), "--oracle-details", f"{QWEN}={paths[QWEN]}"])
+    assert alignment.read_bytes() == original
+    assert target.read_bytes() == saved
+    for checkpoint in (MISTRAL, QWEN):
+        pool = json.loads((pools_dir / f"{checkpoint}.json").read_text())
+        assert pool == build_pool(tmp_path, checkpoint, paths[checkpoint])
+    loaded, ids = load_question_pool(alignment, pools_dir, {"checkpoint": SDCC})
+    assert loaded == json.loads(original)
+    assert ids == json.loads(saved)["answerable"]
+
+
+def test_cli_rejects_duplicate_checkpoints_before_writing(scored_benchmark, build_cli, capsys):
+    paths, _ = scored_benchmark
+    args, alignment, pools_dir = build_cli
     with pytest.raises(SystemExit):
-        main()
+        main([*args, "--oracle-details", str(paths[SDCC]), "--oracle-details", f"{SDCC}={paths[QWEN]}"])
     assert f"duplicate checkpoint in --oracle-details: {SDCC}" in capsys.readouterr().err
-    assert not output.exists()
-    monkeypatch.setattr(sys, "argv", [*cli, *inferred])
-    main()
-    saved = output.read_bytes()
-    monkeypatch.setattr(sys, "argv", [*cli, "--append", *inferred])
-    with pytest.raises(ValueError, match="already in subset"):
-        main()
-    assert output.read_bytes() == saved
-    existing = json.loads(saved)
-    for key, wrong in (("seed", 999), ("benchmark_data", "/different"), ("guard_pool_size", 0)):
-        with pytest.raises(ValueError, match=key):
-            build_subset(tmp_path, {QWEN: paths[QWEN]}, existing=existing | {key: wrong})
-    with pytest.raises(ValueError, match="at least one"):
-        build_subset(tmp_path, {})
+    assert not alignment.exists() and not pools_dir.exists()
+
+
+def test_cli_rejects_conflicts_until_overwrite(tmp_path, scored_benchmark, build_cli):
+    paths, _ = scored_benchmark
+    args, alignment, pools_dir = build_cli
+    args = [*args, "--oracle-details", str(paths[MISTRAL])]
+    main([*args, "--oracle-details", str(paths[QWEN])])
+    target = pools_dir / f"{MISTRAL}.json"
+    other = pools_dir / f"{QWEN}.json"
+    other_original = other.read_bytes()
+    original = alignment.read_bytes(), target.read_bytes()
+    with pytest.raises(FileExistsError, match=MISTRAL):
+        main(args)
+    with pytest.raises(ValueError, match="seed"):
+        main([*args, "--seed", "7"])
+    full = tmp_path / "longmemeval_s_cleaned.json"
+    full.write_bytes(full.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="data_fingerprints"):
+        main(args)
+    assert (alignment.read_bytes(), target.read_bytes()) == original
+    main([*args, "--seed", "7", "--overwrite"])
+    assert json.loads(alignment.read_text()) == build_alignment(tmp_path, seed=7)
+    assert json.loads(target.read_text()) == build_pool(tmp_path, MISTRAL, paths[MISTRAL], seed=7)
+    assert other.read_bytes() == other_original
+    with pytest.raises(ValueError, match="seed"):
+        load_question_pool(alignment, pools_dir, {"checkpoint": QWEN})
+
+
+def test_pool_paths_defaults_and_checkpoint_validation(tmp_path, monkeypatch):
+    args = DiagnosticParser("test").parse_args(["--method", "lclm", "--checkpoint", "ckpt"])
+    root = Path("artifacts/v3-3/exploration")
+    assert args.alignment == DEFAULT_ALIGNMENT == root / "longmemeval_alignment.json"
+    assert args.pools_dir == DEFAULT_POOLS_DIR == root / "pools"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert pool_path("~/pools", SDCC) == tmp_path / "pools" / f"{SDCC}.json"
+    with pytest.raises(ValueError, match="directory name"):
+        pool_path(tmp_path, "../outside")
+
+
+@pytest.fixture
+def question_pool(tmp_path):
+    questions = {qid: {"question_type": QUESTION_TYPES[0]} for qid in ("a", "b", "g_abs")}
+    return write_question_pool(tmp_path, "model.v1", ["a", "b"], questions, ["g_abs"])
+
+
+def test_load_pool_override_expansion_and_limit(tmp_path, monkeypatch, question_pool):
+    alignment, pools_dir = question_pool
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = {"checkpoint": "another", "pool_checkpoint": "model.v1"}
+    loaded, ids = load_question_pool("~/longmemeval_alignment.json", "~/pools", settings, 1)
+    assert loaded == json.loads(alignment.read_text())
+    assert ids == ["a"]
+    with pytest.raises(ValueError, match="no answerable questions"):
+        load_question_pool(alignment, pools_dir, settings, 0)
+
+
+def test_load_missing_pool_lists_available_checkpoints(question_pool):
+    alignment, pools_dir = question_pool
+    (pools_dir / "other.json").touch()
+    (pools_dir / "ignored.tmp").touch()
+    for directory, expected in ((pools_dir, ["model.v1", "other"]), (pools_dir / "absent", [])):
+        with pytest.raises(ValueError, match="no answerable pool for checkpoint 'missing'") as exc:
+            load_question_pool(alignment, directory, {"checkpoint": "missing"})
+        assert f"Available checkpoints: {expected}" in str(exc.value)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("checkpoint", "other"), ("seed", 0), ("data_fingerprints", {"longmemeval_oracle": "changed"}),
+    ("answerable", []), ("answerable", "a"), ("answerable", ["a", 1]),
+    ("answerable", ["a", "b", "b"]), ("answerable", None),
+    ("guards", "g_abs"), ("guards", ["g_abs", "g_abs"]), ("guards", [{}]), ("guards", None),
+    ("questions", []),
+])
+def test_load_rejects_inconsistent_metadata_and_invalid_ids(question_pool, key, value):
+    alignment, pools_dir = question_pool
+    path = alignment if key in ("guards", "questions") else pools_dir / "model.v1.json"
+    write_rows(path, json.loads(path.read_text()) | {key: value})
+    with pytest.raises(ValueError, match=key):
+        load_question_pool(alignment, pools_dir, {"checkpoint": "model.v1"}, max_questions=1)
+
+
+@pytest.mark.parametrize("missing", ["a", "g_abs"])
+def test_load_requires_alignment_for_selected_questions_and_guards(question_pool, missing):
+    alignment, pools_dir = question_pool
+    data = json.loads(alignment.read_text())
+    del data["questions"][missing]
+    write_rows(alignment, data)
+    with pytest.raises(ValueError, match=f"missing questions.*'{missing}'"):
+        load_question_pool(alignment, pools_dir, {"checkpoint": "model.v1"}, max_questions=1)
 
 
 @pytest.mark.parametrize("qid", ["example", "example_abs"])
@@ -222,6 +391,7 @@ def test_nested_distractors_stable_equal_dates_and_position_controls(tmp_path):
     (o,) = load_longmemeval("longmemeval_oracle", tmp_path)
     (s,) = load_longmemeval("longmemeval_s_cleaned", tmp_path)
     entry = _pair_sessions(oracle, full, 41)
+    assert entry["distractors"][:8] == [11, 37, 10, 23, 2, 28, 0, 21]
     assert entry == _pair_sessions(oracle, full, 41)
     assert entry["distractors"] != _pair_sessions(oracle, full, 42)["distractors"]
     previous = set()

@@ -2,9 +2,9 @@
 
 创建时间：20261204 16:13:37 Asia/Shanghai
 
-最后修订时间：20261209 11:28:56 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
-沿用[共用子集与输入构造](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
+使用[LongMemEval 共享对齐文件与各 checkpoint 的可答题池](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
 
 ## 实验目的与对照设计
 
@@ -277,8 +277,9 @@ export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 pkg=latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp
-manifest=artifacts/v3-3/exploration/subset.json
-out=artifacts/v3-3/exploration/exp2_shallow_norm_decomp
+root=artifacts/v3-3/exploration
+lme=(--alignment "$root/longmemeval_alignment.json" --pools-dir "$root/pools")
+out="$root/exp2_shallow_norm_decomp"
 sdcc_name=ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora
 icae=(--method icae --model-path ~/models/Mistral-7B-Instruct-v0.2
       --checkpoint ~/models/reproductions/icae/mistral_7b_ft_icae.safetensors)
@@ -290,19 +291,19 @@ sdcc=(--method sdcc --model-path ~/models/Qwen3-4B-Instruct-2507
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${icae[@]}" \
-  --manifest "$manifest" --output-root "${out}_smoke" --levels 0 8 all --max-questions 20
+  "${lme[@]}" --output-root "${out}_smoke" --levels 0 8 all --max-questions 20
 CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
-  --manifest "$manifest" --output-root "${out}_smoke" --levels 0 8 all --max-questions 20
+  "${lme[@]}" --output-root "${out}_smoke" --levels 0 8 all --max-questions 20
 uv run --frozen python -m "$pkg.summarize" --input-root "${out}_smoke"
 ```
 
-全量运行各使用子集中的 80 题。`--source` 指定数据来源，默认 `s`，也可选择 `oracle`。`--levels` 指定干扰会话数，可选 `0 2 4 8 16 32 all`。省略 `0` 时仅保存指定条件，仍按题计算 `D=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
+全量运行各使用对应题池中的 80 道可答题。`--source` 指定数据来源，默认 `s`，也可选择 `oracle`。`--levels` 指定干扰会话数，可选 `0 2 4 8 16 32 all`。省略 `0` 时仅保存指定条件，仍按题计算 `D=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${icae[@]}" \
-  --manifest "$manifest" --output-root "$out" --source s --levels 0 8 all
+  "${lme[@]}" --output-root "$out" --source s --levels 0 8 all
 CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
-  --manifest "$manifest" --output-root "$out" --source s --levels 0 8 all
+  "${lme[@]}" --output-root "$out" --source s --levels 0 8 all
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 

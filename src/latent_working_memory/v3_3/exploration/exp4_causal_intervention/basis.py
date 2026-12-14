@@ -22,7 +22,7 @@ from ..probe import _lm, prefill
 
 
 def split_two_folds(answerable_ids, guard_ids, session_hashes_by_qid):
-    """在完整题目清单上固定折号，并找出跨折重复的会话内容。"""
+    """按完整可答题池和护栏题列表分别分折，并找出跨折重复的会话内容。"""
     if len(answerable_ids) < 2:
         raise ValueError("expected at least two answerable questions")
     answerable_folds = [list(answerable_ids[::2]), list(answerable_ids[1::2])]
@@ -38,14 +38,11 @@ def split_two_folds(answerable_ids, guard_ids, session_hashes_by_qid):
     return answerable_folds, guard_folds, fold_hashes[0] & fold_hashes[1], question_to_fold
 
 
-def basis_split(subset, checkpoint, assemble, basis_max_questions=None):
+def basis_split(alignment, answerable_ids, assemble, basis_max_questions=None):
     """记录完整划分和输入来源，使缓存重用无需重新运行模型。"""
     if basis_max_questions is not None and basis_max_questions < 1:
         raise ValueError("basis_max_questions must be positive")
-    answerable_ids, guard_ids = subset["answerable"][checkpoint], subset["guards"]
-    for qids in (answerable_ids, guard_ids):
-        if not isinstance(qids, list):
-            raise ValueError("可答题和应拒答题的 ID 必须分别使用列表")
+    guard_ids = alignment["guards"]
     session_hashes_by_qid = {}
     fingerprint = sha1()
     for qid in answerable_ids + guard_ids:
@@ -56,7 +53,7 @@ def basis_split(subset, checkpoint, assemble, basis_max_questions=None):
         sessions = [(idx, session.date, hashes[idx])
                     for idx, session in zip(order, item.sessions, strict=True)]
         fingerprint.update(json.dumps(
-            (qid, subset["questions"][qid]["core"], sessions), ensure_ascii=False,
+            (qid, alignment["questions"][qid]["core"], sessions), ensure_ascii=False,
         ).encode())
     answerable_folds, guard_folds, overlap, question_to_fold = split_two_folds(
         answerable_ids, guard_ids, {qid: hashes.values() for qid, hashes in session_hashes_by_qid.items()},
@@ -154,11 +151,11 @@ def _fit_fold(backend, questions, lm, metadata, slot_period, chunk_size, fold):
     return result, h0_count
 
 
-def _fit_questions(backend, subset, assemble, qids, hashes_by_qid, overlap, ratio):
+def _fit_questions(backend, alignment, assemble, qids, hashes_by_qid, overlap, ratio):
     for qid in qids:
         allowed = {idx for idx, digest in hashes_by_qid[qid].items() if digest not in overlap}
         item, order = assemble(qid, "all")
-        core = set(subset["questions"][qid]["core"])
+        core = set(alignment["questions"][qid]["core"])
         history, prefix, _, regions = prepare_question(backend, item, order, core, {}, ratio, 0)
         yield history, prefix, regions, order, core, allowed
 
@@ -176,21 +173,21 @@ def _stability(first, second):
 
 
 @torch.inference_mode()
-def fit_basis(backend, subset, assemble, method, model, checkpoint, compression, source,
+def fit_basis(backend, alignment, answerable_ids, assemble, method, model, checkpoint, compression, source,
               ratio=None, basis_max_questions=None, chunk_size=8192):
     """仅拟合每个训练折允许使用的 soft token，所有会话区域共用一组统计量。"""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     metadata = basis_metadata(backend, method, model, checkpoint, compression, source)
     summary, question_to_fold, hashes_by_qid = basis_split(
-        subset, checkpoint, assemble, basis_max_questions,
+        alignment, answerable_ids, assemble, basis_max_questions,
     )
     overlap = set(summary["overlap_hashes"])
     lm = _lm(backend.decoder)
     slot_period = getattr(getattr(backend, "model", None), "mem_size", 128) if method == "icae" else None
     folds, counts = [], []
     for fold, qids in enumerate(summary["fit_ids"]):
-        questions = _fit_questions(backend, subset, assemble, qids, hashes_by_qid, overlap, ratio)
+        questions = _fit_questions(backend, alignment, assemble, qids, hashes_by_qid, overlap, ratio)
         result, count = _fit_fold(backend, questions, lm, metadata, slot_period, chunk_size, fold)
         folds.append(result)
         counts.append(count)

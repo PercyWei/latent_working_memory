@@ -396,9 +396,8 @@ def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     questions, _ = write_longmemeval_fixture(data_dir)
-    manifest = data_dir / "subset.json"
-    subset = json.loads(manifest.read_text(encoding="utf-8"))
-    write_json(manifest, {**subset, "guards": []})
+    alignment_path = data_dir / "longmemeval_alignment.json"
+    pools_dir = data_dir / "pools"
 
     decoder = tiny_model("qwen3")
     lora = LoraConfig(r=2, target_modules=["q_proj"], task_type="CAUSAL_LM")
@@ -476,8 +475,10 @@ def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):
         str(run_dir),
         "--phase",
         "dall",
-        "--manifest",
-        str(manifest),
+        "--alignment",
+        str(alignment_path),
+        "--pools-dir",
+        str(pools_dir),
         "--benchmark-data",
         str(data_dir),
         "--output-root",
@@ -490,6 +491,9 @@ def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):
         "2",
     ]
     directory = eval_bridge.main(args)
+    condition = json.loads((directory / "condition.json").read_text(encoding="utf-8"))
+    assert condition["alignment"] == str(alignment_path.resolve())
+    assert condition["pool"] == str((pools_dir / "tiny-icae.json").resolve())
     assert peft.active_adapter == "default"
     records = directory / "records.jsonl"
     row = json.loads(records.read_text(encoding="utf-8"))

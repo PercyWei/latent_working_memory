@@ -2,13 +2,13 @@
 
 创建时间：20261208 16:24:55 Asia/Shanghai
 
-最后修订时间：20261209 19:25:00 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
-在 LongMemEval 共用子集上干预 ICAE 和 SDCC 的 soft token。`source` 指定核心会话的数据来源，可选 `s` 或 `oracle`。干扰会话数 $D$ 由 `distractors` 记录。`D=0`（`d0`）组在核心会话上检验输入模长、静态模板和 K/V 去偏对读出的影响。`D=all`（`dall`）组在包含全部干扰会话的软前缀上检验这些机制对问题表征、证据区分和答案生成的影响。应拒答题的 ID 含 `_abs`，其 `D=0` 输入使用清单指定的核心会话。[LongMemEval 共用子集](../README.md)
+在 [LongMemEval 题池](../README.md)上干预 ICAE 和 SDCC 的 soft token。`source` 指定核心会话的数据来源，可选 `s` 或 `oracle`。干扰会话数 $D$ 由 `distractors` 记录。`D=0`（`d0`）组在核心会话上检验输入模长、静态模板和 K/V 去偏对读出的影响。`D=all`（`dall`）组在包含全部干扰会话的软前缀上检验这些机制对问题表征、证据区分和答案生成的影响。应拒答题的 ID 含 `_abs`，其 `D=0` 输入使用共享对齐文件指定的核心会话。
 
 ## 2-Fold Out-of-Sample 静态基
 
-按列表索引奇偶，将 `subset.json` 中当前 checkpoint 的完整可答题列表和共用应拒答题列表分别分折。每折扫描两类题在所选数据来源（`--source s|oracle`）的全部核心和干扰会话，对角色与正文对的序列计算 SHA-1 内容哈希。静态拟合仅使用本折可答题，被选题仍按 `D=all` 编码。经互斥会话归属分配后，排除归属于跨折重复会话的位置，把剩余软位置合并为一个拟合集。在整篇双向编码和因果预填中，完整历史仍参与上下文计算。
+分别读取 `pools/<checkpoint>.json` 中的完整可答题列表和 `longmemeval_alignment.json` 中的共用护栏题列表，按各自列表的索引奇偶分折。`--max-questions` 仅限制评估的可答题数，`--include-guard` 在其后加入全部护栏题。每折扫描两类题在所选数据来源（`--source s|oracle`）的全部核心和干扰会话，对角色与正文对的序列计算 SHA-1 内容哈希。静态拟合仅使用本折可答题，被选题仍按 `D=all` 编码。经互斥会话归属分配后，排除归属于跨折重复会话的位置，把剩余软位置合并为一个拟合集。在整篇双向编码和因果预填中，完整历史仍参与上下文计算。
 
 每折在 FP64 下累计 L0 向量均值和模长均值。ICAE 额外按段内位置拟合模板，未见位置用全局向量均值填充，默认周期 128。逐层 K 取逆 RoPE 后的向量，逐层 V 直接读缓存。对每层每个 KV head 保留 K/V 均值与中心协方差前四个方向（最多 `head_dim` 个）。另外用读端词表输入矩阵计算全局模长参照，ICAE 使用原始生成词表。
 
@@ -56,10 +56,10 @@ export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 exploration=latent_working_memory.v3_3.exploration
 pkg="$exploration.exp4_causal_intervention"
 data=data/benchmarks/longmemeval
-manifest=artifacts/v3-3/exploration/subset.json
-out=artifacts/v3-3/exploration/exp4_causal_intervention
-exp4_common=(--manifest "$manifest" --benchmark-data "$data" --output-root "$out"
-             --source s --chunk-size 8192)
+root=artifacts/v3-3/exploration
+out="$root/exp4_causal_intervention"
+exp4_common=(--alignment "$root/longmemeval_alignment.json" --pools-dir "$root/pools"
+             --benchmark-data "$data" --output-root "$out" --source s --chunk-size 8192)
 
 sdcc_name=ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora
 mistral_icae=(--method icae --model-path ~/models/Mistral-7B-Instruct-v0.2
@@ -85,7 +85,7 @@ run_exp4 --phase basis
 # D=0 无干扰读出，80 道可答题和 20 道应拒答题
 run_exp4 --phase d0 --run-tag d0-80-20 --include-guard
 
-# D=all 初筛，清单前 20 道可答题
+# D=all 初筛，各题池前 20 道可答题
 run_exp4 --phase dall --run-tag dall-screen-20 --max-questions 20 --lambda-v 0.5 1.0
 
 # D=all 全量，80 道可答题和 20 道应拒答题

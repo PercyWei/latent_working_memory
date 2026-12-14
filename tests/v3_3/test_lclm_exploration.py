@@ -31,6 +31,7 @@ from reproductions.lclm.evaluation.locomo_adapter import (
 )
 from reproductions.lclm.source.lclm.latent_context import LCLM, LCLMProcessor
 from test_exp3_soft_token_geometry import strict_json, write_longmemeval_fixture
+from test_subset import write_question_pool
 
 
 def tiny_tokenizer(writer=False):
@@ -237,21 +238,26 @@ def invoke(monkeypatch, module, args):
     (step1, summarize_results), (step2, summarize_results), (step3, summarize_results),
     (exp2, summarize2), (exp3, summarize3),
 ])
-def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, module, summary):
+def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, module, summary, capsys):
     args, root, mode = lclm_cli
     questions, _ = write_longmemeval_fixture(tmp_path)
-    manifest = tmp_path / "subset.json"
-    subset = strict_json(manifest.read_text())
+    entries = strict_json((tmp_path / "longmemeval_alignment.json").read_text())["questions"]
     selected = questions[1:3]
-    subset.update(answerable={"paired": selected, "lclm.v1": questions[:1]}, guards=[])
-    manifest.write_text(json.dumps(subset))
-    args += ["--manifest", str(manifest), "--pool-checkpoint", "paired", "--levels", "0", "all"]
+    write_question_pool(tmp_path, "lclm.v1", questions[:1], entries)
+    alignment, pools_dir = write_question_pool(tmp_path, "paired", selected, entries)
+    args += [
+        "--alignment", str(alignment), "--pools-dir", str(pools_dir),
+        "--pool-checkpoint", "paired", "--levels", "0", "all",
+    ]
     exp1 = summary is summarize_results
     if exp1:
         args.extend(["--max-new-tokens", "2", "--start-layer", "0"])
     if module is step3:
         args.extend(["--gamma", "0", "1"])
     invoke(monkeypatch, module, args)
+    if not exp1:
+        log = capsys.readouterr().out
+        assert str(alignment) in log and str(pools_dir / "paired.json") in log
     invoke(monkeypatch, summary, ["--input-root", str(root)])
 
     [plan_path] = root.rglob("plan.json")

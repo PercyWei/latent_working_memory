@@ -14,7 +14,7 @@ from benchmarks.scoring import score_sample
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool
 from ..backends import load_backend
-from ..build_subset import DEFAULT_SUBSET, SINGLE_SESSION_TYPES, assemble_sessions
+from ..build_subset import SINGLE_SESSION_TYPES, assemble_sessions
 from ..probe import decode, prefill
 from ..results import RunOutput, generation_metrics
 from ..soft_inputs import compare_evidence, isolate_evidence
@@ -31,7 +31,6 @@ def common_parser(description, step, levels):
         unclamped_ratio=False,
     )
     parser.add_argument("--benchmark-data", type=Path, help="所选 benchmark 的数据目录")
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument(
         "--levels",
@@ -179,9 +178,9 @@ def _long_condition(args, backend, output, settings, sample, item, order, distra
 def run_longmemeval(args):
     settings = _run_settings(args)
     data = args.benchmark_data or Path("data/benchmarks/longmemeval")
-    subset, ids = load_question_pool(args.manifest, settings)
+    alignment, ids = load_question_pool(args.alignment, args.pools_dir, settings)
     if args.step != 2:
-        ids += subset["guards"]
+        ids += alignment["guards"]
     oracle, full = (
         {s.id: s for s in load_longmemeval(split, data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
@@ -192,7 +191,7 @@ def run_longmemeval(args):
             for qid in ids
             if "_abs" not in qid
             and oracle[qid].question_type in SINGLE_SESSION_TYPES
-            and len(subset["questions"][qid]["core"]) == 1
+            and len(alignment["questions"][qid]["core"]) == 1
         ]
     if not ids:
         raise ValueError("no questions match this position condition")
@@ -206,7 +205,7 @@ def run_longmemeval(args):
     backend = load_backend(args.method, args.model_path, args.checkpoint, args.lclm_mode)
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):
-            entry = subset["questions"][qid]
+            entry = alignment["questions"][qid]
             blocks = {}
 
             def assemble(distractors, source):

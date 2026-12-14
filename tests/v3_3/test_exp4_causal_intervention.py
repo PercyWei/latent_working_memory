@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
-from latent_working_memory.v3_3.exploration import REGIONS, score_subset
+from latent_working_memory.v3_3.exploration import REGIONS, load_question_pool, score_subset
 from latent_working_memory.v3_3.exploration.build_subset import assemble_sessions
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention import basis, run, summarize
 from latent_working_memory.v3_3.exploration.exp4_causal_intervention.interventions import (
@@ -29,6 +29,7 @@ from latent_working_memory.v3_3.exploration.exp4_causal_intervention.probe impor
 from latent_working_memory.v3_3.exploration.probe import decode, prefill
 from test_exp3_soft_token_geometry import TinyGeometryBackend, strict_json
 from test_probe import REGION_SPANS, tiny_model
+from test_subset import write_question_pool
 
 
 SOFT = torch.arange(2, 9)
@@ -328,18 +329,18 @@ class TinyInterventionBackend(TinyGeometryBackend):
 
 
 @pytest.fixture
-def subset_fixture(tmp_path):
+def intervention_data(tmp_path):
     answerable, guards = ["q0", "q1", "q2", "q3"], ["g0_abs", "g1_abs"]
     sessions = {
         "q0": ["core 0", "shared answers", "with guard 1", "kept distractor", "with later answer"],
         "q1": ["with guard 0", "shared answers", "kept distractor"],
         "q2": ["core 2", "distractor 2"],
         "q3": ["with later answer", "distractor 3"],
+        "q4": ["unselected", "core 0"],
         "g0_abs": ["guard core", "with guard 0"],
         "g1_abs": ["with guard 1", "guard distractor"],
     }
-    subset = {"answerable": {"tiny-icae": answerable, "tiny-sdcc": answerable},
-              "guards": guards, "questions": {}}
+    questions = {}
     oracle, full = [], []
     for index, (qid, contents) in enumerate(sessions.items()):
         turns = [[{"role": "assistant" if (qid, j) == ("q1", 2) else "user", "content": text}]
@@ -350,25 +351,25 @@ def subset_fixture(tmp_path):
             "question_id": qid, "question": f"When did {qid} happen?", "question_type": category,
             "answer": "April", "question_date": "2026/05/20",
         }
-        subset["questions"][qid] = {
+        questions[qid] = {
             "core": [0], "distractors": list(range(1, len(turns))), "question_type": category,
         }
         oracle.append(dict(row, haystack_sessions=turns[:1], haystack_dates=["2026/04/01"]))
         full.append(dict(row, haystack_sessions=turns, haystack_dates=dates))
-    (tmp_path / "subset.json").write_text(json.dumps(subset), encoding="utf-8")
     for name, records in (("oracle", oracle), ("s_cleaned", full)):
         (tmp_path / f"longmemeval_{name}.json").write_text(json.dumps(records), encoding="utf-8")
-    return subset
+    write_question_pool(tmp_path, "tiny-icae", answerable, questions, guards)
+    return write_question_pool(tmp_path, "tiny-sdcc", answerable, questions, guards)
 
 
-def fixture_assembler(directory, subset):
+def fixture_assembler(directory, alignment):
     oracle, full = [
         {sample.id: sample for sample in load_longmemeval(split, directory)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
     ]
 
     def assemble(qid, distractors):
-        return assemble_sessions(oracle[qid], full[qid], subset["questions"][qid], distractors, source="s")
+        return assemble_sessions(oracle[qid], full[qid], alignment["questions"][qid], distractors, source="s")
 
     return assemble
 
@@ -388,13 +389,14 @@ def assert_covariance_basis(fold, name, index, expected):
 
 @pytest.mark.parametrize("method", ["icae", "sdcc"])
 @torch.inference_mode()
-def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path, subset_fixture):
-    assemble = fixture_assembler(tmp_path, subset_fixture)
+def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path, intervention_data):
     backend = TinyInterventionBackend(method)
     checkpoint = f"tiny-{method}"
+    alignment, answerable_ids = load_question_pool(*intervention_data, {"checkpoint": checkpoint})
+    assemble = fixture_assembler(tmp_path, alignment)
     compression = "cr4" if method == "icae" else "dynamic"
     bundle = basis.fit_basis(
-        backend, subset_fixture, assemble, method, "tiny", checkpoint, compression, "s",
+        backend, alignment, answerable_ids, assemble, method, "tiny", checkpoint, compression, "s",
         basis_max_questions=1, chunk_size=4,
     )
     assert bundle["format_version"] == 1
@@ -407,7 +409,7 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
     assert bundle["question_to_fold"] == {
         "q0": 0, "q2": 0, "g0_abs": 0, "q1": 1, "q3": 1, "g1_abs": 1,
     }
-    complete, fold_map, _ = basis.basis_split(subset_fixture, checkpoint, assemble)
+    complete, fold_map, _ = basis.basis_split(alignment, answerable_ids, assemble)
     assert complete["fit_ids"] == [["q0", "q2"], ["q1", "q3"]]
     assert complete["overlap_hashes"] == bundle["summary"]["overlap_hashes"]
     assert fold_map == bundle["question_to_fold"]
@@ -475,14 +477,15 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
             basis.validate_basis_bundle({**loaded, field: other}, **metadata)
 
 
-def test_empty_fit_and_single_answerable_fold_are_rejected(tmp_path, subset_fixture):
+def test_empty_fit_and_single_answerable_fold_are_rejected(tmp_path, intervention_data):
     backend = TinyInterventionBackend("sdcc")
-    all_questions = fixture_assembler(tmp_path, subset_fixture)
+    alignment, answerable_ids = load_question_pool(*intervention_data, {"checkpoint": "tiny-sdcc"})
+    all_questions = fixture_assembler(tmp_path, alignment)
     with pytest.raises(ValueError, match="at least two"):
         basis.split_two_folds(["q0"], [], {"q0": []})
     with pytest.raises(ValueError, match="fold 0.*non-overlap"):
         basis.fit_basis(
-            backend, subset_fixture, lambda qid, distractors: all_questions("q0", distractors),
+            backend, alignment, answerable_ids, lambda qid, distractors: all_questions("q0", distractors),
             "sdcc", "tiny", "tiny-sdcc", "dynamic", "s", basis_max_questions=1,
         )
 
@@ -543,20 +546,21 @@ def read_jsonl(path):
     return [strict_json(row) for row in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, subset_fixture, monkeypatch):
+def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, intervention_data, monkeypatch):
     backend = TinyInterventionBackend("sdcc")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
     output = tmp_path / "output"
+    alignment_path, pools_dir = intervention_data
     common = [
         "--method", "sdcc", "--model-path", "models/tiny", "--checkpoint", "checkpoints/tiny-sdcc",
-        "--output-root", str(output), "--manifest", str(tmp_path / "subset.json"),
+        "--output-root", str(output), "--alignment", str(alignment_path), "--pools-dir", str(pools_dir),
         "--benchmark-data", str(tmp_path), "--chunk-size", "4", "--max-new-tokens", "2",
     ]
     root = output / "longmemeval" / "sdcc" / "tiny-sdcc" / "dynamic_s"
     run.main([*common, "--phase", "basis", "--max-questions", "1", "--basis-max-questions", "1"])
     basis_path = root / "basis" / "basis.pt"
     bundle = basis.load_basis(basis_path)
-    assert set(bundle["question_to_fold"]) == set(subset_fixture["questions"])
+    assert set(bundle["question_to_fold"]) == {"q0", "q1", "q2", "q3", "g0_abs", "g1_abs"}
     assert read_json(basis_path.with_name("basis_summary.json"))["fit_ids"] == [["q0"], ["q1"]]
 
     groups_d0 = ["baseline", "norm_scale", "residual", "static"]
@@ -566,6 +570,8 @@ def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, subset_fixture, 
     ])
     assert run_d0 == root / "d0-80-20"
     plan_d0 = read_json(run_d0 / "plan.json")
+    assert plan_d0["alignment"] == str(alignment_path.resolve())
+    assert plan_d0["pool"] == str((pools_dir / "tiny-sdcc.json").resolve())
     assert (plan_d0["phase"], plan_d0["source"]) == ("d0", "s")
     assert set(plan_d0["conditions"]) == set(groups_d0)
     assert plan_d0["question_ids"] == ["q0"]
@@ -595,7 +601,7 @@ def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, subset_fixture, 
     plan_dall = read_json(run_dall / "plan.json")
     assert (plan_dall["phase"], plan_dall["source"]) == ("dall", "s")
     groups_dall = {"baseline", "v_l0_6_lv0.5", "v_l0_6"}
-    ids = ["q0", *subset_fixture["guards"]]
+    ids = ["q0", "g0_abs", "g1_abs"]
     assert plan_dall["question_ids"] == ids
     assert set(plan_dall["conditions"]) == groups_dall
     assert len(calls) == len(ids) * (1 + len(groups_dall))

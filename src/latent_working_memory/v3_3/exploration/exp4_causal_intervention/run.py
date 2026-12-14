@@ -14,9 +14,16 @@ import torch
 from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.longmemeval.data import load_longmemeval
 
-from .. import checkpoint_name, model_name, validate_name
+from .. import (
+    add_longmemeval_pool_args,
+    checkpoint_name,
+    load_question_pool,
+    model_name,
+    pool_path,
+    validate_name,
+)
 from ..backends import load_backend
-from ..build_subset import DEFAULT_SUBSET, assemble_sessions
+from ..build_subset import assemble_sessions
 from ..results import generation_metrics
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .basis import (
@@ -63,7 +70,7 @@ def _conditions(args, settings):
     return specs, metadata
 
 
-def _load_or_fit_basis(args, path, backend, subset, assemble, settings):
+def _load_or_fit_basis(args, path, backend, alignment, answerable_ids, assemble, settings):
     phase_fits = args.phase == "basis"
     if not phase_fits and not path.is_file():
         raise FileNotFoundError(f"{path}: run --phase basis first")
@@ -73,7 +80,7 @@ def _load_or_fit_basis(args, path, backend, subset, assemble, settings):
     with run_lock(path.parent):
         if phase_fits and (args.overwrite_basis or not path.exists()):
             bundle = fit_basis(
-                backend, subset, assemble, **identity, ratio=args.ratio,
+                backend, alignment, answerable_ids, assemble, **identity, ratio=args.ratio,
                 basis_max_questions=args.basis_max_questions, chunk_size=args.chunk_size,
             )
             save_basis(path, bundle)
@@ -83,7 +90,7 @@ def _load_or_fit_basis(args, path, backend, subset, assemble, settings):
             cap = bundle["summary"]["basis_max_questions"]
             if args.basis_max_questions is not None and args.basis_max_questions != cap:
                 raise ValueError("basis_max_questions differs from the saved basis")
-            split, question_to_fold, _ = basis_split(subset, settings["checkpoint"], assemble, cap)
+            split, question_to_fold, _ = basis_split(alignment, answerable_ids, assemble, cap)
             if (
                 any(bundle["summary"][key] != value for key, value in split.items())
                 or bundle["question_to_fold"] != question_to_fold
@@ -138,9 +145,9 @@ def _open_conditions(directory, plan, resume):
     return predictions
 
 
-def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference):
+def _run_question(args, backend, bundle, alignment, assemble, qid, specs, reference):
     fold_basis = basis_for_question(bundle, qid)
-    core = set(subset["questions"][qid]["core"])
+    core = set(alignment["questions"][qid]["core"])
     blocks = {}
     baseline_q_hidden = None
 
@@ -185,7 +192,7 @@ def _run_question(args, backend, bundle, subset, assemble, qid, specs, reference
         del prefix, suffix
 
 
-def _run_conditions(args, backend, bundle, subset, assemble, samples, directory, plan, specs, started):
+def _run_conditions(args, backend, bundle, alignment, assemble, samples, directory, plan, specs, started):
     directory.mkdir(parents=True, exist_ok=True)
     with run_lock(directory):
         completed = _open_conditions(directory, plan, args.resume)
@@ -195,7 +202,7 @@ def _run_conditions(args, backend, bundle, subset, assemble, samples, directory,
             if not pending:
                 continue
             for name, row in _run_question(
-                args, backend, bundle, subset, assemble, qid, pending, samples[qid].answer,
+                args, backend, bundle, alignment, assemble, qid, pending, samples[qid].answer,
             ):
                 path = directory / name / "records.jsonl"
                 with path.open("a", encoding="utf-8") as stream:
@@ -229,13 +236,11 @@ def run(args):
         "ratio": args.ratio, "source": args.source,
     }
     specs, conditions = _conditions(args, settings)
-    subset = json.loads(args.manifest.read_text(encoding="utf-8"))
-    pools = subset["answerable"]
-    if checkpoint not in pools:
-        raise ValueError(f"{args.manifest}: no answerable pool for checkpoint {checkpoint!r}")
-    ids = pools[checkpoint][:args.max_questions]
+    alignment, answerable_ids = load_question_pool(args.alignment, args.pools_dir, settings)
+    pool = pool_path(args.pools_dir, checkpoint)
+    ids = answerable_ids[:args.max_questions]
     if args.include_guard:
-        ids = [*ids, *subset["guards"]]
+        ids.extend(alignment["guards"])
     oracle, full = (
         {sample.id: sample for sample in load_longmemeval(split, args.benchmark_data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
@@ -243,19 +248,22 @@ def run(args):
 
     def assemble(qid, distractors):
         return assemble_sessions(
-            oracle[qid], full[qid], subset["questions"][qid], distractors, source=args.source,
+            oracle[qid], full[qid], alignment["questions"][qid], distractors, source=args.source,
         )
 
     root = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
     basis_path = (args.basis_path or root / "basis" / "basis.pt").expanduser().resolve()
     directory = root / (args.run_tag or args.phase)
     print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | {args.phase}", flush=True)
-    print(f"清单 {args.manifest} | 数据 {args.benchmark_data} | 静态基 {basis_path}", flush=True)
+    print(f"对齐文件 {args.alignment} | 题池 {pool}", flush=True)
+    print(f"数据 {args.benchmark_data} | 静态基 {basis_path}", flush=True)
     if specs:
         print(f"输出 {directory} | {len(ids)} 题 × {len(specs)} 条件", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint)
     with torch.autocast("cuda", enabled=False):
-        bundle, digest = _load_or_fit_basis(args, basis_path, backend, subset, assemble, settings)
+        bundle, digest = _load_or_fit_basis(
+            args, basis_path, backend, alignment, answerable_ids, assemble, settings,
+        )
         if not specs:
             print(f"完成 | {len(bundle['question_to_fold'])} 题分折 | "
                   f"{perf_counter() - started:.1f}s | {basis_path}", flush=True)
@@ -264,14 +272,15 @@ def run(args):
             **settings, "phase": args.phase, "conditions": conditions, "question_ids": ids,
             "model_path": str(args.model_path.expanduser().resolve()),
             "checkpoint_path": str(args.checkpoint.expanduser().resolve()),
-            "manifest": str(args.manifest.resolve()), "data_dir": str(args.benchmark_data.resolve()),
+            "alignment": str(args.alignment.expanduser().resolve()),
+            "pool": str(pool.resolve()), "data_dir": str(args.benchmark_data.resolve()),
             "basis_path": str(basis_path), "basis_sha256": digest,
             "chunk_size": args.chunk_size, "max_new_tokens": args.max_new_tokens,
             "dtype": str(backend.decoder.get_input_embeddings().weight.dtype).removeprefix("torch."),
             "prefix_attention": backend.decoder.config._attn_implementation, "autocast": False,
         }
         samples = full if args.source == "s" else oracle
-        _run_conditions(args, backend, bundle, subset, assemble, samples, directory, plan, specs, started)
+        _run_conditions(args, backend, bundle, alignment, assemble, samples, directory, plan, specs, started)
     return directory
 
 
@@ -282,7 +291,7 @@ def main(argv=None):
     parser.add_argument("--model-path", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--ratio", type=float)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
+    add_longmemeval_pool_args(parser)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
@@ -296,7 +305,7 @@ def main(argv=None):
     parser.add_argument("--lambda-k", nargs="+", type=float, default=[1.0])
     parser.add_argument("--norm-target", type=float)
     parser.add_argument("--max-questions", type=int)
-    parser.add_argument("--include-guard", action="store_true", help="纳入清单中的应拒答题")
+    parser.add_argument("--include-guard", action="store_true", help="纳入对齐文件中的应拒答题")
     parser.add_argument("--run-tag")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)

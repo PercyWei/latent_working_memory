@@ -13,9 +13,9 @@ import torch
 from benchmarks.io import write_json
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
-from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool
+from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
 from ..backends import load_backend
-from ..build_subset import DEFAULT_SUBSET, assemble_sessions
+from ..build_subset import assemble_sessions
 from ..probe import _lm
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .probe import (
@@ -183,7 +183,7 @@ def run(args):
         "benchmark": "longmemeval", **diagnostic_settings(args), "source": args.source,
     }
     checkpoint, compression = settings["checkpoint"], settings["compression"]
-    subset, ids = load_question_pool(args.manifest, settings, args.max_questions)
+    alignment, ids = load_question_pool(args.alignment, args.pools_dir, settings, args.max_questions)
     oracle, full = (
         {sample.id: sample for sample in load_longmemeval(split, args.benchmark_data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
@@ -198,12 +198,12 @@ def run(args):
         for (distractors, variant), name in conditions.items()
     }
     run_levels = list(dict.fromkeys(["all", *levels]))
-    core_by_id = {qid: set(subset["questions"][qid]["core"]) for qid in ids}
+    core_by_id = {qid: set(alignment["questions"][qid]["core"]) for qid in ids}
     hashes_by_id = {}
 
     def assemble(qid, distractors):
         return assemble_sessions(
-            oracle[qid], full[qid], subset["questions"][qid], distractors, source=args.source,
+            oracle[qid], full[qid], alignment["questions"][qid], distractors, source=args.source,
         )
 
     for qid in ids:
@@ -235,7 +235,9 @@ def run(args):
 
     print(f"LongMemEval {args.source} | {settings['model']} | "
           f"{args.method}/{checkpoint}/{compression} | {len(ids)} 题", flush=True)
-    print(f"清单 {args.manifest} | 数据 {args.benchmark_data} | 输出 {directory}", flush=True)
+    pool = pool_path(args.pools_dir, settings.get("pool_checkpoint", checkpoint))
+    print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
+          flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)}", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
                            settings.get("lclm_mode", "compressed"))
@@ -410,14 +412,13 @@ def run(args):
 
 def main(argv=None):
     parser = DiagnosticParser(__doc__)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_SUBSET)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--levels", nargs="+", choices=["0", "8", "all"], default=["0", "all"])
     parser.add_argument("--source", choices=["s", "oracle"], default="s")
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--gram-device", choices=["auto", "cuda", "cpu"], default="auto")
-    parser.add_argument("--max-questions", type=int, help="仅运行清单中的前 N 题")
+    parser.add_argument("--max-questions", type=int, help="仅运行可答题池中的前 N 题")
     args = parser.parse_args(argv)
     if args.max_questions is not None and args.max_questions < 1:
         parser.error("--max-questions must be positive")

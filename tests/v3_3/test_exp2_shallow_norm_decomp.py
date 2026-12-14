@@ -248,11 +248,7 @@ def test_d0_empty_distractor_and_positionwise_query_drift():
 
 
 def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
-    write_fixture(tmp_path)
-    manifest = tmp_path / "subset.json"
-    subset = json.loads(manifest.read_text())
-    subset["answerable"]["tiny-sdcc"].append("q2")
-    manifest.write_text(json.dumps(subset))
+    alignment, pools_dir = write_fixture(tmp_path, sdcc_ids=["q", "q2"])
     backend = TinyBackend()
     backend.decoder = make_decoder("qwen3", layers=9)
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
@@ -261,7 +257,7 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
     output = tmp_path / "output"
     run.main([
         "--method", "sdcc", "--model-path", "models/tiny", "--checkpoint", "checkpoints/tiny-sdcc",
-        "--ratio", "0.125", "--manifest", str(manifest),
+        "--ratio", "0.125", "--alignment", str(alignment), "--pools-dir", str(pools_dir),
         "--benchmark-data", str(tmp_path), "--output-root", str(output),
         "--source", "s", "--levels", "all", "--max-questions", "1",
     ])

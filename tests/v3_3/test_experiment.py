@@ -14,6 +14,7 @@ from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism import (
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.summarize_results import summarize
 from latent_working_memory.v3_3.exploration.results import generation_metrics
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
+from test_subset import write_question_pool
 
 
 class TinyBackend:
@@ -53,16 +54,11 @@ class TinyBackend:
         return nullcontext()
 
 
-def write_fixture(tmp_path):
-    manifest = {
-        "answerable": {"tiny-sdcc": ["q"], "mistral_7b_ft_icae": ["q"], "qwen-step2": ["q2"]},
-        "guards": ["q_abs"],
-        "questions": {
-            key: {"core": [0], "distractors": [1, 2], "question_type": "single-session-user"}
-            for key in ["q", "q2", "q_abs"]
-        },
+def write_fixture(tmp_path, sdcc_ids=("q",)):
+    questions = {
+        key: {"core": [0], "distractors": [1, 2], "question_type": "single-session-user"}
+        for key in ["q", "q2", "q_abs"]
     }
-    (tmp_path / "subset.json").write_text(json.dumps(manifest))
     rows = [
         {
             "question_id": q,
@@ -73,7 +69,7 @@ def write_fixture(tmp_path):
             "haystack_dates": ["2026/04/01"],
             "haystack_sessions": [[{"role": "user", "content": "In April."}]],
         }
-        for q in manifest["questions"]
+        for q in questions
     ]
     (tmp_path / "longmemeval_oracle.json").write_text(json.dumps(rows))
     for row in rows:
@@ -82,6 +78,9 @@ def write_fixture(tmp_path):
         )
         row["haystack_sessions"].extend([[{"role": "assistant", "content": "Other"}]] * 2)
     (tmp_path / "longmemeval_s_cleaned.json").write_text(json.dumps(rows))
+    for checkpoint, ids in (("mistral_7b_ft_icae", ["q"]), ("qwen-step2", ["q2"])):
+        write_question_pool(tmp_path, checkpoint, ids, questions, ["q_abs"])
+    return write_question_pool(tmp_path, "tiny-sdcc", sdcc_ids, questions, ["q_abs"])
 
 
 def run_cli(module, tmp_path, monkeypatch, options, method="sdcc", model="tiny", ckpt="tiny-sdcc"):
@@ -100,8 +99,10 @@ def run_cli(module, tmp_path, monkeypatch, options, method="sdcc", model="tiny",
             str(tmp_path / "output"),
             "--benchmark-data",
             str(tmp_path),
-            "--manifest",
-            str(tmp_path / "subset.json"),
+            "--alignment",
+            str(tmp_path / "longmemeval_alignment.json"),
+            "--pools-dir",
+            str(tmp_path / "pools"),
             "--max-new-tokens",
             "2",
             *options,
@@ -177,6 +178,8 @@ def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, mo
         assert condition["checkpoint"] == plan["checkpoint"] == checkpoint
         assert condition["model"] == plan["model"] == model
         assert condition["source"] == plan["args"]["source"] == "s"
+        assert plan["args"]["alignment"] == str(tmp_path / "longmemeval_alignment.json")
+        assert plan["args"]["pools_dir"] == str(tmp_path / "pools")
         assert condition["distractors"] == 2
         predictions = (condition_dir / "predictions.jsonl").read_text().splitlines()
         assert [json.loads(r)["question_id"] for r in predictions] == plan["question_ids"]
@@ -191,8 +194,8 @@ def test_unknown_checkpoint_lists_available_pools(tmp_path, monkeypatch):
     assert not (tmp_path / "output").exists()
 
 
-def test_method_only_subset_cannot_supply_a_checkpoint_pool(tmp_path, monkeypatch):
-    (tmp_path / "subset.json").write_text(json.dumps({"answerable": {"sdcc": ["q"]}}))
+def test_method_name_cannot_supply_a_checkpoint_pool(tmp_path, monkeypatch):
+    write_question_pool(tmp_path, "sdcc", ["q"], {"q": {"question_type": "single-session-user"}})
     with pytest.raises(ValueError, match=r"tiny-sdcc.*Available checkpoints: \['sdcc'\]"):
         run_cli(step1, tmp_path, monkeypatch, [])
 

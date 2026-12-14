@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 ARTIFACT_ROOT = Path("artifacts/v3-3/exploration")
+DEFAULT_ALIGNMENT = ARTIFACT_ROOT / "longmemeval_alignment.json"
+DEFAULT_POOLS_DIR = ARTIFACT_ROOT / "pools"
 REGIONS = ("sink_or_system", "evidence_soft", "distractor_soft", "question_suffix")
 
 
@@ -31,6 +33,15 @@ def model_name(model_path: str | Path) -> str:
     return validate_name(Path(model_path).expanduser().name)
 
 
+def pool_path(pools_dir: str | Path, checkpoint: str) -> Path:
+    return Path(pools_dir).expanduser() / f"{validate_name(checkpoint)}.json"
+
+
+def add_longmemeval_pool_args(parser):
+    parser.add_argument("--alignment", type=Path, default=DEFAULT_ALIGNMENT)
+    parser.add_argument("--pools-dir", type=Path, default=DEFAULT_POOLS_DIR)
+
+
 class DiagnosticParser(argparse.ArgumentParser):
     """实验 1–3 共用的模型与题池选项。"""
 
@@ -40,6 +51,7 @@ class DiagnosticParser(argparse.ArgumentParser):
         self.add_argument("--model-path", type=Path, help="ICAE 和 SDCC 必填，LCLM 自带解码器")
         self.add_argument("--checkpoint", required=True, type=Path)
         self.add_argument("--lclm-mode", choices=["compressed", "full_context"], default="compressed")
+        add_longmemeval_pool_args(self)
         self.add_argument("--pool-checkpoint", help="LongMemEval 可答题池名称，默认使用当前 checkpoint")
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
 
@@ -82,19 +94,48 @@ def diagnostic_settings(args):
     return settings
 
 
-def load_question_pool(manifest, settings, max_questions=None):
-    subset = json.loads(manifest.read_text(encoding="utf-8"))
-    pools = subset["answerable"]
+def _is_unique_id_list(ids):
+    return (
+        isinstance(ids, list)
+        and all(isinstance(qid, str) for qid in ids)
+        and len(ids) == len(set(ids))
+    )
+
+
+def load_question_pool(alignment_path, pools_dir, settings, max_questions=None):
+    alignment_path = Path(alignment_path).expanduser()
+    alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
     checkpoint = settings.get("pool_checkpoint", settings["checkpoint"])
-    if checkpoint not in pools:
+    target = pool_path(pools_dir, checkpoint)
+    if not target.is_file():
+        available = sorted(p.stem for p in target.parent.glob("*.json") if p.is_file())
         raise ValueError(
-            f"{manifest}: no answerable pool for checkpoint {checkpoint!r}. "
-            f"Available checkpoints: {sorted(pools)}"
+            f"{target.parent}: no answerable pool for checkpoint {checkpoint!r}. "
+            f"Available checkpoints: {available}"
         )
-    ids = pools[checkpoint][:max_questions]
-    if not ids or len(set(ids)) != len(ids):
-        raise ValueError(f"{manifest}: expected a nonempty set of unique question IDs")
-    return subset, ids
+    pool = json.loads(target.read_text(encoding="utf-8"))
+    if pool.get("checkpoint") != checkpoint:
+        raise ValueError(f"{target}: expected checkpoint {checkpoint!r}")
+    for key in ("seed", "data_fingerprints"):
+        if pool.get(key) is None or pool.get(key) != alignment.get(key):
+            raise ValueError(f"{target}: {key} differs from alignment {alignment_path}")
+
+    answerable = pool.get("answerable")
+    if not answerable or not _is_unique_id_list(answerable):
+        raise ValueError(f"{target}: answerable must be a nonempty list of unique question IDs")
+    ids = answerable[:max_questions]
+    if not ids:
+        raise ValueError(f"{target}: no answerable questions selected")
+    guards = alignment.get("guards")
+    if not _is_unique_id_list(guards):
+        raise ValueError(f"{alignment_path}: guards must be a list of unique question IDs")
+    questions = alignment.get("questions")
+    if not isinstance(questions, dict):
+        raise ValueError(f"{alignment_path}: questions must be a mapping from question IDs")
+    missing = sorted(set(ids + guards) - questions.keys())
+    if missing:
+        raise ValueError(f"{alignment_path}: missing questions for IDs {missing}")
+    return alignment, ids
 
 
 def diagnostic_variants(settings, distractors):

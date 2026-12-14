@@ -32,6 +32,7 @@ from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe impor
 )
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
 from test_exp2_shallow_norm_decomp import make_decoder
+from test_subset import write_question_pool
 
 
 TOL = 1e-5
@@ -445,11 +446,9 @@ def write_longmemeval_fixture(path):
     questions = [f"q{i}" for i in range(4)]
     kind = "single-session-user"
     checkpoint_by_method = {"icae": "tiny-icae", "sdcc": "tiny-sdcc"}
-    manifest = {
-        "answerable": {checkpoint: questions for checkpoint in checkpoint_by_method.values()},
-        "questions": {qid: {"core": [0], "distractors": [1, 2], "question_type": kind} for qid in questions},
+    entries = {
+        qid: {"core": [0], "distractors": [1, 2], "question_type": kind} for qid in questions
     }
-    (path / "subset.json").write_text(json.dumps(manifest), encoding="utf-8")
     evidence = [{"role": "user", "content": "In April."}]
     shared = [{"role": "assistant", "content": "Shared detail."}]
     outcomes = [
@@ -466,6 +465,8 @@ def write_longmemeval_fixture(path):
     ) for i, row in enumerate(outcomes)]
     for name, rows in (("oracle", oracle_rows), ("s_cleaned", full_rows)):
         (path / f"longmemeval_{name}.json").write_text(json.dumps(rows), encoding="utf-8")
+    for checkpoint in checkpoint_by_method.values():
+        write_question_pool(path, checkpoint, questions, entries)
     return questions, checkpoint_by_method
 
 
@@ -492,7 +493,8 @@ def exp3_artifacts(tmp_path_factory):
             patch.setattr(run, "extract_oos_basis", capture_basis)
             directory = run.run(Namespace(
                 method=method, model_path=Path(f"models/{method}-model"), checkpoint=Path(checkpoint),
-                ratio=None, manifest=base / "subset.json", benchmark_data=base, output_root=root,
+                ratio=None, alignment=base / "longmemeval_alignment.json", pools_dir=base / "pools",
+                benchmark_data=base, output_root=root,
                 levels=["0", "all"], source="s", chunk_size=4, gram_device="cpu", max_questions=None,
             ))
         assert len(backend.encoded) == len(questions) * 2
@@ -587,7 +589,8 @@ def test_cli_d0_only_one_question_has_no_opposite_fold_basis(tmp_path, monkeypat
     root = tmp_path / "artifacts"
     run.main([
         "--method", "sdcc", "--model-path", "models/sdcc-model", "--checkpoint", "tiny-sdcc",
-        "--manifest", str(tmp_path / "subset.json"), "--benchmark-data", str(tmp_path),
+        "--alignment", str(tmp_path / "longmemeval_alignment.json"),
+        "--pools-dir", str(tmp_path / "pools"), "--benchmark-data", str(tmp_path),
         "--output-root", str(root), "--source", "oracle", "--levels", "0", "--max-questions", "1",
     ])
     assert sorted(len(texts) for texts in backend.encoded) == [1, 3]

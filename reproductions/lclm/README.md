@@ -2,7 +2,7 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261213 16:00:21 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
 Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在四个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -77,15 +77,15 @@ bash reproductions/lclm/scripts/dashboard.sh --output-dir "$eval_dir"
 
 ## 统一诊断
 
-[诊断后端](../../src/latent_working_memory/v3_3/exploration/backends.py) 复用上述模型与模板。LongMemEval 从清单的 `answerable` 按 checkpoint 目录名选择可答题池。比较两种模式时，可直接共用 8× 压缩版 Oracle 判对的题目。跨倍率对照用 `--pool-checkpoint` 固定同一个题池键，运行目录仍保留实际 checkpoint 名。切换题池后如果输出路径相同，请用 `--output-root` 区分。
+[诊断后端](../../src/latent_working_memory/v3_3/exploration/backends.py) 复用上述模型与模板。LongMemEval 从 `longmemeval_alignment.json` 读取共享的会话对齐信息和护栏题，按 checkpoint 目录名从 `pools/<checkpoint>.json` 读取可答题。比较两种模式时，可直接共用 8× 压缩版 Oracle 判对的题目。跨倍率对照用 `--pool-checkpoint` 指定同一个题池，运行目录仍保留实际 checkpoint 名。切换题池后如果输出路径相同，请用 `--output-root` 区分。
 
-下例从已评分的 Oracle 结果构造题池。`--append` 保留已有清单中的其他 checkpoint。已有目标题池时直接使用该清单即可。
+下例从已评分的 Oracle 结果[构造题池](../../src/latent_working_memory/v3_3/exploration/README.md)。种子和数据指纹一致时复用已有对齐文件。目标题池已存在时跳过构造命令，或用 `--overwrite` 重建对齐文件和该题池。其他 checkpoint 的题池保持原样。
 
 ```bash
 pkg=latent_working_memory.v3_3.exploration
 out=artifacts/v3-3/exploration
-manifest="$out/subset.json"
-uv run --frozen python -m "$pkg.build_subset" --append --output "$manifest" \
+lme=(--alignment "$out/longmemeval_alignment.json" --pools-dir "$out/pools")
+uv run --frozen python -m "$pkg.build_subset" "${lme[@]}" \
   --oracle-details "$eval_dir/cr8_longmemeval_oracle/details.jsonl"
 ```
 
@@ -96,7 +96,7 @@ export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 for mode in compressed full_context; do
   args=(--method lclm --checkpoint "$checkpoint" --lclm-mode "$mode"
-        --manifest "$manifest" --pool-checkpoint "$name" --levels 0 all)
+        "${lme[@]}" --pool-checkpoint "$name" --levels 0 all)
   python -u -m "$pkg.exp1_collapse_mechanism.step1" "${args[@]}"
   python -u -m "$pkg.exp1_collapse_mechanism.step2" "${args[@]}"
   python -u -m "$pkg.exp1_collapse_mechanism.step3" "${args[@]}" --gamma 0 1

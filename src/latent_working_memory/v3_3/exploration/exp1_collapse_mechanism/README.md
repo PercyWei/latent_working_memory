@@ -2,15 +2,17 @@
 
 创建时间：20261128 21:36:05 Asia/Shanghai
 
-最后修订时间：20261209 11:30:59 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
 Step 1 测量随干扰增加的生成退化，并单独读出 SDCC 的证据切片。Step 2 在原位置以普通文本替换干扰槽，观测首步注意力和生成的变化。Step 3 校准中深层读出注意力，在 LongMemEval 核对可答题和拒答护栏，再用 LoCoMo 官方 F1 复核。全部评估使用本地产物。[三步验证方案](../../../../../notes/v3-3/20261128_route1_collapse_mechanism_verification.md)
 
-## 子集、数据来源与端点
+## 题池、数据来源与端点
 
-每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。所有 checkpoint 共用 20 道随机抽取的 `_abs` 护栏题。清单的 `details`、`strata`、`answerable` 以 checkpoint 名为键，分别记录裁判文件、分层名额和实际抽取的题号。`intersection` 取所有 checkpoint **完整答对池**的交集。同一道题在各 checkpoint 共用会话索引、日期和干扰排列，干扰会话数记为 `D`，每个条件取排列的前 `D` 场。
+每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。每个 `pools/<checkpoint>.json` 分别用 `oracle_details`、`strata` 和 `answerable` 记录判分文件、各题型的候选与入选数量、实际抽取的题号。
 
-项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。首次构造时将全数据审计计数写入 `date_audit`，追加时沿用该审计结果。
+`longmemeval_alignment.json` 保存所有题目的会话索引、日期和干扰排列，以及共用的 20 道随机抽取的 `_abs` 护栏题。干扰会话数记为 `D`，每个条件取排列的前 `D` 场。
+
+项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。对齐文件的 `date_audit` 记录全量审计计数。
 
 | 运行条件 | 核心日期和提问日期 | 端点与用途 |
 |---|---|---|
@@ -31,7 +33,9 @@ export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 pkg=latent_working_memory.v3_3.exploration.exp1_collapse_mechanism
-out=artifacts/v3-3/exploration/exp1_collapse_mechanism
+root=artifacts/v3-3/exploration
+lme=(--alignment "$root/longmemeval_alignment.json" --pools-dir "$root/pools")
+out="$root/exp1_collapse_mechanism"
 sdcc_name=ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora
 icae_run=(~/envs/icae-v2/bin/python -u -m)
 sdcc_run=(~/envs/sdcc/bin/python -u -m)
@@ -40,50 +44,49 @@ icae=(--method icae --model-path ~/models/Mistral-7B-Instruct-v0.2
 sdcc=(--method sdcc --model-path ~/models/Qwen3-4B-Instruct-2507
       --checkpoint ~/models/reproductions/sdcc/semi-dynamic/"$sdcc_name")
 
-uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset \
+uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset "${lme[@]}" \
   --benchmark-data data/benchmarks/longmemeval --seed 42 \
   --oracle-details artifacts/reproductions/icae/eval/mistral_7b_ft_icae/mem128_cr4_longmemeval_oracle/details.jsonl \
-  --oracle-details "artifacts/reproductions/sdcc/eval/$sdcc_name/scale0_longmemeval_oracle/details.jsonl" \
-  --output artifacts/v3-3/exploration/subset.json
+  --oracle-details "artifacts/reproductions/sdcc/eval/$sdcc_name/scale0_longmemeval_oracle/details.jsonl"
 ```
 
-`--oracle-details` 可重复传入，至少一项。标准评估路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动取 checkpoint 目录名。其他布局用 `<checkpoint>=<path>` 显式命名。清单中的键须与实验入口从 `--checkpoint` 派生的名称一致。ICAE 取权重文件的 stem，SDCC 取目录名，各 checkpoint 在同一清单内使用不同名称。
+`--oracle-details` 可重复传入，省略时只生成或复用对齐文件。标准评估路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动提供 checkpoint 名，其他布局用 `<checkpoint>=<path>` 显式命名。ICAE 默认按权重文件名去掉扩展名查找题池，SDCC 按目录名查找。
 
-普通构造会重写指定的清单。向已有清单增加 checkpoint 时使用 `--append`，数据目录、seed 和护栏题池大小均须与清单一致。追加时只为新 checkpoint 抽题，保留先前的 80 题、共享护栏与会话配对。例如，已有 Mistral-ICAE 和 SDCC 时，可追加 Qwen3-ICAE。下例按标准评估路径设置裁判文件，显式传入键名以示范第二种写法，权重与裁判路径按实际位置填写。
+新增 checkpoint 时只传入对应的判分文件。种子和数据指纹一致时复用已有对齐文件，其他题池保持原样。已有目标题池时可跳过构造命令，或用 `--overwrite` 重建对齐文件和指定题池。下例为 Qwen3-ICAE 显式指定题池名称。
 
 ```bash
 qwen_name=qwen3-4b-instruct-2507_finetune-e2_mem128-cr4
 qwen_details="artifacts/reproductions/icae/eval/$qwen_name/mem128_cr4_longmemeval_oracle/details.jsonl"
 qwen_icae=(--method icae --model-path ~/models/Qwen3-4B-Instruct-2507
            --checkpoint ~/models/reproductions/icae/"$qwen_name.safetensors")
-uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset \
-  --benchmark-data data/benchmarks/longmemeval --seed 42 --append \
-  --oracle-details "$qwen_name=$qwen_details" --output artifacts/v3-3/exploration/subset.json
-"${icae_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${qwen_icae[@]}"
-"${icae_run[@]}" "$pkg.step2" --manifest artifacts/v3-3/exploration/subset.json "${qwen_icae[@]}" --levels 0 8 32 all
-"${icae_run[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${qwen_icae[@]}" --levels all --start-layer 8
+uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset "${lme[@]}" \
+  --benchmark-data data/benchmarks/longmemeval --seed 42 \
+  --oracle-details "$qwen_name=$qwen_details"
+"${icae_run[@]}" "$pkg.step1" "${lme[@]}" "${qwen_icae[@]}"
+"${icae_run[@]}" "$pkg.step2" "${lme[@]}" "${qwen_icae[@]}" --levels 0 8 32 all
+"${icae_run[@]}" "$pkg.step3" "${lme[@]}" "${qwen_icae[@]}" --levels all --start-layer 8
 ```
 
 **Step 1** 默认运行七种干扰会话数。SDCC 固定倍率的每个非零干扰条件另行生成证据切片答案。
 
 ```bash
-"${icae_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}"
-"${sdcc_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${sdcc[@]}"
+"${icae_run[@]}" "$pkg.step1" "${lme[@]}" "${icae[@]}"
+"${sdcc_run[@]}" "$pkg.step1" "${lme[@]}" "${sdcc[@]}"
 for ratio in 0.125 0.0625; do
-  "${sdcc_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${sdcc[@]}" --ratio "$ratio"
+  "${sdcc_run[@]}" "$pkg.step1" "${lme[@]}" "${sdcc[@]}" --ratio "$ratio"
 done
 
 for pos in front middle back; do
-  "${icae_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}" --position "$pos"
-  "${sdcc_run[@]}" "$pkg.step1" --manifest artifacts/v3-3/exploration/subset.json "${sdcc[@]}" --position "$pos"
+  "${icae_run[@]}" "$pkg.step1" "${lme[@]}" "${icae[@]}" --position "$pos"
+  "${sdcc_run[@]}" "$pkg.step1" "${lme[@]}" "${sdcc[@]}" --position "$pos"
 done
 ```
 
 **Step 2** 在可答子集上比较原软前缀与等长普通文本。零干扰条件只有基线。
 
 ```bash
-"${icae_run[@]}" "$pkg.step2" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}" --levels 0 8 32 all
-"${sdcc_run[@]}" "$pkg.step2" --manifest artifacts/v3-3/exploration/subset.json "${sdcc[@]}" --levels 0 8 32 all
+"${icae_run[@]}" "$pkg.step2" "${lme[@]}" "${icae[@]}" --levels 0 8 32 all
+"${sdcc_run[@]}" "$pkg.step2" "${lme[@]}" "${sdcc[@]}" --levels 0 8 32 all
 ```
 
 **Step 3** 默认使用 80 道可答题和 20 道护栏题，扫描四个 γ。可选的第二组在相同层同时对软槽 Value 去均值，其中 γ=0 测量单独去均值的效果。
@@ -95,8 +98,8 @@ for method in icae sdcc; do
   else
     cmd=("${sdcc_run[@]}"); args=("${sdcc[@]}")
   fi
-  "${cmd[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${args[@]}" --levels all --start-layer 8
-  "${cmd[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${args[@]}" --levels all --start-layer 8 \
+  "${cmd[@]}" "$pkg.step3" "${lme[@]}" "${args[@]}" --levels all --start-layer 8
+  "${cmd[@]}" "$pkg.step3" "${lme[@]}" "${args[@]}" --levels all --start-layer 8 \
     --demean-soft-values
 done
 ```
@@ -116,9 +119,9 @@ uv run --frozen python -m "$pkg.summarize_results" --input-root "$out"
 ```bash
 icae_gamma=1.0
 sdcc_gamma=1.0
-"${icae_run[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${icae[@]}" --benchmark locomo \
+"${icae_run[@]}" "$pkg.step3" "${icae[@]}" --benchmark locomo \
   --benchmark-data data/benchmarks/locomo --gamma 0 "$icae_gamma" --m0 128
-"${sdcc_run[@]}" "$pkg.step3" --manifest artifacts/v3-3/exploration/subset.json "${sdcc[@]}" --benchmark locomo \
+"${sdcc_run[@]}" "$pkg.step3" "${sdcc[@]}" --benchmark locomo \
   --benchmark-data data/benchmarks/locomo --gamma 0 "$sdcc_gamma" --m0 256
 uv run --frozen python -m "$pkg.summarize_results" --input-root "$out" --output-dir "$out/report"
 ```
@@ -136,7 +139,8 @@ bash src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/scripts/
 
 | 参数 | 含义 |
 |---|---|
-| `--manifest`、`--benchmark-data` | 默认清单 `artifacts/v3-3/exploration/subset.json`。数据目录默认 `data/benchmarks/longmemeval` 或 `data/benchmarks/locomo` |
+| `--alignment`、`--pools-dir` | LongMemEval 默认读取 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 与 `pools/<checkpoint>.json`。用 `--pool-checkpoint` 指定其他题池 |
+| `--benchmark-data` | 数据目录默认 `data/benchmarks/longmemeval` 或 `data/benchmarks/locomo` |
 | `--output-root` | 默认 `artifacts/v3-3/exploration/exp1_collapse_mechanism/`。同一方法的不同 checkpoint 共用此根目录。同一 checkpoint 的运行名已存在时，改变预算、层或 γ 重跑需指定另一个根目录 |
 | `--ratio` | SDCC 不传时使用原生动态倍率、scale=0。0.125 和 0.0625 分别使用 8×、16× 池化 |
 | `--levels`、`--position`、`--source` | 分别选择干扰会话数、证据位置和数据来源。LoCoMo 使用完整对话 |

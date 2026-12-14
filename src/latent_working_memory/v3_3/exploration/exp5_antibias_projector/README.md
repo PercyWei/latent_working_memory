@@ -2,7 +2,7 @@
 
 创建时间：20261210 10:41:51 Asia/Shanghai
 
-最后修订时间：20261210 11:13:19 Asia/Shanghai
+最后修订时间：20261214 09:37:41 Asia/Shanghai
 
 使用 Qwen3-ICAE 微调 checkpoint，保持 `mem=128` 和 `cr=4`。`P0` 是零初始化残差 MLP，`P1` 加入 EMA 中心化和可学习模长，`P2` 再加入跨文档去共线损失，`P3` 用原始词表方向的矩校准中心化后的表示。训练和推理使用 BF16 与 FlashAttention 2，投影器的几何运算和统计量使用 FP32。
 
@@ -84,14 +84,15 @@ train_exp5 --run-name "r3-${winner}-joint_small-d" --train-mode joint_unfreeze \
 
 ## 评估与汇总
 
-评估读取指定 run 的最后一个 checkpoint，按 manifest 生成可答题和应拒答题的结果。中断后沿用原参数并追加 `--resume`。初筛可用 `--max-questions 20`，并指定独立的 `--output-root` 保存结果。
+评估加载指定 run 的最后一个 checkpoint，按训练配置中原始 ICAE 权重的文件名（去掉扩展名）选择 [LongMemEval 题池](../README.md)。先取 `pools/<checkpoint>.json` 中的可答题，再接上 `longmemeval_alignment.json` 中的共用护栏题。`--max-questions` 截取合并列表的前若干题。初筛可用 `--max-questions 20`，并指定独立的 `--output-root` 保存结果。中断后沿用原参数并追加 `--resume`。
 
 ```bash
+root=artifacts/v3-3/exploration
 run="r2-${winner}_d0"
 for phase in d0 dall; do
   CUDA_VISIBLE_DEVICES=0 "$icae_python" -u -m "$pkg.eval_bridge" \
-    --run-dir "$out/runs/$run" --phase "$phase" \
-    --manifest artifacts/v3-3/exploration/subset.json --benchmark-data "$bench" || break
+    --run-dir "$out/runs/$run" --phase "$phase" --benchmark-data "$bench" \
+    --alignment "$root/longmemeval_alignment.json" --pools-dir "$root/pools" || break
   .venv/bin/python -m "$exploration.score_subset" --benchmark-data "$bench" \
     --predictions "$out/eval/$run/${phase}_s/predictions.jsonl" --resume || break
 done
