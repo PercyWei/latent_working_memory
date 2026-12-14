@@ -20,7 +20,10 @@ from . import EXPERIMENT_ARTIFACT_ROOT
 
 COHORTS = {"answerable": "可答题", "guard": "护栏题"}
 SOFT_REGIONS = {"evidence_soft": "证据", "distractor_soft": "干扰"}
-Q_METRICS = ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")
+Q_METRICS = (
+    "q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0",
+    "q_norm_step_ratio", "q_norm_rel_step_ratio",
+)
 DI_METRICS = ("post_o_norm", "cos_to_l0", "v_r_bias_raw", "v_r_bias_debias_mean")
 CONCENTRATION = (
     "c1", "c5", "c10", "delta_lse_drop10", "r_eff", "n_eff", "top10_head_jaccard",
@@ -89,7 +92,7 @@ def _layer_metrics(layer, boundaries, last):
     # 同一头内先合并四区分母。缺席或全遮蔽区域的质量为零，有效 logit 无定义。
     lse_all = np.logaddexp.reduce(list(visible.values()))
     mass = {name: np.exp(lse - lse_all) for name, lse in visible.items()}
-    row = {key: layer[key] for key in Q_METRICS}
+    row = {key: layer[key] for key in ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")}
     row["lse_all"] = float(lse_all.mean())
     for name in REGIONS:
         row[f"mass_{name}"] = float(mass[name].mean()) if name in visible else 0.0
@@ -117,6 +120,24 @@ def _layer_metrics(layer, boundaries, last):
     return row
 
 
+def _step_ratios(rows):
+    for i, row in enumerate(rows):
+        if i == 0:
+            row["q_norm_step_ratio"] = None
+            row["q_norm_rel_step_ratio"] = None
+            continue
+        prev = rows[i - 1]
+        row["q_norm_step_ratio"] = (
+            row["q_norm"] / prev["q_norm"]
+            if row["q_norm"] is not None and prev["q_norm"] else None
+        )
+        row["q_norm_rel_step_ratio"] = (
+            row["q_norm_ratio_vs_d0"] / prev["q_norm_ratio_vs_d0"]
+            if row["q_norm_ratio_vs_d0"] is not None and prev["q_norm_ratio_vs_d0"] else None
+        )
+    return rows
+
+
 def _read_records(path, expected):
     records = {name: {} for name in COHORTS}
     seen = set()
@@ -135,7 +156,9 @@ def _read_records(path, expected):
                 for p in (spans[0][0], spans[-1][1] - 1)
             }
             last = row["regions"]["question_suffix"][0][1] - 1
-            records[cohort][qid] = [_layer_metrics(layer, boundaries, last) for layer in layers]
+            records[cohort][qid] = _step_ratios([
+                _layer_metrics(layer, boundaries, last) for layer in layers
+            ])
     if seen != expected.keys():
         raise ValueError(f"{path}: question IDs disagree with plan.json")
     return {name: group for name, group in records.items() if group}
@@ -145,25 +168,24 @@ def _means(rows):
     return {key: _mean(row[key] for row in rows) for key in rows[0] if key != "layer"}
 
 
-def _jump(layers):
-    if len(layers) > 7 and layers[6]["q_norm"]:
-        return layers[7]["q_norm"] / layers[6]["q_norm"]
-    return None
+def _max_rel_step(means):
+    candidates = [
+        {"layer": row["layer"], "value": row["q_norm_rel_step_ratio"]}
+        for row in means[1:] if row["q_norm_rel_step_ratio"] is not None
+    ]
+    return max(candidates, key=lambda item: item["value"]) if candidates else None
 
 
 def _cohort(records, geometry=None, baseline=None):
-    """同一运行内各条件以同一批题为准。先逐题取模长比、配对差值，再跨题平均。"""
-    jumps, observations = {}, []
+    """同一运行内各条件以同一批题为准。先逐题配对作差，再跨题平均。"""
+    observations = []
     for qid, layers in records.items():
-        jump = _jump(layers)
         if baseline is not None:
             reference = baseline[qid]
-            jump = _difference(jump, _jump(reference))
             layers = [
                 {key: _difference(value, b[key]) for key, value in a.items()}
                 for a, b in zip(layers, reference, strict=True)
             ]
-        jumps[qid] = jump
         observations.append(layers)
 
     means = []
@@ -176,8 +198,9 @@ def _cohort(records, geometry=None, baseline=None):
     groups = {"L0": means[:1], "L1": means[1:2], "L2": means[2:3],
               "L4–L6": means[4:7] if len(means) >= 7 else [], "L7": means[7:8], "L8+": means[8:]}
     return {
-        "samples": len(records), "l7_over_l6_q_norm": _mean(jumps.values()),
-        "l7_over_l6_q_norm_by_id": jumps, "layers": means,
+        "samples": len(records),
+        "max_q_norm_rel_step": _max_rel_step(means) if baseline is None else None,
+        "layers": means,
         "slices": {label: _means(rows) if rows else None for label, rows in groups.items()},
     }
 
@@ -301,13 +324,20 @@ def _report(summary):
                       f"模型 `{condition['model']}`，可答题池 `{pool}`，"
                       f"词表平均模长为 {_fmt(geometry['vocab_baseline']['mean_norm'])}。"))
         for name, stats in item["cohorts"].items():
-            lines.extend(("", f"### {COHORTS[name]}（{name}） · {stats['samples']} 题", "",
-                          f"逐题 Q 模长比 L7 / L6 的均值为 {_fmt(stats['l7_over_l6_q_norm'])}。"))
+            peak = stats.get("max_q_norm_rel_step")
+            peak_text = (
+                f"相对 D=0 的最大相邻层 Q 模长跳变比为 {_fmt(peak['value'])}，位于 L{peak['layer'] - 1}→L{peak['layer']}。"
+                if peak is not None else "相对 D=0 的最大相邻层 Q 模长跳变比为 —。"
+            )
+            lines.extend(("", f"### {COHORTS[name]}（{name}） · {stats['samples']} 题", "", peak_text))
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
-            _table(lines, ["层", "Q 模长", "Q 漂移余弦", "Q 模长比", "干扰残差与 L0 余弦",
-                           "证据 / 干扰 K 全局占比", "干扰投影后模长", "V 偏置比 原始 / 去偏"],
-                   ([label, *[_fmt(row[k]) for k in (*Q_METRICS, "cos_to_l0")],
+            _table(lines, ["层", "Q 模长", "Q 漂移余弦", "Q 模长比", "Q 邻层比 / 相对跳变",
+                           "干扰残差与 L0 余弦", "证据 / 干扰 K 全局占比", "干扰投影后模长",
+                           "V 偏置比 原始 / 去偏"],
+                   ([label, *[_fmt(row[k]) for k in ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")],
+                     f"{_fmt(row['q_norm_step_ratio'])} / {_fmt(row['q_norm_rel_step_ratio'])}",
+                     _fmt(row["cos_to_l0"]),
                      " / ".join(_fmt(row[f"k_pre_rope_p_global_{r}"]) for r in SOFT_REGIONS),
                      _fmt(row["post_o_norm"]),
                      f"{_fmt(row['v_r_bias_raw'])} / {_fmt(row['v_r_bias_debias_mean'])}"]

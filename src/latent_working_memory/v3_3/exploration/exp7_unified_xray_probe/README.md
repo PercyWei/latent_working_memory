@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261214 20:34:46 Asia/Shanghai
+最后修订时间：20261214 20:51:00 Asia/Shanghai
 
 在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
 
@@ -67,7 +67,7 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
 ### 几何与问题表示
 
 - 每个条件、题群、历史区域仅在 L0 累计一张 Gram 矩阵。`norm_ratio_vs_vocab` 是逐 token 平均 L2 模长之比。中心化后的 Top-16 主子空间与读端词表对应子空间通过 SVD 求平均主夹角，单位为度。`cos_to_l0` 是干扰位置当前层输入残差与原始输入的逐位置平均余弦。
-- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_drift_cosine_mean` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比。基准两项为 1。`l7_over_l6_q_norm` 先逐题取 L7 与 L6 的比，再对题平均。
+- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_drift_cosine_mean` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比（基准两项为 1）。汇总对所有相邻层（$\ell \ge 1$）逐题计算原始跳变比 `q_norm_step_ratio`（$\bar{H}_Q^{(\ell)} / \bar{H}_Q^{(\ell-1)}$）与相对 D=0 的归一化跳变比 `q_norm_rel_step_ratio`（$\gamma_Q^{(\ell)} / \gamma_Q^{(\ell-1)}$，L0 置 `null`），并自动记录模型无关的峰值相对跳变层摘要 `max_q_norm_rel_step`。
 - 逆旋转位置编码（RoPE）后，按区域累计 K 的和、平方和与 token 数。全局能量占比为 $\min(1,n\|\bar K\|_F^2/\sum_j\|K_j\|_F^2)$。V 的原始偏置比在每个 KV 头上取均值向量模长与平均原始模长之比，再对头平均。`v_r_bias_debias_mean` 在 FP64 下从该题均值向量中扣除对侧折均值方向上的投影，分母保持不变。
 
 ### 末位打分、集中度与位置

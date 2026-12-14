@@ -459,9 +459,22 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
         g = geometry["conditions"]["s_dall_full"][cohort]
         assert g["l0_hidden"][DI]["tokens"] == 24 * count
         layers = {qid: r["layers"] for qid, r in full.items() if r["cohort"] == cohort}
-        jumps = {qid: x[7]["q_norm"] / x[6]["q_norm"] for qid, x in layers.items()}
-        assert group["l7_over_l6_q_norm_by_id"] == pytest.approx(jumps)
-        assert group["l7_over_l6_q_norm"] == pytest.approx(fmean(jumps.values()))
+        assert "l7_over_l6_q_norm" not in group and "l7_over_l6_q_norm_by_id" not in group
+        assert group["layers"][0]["q_norm_step_ratio"] is None
+        assert group["layers"][0]["q_norm_rel_step_ratio"] is None
+        for idx in range(1, len(group["layers"])):
+            step_expected = fmean(x[idx]["q_norm"] / x[idx - 1]["q_norm"] for x in layers.values())
+            rel_expected = fmean(
+                x[idx]["q_norm_ratio_vs_d0"] / x[idx - 1]["q_norm_ratio_vs_d0"]
+                for x in layers.values()
+            )
+            assert group["layers"][idx]["q_norm_step_ratio"] == pytest.approx(step_expected)
+            assert group["layers"][idx]["q_norm_rel_step_ratio"] == pytest.approx(rel_expected)
+        peak_layer = max(group["layers"][1:], key=lambda row: row["q_norm_rel_step_ratio"])
+        assert group["max_q_norm_rel_step"] == {
+            "layer": peak_layer["layer"],
+            "value": pytest.approx(peak_layer["q_norm_rel_step_ratio"]),
+        }
         for pair in result["paired"]:
             ref = observations[pair["baseline"].split("/")[-1]]
             delta = fmean(x[i]["q_norm"] - ref[qid]["layers"][i]["q_norm"]
