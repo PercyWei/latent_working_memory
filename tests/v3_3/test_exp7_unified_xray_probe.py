@@ -16,6 +16,7 @@ from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 from latent_working_memory.v3_3.exploration.backends import LCLMBackend
 from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
+    mean_cosine,
 )
 from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import probe, run, summarize
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
@@ -109,6 +110,7 @@ def test_probe_matches_native_and_direct_attention(kind, adapter, window):
         assert len(result["layers"]) == len(lm.model.layers)
         for i, (attn, h, q, k, keys, v, weights) in enumerate(_native(lm, prefix, suffix)):
             layer = result["layers"][i]
+            assert geometry["k_pre_rope_mean_cos_vs_text"][str(i)] is None
             assert_close(result["q_hidden_states"][i], h[len(prefix):])
             assert_close(layer["q_norm"], h[len(prefix):].norm(dim=-1).mean())
             groups = attn.num_key_value_groups
@@ -133,6 +135,17 @@ def test_probe_matches_native_and_direct_attention(kind, adapter, window):
                     x = k[:, pos].double()
                     expected = x.mean(1).square().sum() * len(pos) / x.square().sum()
                     assert_close(geometry["k_pre_rope_p_global"][str(i)][name], expected)
+                    centered = x - x.mean(1, keepdim=True)
+                    cov = centered.mT @ centered / len(pos)
+                    eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0)
+                    valid = centered.square().sum((1, 2)) > x.square().sum((1, 2)) * 1e-12
+                    rank = geometry["k_pre_rope_erank_centered"][str(i)][name]
+                    if valid.any():
+                        spectrum = eigenvalues[valid]
+                        probs = spectrum / spectrum.sum(-1, keepdim=True)
+                        assert_close(rank, torch.special.entr(probs).sum(-1).exp().mean())
+                    else:
+                        assert rank is None
             d = layer["regions"][DI]
             assert_close(d["cos_to_l0"], F.cosine_similarity(h[di], prefix[di]).mean())
             raw = v[:, di]
@@ -165,6 +178,23 @@ def test_probe_matches_native_and_direct_attention(kind, adapter, window):
             gap = scores.logsumexp(-1).mean() - log(len(visible)) - scores.mean()
             assert_close(metrics["jensen_gap"], gap)
             assert_close(metrics["top10_mean_rel_distance"], w @ (last - top).float().mean(-1))
+
+
+def test_key_energy_empty_single_and_constant_keys():
+    acc = probe._KeyEnergy()
+    keys = torch.tensor([[[1.0, 0.0]], [[0.0, 1.0]]])
+    acc.update(keys[:, :0])
+    assert acc.count == 0
+    assert acc.mean() is acc.p_global() is acc.erank_centered() is None
+    acc.update(keys)
+    acc.update(keys[:, :0])
+    assert acc.count == 1 and acc.erank_centered() is None
+    acc.update(keys)
+    assert acc.erank_centered() is None and acc.p_global() == 1.0
+    assert_close(acc.mean(), keys[:, 0])
+    reference = probe._KeyEnergy()
+    reference.update(keys[:1].expand_as(keys))
+    assert mean_cosine(acc.mean(), reference.mean()) == 0.5
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -402,11 +432,14 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     assert observations["s_dall_text"]["q00"]["context"]["soft_tokens"] == 3
     assert torch.equal(prefills[1][:5], prefills[2][:5])
     assert not torch.equal(prefills[1][5:], prefills[2][5:])
-    # 按实际送入解码器的两套前缀直算 L0，分别检查两个方向的折外拟合。
+    # 按实际送入解码器的两套前缀直算 L0，K 几何按题群聚合，V 偏置按对侧折拟合。
     first = backend.decoder.model.layers[0]
+    keys = {}
     for index, name in enumerate(("s_dall_full", "s_dall_text"), 1):
         x = torch.stack(prefills[index::3])[:, 5:]
-        v = first.self_attn.v_proj(first.input_layernorm(x)).view(100, 8, 3, 2, 8).double()
+        y = first.input_layernorm(x)
+        keys[name] = first.self_attn.k_proj(y).view(100, 24, 2, 8).double()
+        v = first.self_attn.v_proj(y).view(100, 8, 3, 2, 8).double()
         for i, qid in enumerate(("q00", "q01")):
             train = torch.tensor([q in plan["folds"][1 - i] for q in plan["question_ids"]])
             keep = train[:, None].repeat(1, 8)
@@ -458,6 +491,23 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
         assert group["slices"].keys() == {"L0", "L1", "L2", "L4–L6", "L7", "L8+"}
         g = geometry["conditions"]["s_dall_full"][cohort]
         assert g["l0_hidden"][DI]["tokens"] == 24 * count
+        mask = torch.tensor([plan["cohorts"][qid] == cohort for qid in plan["question_ids"]])
+        full_mean = keys["s_dall_full"][mask].mean((0, 1))
+        text_mean = keys["s_dall_text"][mask].mean((0, 1))
+        expected_cos = F.cosine_similarity(full_mean, text_mean, dim=-1).mean()
+        assert_close(g["k_pre_rope_mean_cos_vs_text"]["0"], expected_cos)
+        for name in ("s_d0_full", "s_dall_text"):
+            cosines = geometry["conditions"][name][cohort]["k_pre_rope_mean_cos_vs_text"]
+            assert all(cosines[str(i)] is None for i in range(len(group["layers"])))
+        for i, layer in enumerate(group["layers"]):
+            ranks = g["k_pre_rope_erank_centered"][str(i)]
+            for region in ("evidence_soft", DI):
+                assert layer[f"k_pre_rope_erank_centered_{region}"] == ranks[region]
+            assert layer["k_pre_rope_mean_cos_vs_text"] == g["k_pre_rope_mean_cos_vs_text"][str(i)]
+        for field in ("k_pre_rope_erank_centered_evidence_soft",
+                      "k_pre_rope_erank_centered_distractor_soft", "k_pre_rope_mean_cos_vs_text"):
+            expected = fmean(layer[field] for layer in group["layers"][4:7])
+            assert group["slices"]["L4–L6"][field] == pytest.approx(expected)
         layers = {qid: r["layers"] for qid, r in full.items() if r["cohort"] == cohort}
         assert "l7_over_l6_q_norm" not in group and "l7_over_l6_q_norm_by_id" not in group
         assert group["layers"][0]["q_norm_step_ratio"] is None
@@ -508,7 +558,13 @@ def test_only_nonzero_levels_and_empty_opposite_fold(tmp_path, monkeypatch, mode
     names = {f"oracle_d{d}_{v}" for d in ("8", "all") for v in variants}
     assert len(prefills) == 1 + len(names)
     assert {p.parent.name for p in directory.glob("*/records.jsonl")} == names
+    geometry = strict_json((directory / "geometry.json").read_text())["conditions"]
     for name in names:
+        cosine = geometry[name]["answerable"]["k_pre_rope_mean_cos_vs_text"]["0"]
+        if mode == "compressed" and name.endswith("_full"):
+            assert isinstance(cosine, float) and -1 <= cosine <= 1
+        else:
+            assert cosine is None
         record = _records(directory, name)["q00"]
         assert record["cohort"] == "answerable"
         assert (record["context"]["soft_tokens"] == 0) == (mode == "full_context")

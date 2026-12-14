@@ -217,10 +217,20 @@ def run(args):
 
     print("汇总词表基线与分题群几何", flush=True)
     baseline, vocab = vocab_baseline(embed.weight, backend.vocab_size)
+    text_by_name = {
+        conditions[(d, "full")]: conditions[(d, "text")]
+        for d, variant in conditions
+        if variant == "full" and (d, "text") in conditions
+    }
     write_json(directory / "geometry.json", {
         "vocab_baseline": baseline,
         "conditions": {
-            name: {cohort: acc.summary(vocab) for cohort, acc in groups.items()}
+            name: {
+                cohort: acc.summary(
+                    vocab, text_reference=geometry[ref][cohort] if (ref := text_by_name.get(name)) else None,
+                )
+                for cohort, acc in groups.items()
+            }
             for name, groups in geometry.items()
         },
     })

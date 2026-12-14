@@ -355,7 +355,7 @@ def _macro(entries, data, runs, cohort, layer_range):
             _chart("四区注意力质量（选定切片）", entries, {"mass": ""}, pct=True, x="区域", bars=region_rows)
         with right:
             _chart("四区有效打分 eff（选定切片）", entries, {"eff": ""}, x="区域", bars=region_rows)
-    with dashboard_section("干扰区 Jensen 差距、仅偏置打分与 K 全局能量占比"):
+    with dashboard_section("干扰区 Jensen 差距、仅偏置打分与 RoPE 前 K 几何"):
         left, right = st.columns(2)
         with left:
             _chart("干扰区有效打分：原始 vs 仅偏置", entries,
@@ -370,6 +370,12 @@ def _macro(entries, data, runs, cohort, layer_range):
         with right:
             _chart("RoPE 前 K 全局能量占比", entries,
                    {f"k_pre_rope_p_global_{r}": REGION_LABELS[r] for r in SOFT_REGIONS}, pct=True)
+        left, right = st.columns(2)
+        with left:
+            _chart("RoPE 前 K 中心有效秩", entries,
+                   {f"k_pre_rope_erank_centered_{r}": REGION_LABELS[r] for r in SOFT_REGIONS})
+        with right:
+            _chart("干扰区 K 均值与 text 余弦", entries, {"k_pre_rope_mean_cos_vs_text": ""}, reference=1.0)
     with dashboard_section("同题配对差值（full − text / D=all − D=0）"):
         _paired(data, runs, cohort, layer_range)
 

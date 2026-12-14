@@ -15,7 +15,7 @@ from transformers.models.mistral.modeling_mistral import (
 )
 
 from .. import REGIONS
-from ..exp3_soft_token_geometry.probe import SOFT_REGIONS, inverse_prefix_rope
+from ..exp3_soft_token_geometry.probe import SOFT_REGIONS, inverse_prefix_rope, mean_cosine
 from ..probe import _lm, _region_map, prefill
 
 
@@ -93,21 +93,49 @@ def vocab_baseline(weight, vocab_size=None):
 class _KeyEnergy:
     def __init__(self):
         self.count = 0
-        self.sum = 0
-        self.sum_sq = 0
+        self.sum = None
+        self.gram = None
 
     def update(self, keys):
-        x = keys.double()
+        if keys.size(1) == 0:
+            return
+        x = keys.detach().double()
+        chunk_sum = x.sum(dim=1).cpu()
+        chunk_gram = torch.bmm(x.transpose(1, 2), x).cpu()
+        if self.count:
+            self.sum.add_(chunk_sum)
+            self.gram.add_(chunk_gram)
+        else:
+            self.sum = chunk_sum
+            self.gram = chunk_gram
         self.count += x.size(1)
-        self.sum = self.sum + x.sum(dim=1)
-        self.sum_sq = self.sum_sq + x.square().sum()
+
+    def mean(self):
+        return self.sum / self.count if self.count else None
 
     def p_global(self):
-        total = float(self.sum_sq)
+        if not self.count:
+            return None
+        total = float(self.gram.diagonal(dim1=-2, dim2=-1).sum())
         if not total:
             return None
+        return min(total, float(self.mean().square().sum()) * self.count) / total
+
+    def erank_centered(self):
+        if self.count < 2:
+            return None
         mean = self.sum / self.count
-        return min(total, float(mean.square().sum()) * self.count) / total
+        cov = self.gram / self.count - mean.unsqueeze(-1) * mean.unsqueeze(-2)
+        cov = 0.5 * (cov + cov.transpose(-1, -2))
+        eigenvalues = torch.linalg.eigvalsh(cov).clamp_min(0)
+        scale = (self.gram.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / self.count).clamp_min(0)
+        totals = eigenvalues.sum(dim=-1)
+        valid = totals > scale * 1e-12
+        if not valid.any():
+            return None
+        probs = eigenvalues[valid] / totals[valid, None]
+        entropy = -torch.special.xlogy(probs, probs).sum(dim=-1)
+        return float(entropy.exp().mean())
 
 
 class GeometryAccumulator:
@@ -137,7 +165,7 @@ class GeometryAccumulator:
         mass.index_add_(0, phases, weights @ probs)
         exposure.index_add_(0, phases, weights.new_full((len(phases),), 1 / len(phases)))
 
-    def summary(self, vocab):
+    def summary(self, vocab, text_reference=None):
         phases = {}
         for layer, data in self.phase.items():
             mass, exposure = data.tolist()
@@ -152,6 +180,18 @@ class GeometryAccumulator:
             },
             "k_pre_rope_p_global": {
                 str(i): {name: acc.p_global() for name, acc in regions.items()}
+                for i, regions in self.keys.items()
+            },
+            "k_pre_rope_erank_centered": {
+                str(i): {name: acc.erank_centered() for name, acc in regions.items()}
+                for i, regions in self.keys.items()
+            },
+            "k_pre_rope_mean_cos_vs_text": {
+                str(i): (
+                    mean_cosine(regions["distractor_soft"].mean(),
+                                text_reference.keys[i]["distractor_soft"].mean())
+                    if text_reference is not None and i in text_reference.keys else None
+                )
                 for i, regions in self.keys.items()
             },
             "distractor_phase_lift": {

@@ -196,6 +196,9 @@ def _cohort(records, geometry=None, baseline=None):
         if geometry is not None:
             for region, value in geometry["k_pre_rope_p_global"][str(i)].items():
                 row[f"k_pre_rope_p_global_{region}"] = value
+            for region, value in geometry["k_pre_rope_erank_centered"][str(i)].items():
+                row[f"k_pre_rope_erank_centered_{region}"] = value
+            row["k_pre_rope_mean_cos_vs_text"] = geometry["k_pre_rope_mean_cos_vs_text"][str(i)]
         means.append(row)
     groups = (means[:1], means[1:2], means[2:3], means[4:7] if len(means) >= 7 else [],
               means[7:8], means[8:])
@@ -310,7 +313,9 @@ def _report(summary):
         "破折号表示没有有效观测。Q 漂移余弦和模长比均以同题 D=0 full 为基准。",
         "",
         "四区依次为系统、证据、干扰和问题后缀。质量取各头平均，eff 为头均 LSE 减区域总长度的"
-        "自然对数。Jensen 差距的长度仅计入可见位置。K 全局能量占比按题群汇总全部区域 token。"
+        "自然对数。Jensen 差距的长度仅计入可见位置。RoPE 前 K 几何按题群汇总各区全部 token。"
+        "K 中心有效秩为去均值后协方差矩阵的谱熵指数，逐 KV 头平均。干扰区 K 均值余弦"
+        "比较 `full` 与同 D 的 `text` 对照，也逐 KV 头平均。"
         "V 去偏与 K 偏置打分使用对侧折排除重叠会话后的均值。",
         "",
         "集中度与位置归因先按各头分给干扰区的注意力质量加权，再跨题平均。Jaccard 用两头"
@@ -337,12 +342,14 @@ def _report(summary):
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
             _table(lines, ["层", "Q 模长", "Q 漂移余弦", "Q 模长比", "Q 邻层比 / 相对跳变",
-                           "干扰残差与 L0 余弦", "证据 / 干扰 K 全局占比", "干扰投影后模长",
-                           "V 偏置比 原始 / 去偏"],
+                           "干扰残差与 L0 余弦", "证据 / 干扰 K 全局占比", "证据 / 干扰 K 中心秩",
+                           "干扰 K 均值与 text 余弦", "干扰投影后模长", "V 偏置比 原始 / 去偏"],
                    ([label, *[_fmt(row[k]) for k in ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")],
                      f"{_fmt(row['q_norm_step_ratio'])} / {_fmt(row['q_norm_rel_step_ratio'])}",
                      _fmt(row["cos_to_l0"]),
                      " / ".join(_fmt(row[f"k_pre_rope_p_global_{r}"]) for r in SOFT_REGIONS),
+                     " / ".join(_fmt(row[f"k_pre_rope_erank_centered_{r}"]) for r in SOFT_REGIONS),
+                     _fmt(row["k_pre_rope_mean_cos_vs_text"]),
                      _fmt(row["post_o_norm"]),
                      f"{_fmt(row['v_r_bias_raw'])} / {_fmt(row['v_r_bias_debias_mean'])}"]
                     for label, row in slices))

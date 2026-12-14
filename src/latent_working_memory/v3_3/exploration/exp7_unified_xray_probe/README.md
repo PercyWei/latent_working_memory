@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261214 21:12:05 Asia/Shanghai
+最后修订时间：20261214 21:40:28 Asia/Shanghai
 
 在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
 
@@ -93,7 +93,9 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 `K` 端内部按汇总权重分为**宏观四区竞争（各头等权均值）**与**微观干扰内部分布与定位（按 $A_{h,\mathrm{di}}$ 加权）**两层：
 
 - **宏观 · 四区竞争（各头等权均值）**：
-  - 逆旋转位置编码（RoPE）后，按区域累计 K 的和、平方和与 token 数，全局能量占比为 $p_{\mathrm{global}}^{K} = \min(1,n\|\bar K\|_F^2/\sum_j\|K_j\|_F^2)$。
+  - 逆旋转位置编码（RoPE）后，按题群、层和区域在 CPU 上累计 K 的和、Gram 矩阵与 token 数。证据区和干扰区的 `k_pre_rope_p_global` 为均值能量占比 $\min(1,n\|\bar K\|_F^2/\sum_j\|K_j\|_F^2)$。
+  - `k_pre_rope_erank_centered` 衡量去均值后的 K 分布维度。逐 KV 头计算中心协方差矩阵的有效秩（归一化特征值的熵取指数），对方差非零的头取平均。
+  - `k_pre_rope_mean_cos_vs_text` 比较非零 D 的 `full` 与同 D 的 `text` 对照，逐 KV 头计算干扰区 K 均值向量的余弦并取平均。没有对应对照时为 `null`。
   - 令 $L_{h,r}$ 表示头 $h$ 在区域 $r$ 可见位置的 log-sum-exp（LSE）。区域质量 $A_{h,r}=\exp(L_{h,r}-\operatorname{LSE}_{r'}L_{h,r'})$，四区质量取头均值。`eff` 为区域头均 LSE 减**区域总位置数**的自然对数，`core_minus_di_eff` 为核心减干扰。干扰区 `jensen_gap` 则从头均 LSE 减去**可见位置数**的自然对数和可见平均 logit（$= D_{\mathrm{KL}}(u\|p)$）。全遮蔽区质量为零，LSE、分布和 Top-10 留空。
   - **离线仅偏置打分**：`di_eff_bias_only` 与 `mean_logit_bias_only` 使用 FP32 的 RoPE 正弦和余弦，将对侧折 K 均值旋转至每个可见干扰位置，再与记录的末位查询做 FP32 缩放点积，按块从同一批分数计算 LSE、均值和原始 Top-10 对应的偏置分数。
 - **微观 · 干扰区内部结构与定位（按 $A_{h,\mathrm{di}}$ 加权）**：
@@ -128,7 +130,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 |---|---|
 | `plan.json`、`done.json` | 输入配置、题号与题群、折分配、重合会话哈希，以及完成后的题数、条件数、记录数和耗时 |
 | `<source>_d<D>_<variant>/condition.json`、`records.jsonl` | 条件配置与逐题记录。顶层 `session_spans` 与 `regions` 均用解码器绝对位置的左闭右开区间列表。`context` 保留方法元数据，记录编码长度、读端历史长度、实际软槽数和前两者之比。`text` 仅核心区计软槽，纯文本为 0 |
-| `geometry.json` | 词表的 token 数、平均模长和均值向量模长。按条件和题群保存 L0 几何、逐层 K 全局能量占比和相位质量、曝光与提升曲线 |
+| `geometry.json` | 词表的 token 数、平均模长和均值向量模长。按条件和题群保存 L0 几何、逐层 RoPE 前 K 均值能量占比与中心有效秩、干扰区 K 均值与 `text` 的余弦，以及相位质量、曝光与提升曲线 |
 
 汇总扫描 `<input-root>` 下已完成的运行，在 `report/` 中写入 `summary.json` 与 `report.md`。按条件、题群保留全层结果，并列出 L0、L1、L2、L4–L6、L7、L8+。同一运行内按题号计算 D=all 的 full − text，以及 full 的 D=all − D=0。只有两侧均有定义的值参与差分。报告正文不变时保留原修订时间。
 

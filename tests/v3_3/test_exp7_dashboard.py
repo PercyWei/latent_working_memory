@@ -61,6 +61,7 @@ def _record(qid, cohort, condition, layers):
 def _geometry(condition, layers, samples):
     present = condition["distractors"] != 0
     periodic = condition["method"] == "icae"
+    has_text_reference = condition["method"] == "icae" and present and condition["variant"] == "full"
     phases = {}
     if present and periodic:
         for i in layers:
@@ -78,6 +79,10 @@ def _geometry(condition, layers, samples):
         "k_pre_rope_p_global": {
             str(i): {"evidence_soft": 0.4, "distractor_soft": 0.5 if present else None} for i in layers
         },
+        "k_pre_rope_erank_centered": {
+            str(i): {"evidence_soft": 2.5, "distractor_soft": 3.5 if present else None} for i in layers
+        },
+        "k_pre_rope_mean_cos_vs_text": {str(i): 0.8 if has_text_reference else None for i in layers},
         "distractor_phase_lift": {"phase_kind": "icae_segment" if periodic else None,
                                   "phase_period": 8 if periodic else None, "layers": phases},
     }
@@ -338,9 +343,15 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     _, _, summary_only = artifacts
     app = _dashboard_app(summary_only)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
-    sections = _sections(app, "四区注意力质量与有效打分", "干扰区 Jensen 差距、仅偏置打分与 K 全局能量占比",
-                         "同题配对差值（full − text / D=all − D=0）")
-    assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 4, 4]
+    titles = ("四区注意力质量与有效打分", "干扰区 Jensen 差距、仅偏置打分与 RoPE 前 K 几何",
+              "同题配对差值（full − text / D=all − D=0）")
+    sections = _sections(app, *titles)
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 6, 4]
+    rank, cosine = sections[1].get("vega_lite_chart")[-2:]
+    assert "k_pre_rope_erank_centered" in json.loads(rank.proto.spec)["description"]
+    spec = json.loads(cosine.proto.spec)
+    assert "k_pre_rope_mean_cos_vs_text" in spec["description"]
+    assert [row["值"] for row in _chart_rows(cosine, spec)] == [0.8] * 9
     slices = _widget(app.selectbox, "层切片")
     assert slices.value == "L0" and slices.options == list(summarize.SLICE_NAMES)
     contrast = _widget(app.selectbox, "配对方向")
@@ -359,6 +370,9 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     assert not app.exception and len(app.dataframe[0].value) == n_full_text
     _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
     assert not app.exception
+    geometry = _sections(app, *titles)[1]
+    assert geometry.markdown[-1].value == "**干扰区 K 均值与 text 余弦**"
+    assert [info.value for info in geometry.info] == [dashboard.NO_POINTS]
     assert _widget(app.selectbox, "配对方向").options == ["full：D=all − D=0"]
     assert any("full − text" in info.value for info in app.info)
 
