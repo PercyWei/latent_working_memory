@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261214 15:25:47 Asia/Shanghai
+最后修订时间：20261214 16:07:24 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -55,7 +55,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | --- | --- |
 | `stage0` | 变长交错 LM 和 ChatML AE 的全局累积监督 token 默认目标占比为 82% 和 18%。LM 把文档分成 `P=1..4` 对变长的压缩段与原文段，约 50%–70% 的块压缩，每对从压缩段起始、以原文段结束，仅监督原文段且不使用 ChatML。AE 将连续 1–2 块压入记忆槽，从八条逐字复述指令中选取一条，监督原文及 tokenizer 提供的 `eos_token_id`。前 `N₀₁` 步训练 M2–M4（4K），随后解冻 M1，并为余下步数新建 AdamW 和余弦调度器（8K）。`training.objective.proj_warmup_steps` 优先，设为 0 直接解冻，设为 `null` 时取 `round(training.loop.total_steps × training.objective.proj_warmup_ratio)`。 |
 | `stage_a` | 固定写入端，按 `training.data.length_curriculum` 的 4K → 16K → 32K 适配含证据展开的阅读视图，同时训练零展开与原生阅读。 |
-| `stage_b` | 按跳序学习路由与覆盖停机。教师展开占前 `training.objective.b1_ratio` 比例的步数（默认 40%），自选概率随后线性增至 `max_self_prob`（默认 0.8），并混入证据置空的 `no_expand` 样本。 |
+| `stage_b` | 学习证据路由与覆盖停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8），并混入证据置空的 `no_expand` 样本。 |
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
 | `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。软门控仅用于作答，温度从 1.0 退火至 0.4。 |
 

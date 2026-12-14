@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:24:00 Asia/Shanghai
 
-最后修订时间：20261213 16:06:34 Asia/Shanghai
+最后修订时间：20261214 16:07:24 Asia/Shanghai
 
 本文档介绍路线二（`v3.3.1`）的基础数据原则、各训练阶段的数据构造逻辑，以及各阶段训练数据集的数据结构与特征，不涉及底层代码实现。设计动机与训练公式衔接见[训练方案 §4](../../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md#4-训练数据体系与数据构造流程)，原始语料下载指令、目录布局及具体执行命令见[运行指南](../scripts/README.md)，整体模块分工见[包说明](../README.md)。
 
@@ -57,8 +57,10 @@
 
 ### Stage B：隐式循环路由与停机校准
 
+Stage B 和 C 的教师展开、E-Direct 动作生成及 Stage C 软门控正例选择共用 `evidence`。打包时按 `supporting_indices` 的原始段落编号升序依次取出各段覆盖的块，段内按块号排列，跨段共享块只保留第一次出现的位置。`hop_order` 仅用于构造逐跳评估的 `evidence_hops`。
+
 * **循环问答（60%）**沿用 Stage A 的打包与跨块分散规则，使用 32K 窗口。
-  * **B.1（前 40% 步数）**抽取 `need_expand`，按真值或 Pure-LOO 推断的 `hop_order` 教师强制展开。
+  * **B.1（前 40% 步数）**抽取 `need_expand`，每轮按 `evidence` 顺序展开首个可选的未覆盖证据块。
   * **B.2（后 60% 步数）**将模型自选展开的概率线性升至 `max_self_prob`（默认 0.8）。采样 `no_expand` 的概率取 `no_expand_ratio_b2`（默认 0.15）与其自然比例乘以 `no_expand_max_upsample`（默认 2.0）两者的较小值。采到 `no_expand` 时置空证据，监督首轮停机。
 * **零展开阅读（25%）**在 LM 续写与零展开问答均可用时各取一半，窗口最多 8K。零展开问答均匀选择可用的 `instruct_ctx` 和 `no_expand` QA，证据置空。**通用指令（15%）**直接读取原文。
 

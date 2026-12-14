@@ -194,8 +194,8 @@ def test_pack_qa_multihop_dispersion_quota():
 @pytest.mark.parametrize(
     ("body_length", "hops", "evidence", "scores"),
     [
-        (28, [(2,), (0, 1)], [2, 0, 1], [0.4, 0.4, 0.9]),
-        (25, [(1, 2), (0, 1)], [1, 2, 0], [0.4, 0.9, 0.9]),
+        (28, [(0, 1), (2,)], [2, 0, 1], [0.4, 0.4, 0.9]),
+        (25, [(0, 1), (1, 2)], [1, 2, 0], [0.4, 0.9, 0.9]),
     ],
 )
 def test_pack_maps_only_positive_paragraph_overlap(body_length, hops, evidence, scores):
@@ -203,10 +203,11 @@ def test_pack_maps_only_positive_paragraph_overlap(body_length, hops, evidence, 
         "stage_a",
         encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=16),
     ))
-    paragraphs = [{"title": "A", "text": "a" * body_length}, {"title": "B", "text": "b"}]
-    row = qa_row(paragraphs, [0, 1], hop_order=[1, 0], loo_scores=[0.4, 0.9])
-    sample = pack_qa(row, ByteTokenizer(), cfg, 64, dispersion_ratio=0)
-    text = "".join(map(paragraph_text, paragraphs))
+    # 第 1 段在上下文和跳序中均排在前面，训练仍先取第 0 段的块。
+    paragraphs = [{"title": "A", "text": "a"}, {"title": "B", "text": "b" * body_length}]
+    row = qa_row(paragraphs, [1, 0], hop_order=[1, 0], loo_scores=[0.9, 0.4])
+    sample = pack_qa(row, ByteTokenizer(), cfg, 64, seed=1, dispersion_ratio=0)
+    text = "".join(map(paragraph_text, reversed(paragraphs)))
     assert [chunk.token_ids for chunk in sample["chunks"]] == [
         tuple(text[i : i + 16].encode()) for i in range(0, len(text), 16)
     ]

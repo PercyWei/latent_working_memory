@@ -266,16 +266,17 @@ def qa_sample_from_chunks(row, tokenizer, config, chunks, spans):
     scores = row.get("loo_scores")
     if scores is not None and len(scores) != len(row["paragraphs"]):
         raise ValueError("loo_scores must align with paragraphs")
-    order = row.get("hop_order") or (
+    # 训练按原始段号升序取块，共享块只取一次。逐跳评估单独保留推理顺序。
+    evidence = list(dict.fromkeys(i for j in sorted(support) for i in mapped[j]))
+    eval_order = row.get("hop_order") or (
         sorted(support, key=scores.__getitem__, reverse=True) if scores else support
     )
-    evidence = list(dict.fromkeys(i for j in (*order, *support) for i in mapped[j]))
     sample = {
         "kind": "qa_collab",
         "chunks": chunks,
         "evidence": evidence,
         **qa_ids(row, tokenizer),
-        "evidence_hops": [mapped[j] for j in dict.fromkeys(order)],
+        "evidence_hops": [mapped[j] for j in dict.fromkeys(eval_order)],
     }
     if scores is not None:
         # 同块有多个贡献时，保留最大的段落分数。
