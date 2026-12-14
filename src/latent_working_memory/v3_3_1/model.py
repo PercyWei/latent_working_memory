@@ -1235,7 +1235,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         negatives = [j for j in ranked if j not in remaining]
         return (positives + negatives)[:limit]
 
-    def _collaborate(self, sample, coarse=None, stage_c=False, metrics=None, memory=None, probe_writer=False):
+    def _collaborate(
+        self, sample, coarse=None, stage_c=False, metrics=None, memory=None,
+        probe_writer=False, split_writer_loss=False,
+    ):
         if not self._has_latent_controller:
             raise RuntimeError("_collaborate requires a latent controller")
         objective = self.config.training.objective
@@ -1363,11 +1366,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if not stage_c:
             return stage_b_loss(answer, route, halt, objective)
         loss = stage_c_loss("qa_collab", answer, route, halt, objective)
-        if (route_only or (label_free_gate and supervised_halt)) and (
+        if split_writer_loss:
+            # GradCache 用完整损失选块，另算答案与停机的联合梯度，避免 BF16 分项相减。
+            return loss, (answer + objective.halt_weight * halt if routes else None)
+        no_route_kl = control == "no_route_kl" and bool(routes)
+        if (route_only or (label_free_gate and supervised_halt) or no_route_kl) and (
             coarse is not None and torch.is_grad_enabled() and coarse.requires_grad
         ):
-            # C-4 保留读端的完整监督，仅消除指定损失项在 C 边界处的梯度。
-            excluded = objective.halt_weight * halt + (answer if route_only else 0)
+            # 直接反传时保留读端的完整监督，仅消除指定损失项在粗表示边界处的梯度。
+            if no_route_kl:
+                excluded = objective.route_weight * route
+            else:
+                excluded = objective.halt_weight * halt + (answer if route_only else 0)
             (grad,) = torch.autograd.grad(excluded, coarse, retain_graph=True, allow_unused=True)
             if grad is not None:
                 loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()

@@ -21,6 +21,9 @@ from .config import config_from_dict, config_to_dict
 from .training.samples import ntp_span_indices
 
 
+DENSE_REPLAY_BATCH_SIZE = 16
+
+
 def writer_replay_indices(sample, gradients, objective):
     """按合并后的粗表示梯度筛选，所有诊断分项共用这一组块。"""
     indices = list(range(len(gradients)))
@@ -177,14 +180,31 @@ class TrainingEngine(BaseEngine):
                 coarse = self.model.encode_chunks(chunks)
         train_writer = objective.attribution_control != "c1_frozen_comp"
         coarse.requires_grad_(train_writer)
-        loss = self.model.forward_stage_c(sample, coarse, metrics)
+        writer_grad = None
+        if kind == "qa_collab" and objective.attribution_control == "no_route_kl":
+            loss, writer_loss = self.model._collaborate(
+                sample, coarse, stage_c=True, metrics=metrics, split_writer_loss=True,
+            )
+            if writer_loss is not None:
+                # 仅计算到粗表示为止，不累积读端参数梯度。读端仍按原损失更新一次。
+                writer_grad, = torch.autograd.grad(writer_loss, coarse, retain_graph=True)
+                del writer_loss
+        else:
+            loss = self.model.forward_stage_c(sample, coarse, metrics)
         loss.backward()
         value, gradients = loss.detach(), coarse.grad
         del loss, coarse
         if gradients is None:
             return value
 
-        selected = writer_replay_indices(sample, gradients, objective)
+        if kind == "qa_collab" and objective.attribution_control == "dense":
+            selected = list(range(len(chunks)))
+            batch_size = min(batch_size, DENSE_REPLAY_BATCH_SIZE)
+        else:
+            selected = writer_replay_indices(sample, gradients, objective)
+        if writer_grad is not None:
+            # 难负例始终按本次前向的完整梯度选择，选定后才切换写入端上游。
+            gradients = writer_grad
 
         # Pass 3 重放只影响重算。下一样本继续使用 Pass 2 结束时的随机流。
         after_reader = capture_rng(self.device) if replay else None

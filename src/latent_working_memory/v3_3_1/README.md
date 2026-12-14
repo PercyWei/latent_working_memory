@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261214 00:14:32 Asia/Shanghai
+最后修订时间：20261214 09:27:41 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -59,7 +59,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
 | `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。软门控仅用于作答，温度从 1.0 退火至 0.4。 |
 
-`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
 **Stage C 的训练目标**适用于 [CR8 联合训练与冻结压缩器对照](scripts/README.md#44-stage-c端到端协同训练)。三类任务的负对数似然（NLL）先在每条样本的目标 token 上取均值，按下表加权后再对全局批次的样本取均值。路由 KL 和停机 BCE 分别在各自有监督的轮次上取均值。
 
@@ -79,6 +79,17 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 
 ### Stage C 写入端诊断
 
+[两组短程对照](scripts/README.md#路由-kl-与全块反传对照)从同一 Stage B 起点训练。两组均保留完整读端损失、Soft Gate、零展开正则和全局梯度裁剪，只改变协同 QA 回传到写入端的方式。
+
+| 设置 | 重算的块 | 写入端接受的 QA 监督 |
+| --- | --- | --- |
+| Full | 证据块和完整梯度选出的难负例 | 作答、停机、路由 KL |
+| B · `no_route_kl` | 用当前权重按 Full 规则选块 | 作答和停机，保留答案经门控、跨轮前缀的梯度 |
+| C · `dense` | 所有块 | 作答、停机、路由 KL |
+| C2 · `c2_no_route_grad` | 证据块和直接阅读梯度选出的难负例 | 仅保留直接阅读梯度 |
+
+B 在同一次前向中计算作答与停机对压缩表示的联合梯度，用完整梯度选块后才切换写入梯度。路由 KL 仍参与难负例筛选。C 保持编码批宽 64，独立分块的 QA 写入重算每批最多 16 块，依次累积全部块的梯度。
+
 [诊断命令](scripts/README.md#c2-暂停与写入端诊断)在固定的两道 `need_expand` 训练题（教师与自主各一）、一道 `no_expand` 题和一条 LM 续写上测量。按 QA 比例和自主采样概率给两道主任务题分配权重，零展开两项均分零展开采样比例。当前配置下，四条样本的权重依次为 0.30、0.30、0.125 和 0.125，另乘各项原损失权重。普通指令不经过写入端。探针未覆盖主 QA 中的免展开样本和带上下文的指令问答，不能据此推算实际训练批次的梯度占比。探针独立于训练微批，保留训练游标、随机流与参数梯度，只用于比较相同样本上的变化。
 
 `writer_gradients.jsonl` 每行包含步数、实际训练设置 `control`、门控温度、样本及重算块索引、M1 与 M3 的统计。各项在所有进程上先合并参数梯度，再计算裁剪前的 L2 范数（`norm`）和两两余弦（`cosine`）。零向量的余弦记为 `null`。
@@ -89,6 +100,7 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 | `route`、`halt` | 路由 KL 与停机 BCE。 |
 | `zero_qa`、`zero_lm` | 零展开问答与续写，重算全部块。 |
 | `full`、`c2` | 当前权重下两种回传规则的总梯度，均包含零展开，分别用各自的 QA 合计梯度选择重算块。`control` 决定训练实际采用哪种规则。 |
+| `no_route_kl` | 按 Full 规则筛选块，使用作答与停机的联合梯度，再加零展开梯度。 |
 | `full_dense` | 在 Full 的稀疏重算结果上补回未选块的梯度，估计全块梯度。遗漏块每批至多重算 16 块，保留已选块的训练批宽。 |
 
 前七项使用 Full 的同一次前向，QA 分项固定使用 Full 选出的证据块和最多四个难负例。`relative_sum_error` 是七项之和与 `full` 的差范数除以 `full` 的范数。分项和联合反传可能因 BF16 舍入出现差异。C2 轨迹上的 `full` 表示当前权重下若允许决策梯度回传会产生的梯度，不能代替历史 Full 运行的实测记录。

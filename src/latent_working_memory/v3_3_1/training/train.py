@@ -64,13 +64,15 @@ def execution_end_step(config, stop_at_step, writer_grad_every):
         model = config.model
         if (
             config.stage != "stage_c"
-            or config.training.objective.attribution_control not in {"full", "c2_no_route_grad"}
+            or config.training.objective.attribution_control not in {
+                "full", "c2_no_route_grad", "no_route_kl", "dense",
+            }
             or model.encoding.pooling_type != "mean_pool"
             or model.encoding.mask_type != "chunk_independent"
             or model.lora.encoder.dropout != 0
         ):
             raise ValueError(
-                "--writer-grad-every requires Stage C full or c2_no_route_grad with "
+                "--writer-grad-every requires Stage C full, c2_no_route_grad, no_route_kl or dense with "
                 "mean_pool, chunk_independent and zero encoder dropout"
             )
     return total if stop_at_step is None else stop_at_step

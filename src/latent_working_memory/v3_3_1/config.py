@@ -530,7 +530,7 @@ class StageCObjectiveConfig:
             self.attribution_control,
             (
                 "full", "c1_frozen_comp", "c2_no_route_grad", "c3_single_step_q",
-                "c4_route_only", "c4_soft_gate_only",
+                "c4_route_only", "c4_soft_gate_only", "no_route_kl", "dense",
             ),
         )
         _validate_mix(self)

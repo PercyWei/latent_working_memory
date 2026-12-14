@@ -7,13 +7,13 @@ import torch
 import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
-from ..engine import writer_replay_indices
+from ..engine import DENSE_REPLAY_BATCH_SIZE, writer_replay_indices
 from ..losses import coarse_diagnostics, stage_c_loss
 from .samples import continuation_sample, lm_chunks, pack_qa
 
 
 _PARTS = ("direct", "gate", "latent", "route", "halt", "zero_qa", "zero_lm")
-_ROWS = _PARTS + ("full", "c2", "full_dense")
+_ROWS = _PARTS + ("full", "c2", "no_route_kl", "full_dense")
 
 
 def writer_probe_samples(cursor, engine):
@@ -88,9 +88,13 @@ def _coarse_gradients(model, sample, coarse):
     }
     for name, source, partial in zip(edges, sources, partials, strict=True):
         parts[name] = vjp(source, partial)
-    # 一次联合反传确定 Full 的难负例，避免用低精度分项反传之和近似实际选择。
+    # 两个联合梯度保留相同的答案门控和跨轮路径，均按 Full 的难负例重算。
     loss = stage_c_loss("qa_collab", answer, route, halt, obj)
-    parts["full"], = torch.autograd.grad((loss, *sources), coarse, (torch.ones_like(loss), *partials))
+    upstream = (torch.ones_like(loss), *partials)
+    parts["no_route_kl"], = torch.autograd.grad(
+        (answer + obj.halt_weight * halt, *sources), coarse, upstream, retain_graph=True,
+    )
+    parts["full"], = torch.autograd.grad((loss, *sources), coarse, upstream)
     return parts
 
 
@@ -99,7 +103,7 @@ def _replay(model, chunks, indices, upstream, params, buffers, weight):
     width = model.config.compute.encode_batch_size
     if "full_dense" in upstream:
         # 补算可能覆盖接近 32K 的原文。仅限制遗漏块的批宽，保留训练所选块的重算形状。
-        width = min(width, 16)
+        width = min(width, DENSE_REPLAY_BATCH_SIZE)
     for start in range(0, len(indices), width):
         batch = indices[start : start + width]
         out = model.encode_chunks([chunks[j] for j in batch])
@@ -187,7 +191,7 @@ def _measure(engine, samples):
         dist.all_gather_object(gathered, details)
         details = sorted((x for rank in gathered for x in rank), key=lambda x: x["slot"])
 
-    for name in ("full", "c2"):
+    for name in ("full", "c2", "no_route_kl"):
         rows[name].add_(rows["zero_qa"]).add_(rows["zero_lm"])
     rows["full_dense"].add_(rows["full"])
     split = sum(p.numel() for p in groups["m1"])
