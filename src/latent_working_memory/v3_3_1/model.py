@@ -217,7 +217,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             tuple(layer for layer in block.modules() if isinstance(layer, LoraLayer))
             for block in self.decoder.layers
         )
-        if config.stage == "stage_c":
+        if config.stage == "stage_c" and config.training.objective.use_soft_gate:
             self.gate_temperature = config.training.objective.gate_temperature
         self.place_on_device(device)
         self.configure_stage()
@@ -1245,7 +1245,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         expansion = self.config.model.expansion
         control = objective.attribution_control if stage_c else None
         if probe_writer:
-            # 同一条 Full 轨迹拆出 C2 保留的直接梯度与被截断的决策梯度。
+            # 探针保留当前作答视图，在同一条轨迹上拆分完整梯度与直接阅读梯度。
             control = "full"
             edges = {}
         label_free_gate = control == "c4_soft_gate_only"
@@ -1272,7 +1272,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             decision = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
         single = control == "c3_single_step_q"
         route_only = control == "c4_route_only"
-        use_pool = stage_c and not route_only and not single
+        use_pool = stage_c and objective.use_soft_gate
         self_expand = label_free_gate or (stage_c and sample.get("self_expand", False))
         p_self = 0.0 if stage_c else sample.get("self_probability", 0.0)
         prefix, z = self._question(sample["question_ids"]), None
@@ -1328,6 +1328,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     halts.append(next_halt)
                     targets.append(hard.issuperset(evidence))
                 break
+            # 硬展开只读实际选中的块。漏选时继续决策，末轮用更新后的前缀作答。
             expanded.update(added)
         answer_blocks = expanded.union(gates) if gates else expanded
         answer_memory = decision

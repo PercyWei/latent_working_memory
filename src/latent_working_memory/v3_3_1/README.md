@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261214 16:07:24 Asia/Shanghai
+最后修订时间：20261214 16:44:40 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -57,9 +57,9 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | `stage_a` | 固定写入端，按 `training.data.length_curriculum` 的 4K → 16K → 32K 适配含证据展开的阅读视图，同时训练零展开与原生阅读。 |
 | `stage_b` | 学习证据路由与覆盖停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8），并混入证据置空的 `no_expand` 样本。 |
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
-| `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。软门控仅用于作答，温度从 1.0 退火至 0.4。 |
+| `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
 
-`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
 **Stage C 的训练目标**适用于 [CR8 联合训练与冻结压缩器对照](scripts/README.md#44-stage-c端到端协同训练)。三类任务的负对数似然（NLL）先在每条样本的目标 token 上取均值，按下表加权后再对全局批次的样本取均值。路由 KL 和停机 BCE 分别在各自有监督的轮次上取均值。
 
@@ -85,16 +85,17 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 | --- | --- | --- |
 | Full | 证据块和完整梯度选出的难负例 | 作答、停机、路由 KL |
 | B · `no_route_kl` | 用当前权重按 Full 规则选块 | 作答和停机，保留答案经门控、跨轮前缀的梯度 |
-| C · `dense` | 所有块 | 作答、停机、路由 KL |
+| C · `dense` | 所有块 | 软门控作答、停机、路由 KL |
+| `dense_hard` | 所有块 | 实际硬展开作答、停机、路由 KL |
 | C2 · `c2_no_route_grad` | 证据块和直接阅读梯度选出的难负例 | 仅保留直接阅读梯度 |
 
 B 在同一次前向中计算作答与停机对压缩表示的联合梯度，用完整梯度选块后才切换写入梯度。路由 KL 仍参与难负例筛选。
 
-C（`dense`）的主 QA 和零展开阅读都保留首次编码的计算图，从损失直接反传到全部块，跳过 GradCache 的无梯度预编码和选块重放。双卡配置每批最多编码 64 块，写入端与读取端均使用逐层梯度检查点。反传仍按层重算激活。
+[Dense 两组对照](scripts/README.md#dense-硬展开与软门控对照)的主 QA 和零展开阅读都保留首次编码的计算图，从损失直接反传到全部块，跳过 GradCache 的无梯度预编码和选块重放。双卡配置每批最多编码 64 块，写入端与读取端均使用逐层梯度检查点。`dense_hard` 不构造候选池，答案损失可经阅读视图和跨轮前缀反传，离散选块索引不传梯度。M8 由路由 KL 监督。
 
 [诊断命令](scripts/README.md#c2-暂停与写入端诊断)在固定的两道 `need_expand` 训练题（教师与自主各一）、一道 `no_expand` 题和一条 LM 续写上测量。按 QA 比例和自主采样概率给两道主任务题分配权重，零展开两项均分零展开采样比例。当前配置下，四条样本的权重依次为 0.30、0.30、0.125 和 0.125，另乘各项原损失权重。普通指令不经过写入端。探针未覆盖主 QA 中的免展开样本和带上下文的指令问答，不能据此推算实际训练批次的梯度占比。探针独立于训练微批，保留训练游标、随机流与参数梯度，只用于比较相同样本上的变化。
 
-`writer_gradients.jsonl` 每行包含步数、实际训练设置 `control`、门控温度、样本及重算块索引、M1 与 M3 的统计。各项在所有进程上先合并参数梯度，再计算裁剪前的 L2 范数（`norm`）和两两余弦（`cosine`）。零向量的余弦记为 `null`。
+`writer_gradients.jsonl` 每行包含步数、实际训练设置 `control`、样本及重算块索引、M1 与 M3 的统计。探针沿用当前配置的作答视图，仅软门控组记录门控温度和 `gate` 分项。各项在所有进程上先合并参数梯度，再计算裁剪前的 L2 范数（`norm`）和两两余弦（`cosine`）。零向量的余弦记为 `null`。
 
 | 记录 | 含义 |
 | --- | --- |
@@ -105,7 +106,7 @@ C（`dense`）的主 QA 和零展开阅读都保留首次编码的计算图，�
 | `no_route_kl` | 按 Full 规则筛选块，使用作答与停机的联合梯度，再加零展开梯度。 |
 | `full_dense` | 在 Full 的稀疏重算结果上补回未选块的梯度，估计全块梯度。遗漏块每批至多重算 16 块，保留已选块的训练批宽。 |
 
-前七项使用 Full 的同一次前向，QA 分项固定使用 Full 选出的证据块和最多四个难负例。`relative_sum_error` 是七项之和与 `full` 的差范数除以 `full` 的范数。分项和联合反传可能因 BF16 舍入出现差异。C2 轨迹上的 `full` 表示当前权重下若允许决策梯度回传会产生的梯度，不能代替历史 Full 运行的实测记录。
+QA 分项共用同一次前向，固定使用完整梯度选出的证据块和最多四个难负例。`relative_sum_error` 是各分项之和与 `full` 的差范数除以 `full` 的范数。分项和联合反传可能因 BF16 舍入出现差异。探针中的 `full` 表示在当前权重和作答视图下按 Full 规则计算的梯度。
 
 [交叉替换评估](scripts/README.md#m1-与-m3-交叉替换)固定 Stage B 的 M4–M9。QA 记录零展开 EM、F1 与逐题词元平均 NLL。QA 和 LM 共同统计 M3 投影前后的有效秩、块内去均值有效秩、块均值与残差的 RMS，均按块平均。不同块均值间的余弦先在文档内对块对求均值，再对含至少两块的文档平均。
 

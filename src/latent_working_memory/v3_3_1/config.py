@@ -530,7 +530,7 @@ class StageCObjectiveConfig:
             self.attribution_control,
             (
                 "full", "c1_frozen_comp", "c2_no_route_grad", "c3_single_step_q",
-                "c4_route_only", "c4_soft_gate_only", "no_route_kl", "dense",
+                "c4_route_only", "c4_soft_gate_only", "no_route_kl", "dense", "dense_hard",
             ),
         )
         _validate_mix(self)
@@ -543,6 +543,10 @@ class StageCObjectiveConfig:
         _number("gate_temp_end", self.gate_temp_end, positive=True)
         _integer("candidate_pool_size", self.candidate_pool_size)
         _integer("num_hard_negatives", self.num_hard_negatives, 0)
+
+    @property
+    def use_soft_gate(self) -> bool:
+        return self.attribution_control not in {"c3_single_step_q", "c4_route_only", "dense_hard"}
 
 
 _OBJECTIVES = {

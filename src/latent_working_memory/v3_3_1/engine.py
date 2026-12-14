@@ -154,7 +154,7 @@ class TrainingEngine(BaseEngine):
         ):
             return torch.zeros((), device=self.device)
         # Dense 的主 QA 和零展开都需要全部写入梯度，直接复用首次编码的计算图。
-        if kind == "general_instruct" or objective.attribution_control == "dense":
+        if kind == "general_instruct" or objective.attribution_control in {"dense", "dense_hard"}:
             loss = self.model.forward_stage_c(sample, metrics=metrics)
             loss.backward()
             return loss.detach()
@@ -324,7 +324,7 @@ class TrainingEngine(BaseEngine):
         metrics["samples"] = sum(map(len, batches))
         if stage == "stage0":
             metrics["stage0_phase"] = self.model.stage0_phase
-        if stage == "stage_c":
+        if stage == "stage_c" and training.objective.use_soft_gate:
             metrics["gate_temperature"] = self.model.gate_temperature
         return {"metrics": metrics}
 
@@ -348,7 +348,7 @@ class TrainingEngine(BaseEngine):
         if self.config.stage == "stage0" and self.model.stage0_phase == 1:
             if self.completed_steps == training.objective.warmup_steps(total_steps):
                 self._configure_optimizer(2)
-        if self.config.stage == "stage_c":
+        if self.config.stage == "stage_c" and training.objective.use_soft_gate:
             self.model.gate_temperature = self._gate_temperature(self.completed_steps)
         data = TensorDict({}, batch_size=[])
         data.set_non_tensor("microbatches", batches)
@@ -519,7 +519,7 @@ class TrainingEngine(BaseEngine):
             phase = 1 if warmup and self.completed_steps <= warmup else 2
             if self.model.stage0_phase != phase:
                 self._configure_optimizer(phase)
-        if target == "stage_c":
+        if target == "stage_c" and self.config.training.objective.use_soft_gate:
             last_update = max(0, self.completed_steps - 1)
             self.model.gate_temperature = self._gate_temperature(last_update)
         self.optimizer.load_state_dict(state["optimizer"])

@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261214 15:25:47 Asia/Shanghai
+最后修订时间：20261214 16:45:18 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -349,6 +349,24 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.4 Stage C：端到端协同训练
 
+#### Dense 硬展开与软门控对照
+
+[硬展开](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard.json)（`dense_hard`）与[软门控](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense.json)（`dense`）都从 Stage B 的 `global_step_1600` 开始，所有块直接反传。两组均使用双卡、每卡微批 1、梯度累积 32 次、全局 batch 64。正式比较从同一代码版本分别新建运行，保持教师证据顺序、采样和调度一致。
+
+以下示例每次启动一组。将 `control` 设为 `dense-hard` 或 `dense`，按 1,000 步调度在第 200 步暂停。
+
+```bash
+control=dense-hard
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_${control}.json" \
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_sft_$(TZ=Asia/Shanghai date +%Y%m%d)" \
+  --stop-at-step 200
+```
+
+每 100 步验证，每 200 步保存。先核对零展开 EM、粗表示有效秩和两端梯度，再比较相近 ECR 下的自主问答 EM/F1、桥接召回及停机行为。两组的监督作答视图不同，应以相同推理协议的结果比较问答质量。
+
+#### Full 与冻结压缩器对照
+
 [联合训练](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_full.json)（`full`）与[冻结压缩器对照](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c1-frozen-comp.json)（`c1_frozen_comp`）均从 `mean-pool_cr8-r64-bs64-s1600_stage-b_20261211` 的 `global_step_1600` 初始化。两份配置已指定 checkpoint、Stage B 使用的训练与验证增益旁表、相同的随机种子和 SwanLab 分组。通用模板 `stage_c.json` 需要另配模型规格和路径。
 
 两组均使用 8× 压缩、LoRA r64 / α128、每卡微批 1、累积 16 次。四卡全局 batch 为 64，训练 1,000 步，每 100 步验证、每 200 步保存。双卡运行时将两份配置的 `gradient_accumulation_steps` 同步设为 32 可保持全局 batch。学习率按 M1、M3/M4、M5、M6–M9 分别设为 `1e-5`、`2e-5`、`5e-6`、`5e-5`。对照组冻结 M1–M3。
@@ -378,7 +396,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 `--stop-at-step 50` 指定本次启动的绝对停止步数。学习率和门控温度继续采用 1,000 步计划，前 50 步为学习率预热。第 50 步运行 dev、保存完整的 `train/checkpoints/global_step_50/state.pt`，并把 `train/status.json` 标记为 `paused`。完成全部计划后才写入 `train/summary.json`。续训时省略暂停点会运行至第 1,000 步，若要继续采样梯度，需再次传入 `--writer-grad-every 5`。
 
-`--writer-grad-every 5` 在新运行初始化和每 5 步更新后追加 `train/writer_gradients.jsonl`。适用于 Full、C2、`no_route_kl` 和 `dense` 的独立分块、均值池化、编码器 dropout 为 0 的设置。每次使用相同的四条训练样本与随机种子，详见[分项梯度口径](../README.md#stage-c-写入端诊断)。
+`--writer-grad-every 5` 在新运行初始化和每 5 步更新后追加 `train/writer_gradients.jsonl`。适用于 Full、C2、`no_route_kl`、`dense` 和 `dense_hard` 的独立分块、均值池化、编码器 dropout 为 0 的设置。每次使用相同的四条训练样本与随机种子，详见[分项梯度口径](../README.md#stage-c-写入端诊断)。
 
 #### 路由 KL 与全块反传对照
 

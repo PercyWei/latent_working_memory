@@ -12,10 +12,6 @@ from ..losses import coarse_diagnostics, stage_c_loss
 from .samples import continuation_sample, lm_chunks, pack_qa
 
 
-_PARTS = ("direct", "gate", "latent", "route", "halt", "zero_qa", "zero_lm")
-_ROWS = _PARTS + ("full", "c2", "no_route_kl", "full_dense")
-
-
 def writer_probe_samples(cursor, engine):
     """固定教师/自主各一题、零展开 QA / 续写各一条。按全局索引分片，不移动游标。"""
     cfg, tok = cursor.config, cursor.tokenizer
@@ -88,7 +84,7 @@ def _coarse_gradients(model, sample, coarse):
     }
     for name, source, partial in zip(edges, sources, partials, strict=True):
         parts[name] = vjp(source, partial)
-    # 两个联合梯度保留相同的答案门控和跨轮路径，均按 Full 的难负例重算。
+    # 两个联合梯度保留相同的作答视图和跨轮路径，均按 Full 的难负例重算。
     loss = stage_c_loss("qa_collab", answer, route, halt, obj)
     upstream = (torch.ones_like(loss), *partials)
     parts["no_route_kl"], = torch.autograd.grad(
@@ -145,7 +141,7 @@ def _sample_gradients(model, sample, params, buffers):
     return info
 
 
-def _statistics(rows):
+def _statistics(rows, parts):
     """以参数梯度向量的内积统计方向，任一向量为零时夹角无定义。"""
     norms = torch.stack([v.norm() for v in rows.values()]).tolist()
     norms = dict(zip(rows, norms, strict=True))
@@ -156,7 +152,7 @@ def _statistics(rows):
         denom = norms[a] * norms[b]
         cosines[f"{a}/{b}"] = max(-1.0, min(1.0, dot / denom)) if denom else None
     delta = rows["full"].clone()
-    for name in _PARTS:
+    for name in parts:
         delta.sub_(rows[name])
     return {
         "norm": norms,
@@ -167,10 +163,14 @@ def _statistics(rows):
 
 def _measure(engine, samples):
     model = engine.model
+    objective = engine.config.training.objective
+    parts = ("direct", "gate") if objective.use_soft_gate else ("direct",)
+    parts += ("latent", "route", "halt", "zero_qa", "zero_lm")
+    names = parts + ("full", "c2", "no_route_kl", "full_dense")
     groups = model.module_parameters()
     params = groups["m1"] + groups["m3"]
     sizes = [p.numel() for p in params]
-    rows = {k: torch.zeros(sum(sizes), device=engine.device, dtype=torch.float32) for k in _ROWS}
+    rows = {k: torch.zeros(sum(sizes), device=engine.device, dtype=torch.float32) for k in names}
     buffers = {
         k: [v.view_as(p) for v, p in zip(row.split(sizes), params, strict=True)]
         for k, row in rows.items()
@@ -195,10 +195,12 @@ def _measure(engine, samples):
         rows[name].add_(rows["zero_qa"]).add_(rows["zero_lm"])
     rows["full_dense"].add_(rows["full"])
     split = sum(p.numel() for p in groups["m1"])
-    return {
-        "control": engine.config.training.objective.attribution_control,
-        "gate_temperature": model.gate_temperature,
+    result = {
+        "control": objective.attribution_control,
         "samples": details,
-        "m1": _statistics({k: row[:split] for k, row in rows.items()}),
-        "m3": _statistics({k: row[split:] for k, row in rows.items()}),
+        "m1": _statistics({k: row[:split] for k, row in rows.items()}, parts),
+        "m3": _statistics({k: row[split:] for k, row in rows.items()}, parts),
     }
+    if objective.use_soft_gate:
+        result["gate_temperature"] = model.gate_temperature
+    return result
