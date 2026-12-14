@@ -2,9 +2,9 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261214 09:37:41 Asia/Shanghai
+最后修订时间：20261214 20:32:04 Asia/Shanghai
 
-Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在四个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
+Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在四个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
 ## 环境与权重
 
@@ -102,6 +102,7 @@ for mode in compressed full_context; do
   python -u -m "$pkg.exp1_collapse_mechanism.step3" "${args[@]}" --gamma 0 1
   python -u -m "$pkg.exp2_shallow_norm_decomp.run" "${args[@]}"
   python -u -m "$pkg.exp3_soft_token_geometry.run" "${args[@]}"
+  python -u -m "$pkg.exp7_unified_xray_probe.run" "${args[@]}" --chunk-size 8192
 done
 ```
 
@@ -110,10 +111,11 @@ done
 | [exp1 生成退化](../../src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/README.md) | Step 1 扫描干扰量，Step 2 逐层读出，Step 3 校准。LCLM 的 `m0` 默认取同题、同来源、零干扰的记忆长度。Step 3 另可传 `--benchmark locomo --levels all`，此时默认 `m0=256` |
 | [exp2 浅层模长分解](../../src/latent_working_memory/v3_3/exploration/exp2_shallow_norm_decomp/README.md) | 测量问题末位的逐层注意力输出、残差与相对零干扰基线的漂移 |
 | [exp3 软槽几何](../../src/latent_working_memory/v3_3/exploration/exp3_soft_token_geometry/README.md) | 按题分折，统计各区域的隐藏状态、归一化表示和 K/V 几何，额外生成 `geometry.json` |
+| [exp7 统一探针](../../src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/README.md) | 每题每条件一次预填和问题前向，按可答题、护栏题分别汇总问题漂移、干扰注意力与跨折 K/V 偏置。压缩模式另统计编码窗内的相位提升 |
 
 诊断按顺序用双换行连接会话，关闭额外特殊标记，按整篇分词的 offset 记录每场正文的左闭右开区间。压缩时 `sink_or_system` 以 `<|memory_start|>` 结尾，`question_suffix` 从 `<|memory_end|>` 开始。`evidence_soft` 与 `distractor_soft` 互斥覆盖中间区域，跨会话共槽优先归证据。纯文本的 `session_token_spans` 和 `session_slot_spans` 保留原始正文区间，四区统计把单独的分隔符归给前一会话。
 
-非零干扰时，压缩模式的 exp1 Step 2、exp2 和 exp3 在 `full` 外增加等长普通文本替换对照 `text`。纯文本只保留 `full`，与 `text` 配对的统计留空。逐次运行的 `plan.json` 记录题号及设置，逐条件的 `condition.json`、`records.jsonl` 保存条件和原始读出。exp1 的 `predictions.jsonl` 可按[子集裁判说明](../../src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/README.md)评分。下列命令在各实验的 `report/` 下生成 `summary.json` 和 `report.md`。
+非零干扰时，压缩模式的 exp1 Step 2、exp2、exp3 和 exp7 在 `full` 外增加等长普通文本替换对照 `text`。纯文本只保留 `full`，与 `text` 配对的统计留空。逐次运行的 `plan.json` 记录题号及设置，逐条件的 `condition.json`、`records.jsonl` 保存条件和原始读出。exp1 的 `predictions.jsonl` 可按[子集裁判说明](../../src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/README.md)评分。下列命令在各实验的 `report/` 下生成 `summary.json` 和 `report.md`。
 
 ```bash
 uv run --frozen python -m "$pkg.exp1_collapse_mechanism.summarize_results" \
@@ -122,7 +124,12 @@ uv run --frozen python -m "$pkg.exp2_shallow_norm_decomp.summarize" \
   --input-root "$out/exp2_shallow_norm_decomp"
 uv run --frozen python -m "$pkg.exp3_soft_token_geometry.summarize" \
   --input-root "$out/exp3_soft_token_geometry"
+uv run --frozen python -m "$pkg.exp7_unified_xray_probe.summarize" \
+  --input-root "$out/exp7_unified_xray_probe" \
+  --exp1-summary "$out/exp1_collapse_mechanism/report/summary.json"
 ```
+
+exp7 可独立运行。省略 `--exp1-summary` 即可只汇总探针指标。默认取题池内全部可答题和对齐文件内全部护栏题，分别用 `--max-questions`、`--max-guards` 限制数量。相同题干的可答题和 `_abs` 护栏题始终同折。`text` 逐会话替换干扰槽，保持槽的绝对位置。编码窗长 1,024 时，4×、8×、16× 的相位周期依次为 256、128、64 个槽，从历史起点计数。`full_context` 无槽位相位。
 
 ## CPU 验证
 

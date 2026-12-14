@@ -1,0 +1,106 @@
+# 20261214_exp7_unified_xray_probe_软上下文统一诊断
+
+创建时间：20261214 20:33:18 Asia/Shanghai
+
+最后修订时间：20261214 20:34:46 Asia/Shanghai
+
+在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
+
+## 运行与汇总
+
+从仓库根目录运行。先按[共用说明](../README.md)准备对齐文件与题池。正式运行复用各方法的 GPU 环境和模型加载入口，权重为 BF16，标准 attention 使用 FlashAttention 2，关闭全局 autocast。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
+export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+pkg=latent_working_memory.v3_3.exploration.exp7_unified_xray_probe
+root=artifacts/v3-3/exploration
+out="$root/exp7_unified_xray_probe"
+
+~/envs/icae-v2/bin/python -u -m "$pkg.run" \
+  --method icae --model-path ~/models/Mistral-7B-Instruct-v0.2 \
+  --checkpoint ~/models/reproductions/icae/mistral_7b_ft_icae.safetensors \
+  --source s --levels 0 all --chunk-size 8192 --output-root "$out"
+
+~/envs/lclm/bin/python -u -m "$pkg.run" \
+  --method lclm --checkpoint ~/models/reproductions/lclm/0.6b-4b-LCLM-8x \
+  --lclm-mode compressed --source s --levels 0 all --output-root "$out"
+
+uv run --frozen python -m "$pkg.summarize" --input-root "$out"
+```
+
+SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解码器目录> --checkpoint <权重目录>`。默认动态压缩，指定 `--ratio` 可固定保留比例。LCLM 纯文本对照使用同一 checkpoint 和 `--lclm-mode full_context`，详见 [LCLM 统一诊断](../../../../../reproductions/lclm/README.md#统一诊断)。
+
+| 参数 | 选择与默认值 |
+|---|---|
+| `--benchmark-data` | 默认 `data/benchmarks/longmemeval`，需要 S 和 Oracle 两份数据 |
+| `--alignment`、`--pools-dir` | 默认分别为 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 和 `pools/` |
+| `--pool-checkpoint` | 可指定共用的可答题池，默认按当前 checkpoint 取题 |
+| `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和护栏题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
+| `--source` | 默认 `s`。`oracle` 使用 Oracle 核心会话与提问日期，两种来源的干扰均来自 S |
+| `--levels` | 干扰会话数 D，可从 `0`、`8`、`all` 中选择，不能重复。默认 `0 all` |
+| `--chunk-size` | 默认 8,192，至少为 1，控制预填、逆 RoPE 与离线偏置打分的块长 |
+| `--output-root` | 默认 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。运行目录已存在时拒绝覆盖，另选题池或子集时请更换输出根目录 |
+
+需要联动 exp1 时运行下列命令。
+
+```bash
+uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
+  --exp1-summary "$root/exp1_collapse_mechanism/report/summary.json"
+```
+
+联动表匹配模型、checkpoint、压缩设置、题池、来源、D 和变体，只读 LongMemEval 时间顺序、无干预的条件。行为表保留 exp1 原有题群和样本数，尤其要留意子集大小与 `text` 替换范围的差异。exp1 按整个干扰区替换，exp7 按会话替换。
+
+## 输入、对照与分折
+
+四区按解码器绝对位置划分为系统前缀 `sink_or_system`、核心历史 `evidence_soft`、干扰历史 `distractor_soft` 和问题后缀 `question_suffix`。护栏题的核心区指对齐的 Oracle 会话，区域名沿用共用协议。记问题后缀末位为 T，位置从 0 开始。
+
+- `full` 使用方法原始输入。非零 D 的压缩模式另测 `text`，将每场干扰的槽替换为该场正文的普通 token embedding，按需截断或循环补齐。边界共槽优先归核心，同区内按会话顺序唯一归属。证据、位置和总长度保持不变。
+- D=0 和 LCLM `full_context` 只测 `full`。每题先取一次 D=0 的各层问题隐态。即使只传 `--levels all` 也会建立基准，仅当所选级别包含 0 时写入该条件的记录。
+- 双折样本外估计（OOS）先把同时入选的 `id` 与 `id_abs` 按题干 ID 排序，整对交替分折。其余可答题、护栏题依次补入该题群较少的折，平局选 Fold 0。
+- 取两折 D=all 全部会话的 SHA-1 集合交集，哈希输入为各轮角色与正文组成的有序对列表，包含核心会话。只从拟合样本中剔除命中交集的干扰会话，原题读出仍覆盖全部位置。D=all 的 `full` 和 `text` 各自按折、层和 KV 头拟合，折内两类题的有效干扰 token 共同估计均值。每题只使用对侧折的均值。对侧无有效样本时四项 OOS 指标均为 `null`。
+
+## 采集与指标
+
+每题每条件只做一次分块原生 prefill 和一次逐层后缀前向。前缀只注册层输入 pre-hook，后缀只拼接当前层的 KV。跨题累计使用 FP64，末位分数和干扰输出投影使用 FP32。离线回填仅需每题每层的 CPU 端 V 均值、平均原始模长和已旋转的 BF16 末位查询，无需再次运行解码器。
+
+### 几何与问题表示
+
+- 每个条件、题群、历史区域仅在 L0 累计一张 Gram 矩阵。`norm_ratio_vs_vocab` 是逐 token 平均 L2 模长之比。中心化后的 Top-16 主子空间与读端词表对应子空间通过 SVD 求平均主夹角，单位为度。`cos_to_l0` 是干扰位置当前层输入残差与原始输入的逐位置平均余弦。
+- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_drift_cosine_mean` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比。基准两项为 1。`l7_over_l6_q_norm` 先逐题取 L7 与 L6 的比，再对题平均。
+- 逆旋转位置编码（RoPE）后，按区域累计 K 的和、平方和与 token 数。全局能量占比为 $\min(1,n\|\bar K\|_F^2/\sum_j\|K_j\|_F^2)$。V 的原始偏置比在每个 KV 头上取均值向量模长与平均原始模长之比，再对头平均。`v_r_bias_debias_mean` 在 FP64 下从该题均值向量中扣除对侧折均值方向上的投影，分母保持不变。
+
+### 末位打分、集中度与位置
+
+令 $L_{h,r}$ 表示头 $h$ 在区域 $r$ 可见位置的 log-sum-exp（LSE）。区域质量 $A_{h,r}=\exp(L_{h,r}-\operatorname{LSE}_{r'}L_{h,r'})$。四区质量分别取头均值。`eff` 为区域头均 LSE 减**区域总位置数**的自然对数，`core_minus_di_eff` 为核心减干扰。干扰区 `jensen_gap` 则从头均 LSE 减去**可见位置数**的自然对数和可见平均 logit。全遮蔽区质量为零，LSE、分布和 Top-10 留空。
+
+`post_o_norm` 将各头对干扰 V 的全序列归一化加权输出拼接后，用当前生效的 `o_proj`（含 LoRA，扣除偏置）投影一次，取 L2 模长。仅偏置打分使用 FP32 的 RoPE 正弦和余弦，将对侧折 K 均值旋转至每个可见干扰位置，再与记录的末位查询做 FP32 缩放点积。按块从同一批分数计算 LSE、均值和原始 Top-10 对应的偏置分数。
+
+集中度和位置指标先在每题每层按 $w_h=A_{h,\mathrm{di}}/\sum_g A_{g,\mathrm{di}}$ 加权，再跨题等权。总干扰质量为零时跳过该观测。
+
+| 指标 | 头内定义与聚合 |
+|---|---|
+| `c1`、`c5`、`c10` | 干扰区内归一化后前 k 个位置的概率之和。可见数不足 k 时取全部 |
+| `delta_lse_drop10` | 逐头计算 $-\ln(\max(1-C_h(10),10^{-12}))$ 再加权 |
+| `n_eff`、`r_eff` | 干扰区内分布的熵取指数，分别报告有效位置数与其占可见数的比例 |
+| `top10_head_jaccard` | 各无序头对的 Top-10 位置集合交并比，以两头质量乘积归一化加权 |
+| `top10_bias_lift`、`top10_residual_lift` | 在原始 Top-10 位置分别求偏置分数、残差分数（原始减偏置）相对各自可见背景均值的平均提升 |
+| `top10_session_boundary_rate`、`top10_mean_rel_distance` | 每头 Top-10 内等权，统计命中所属会话首末位置的比例和距离 $T-j$ 的均值，单位为 token |
+
+ICAE 相位随会话重置，段内周期为 128。LCLM 压缩模式从历史首位置起算，周期为编码窗长除以压缩倍率。SDCC 和 LCLM 纯文本无周期。对每题先按 $w_h$ 合成干扰区内位置分布，各相位分别累计概率质量与该相位占可见干扰位置的比例。`phase_lift` 为两项累计量之比，均匀分布下为 1，无曝光的相位为 `null`。
+
+## 产物与解读
+
+运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。
+
+| 文件 | 内容 |
+|---|---|
+| `plan.json`、`done.json` | 输入配置、题号与题群、折分配、重合会话哈希，以及完成后的题数、条件数、记录数和耗时 |
+| `<source>_d<D>_<variant>/condition.json`、`records.jsonl` | 条件配置与逐题记录。顶层 `session_spans` 与 `regions` 均用解码器绝对位置的左闭右开区间列表。`context` 保留方法元数据，记录编码长度、读端历史长度、实际软槽数和前两者之比。`text` 仅核心区计软槽，纯文本为 0 |
+| `geometry.json` | 词表的 token 数、平均模长和均值向量模长。按条件和题群保存 L0 几何、逐层 K 全局能量占比和相位质量、曝光与提升曲线 |
+
+汇总扫描 `<input-root>` 下已完成的运行，在 `report/` 中写入 `summary.json` 与 `report.md`。按条件、题群保留全层结果，并列出 L0、L1、L2、L4–L6、L7、L8+。同一运行内按题号计算 D=all 的 full − text，以及 full 的 D=all − D=0。只有两侧均有定义的值参与差分。报告正文不变时保留原修订时间。
+
+```bash
+uv run --frozen pytest tests/v3_3/test_exp7_unified_xray_probe.py -q
+```
