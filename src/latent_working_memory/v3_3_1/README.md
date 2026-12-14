@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261214 09:27:41 Asia/Shanghai
+最后修订时间：20261214 15:25:47 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -11,9 +11,9 @@
 | `config.py` | 定义实验配置、阶段校验及 JSON 读写。`model.encoding.mask_type` 选择 `chunk_independent` 或 `chunk_contextualized`。 |
 | `chunking.py` | 统一纯文本切分（`chunk_text`，在 `[min_chunk_tokens, max_chunk_tokens]` 即默认 `[448, 512]` 区间内按句子/换行、词边界、硬切三级回退并保留原文字符区间）与实际混合视图压缩率 `honest_ecr`。 |
 | `modules.py` | M2 汇聚、M3 投影、M4 token 包裹与 ephemeral sink，以及 M6–M9 的 latent token、轮间状态、路由和停机模块。 |
-| `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。ephemeral sink 在局部因果预填后移除。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |
+| `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。等长粗块预填后整批移除 ephemeral sink，沿批维一次拆分 KV，训练时保留视图。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |
 | `model.py` | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
-| `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C GradCache、分布式梯度归约与 checkpoint。 |
+| `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C 全块直接反传与 GradCache 选块重算、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、写入端梯度诊断、SwanLab 和本地逐步指标。 |
 | `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
@@ -81,14 +81,16 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 
 [两组短程对照](scripts/README.md#路由-kl-与全块反传对照)从同一 Stage B 起点训练。两组均保留完整读端损失、Soft Gate、零展开正则和全局梯度裁剪，只改变协同 QA 回传到写入端的方式。
 
-| 设置 | 重算的块 | 写入端接受的 QA 监督 |
+| 设置 | 参与写入端反传的块 | 写入端接受的 QA 监督 |
 | --- | --- | --- |
 | Full | 证据块和完整梯度选出的难负例 | 作答、停机、路由 KL |
 | B · `no_route_kl` | 用当前权重按 Full 规则选块 | 作答和停机，保留答案经门控、跨轮前缀的梯度 |
 | C · `dense` | 所有块 | 作答、停机、路由 KL |
 | C2 · `c2_no_route_grad` | 证据块和直接阅读梯度选出的难负例 | 仅保留直接阅读梯度 |
 
-B 在同一次前向中计算作答与停机对压缩表示的联合梯度，用完整梯度选块后才切换写入梯度。路由 KL 仍参与难负例筛选。C 保持编码批宽 64，独立分块的 QA 写入重算每批最多 16 块，依次累积全部块的梯度。
+B 在同一次前向中计算作答与停机对压缩表示的联合梯度，用完整梯度选块后才切换写入梯度。路由 KL 仍参与难负例筛选。
+
+C（`dense`）的主 QA 和零展开阅读都保留首次编码的计算图，从损失直接反传到全部块，跳过 GradCache 的无梯度预编码和选块重放。双卡配置每批最多编码 64 块，写入端与读取端均使用逐层梯度检查点。反传仍按层重算激活。
 
 [诊断命令](scripts/README.md#c2-暂停与写入端诊断)在固定的两道 `need_expand` 训练题（教师与自主各一）、一道 `no_expand` 题和一条 LM 续写上测量。按 QA 比例和自主采样概率给两道主任务题分配权重，零展开两项均分零展开采样比例。当前配置下，四条样本的权重依次为 0.30、0.30、0.125 和 0.125，另乘各项原损失权重。普通指令不经过写入端。探针未覆盖主 QA 中的免展开样本和带上下文的指令问答，不能据此推算实际训练批次的梯度占比。探针独立于训练微批，保留训练游标、随机流与参数梯度，只用于比较相同样本上的变化。
 

@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261214 09:27:41 Asia/Shanghai
+最后修订时间：20261214 15:25:47 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -382,7 +382,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 #### 路由 KL 与全块反传对照
 
-[实验 B](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_no-route-kl.json)仅去掉路由 KL 对写入端的直接梯度。[实验 C](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense.json)保留全部损失，把协同 QA 的写入端重算扩展到所有块。两组沿用双卡 C2 的批次、起点和调度。以下示例每次运行一组，将 `control` 设为 `no-route-kl` 或 `dense`。
+[实验 B](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_no-route-kl.json)仅去掉路由 KL 对写入端的直接梯度。[实验 C](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense.json)保留全部损失，主 QA 和零展开阅读均通过首次编码的计算图向所有块反传。两组沿用双卡 C2 的批次、起点和调度。以下示例每次运行一组，将 `control` 设为 `no-route-kl` 或 `dense`。
 
 ```bash
 control=no-route-kl

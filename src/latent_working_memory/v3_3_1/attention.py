@@ -102,7 +102,7 @@ def prefill_units(
         mask = hidden.new_full((hidden.size(1), hidden.size(1)), -torch.inf).triu(1)[None, None]
     caches = [[] for _ in units]
     copy_cache = not torch.is_grad_enabled()
-    uniform = copy_cache and len(units) > 1 and len(set(spans)) == 1
+    uniform = len(units) > 1 and len(set(spans)) == 1
     ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
         last = index + 1 == len(decoder.layers)
@@ -131,18 +131,22 @@ def prefill_units(
             else layer_step(hidden)
         )
         if uniform:
-            # 等长粗块整批移除 sink，每层只需两次拷贝，避免逐块启动 CUDA 内核。
+            # 等长粗块整批移除 sink。训练保留视图，推理压紧缓存后释放原存储。
             start, end = spans[0]
-            keys = k_pre[:, :, start:end].contiguous().split(1)
-            values = v[:, :, start:end].contiguous().split(1)
-            for cache, key, value in zip(caches, keys, values, strict=True):
-                cache.append((key, value))
-        else:
-            for row, (start, end) in enumerate(spans):
-                key = k_pre[row : row + 1, :, start:end]
-                value = v[row : row + 1, :, start:end]
-                # 推理时释放 ephemeral sink 和 padding 的底层存储。
-                caches[row].append((key.clone(), value.clone()) if copy_cache else (key, value))
+            k_pre = k_pre.narrow(2, start, end - start)
+            v = v.narrow(2, start, end - start)
+            if copy_cache:
+                k_pre, v = k_pre.contiguous(), v.contiguous()
+        # 一次拆分批维，避免逐行索引的反传为每个块回填整批梯度。
+        for cache, key, value, (start, end) in zip(
+            caches, k_pre.split(1), v.split(1), spans, strict=True,
+        ):
+            if not uniform:
+                key = key.narrow(2, start, end - start)
+                value = value.narrow(2, start, end - start)
+                if copy_cache:
+                    key, value = key.clone(), value.clone()
+            cache.append((key, value))
     return [tuple(layers) for layers in caches]
 
 

@@ -1,4 +1,4 @@
-"""verl 训练引擎；阶段 C 的读取反传和写入重算分开保活。"""
+"""verl 训练引擎，支持 Stage C 全块直接反传和 GradCache 选块重算。"""
 
 from contextlib import contextmanager
 from dataclasses import replace
@@ -19,9 +19,6 @@ from latent_working_memory.runtime import capture_rng, initialize_device, restor
 
 from .config import config_from_dict, config_to_dict
 from .training.samples import ntp_span_indices
-
-
-DENSE_REPLAY_BATCH_SIZE = 16
 
 
 def writer_replay_indices(sample, gradients, objective):
@@ -156,7 +153,8 @@ class TrainingEngine(BaseEngine):
             kind != "qa_collab" or not sample["evidence"]
         ):
             return torch.zeros((), device=self.device)
-        if kind == "general_instruct":
+        # Dense 的主 QA 和零展开都需要全部写入梯度，直接复用首次编码的计算图。
+        if kind == "general_instruct" or objective.attribution_control == "dense":
             loss = self.model.forward_stage_c(sample, metrics=metrics)
             loss.backward()
             return loss.detach()
@@ -197,11 +195,7 @@ class TrainingEngine(BaseEngine):
         if gradients is None:
             return value
 
-        if kind == "qa_collab" and objective.attribution_control == "dense":
-            selected = list(range(len(chunks)))
-            batch_size = min(batch_size, DENSE_REPLAY_BATCH_SIZE)
-        else:
-            selected = writer_replay_indices(sample, gradients, objective)
+        selected = writer_replay_indices(sample, gradients, objective)
         if writer_grad is not None:
             # 难负例始终按本次前向的完整梯度选择，选定后才切换写入端上游。
             gradients = writer_grad

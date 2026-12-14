@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
-from ..engine import DENSE_REPLAY_BATCH_SIZE, writer_replay_indices
+from ..engine import writer_replay_indices
 from ..losses import coarse_diagnostics, stage_c_loss
 from .samples import continuation_sample, lm_chunks, pack_qa
 
@@ -102,8 +102,8 @@ def _replay(model, chunks, indices, upstream, params, buffers, weight):
     """同一重算图上的分项 VJP，共用块集合。一次仅保留一份参数梯度。"""
     width = model.config.compute.encode_batch_size
     if "full_dense" in upstream:
-        # 补算可能覆盖接近 32K 的原文。仅限制遗漏块的批宽，保留训练所选块的重算形状。
-        width = min(width, DENSE_REPLAY_BATCH_SIZE)
+        # 探针保留多组参数梯度，单独限制 Full 遗漏块的补算批宽。
+        width = min(width, 16)
     for start in range(0, len(indices), width):
         batch = indices[start : start + width]
         out = model.encode_chunks([chunks[j] for j in batch])
