@@ -20,6 +20,8 @@ from . import EXPERIMENT_ARTIFACT_ROOT
 
 COHORTS = {"answerable": "可答题", "guard": "护栏题"}
 SOFT_REGIONS = {"evidence_soft": "证据", "distractor_soft": "干扰"}
+SLICE_NAMES = ("L0", "L1", "L2", "L4–L6", "L7", "L8+")
+ARTIFACT_NAMES = ("plan.json", "done.json", "geometry.json", "condition.json", "records.jsonl")
 Q_METRICS = (
     "q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0",
     "q_norm_step_ratio", "q_norm_rel_step_ratio",
@@ -195,13 +197,14 @@ def _cohort(records, geometry=None, baseline=None):
             for region, value in geometry["k_pre_rope_p_global"][str(i)].items():
                 row[f"k_pre_rope_p_global_{region}"] = value
         means.append(row)
-    groups = {"L0": means[:1], "L1": means[1:2], "L2": means[2:3],
-              "L4–L6": means[4:7] if len(means) >= 7 else [], "L7": means[7:8], "L8+": means[8:]}
+    groups = (means[:1], means[1:2], means[2:3], means[4:7] if len(means) >= 7 else [],
+              means[7:8], means[8:])
     return {
         "samples": len(records),
         "max_q_norm_rel_step": _max_rel_step(means) if baseline is None else None,
         "layers": means,
-        "slices": {label: _means(rows) if rows else None for label, rows in groups.items()},
+        "slices": {label: _means(rows) if rows else None
+                   for label, rows in zip(SLICE_NAMES, groups, strict=True)},
     }
 
 
@@ -244,20 +247,21 @@ def _collect_run(root, directory, result):
         })
 
 
-def _exp1_behavior(path, conditions):
-    def key(c):
-        return (
-            c["method"], c["model"], c["checkpoint"], c["compression"], c["ratio"],
-            c.get("lclm_mode"), c.get("pool_checkpoint", c["checkpoint"]),
-            c["source"], c["distractors"], c["variant"],
-        )
+def _behavior_key(c):
+    return (
+        c["method"], c["model"], c["checkpoint"], c["compression"], c["ratio"],
+        c.get("lclm_mode"), c.get("pool_checkpoint", c["checkpoint"]),
+        c["source"], c["distractors"], c["variant"],
+    )
 
-    matching = {key(item["condition"]) for item in conditions.values()}
+
+def _exp1_behavior(path, conditions):
+    matching = {_behavior_key(item["condition"]) for item in conditions.values()}
     behavior = {}
     for name, run in json.loads(Path(path).read_text(encoding="utf-8"))["runs"].items():
         c = run["condition"]
         if (c["benchmark"] != "longmemeval" or c["position"] != "chronological"
-                or c["gamma"] != 0 or c["demean"] or key(c) not in matching):
+                or c["gamma"] != 0 or c["demean"] or _behavior_key(c) not in matching):
             continue
         behavior[name] = {
             "condition": c,
@@ -402,8 +406,21 @@ def _write_report(path, body):
     temporary.replace(path)
 
 
-def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
-    started = perf_counter()
+def artifact_paths(root: Path) -> set[Path]:
+    if root.suffix == ".json" and not root.is_dir():
+        return {root} if root.is_file() else set()
+    report = root / "report"
+    paths = {
+        path for path in root.rglob("*")
+        if path.name in ARTIFACT_NAMES and not path.is_relative_to(report) and path.is_file()
+    }
+    summary = report / "summary.json"
+    if summary.is_file():
+        paths.add(summary)
+    return paths
+
+
+def collect(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None) -> dict:
     root = Path(input_root)
     result = {"conditions": {}, "geometry": {}, "paired": [], "incomplete_runs": [],
               "exp1_behavior": {}}
@@ -412,6 +429,14 @@ def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
         _collect_run(root, directory, result)
     if exp1_summary is not None:
         result["exp1_behavior"] = _exp1_behavior(exp1_summary, result["conditions"])
+    return result
+
+
+def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
+    started = perf_counter()
+    root = Path(input_root)
+    result = collect(root, exp1_summary)
+    if exp1_summary is not None:
         print(f"exp1 行为表 {exp1_summary} | 匹配 {len(result['exp1_behavior'])} 个条件", flush=True)
     output = root / "report"
     output.mkdir(parents=True, exist_ok=True)

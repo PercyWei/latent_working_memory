@@ -1,0 +1,465 @@
+"""用独立的临时产物验证统一探针看板。"""
+
+import ast
+from colorsys import rgb_to_hls
+import json
+from math import log
+import os
+from pathlib import Path
+
+from pyarrow.ipc import open_stream
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from benchmarks.io import write_json, write_jsonl
+from latent_working_memory.dashboard_charts import GROUPED_BAR_CONFIG, LEGEND_TIERS
+from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
+    EXPERIMENT_ARTIFACT_ROOT,
+    dashboard,
+    summarize,
+)
+
+
+ICAE = "longmemeval/icae/tiny-icae/cr4_s"
+LCLM = "longmemeval/lclm/tiny-lclm/full_context_s"
+COHORTS = {"q0": "answerable", "q1": "answerable", "q0_abs": "guard"}
+
+
+def _record(qid, cohort, condition, layers):
+    present = condition["distractors"] != 0
+    end = 22 if present else 6
+    spans = {"0": [[2, 6]]}
+    if present:
+        spans["1"] = [[6, end]]
+    shift = (0.5 if condition["variant"] == "full" else 0.2) + (cohort == "guard")
+    rows = []
+    for i in layers:
+        ratio = 1 + 1.7 * shift if present and i >= 7 else 1
+        di = {
+            "tokens": 16, "eligible_tokens": 16, "head_lse": [log(26) + shift] * 2,
+            "head_mean_logit": [shift + 10 / 16 * log(2)] * 2, "head_c10": [20 / 26] * 2,
+            "head_r_eff": [0.95] * 2, "top10_position": [list(range(6, 16)), list(range(12, 22))],
+            "top10_logit": [[shift + log(2)] * 10] * 2, "top10_bias_logit": [[0.1] * 10] * 2,
+            "head_lse_bias_only": [log(16)] * 2, "head_mean_logit_bias_only": [0.0] * 2,
+            "cos_to_l0": 1 - i / 10, "v_r_bias_raw": 0.7, "v_r_bias_debias_mean": 0.2,
+            "post_o_norm": shift + i,
+        }
+        rows.append({
+            "layer": i, "q_norm": (i + 1) * ratio, "q_norm_ratio_vs_d0": ratio,
+            "q_drift_cosine_mean": 1 - i / 20 if present else 1,
+            "regions": {
+                "sink_or_system": {"tokens": 2, "head_lse": [log(2)] * 2},
+                "evidence_soft": {"tokens": 4, "head_lse": [log(4) + 1] * 2},
+                "distractor_soft": di if present else None,
+                "question_suffix": {"tokens": 2, "head_lse": [log(2)] * 2},
+            },
+        })
+    return {"question_id": qid, "cohort": cohort, "session_spans": spans,
+            "regions": {"question_suffix": [[end, end + 2]]}, "layers": rows}
+
+
+def _geometry(condition, layers, samples):
+    present = condition["distractors"] != 0
+    periodic = condition["method"] == "icae"
+    phases = {}
+    if present and periodic:
+        for i in layers:
+            lift = [0.75] * 8 if i == 7 else [1.0] * 8
+            lift[3] = 2.75 if i == 7 else 1.0
+            phases[str(i)] = {"phase_lift": lift, "phase_mass": [x * samples / 8 for x in lift],
+                              "phase_exposure": [samples / 8] * 8}
+    return {
+        "l0_hidden": {
+            "evidence_soft": {"tokens": samples * 4, "mean_norm": 2, "norm_ratio_vs_vocab": 1,
+                              "subspace_angle_mean_vs_vocab": 30},
+            "distractor_soft": {"tokens": samples * 16, "mean_norm": 3, "norm_ratio_vs_vocab": 1.5,
+                                "subspace_angle_mean_vs_vocab": 45} if present else None,
+        },
+        "k_pre_rope_p_global": {
+            str(i): {"evidence_soft": 0.4, "distractor_soft": 0.5 if present else None} for i in layers
+        },
+        "distractor_phase_lift": {"phase_kind": "icae_segment" if periodic else None,
+                                  "phase_period": 8 if periodic else None, "layers": phases},
+    }
+
+
+@pytest.fixture
+def artifacts(tmp_path):
+    root = tmp_path / "exp7_unified_xray_probe"
+    runs = {}
+    for run, method, compression, depth in ((ICAE, "icae", "cr4", 9), (LCLM, "lclm", "full_context", 1)):
+        directory = root / run
+        settings = {"benchmark": "longmemeval", "source": "s", "method": method, "model": "tiny",
+                    "compression": compression, "checkpoint": f"tiny-{method}", "ratio": None}
+        modes = [(0, "full"), ("all", "full")]
+        if method == "icae":
+            modes.append(("all", "text"))
+        else:
+            settings["lclm_mode"] = "full_context"
+        conditions, geometry = {}, {}
+        for d, variant in modes:
+            name = f"s_d{d}_{variant}"
+            condition = {**settings, "distractors": d, "variant": variant}
+            conditions[name] = condition
+            folder = directory / name
+            folder.mkdir(parents=True)
+            write_json(folder / "condition.json", condition)
+            write_jsonl(folder / "records.jsonl", (
+                _record(qid, cohort, condition, range(depth)) for qid, cohort in COHORTS.items()
+            ))
+            geometry[name] = {cohort: _geometry(condition, range(depth), n)
+                              for cohort, n in (("answerable", 2), ("guard", 1))}
+        write_json(directory / "plan.json", {"cohorts": COHORTS, "conditions": conditions})
+        write_json(directory / "geometry.json", {"vocab_baseline": {"mean_norm": 2}, "conditions": geometry})
+        write_json(directory / "done.json", {"records": len(COHORTS) * len(conditions)})
+        if method == "icae":
+            runs["matched"] = {
+                "condition": dict(conditions["s_dall_full"], step=1, position="chronological",
+                                  gamma=0, demean=False),
+                "cohorts": {
+                    cohort: {"samples": n, "judged_samples": n, "judge_accuracy": acc,
+                             "first_eos_rate": 0.0, "repetition_rate": 0.1, "delta_eos": -1.0,
+                             "refusal_rate": 0.2, "local_token_f1": 0.6}
+                    for cohort, n, acc in (("answerable", 80, 0.8), ("guard", 20, 0.45))
+                },
+            }
+    (root / "unfinished").mkdir()
+    write_json(root / "unfinished/plan.json", {})
+    exp1 = tmp_path / "exp1_collapse_mechanism/report/summary.json"
+    exp1.parent.mkdir(parents=True)
+    write_json(exp1, {"runs": runs})
+    summary_only = tmp_path / "summary-only"
+    (summary_only / "report").mkdir(parents=True)
+    write_json(summary_only / "report/summary.json", summarize.collect(root))
+    return root, exp1, summary_only
+
+
+def test_dashboard_cli():
+    defaults = dashboard.parse_args([])
+    assert defaults.input_root == EXPERIMENT_ARTIFACT_ROOT and defaults.exp1_summary is None
+    args = dashboard.parse_args(["--input-root", "report/summary.json", "--exp1-summary", "exp1.json"])
+    assert (args.input_root, args.exp1_summary) == (Path("report/summary.json"), Path("exp1.json"))
+
+
+def test_collect_is_read_only_and_matches_summarize(artifacts, capsys):
+    root, exp1, _ = artifacts
+    report = root / "report/summary.json"
+    raw = {path for path in root.rglob("*") if path.is_file()}
+    assert summarize.artifact_paths(root) == raw
+    assert summarize.artifact_paths(report) == set()
+    data = summarize.collect(root, exp1)
+    assert not capsys.readouterr().out and not report.parent.exists()
+    assert data["incomplete_runs"] == ["unfinished"]
+    assert data["exp1_behavior"].keys() == {"matched"}
+    assert data == summarize.summarize(root, exp1) == json.loads(report.read_text())
+    assert "匹配 1 个条件" in capsys.readouterr().out
+    write_json(report.parent / "plan.json", {})
+    assert summarize.artifact_paths(root) == raw | {report}
+    assert summarize.artifact_paths(report) == {report}
+
+
+def test_dashboard_prefers_fresh_summary_and_refreshes_on_raw_change(artifacts):
+    root, _, summary_only = artifacts
+    data = dashboard.load_dashboard_data(root)
+    assert data["source"] == "records" and data["exp1_behavior"].keys() == {"matched"}
+    assert not (root / "report").exists()
+    summary = summarize.summarize(root)
+    report = root / "report/summary.json"
+    for path in (root, report, summary_only, summary_only / "report/summary.json"):
+        data = dashboard.load_dashboard_data(path)
+        assert data["source"] == "summary" and data["conditions"] == summary["conditions"]
+        assert data["exp1_behavior"].keys() == {"matched"}
+    assert not json.loads(report.read_text())["exp1_behavior"]
+    raw = root / ICAE / "s_dall_full/records.jsonl"
+    mtime = report.stat().st_mtime_ns
+    os.utime(raw, ns=(mtime, mtime))
+    assert dashboard.load_dashboard_data(root)["source"] == "summary"
+    os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
+    assert dashboard.load_dashboard_data(root)["source"] == "records"
+    assert dashboard.load_dashboard_data(report)["source"] == "summary"
+
+
+def test_dashboard_explicit_exp1_overrides_embedded_and_tracks_changes(artifacts, tmp_path):
+    root, exp1, _ = artifacts
+    summarize.summarize(root, exp1)
+    report = root / "report/summary.json"
+    explicit = tmp_path / "other.json"
+    other = json.loads(exp1.read_text())
+    other["runs"]["matched"]["condition"]["step"] = 123
+    write_json(explicit, other)
+    for path in (report, root):
+        assert dashboard.load_dashboard_data(path, explicit)["exp1_behavior"] == other["runs"]
+    write_json(explicit, {"runs": {}})
+    assert not dashboard.load_dashboard_data(report, explicit)["exp1_behavior"]
+    write_json(exp1, {"runs": {}})
+    assert dashboard.load_dashboard_data(root)["exp1_behavior"].keys() == {"matched"}
+
+
+def _dashboard_app(root):
+    return AppTest.from_string(
+        "from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe.dashboard import main\n"
+        f"main(['--input-root', {str(root)!r}])"
+    ).run()
+
+
+def _widget(widgets, label):
+    return next(widget for widget in widgets if widget.label == label)
+
+
+def _sections(app, *titles):
+    assert not app.exception
+    sections = [
+        element for element in app
+        if element.type == "flex_container" and element.proto.flex_container.border is True
+    ]
+    assert [section.subheader[0].value for section in sections] == list(titles)
+    return sections
+
+
+def _check_log_axis(app, label):
+    _widget(app.checkbox, label).check().run()
+    assert not app.exception
+    lines = [
+        layer["encoding"]["y"] for chart in app.get("vega_lite_chart")
+        for layer in json.loads(chart.proto.spec)["layer"][0].get("layer", [])
+        if layer["mark"]["type"] == "line"
+    ]
+    assert sum(y.get("scale") == {"type": "log"} for y in lines) == 1
+
+
+def _chart_rows(chart, spec):
+    dataset = next(ds for ds in chart.proto.datasets if ds.name == spec["data"]["name"])
+    return open_stream(dataset.data.data).read_all().to_pylist()
+
+
+def test_dashboard_chart_contract(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+    for view in dashboard.VIEWS:
+        _widget(app.sidebar.radio, "看板视图").set_value(view).run()
+        assert not app.exception and app.get("vega_lite_chart")
+        for chart in app.get("vega_lite_chart"):
+            spec = json.loads(chart.proto.spec)
+            assert "横轴" in spec["description"] and "纵轴" in spec["description"]
+            assert spec["config"]["view"]["stroke"] is None
+            plot, legend = spec["layer"]
+            if "phase_slot" in spec["description"]:
+                assert plot["encoding"]["x"]["scale"]["domain"] == list(range(8))
+                assert legend["encoding"]["y"]["datum"] == 1
+                continue
+            layer = next(item for item in plot["layer"] if item["mark"]["type"] != "rule")
+            enc = layer["encoding"]
+            assert enc["x"]["title"] is enc["y"]["title"] is None
+            rows = _chart_rows(chart, spec)
+            domain = enc["color"]["scale"]["domain"]
+            assert set(domain) == {row["序列"] for row in rows}
+            assert all(row["值"] is not None for row in rows)
+            if layer["mark"]["type"] == "bar":
+                assert spec["config"]["bar"] == GROUPED_BAR_CONFIG["bar"]
+                assert enc["x"]["axis"]["gridDash"] == [4, 4]
+                assert enc["xOffset"]["sort"] == domain
+                cap, zero_label = plot["layer"][-2:]
+                assert cap["mark"]["yOffset"] < 0 and cap["encoding"]["y2"] == {"datum": 0}
+                assert zero_label["mark"]["text"] == "0"
+                assert cap["transform"][-1] == zero_label["transform"][-1] == {"filter": 'datum["值"] === 0'}
+                if "四区注意力质量" in spec["description"]:
+                    assert any(row["区域"] == "干扰区" and "D=0" in row["序列"] and row["值"] == 0
+                               for row in rows)
+            if not any("LCLM" in name for name in domain):
+                continue
+            assert domain == sorted(domain, key=lambda s: "LCLM" in s)
+            cells = legend["data"]["values"]
+            assert [cell["序列"] for cell in cells] == domain
+            for tier in range(len(LEGEND_TIERS)):
+                layout = [cell["_legend_tiers"][tier] for cell in cells]
+                widths = [cell["x1"] - cell["x0"] for cell in layout]
+                assert widths == pytest.approx([widths[0]] * len(widths))
+                rows_by_run = [{cell["y0"] for name, cell in zip(domain, layout, strict=True)
+                                if method in name} for method in ("ICAE", "LCLM")]
+                assert rows_by_run[0].isdisjoint(rows_by_run[1])
+
+
+def test_dashboard_styles_and_layer_range(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+
+    def q_styles():
+        assert not app.exception
+        chart = app.get("vega_lite_chart")[-1]
+        spec = json.loads(chart.proto.spec)
+        assert "q_norm" in spec["description"]
+        enc = spec["layer"][0]["layer"][-1]["encoding"]
+        return (enc["strokeDash"]["scale"]["range"], enc["color"]["scale"]["range"],
+                {row["层号"] for row in _chart_rows(chart, spec)})
+
+    dashes, colors, layers = q_styles()
+    assert layers == set(range(9))
+    assert dashes == [[8, 3, 2, 3], [1, 0], [6, 4], [8, 3, 2, 3], [1, 0]]
+    assert len(set(colors)) == 5
+    hls = [rgb_to_hls(*(v / 255 for v in bytes.fromhex(color[1:]))) for color in colors]
+    assert hls[0][0] == pytest.approx(hls[1][0], abs=0.005)
+    assert hls[1][0] == pytest.approx(hls[2][0], abs=0.005)
+    assert hls[1][1] < hls[2][1]
+    _widget(app.sidebar.slider, "层号范围").set_range(4, 6).run()
+    assert q_styles() == (dashes[:3], colors[:3], {4, 5, 6})
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
+    assert not app.exception
+    assert _widget(app.selectbox, "相位层号").options == ["L4", "L5", "L6"]
+
+
+def test_dashboard_overview_separates_cohorts(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+    sections = _sections(app, "实验摘要与跃迁峰值", "H 端：L0 输入几何与全层残差惯性",
+                         "Q 端：问题后缀漂移与相邻层跳变", "exp1 外显行为联动")
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
+    assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS)
+    assert _widget(app.sidebar.radio, "题群").options == ["可答题 (answerable)", "护栏题 (guard)"]
+    assert _widget(app.sidebar.multiselect, "运行").value == [ICAE, LCLM]
+    assert _widget(app.sidebar.multiselect, "干扰与变体").value == [
+        (0, "full"), ("all", "full"), ("all", "text"),
+    ]
+    assert _widget(app.sidebar.slider, "层号范围").value == (0, 8)
+    assert any("unfinished" in warning.value for warning in app.sidebar.warning)
+    overview, behavior = (table.value for table in app.dataframe)
+    assert overview["题数"].tolist() == [2] * 5
+    assert {"L6→L7 · 1.85", "—"} <= set(overview["最大相对 Q 跳变"])
+    assert behavior["题数"].tolist() == [80]
+    _widget(app.sidebar.radio, "题群").set_value("guard").run()
+    assert not app.exception
+    assert app.dataframe[0].value["题数"].tolist() == [1] * 5
+    assert app.dataframe[1].value["题数"].tolist() == [20]
+    _widget(app.sidebar.radio, "题群").set_value("answerable")
+    _check_log_axis(app, "Q 模长使用对数纵轴")
+    assert app.dataframe[0].value["题数"].tolist() == [2] * 5
+
+
+def test_dashboard_macro_contrasts_and_full_context(artifacts):
+    _, _, summary_only = artifacts
+    app = _dashboard_app(summary_only)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
+    sections = _sections(app, "四区注意力质量与有效打分", "干扰区 Jensen 差距、仅偏置打分与 K 全局能量占比",
+                         "同题配对差值（full − text / D=all − D=0）")
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 4, 4]
+    slices = _widget(app.selectbox, "层切片")
+    assert slices.value == "L0" and slices.options == list(summarize.SLICE_NAMES)
+    contrast = _widget(app.selectbox, "配对方向")
+    assert contrast.options == ["D=all：full − text", "full：D=all − D=0"]
+    assert contrast.value == "full_minus_text"
+    full_text = sections[-1].dataframe[0].value
+    n_full_text = len(full_text)
+    assert full_text["层切片"].tolist() == list(summarize.SLICE_NAMES)
+    assert full_text["Δpost_o_norm"].tolist() == pytest.approx([0.3] * n_full_text)
+    slices.select("L7")
+    contrast.select("dall_minus_d0").run()
+    assert not app.exception and _widget(app.selectbox, "层切片").value == "L7"
+    assert len(app.dataframe[0].value) == n_full_text + 1
+    assert app.dataframe[0].value["Δpost_o_norm"].isna().all()
+    _widget(app.selectbox, "配对方向").select("full_minus_text").run()
+    assert not app.exception and len(app.dataframe[0].value) == n_full_text
+    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    assert not app.exception
+    assert _widget(app.selectbox, "配对方向").options == ["full：D=all − D=0"]
+    assert any("full − text" in info.value for info in app.info)
+
+
+def test_dashboard_phase_and_residual_views(artifacts):
+    root, _, _ = artifacts
+    app = _dashboard_app(root)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
+    sections = _sections(app, "干扰区注意力集中度（按干扰质量加权）",
+                         "Top-10 位置归因（偏置 vs 残差、跨头重合与位置特征）",
+                         "周期槽位相位提升（ICAE / LCLM 压缩模式）")
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 4, 1]
+    phase = sections[-1]
+    assert len(phase.selectbox[0].options) == 2 and phase.selectbox[1].value == 7
+    slots = phase.dataframe[0].value
+    assert list(slots.columns) == ["phase_slot", "phase_lift", "phase_mass", "phase_exposure"]
+    assert len(slots) == 8 and slots.iloc[0].tolist() == [3, 2.75, 0.6875, 0.25]
+    phase.selectbox[1].select(1)
+    _check_log_axis(app, "n_eff 使用对数纵轴")
+    assert app.dataframe[0].value["phase_lift"].tolist() == [1.0] * 8
+    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    assert not app.exception
+    assert any("无周期槽位相位数据" in info.value for info in app.info)
+    _widget(app.sidebar.multiselect, "运行").set_value([ICAE, LCLM])
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
+    sections = _sections(app, "V 端静态偏置：原始 vs 双折样本外去均值",
+                         "O 端实际干扰注入强度（post_o_norm）", "切片数值汇总表")
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [2, 2, 0]
+    _check_log_axis(app, "post_o_norm 使用对数纵轴")
+    drops = app.dataframe[0].value["偏置降幅 (raw − debias)"].dropna().tolist()
+    assert drops and drops == pytest.approx([0.5] * len(drops))
+
+
+def test_single_cohort_and_zero_output_on_log_axis(artifacts):
+    _, _, summary_only = artifacts
+    report = summary_only / "report/summary.json"
+    data = json.loads(report.read_text())
+    del data["conditions"][f"{LCLM}/s_d0_full"]
+    data["paired"] = [pair for pair in data["paired"] if pair["target"].startswith(ICAE)]
+    for item in [*data["conditions"].values(), *data["paired"]]:
+        del item["cohorts"]["answerable"]
+    stats = data["conditions"][f"{LCLM}/s_dall_full"]["cohorts"]["guard"]
+    stats["layers"][0]["post_o_norm"] = stats["slices"]["L0"]["post_o_norm"] = 0
+    write_json(report, data)
+
+    app = _dashboard_app(report)
+    assert not app.exception
+    assert _widget(app.sidebar.radio, "题群").options == ["护栏题 (guard)"]
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
+    _check_log_axis(app, "post_o_norm 使用对数纵轴")
+    curve = json.loads(app.get("vega_lite_chart")[2].proto.spec)
+    assert all("LCLM" not in cell["序列"] for cell in curve["layer"][1]["data"]["values"])
+    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    assert not app.exception and not app.sidebar.slider
+    assert any("线性纵轴" in caption.value for caption in app.caption)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
+    assert not app.exception and app.dataframe[0].value["最大相对 Q 跳变"].tolist() == ["—"]
+    assert any("--exp1-summary" in info.value for info in app.info)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
+    assert not app.exception
+    assert any(info.value == "当前筛选下暂无同题配对记录。" for info in app.info)
+
+
+def test_phase_preserves_unexposed_slots_in_128_slot_period(artifacts):
+    _, _, summary_only = artifacts
+    report = summary_only / "report/summary.json"
+    data = json.loads(report.read_text())
+    geometry = data["geometry"][ICAE]["conditions"]["s_dall_full"]["answerable"]
+    lifts = [0.5 + i / 128 for i in range(1, 128)]
+    geometry["distractor_phase_lift"].update(phase_period=128, layers={"0": {
+        "phase_lift": [None, *lifts], "phase_mass": [0, *(v * 2 / 127 for v in lifts)],
+        "phase_exposure": [0] + [2 / 127] * 127,
+    }})
+    write_json(report, data)
+    app = _dashboard_app(report)
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
+    assert not app.exception
+    chart = app.get("vega_lite_chart")[-1]
+    spec = json.loads(chart.proto.spec)
+    x = spec["layer"][0]["encoding"]["x"]
+    assert x["scale"]["domain"] == list(range(128)) and x["axis"]["labelOverlap"] == "greedy"
+    assert [row["phase_slot"] for row in _chart_rows(chart, spec)] == list(range(1, 128))
+    assert app.dataframe[0].value["phase_slot"].tolist() == list(range(127, 117, -1))
+
+
+def test_dashboard_script():
+    script = Path(dashboard.__file__).parent / "scripts/dashboard.sh"
+    assert script.is_file() and os.access(script, os.X_OK)
+    assert "exp7_unified_xray_probe/dashboard.py" in script.read_text()
+
+
+def test_dashboard_has_no_bare_expressions_for_streamlit_magic():
+    tree = ast.parse(Path(dashboard.__file__).read_text(encoding="utf-8"))
+    docstrings = {
+        node.body[0] for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_docstring(node) is not None
+    }
+    unexpected = [
+        (node.lineno, ast.unparse(node)) for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and node not in docstrings
+        and not isinstance(node.value, (ast.Call, ast.Yield, ast.YieldFrom))
+    ]
+    assert not unexpected

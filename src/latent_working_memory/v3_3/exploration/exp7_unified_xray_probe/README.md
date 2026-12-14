@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261214 21:02:00 Asia/Shanghai
+最后修订时间：20261214 21:12:05 Asia/Shanghai
 
 在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
 
@@ -50,6 +50,25 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
 ```
 
 联动表匹配模型、checkpoint、压缩设置、题池、来源、D 和变体，只读 LongMemEval 时间顺序、无干预的条件。行为表保留 exp1 原有题群和样本数，尤其要留意子集大小与 `text` 替换范围的差异。exp1 按整个干扰区替换，exp7 按会话替换。
+
+## 交互式看板
+
+在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。在侧栏分别选择可答题或护栏题，按运行、干扰条件和层号查看 H/Q 跃迁、K 四区竞争与同题差值、Top-10 归因与相位、V/O 偏置与注入强度。
+
+```bash
+dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scripts/dashboard.sh
+"$dashboard"
+```
+
+`--input-root` 可指定实验目录或直接指定 `report/summary.json`。读取目录时，若汇总缺失或原始记录更新，看板在内存中重新汇总。指定文件时直接读取该文件。两种方式都不会写入报告。
+
+```bash
+"$dashboard" --input-root "$out"
+"$dashboard" --input-root "$out/report/summary.json" \
+  --exp1-summary "$root/exp1_collapse_mechanism/report/summary.json"
+```
+
+`--exp1-summary` 可指定 exp1 的行为汇总。省略此参数且当前数据未包含行为结果时，看板自动查找与 exp7 目录同级的 `exp1_collapse_mechanism/report/summary.json`。
 
 ## 输入、对照与分折
 
@@ -114,5 +133,5 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
 汇总扫描 `<input-root>` 下已完成的运行，在 `report/` 中写入 `summary.json` 与 `report.md`。按条件、题群保留全层结果，并列出 L0、L1、L2、L4–L6、L7、L8+。同一运行内按题号计算 D=all 的 full − text，以及 full 的 D=all − D=0。只有两侧均有定义的值参与差分。报告正文不变时保留原修订时间。
 
 ```bash
-uv run --frozen pytest tests/v3_3/test_exp7_unified_xray_probe.py -q
+uv run --frozen pytest tests/v3_3/test_exp7_unified_xray_probe.py tests/v3_3/test_exp7_dashboard.py -q
 ```
