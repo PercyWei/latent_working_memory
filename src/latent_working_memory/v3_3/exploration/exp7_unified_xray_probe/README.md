@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261214 21:40:28 Asia/Shanghai
+最后修订时间：20261214 23:57:13 Asia/Shanghai
 
 在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
 
@@ -28,6 +28,8 @@ out="$root/exp7_unified_xray_probe"
 
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
+
+多卡运行时，将示例中的 `CUDA_VISIBLE_DEVICES=0` 改为 `CUDA_VISIBLE_DEVICES=0,1`，或用逗号列出更多已分配的 GPU，直接启动同一命令，无需 `torchrun`。程序按题池顺序轮转分题，每张参与的卡只加载一次模型。双折 OOS 的划分与卡数无关。主进程在 CPU 上合并各卡的分折 K/V 统计量和分题群几何统计量，各卡再用全局对侧折均值并行回填。输出保留原题序，在浮点误差范围内与单卡结果一致。仅一张可见卡或仅一道题时使用单进程。
 
 SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解码器目录> --checkpoint <权重目录>`。默认动态压缩，指定 `--ratio` 可固定保留比例。LCLM 纯文本对照使用同一 checkpoint 和 `--lclm-mode full_context`，详见 [LCLM 统一诊断](../../../../../reproductions/lclm/README.md#统一诊断)。
 

@@ -2,9 +2,14 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
+from hashlib import blake2s
 import json
 from math import exp, log
+from pathlib import Path
+import signal
 from statistics import fmean
+from subprocess import Popen
+import sys
 
 from peft import LoraConfig, get_peft_model
 import pytest
@@ -30,6 +35,51 @@ DI = "distractor_soft"
 OOS_FIELDS = (
     "v_r_bias_debias_mean", "head_lse_bias_only", "head_mean_logit_bias_only", "top10_bias_logit",
 )
+
+
+@pytest.mark.parametrize("mask,devices", [
+    ("0", ["0"]), (" 3, 1, GPU-abc ", ["3", "1", "GPU-abc"]), ("", []), ("   ", []),
+])
+def test_resolve_devices_from_mask(monkeypatch, mask, devices):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    assert run.resolve_devices() == devices
+
+
+def test_resolve_devices_without_mask(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert run.resolve_devices() == []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 3)
+    assert run.resolve_devices() == ["0", "1", "2"]
+
+
+@pytest.mark.parametrize("mask", ["1, 1", "0,,2", "0, ", ",1"])
+def test_resolve_devices_rejects_invalid_mask(monkeypatch, mask):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    with pytest.raises(ValueError):
+        run.resolve_devices()
+
+
+@pytest.mark.parametrize("key,value", [("WORLD_SIZE", "2"), ("LOCAL_RANK", "0")])
+def test_resolve_devices_rejects_torchrun(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    message = "launch directly with CUDA_VISIBLE_DEVICES, without torchrun"
+    with pytest.raises(ValueError, match=message):
+        run.resolve_devices()
+
+
+@pytest.mark.parametrize("workers,shards", [
+    (1, ["abcdefg"]), (2, ["aceg", "bdf"]), (3, ["adg", "be", "cf"]),
+    (4, ["ae", "bf", "cg", "d"]), (8, list("abcdefg")),
+])
+def test_shard_questions_round_robin(workers, shards):
+    assert run.shard_questions(list("abcdefg"), workers) == [list(ids) for ids in shards]
+
+
+def test_shard_questions_requires_workers():
+    with pytest.raises(ValueError):
+        run.shard_questions(["q"], 0)
 
 
 def test_split_folds_keeps_twins_and_balances_the_two_cohorts_separately():
@@ -270,6 +320,32 @@ def test_offline_both_folds_match_explicit_debias_and_bias_scores():
             assert_close(d["top10_bias_logit"], scores.gather(1, torch.tensor(d["top10_position"])))
 
 
+@torch.inference_mode()
+def test_backfill_oos_with_cpu_loaded_means(tmp_path):
+    lm = make_decoder("mistral", layers=1)
+    prefix, suffix, regions, spans = _inputs(lm)
+    fit = probe.OOSAccumulator()
+    result = probe.analyze_single_step(lm, prefix, suffix, regions, spans, oos_accumulator=fit)
+    row = {"regions": regions, "layers": result["layers"]}
+    reference = deepcopy(row)
+    probe.backfill_oos(lm, reference, result["oos_cache"], fit.means())
+    path = tmp_path / "oos_means.pt"
+    torch.save(fit.means(), path)
+    means = torch.load(path, map_location="cpu", weights_only=True)
+    assert all(t.device.type == "cpu" for t in means[0])
+    if torch.cuda.is_available():
+        lm.cuda()
+    devices = []
+    with lm.model.rotary_emb.register_forward_pre_hook(
+        lambda _, args: devices.append(args[0].device)
+    ):
+        probe.backfill_oos(lm, row, result["oos_cache"], means)
+    assert devices == [lm.device]
+    for field in OOS_FIELDS:
+        assert_close(row["layers"][0]["regions"][DI][field],
+                     reference["layers"][0]["regions"][DI][field])
+
+
 def test_phase_indices_reset_per_icae_session_but_follow_global_lclm_windows():
     ranges = {0: (0, 260), 1: (260, 269), 2: (269, 273)}
     history = SoftHistory(torch.zeros(273, 4), {1: ranges[1]}, [], {
@@ -399,6 +475,135 @@ def _pool(path):
 def _records(directory, name):
     lines = (directory / name / "records.jsonl").read_text().splitlines()
     return {item["question_id"]: item for item in map(strict_json, lines)}
+
+
+class _SessionTokenizer:
+    def encode(self, text, add_special_tokens=False, truncation=False):
+        # 每场仅有三个槽。按整场内容给出三个词表 ID，避免只编码固定的 "Ses"，
+        # 使 text 干扰区的 Top-16 主子空间可以唯一确定。
+        return [4 + b % 25 for b in blake2s(text.encode(), digest_size=3).digest()]
+
+
+def _load_tiny_backend(method, *_):
+    backend = TinyBackend(method)
+    backend.decoder.bfloat16()
+    backend.tokenizer = _SessionTokenizer()
+    return backend
+
+
+def _run_tiny(path, questions=3, guards=2):
+    path.mkdir()
+    run.main(["--method", "icae", "--model-path", "model", "--checkpoint", "tiny",
+              "--max-questions", str(questions), "--max-guards", str(guards), *_pool(path)])
+    return path / "output/longmemeval/icae/tiny/cr4_s"
+
+
+def _assert_json_close(actual, expected):
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            _assert_json_close(actual[key], value)
+    elif isinstance(expected, list):
+        for a, b in zip(actual, expected, strict=True):
+            _assert_json_close(a, b)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, rel=1e-8, abs=1e-8)
+    else:
+        assert actual == expected
+
+
+def test_parallel_workers_match_single_process(tmp_path, monkeypatch):
+    # 只替换子进程中的模型加载，沿用真实的 worker CLI、进程通信和两阶段归并。
+    worker = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_exp7_unified_xray_probe import _load_tiny_backend, run
+run.load_backend = _load_tiny_backend
+run.main()
+"""
+    launched = []
+
+    def launch(command, env):
+        assert command[:4] == [sys.executable, "-u", "-m", run.__name__]
+        assert command[4::2] == ["--worker-dir", "--worker-rank"]
+        assert int(command[-1]) == len(launched)
+        launched.append(env["CUDA_VISIBLE_DEVICES"])
+        return Popen([sys.executable, "-u", "-c", worker, *command[4:]], env=env)
+
+    def snapshot(workers):
+        devices = [str(i) for i in range(workers)]
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(devices))
+        launched.clear()
+        path = tmp_path / str(workers)
+        directory = _run_tiny(path)
+        assert launched == (devices if workers > 1 else [])
+        assert not (directory / ".shards").exists()
+        plan = strict_json((directory / "plan.json").read_text())
+        assert plan["question_ids"] == ["q00", "q01", "q02", "q00_abs", "q01_abs"]
+        assert plan["conditions"].keys() == {"s_d0_full", "s_dall_full", "s_dall_text"}
+        assert plan["dtype"] == "bfloat16" and plan["prefix_attention"] == "eager"
+        if workers > 1:
+            assert plan["devices"] == devices and plan["workers"] == workers
+        else:
+            assert "devices" not in plan and "workers" not in plan
+        done = strict_json((directory / "done.json").read_text())
+        assert (done["questions"], done["conditions"], done["records"]) == (5, 3, 15)
+        assert done["elapsed_seconds"] > 0
+        records = {}
+        for name in plan["conditions"]:
+            lines = (directory / name / "records.jsonl").read_text().splitlines()
+            rows = records[name] = [strict_json(line) for line in lines]
+            assert [row["question_id"] for row in rows] == plan["question_ids"]
+            if name != "s_d0_full":
+                assert all(layer["regions"][DI][field] is not None
+                           for row in rows for layer in row["layers"] for field in OOS_FIELDS)
+        return {
+            "folds": plan["folds"], "overlap_hashes": plan["overlap_hashes"],
+            "records": records, "geometry": strict_json((directory / "geometry.json").read_text()),
+            "summary": summarize.collect(path / "output"),
+        }
+
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    monkeypatch.setattr(run, "load_backend", _load_tiny_backend)
+    reference = snapshot(1)
+    monkeypatch.setattr(run, "load_backend", lambda *_: pytest.fail("coordinator loaded a model"))
+    for workers in (2, 3):
+        _assert_json_close(snapshot(workers), reference)
+
+
+def test_one_question_with_multiple_devices_runs_locally(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(run, "load_backend", _load_tiny_backend)
+    monkeypatch.setattr(run.subprocess, "Popen", lambda *a, **kw: pytest.fail("worker launched"))
+    directory = _run_tiny(tmp_path / "single", questions=1, guards=0)
+    assert not (directory / ".shards").exists()
+    assert strict_json((directory / "done.json").read_text())["records"] == 3
+
+
+@pytest.mark.parametrize("exit_code", [7, 0])
+def test_worker_exit_without_partial_aborts_and_terminates_sibling(tmp_path, monkeypatch, exit_code):
+    children = []
+
+    def launch(command, env):
+        script = ("import time; time.sleep(20)" if command[-1] == "0"
+                  else f"raise SystemExit({exit_code})")
+        child = Popen([sys.executable, "-c", script], env=env)
+        children.append(child)
+        return child
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    with pytest.raises(RuntimeError):
+        _run_tiny(tmp_path / "failed")
+    sibling, failed = children
+    assert failed.returncode == exit_code
+    assert sibling.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    shards = next(tmp_path.rglob(".shards"))
+    plan = strict_json((shards.parent / "plan.json").read_text())
+    assert plan["devices"] == ["0", "1"] and plan["workers"] == 2
+    assert plan["dtype"] is plan["prefix_attention"] is None
+    assert (shards / "abort").is_file()
+    assert not (shards.parent / "done.json").exists()
 
 
 @torch.inference_mode()

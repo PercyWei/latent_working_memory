@@ -59,6 +59,24 @@ class L0HiddenAccumulator:
         self.sum_norm.add_(x.norm(dim=-1).sum())
         self.gram.addmm_(x.T, x)
 
+    def state_dict(self):
+        return {
+            "count": self.count, "sum": self.sum.cpu(),
+            "sum_norm": self.sum_norm.cpu(), "gram": self.gram.cpu(),
+        }
+
+    @classmethod
+    def from_state_dict(cls, state):
+        acc = cls(len(state["sum"]), "cpu")
+        acc.merge_state_(state)
+        return acc
+
+    def merge_state_(self, state):
+        self.count += state["count"]
+        self.sum.add_(state["sum"].to(self.sum))
+        self.sum_norm.add_(state["sum_norm"].to(self.sum_norm))
+        self.gram.add_(state["gram"].to(self.gram))
+
     def centered_basis(self):
         mean = self.sum / self.count
         cov = (self.gram / self.count).addr_(mean, mean, alpha=-1)
@@ -68,7 +86,7 @@ class L0HiddenAccumulator:
     def summary(self, vocab):
         _, vocab_basis, vocab_norm = vocab
         _, basis = self.centered_basis()
-        singular = torch.linalg.svdvals(basis.T @ vocab_basis).clamp(0, 1)
+        singular = torch.linalg.svdvals(basis.T @ vocab_basis.to(basis)).clamp(0, 1)
         norm = float(self.sum_norm / self.count)
         return {
             "tokens": self.count,
@@ -87,7 +105,7 @@ def vocab_baseline(weight, vocab_size=None):
     mean_norm = float(stats.sum_norm / stats.count)
     return {
         "tokens": stats.count, "mean_norm": mean_norm, "mean_vector_norm": float(mean.norm()),
-    }, (mean, basis, mean_norm)
+    }, (mean.cpu(), basis.cpu(), mean_norm)
 
 
 class _KeyEnergy:
@@ -100,15 +118,24 @@ class _KeyEnergy:
         if keys.size(1) == 0:
             return
         x = keys.detach().double()
-        chunk_sum = x.sum(dim=1).cpu()
-        chunk_gram = torch.bmm(x.transpose(1, 2), x).cpu()
+        self.merge_state_({
+            "count": x.size(1), "sum": x.sum(dim=1).cpu(),
+            "gram": torch.bmm(x.transpose(1, 2), x).cpu(),
+        })
+
+    def state_dict(self):
+        return {"count": self.count, "sum": self.sum, "gram": self.gram}
+
+    def merge_state_(self, state):
+        if not state["count"]:
+            return
         if self.count:
-            self.sum.add_(chunk_sum)
-            self.gram.add_(chunk_gram)
+            self.sum.add_(state["sum"])
+            self.gram.add_(state["gram"])
         else:
-            self.sum = chunk_sum
-            self.gram = chunk_gram
-        self.count += x.size(1)
+            self.sum = state["sum"].clone()
+            self.gram = state["gram"].clone()
+        self.count += state["count"]
 
     def mean(self):
         return self.sum / self.count if self.count else None
@@ -147,6 +174,37 @@ class GeometryAccumulator:
         self.phase_kind = phase_kind
         self.phase_period = phase_period
         self.phase = {}
+
+    def state_dict(self):
+        return {
+            "phase_kind": self.phase_kind, "phase_period": self.phase_period,
+            "l0_hidden": {name: acc.state_dict() for name, acc in self.l0_hidden.items()},
+            "keys": {
+                layer: {name: acc.state_dict() for name, acc in regions.items()}
+                for layer, regions in self.keys.items()
+            },
+            "phase": {layer: data.cpu() for layer, data in self.phase.items()},
+        }
+
+    def merge_state_(self, state):
+        phase = state["phase_kind"], state["phase_period"]
+        if self.phase_kind is None and self.phase_period is None:
+            self.phase_kind, self.phase_period = phase
+        elif (self.phase_kind, self.phase_period) != phase:
+            raise ValueError("phase_kind and phase_period must match across shards")
+        for name, hidden in state["l0_hidden"].items():
+            if name in self.l0_hidden:
+                self.l0_hidden[name].merge_state_(hidden)
+            else:
+                self.l0_hidden[name] = L0HiddenAccumulator.from_state_dict(hidden)
+        for layer, regions in state["keys"].items():
+            for name, energy in regions.items():
+                self.keys[layer][name].merge_state_(energy)
+        for layer, data in state["phase"].items():
+            if layer in self.phase:
+                self.phase[layer].add_(data)
+            else:
+                self.phase[layer] = data.clone()
 
     def update_hidden(self, region, vectors):
         if region not in self.l0_hidden:
@@ -205,6 +263,14 @@ class OOSAccumulator:
 
     def __init__(self):
         self.sums = {}
+
+    def state_dict(self):
+        return {i: (k.cpu(), v.cpu(), count) for i, (k, v, count) in self.sums.items()}
+
+    def merge_state_(self, state):
+        for i, (k, v, count) in state.items():
+            prev_k, prev_v, prev_count = self.sums.get(i, (0, 0, 0))
+            self.sums[i] = (prev_k + k, prev_v + v, prev_count + count)
 
     def update(self, layer, keys, values):
         k, v, count = self.sums.get(layer, (0, 0, 0))
@@ -503,5 +569,5 @@ def backfill_oos(decoder, record, oos_cache, means, chunk_size=8192):
             attn = lm.model.layers[index].self_attn
             window = getattr(attn, "sliding_window", lm.config.sliding_window)
             visible = positions if window is None else positions[positions >= end - window]
-            di.update(_bias_scores(lm.model.rotary_emb, mu_k, saved.q_last, attn.scaling,
-                                   visible, di["top10_position"], chunk_size))
+            di.update(_bias_scores(lm.model.rotary_emb, mu_k.to(lm.device), saved.q_last,
+                                   attn.scaling, visible, di["top10_position"], chunk_size))
