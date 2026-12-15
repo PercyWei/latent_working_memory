@@ -133,7 +133,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 
 ### 4. 问题查询状态与层间跃迁（`Q` 端）
 
-- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_cosine_vs_d0` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比（基准两项为 1）。
+- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_cosine_vs_d0` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比；D=0 自身不记录这两项及相对跳变比（置 `null`）。
 - 汇总对所有相邻层（$\ell \ge 1$）逐题计算原始跳变比 `q_norm_step_ratio`（$\bar{H}_Q^{(\ell)} / \bar{H}_Q^{(\ell-1)}$）与相对 D=0 的归一化跳变比 `q_norm_rel_step_ratio`（$\gamma_Q^{(\ell)} / \gamma_Q^{(\ell-1)}$，L0 置 `null`），并自动记录模型无关的峰值相对跳变层摘要 `max_q_norm_rel_step`。
 
 ## 产物与解读

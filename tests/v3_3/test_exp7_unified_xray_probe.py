@@ -592,8 +592,13 @@ run.main()
         hidden = torch.stack([h[0, start:end] for h in states[:-1]])
         if name == "s_d0_full":
             baseline = hidden
-        expected = F.cosine_similarity(hidden, baseline, dim=-1).mean(-1)
-        assert_close([layer["q_cosine_vs_d0"] for layer in records["q00"]["layers"]], expected)
+            assert all(
+                layer["q_cosine_vs_d0"] is None and layer["q_norm_ratio_vs_d0"] is None
+                for layer in records["q00"]["layers"]
+            )
+        else:
+            expected = F.cosine_similarity(hidden, baseline, dim=-1).mean(-1)
+            assert_close([layer["q_cosine_vs_d0"] for layer in records["q00"]["layers"]], expected)
 
 
 class _SessionTokenizer:
@@ -787,7 +792,7 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
             assert record["cohort"] == plan["cohorts"][qid]
             for layer in record["layers"]:
                 if name == "s_d0_full":
-                    assert layer["q_cosine_vs_d0"] == layer["q_norm_ratio_vs_d0"] == 1.0
+                    assert layer["q_cosine_vs_d0"] is None and layer["q_norm_ratio_vs_d0"] is None
                     assert layer["regions"][DI] is None
                 else:
                     assert all(layer["regions"][DI][field] is not None for field in OOS_FIELDS)
@@ -817,6 +822,14 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     conditions = result["conditions"]
     for item in (*conditions.values(), *result["paired"]):
         assert {k: v["samples"] for k, v in item["cohorts"].items()} == counts
+    d0 = conditions[str(directory.relative_to(root) / "s_d0_full")]["cohorts"]["all"]
+    assert d0["max_q_norm_rel_step"] is None
+    assert all(
+        layer["q_cosine_vs_d0"] is None and layer["q_norm_ratio_vs_d0"] is None
+        and layer["q_norm_rel_step_ratio"] is None
+        for layer in d0["layers"]
+    )
+    assert all(layer["q_norm_step_ratio"] is not None for layer in d0["layers"][1:])
     stats = conditions[str(directory.relative_to(root) / "s_dall_full")]["cohorts"]
     for cohort, count in counts.items():
         group = stats[cohort]

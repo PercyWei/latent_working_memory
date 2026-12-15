@@ -358,7 +358,7 @@ def _accumulate_kv(index, keys, values, rotary, chunks, accumulator, oos):
 def _q_metrics(hidden, baseline):
     h = hidden.float()
     norm = float(h.norm(dim=-1).mean())
-    drift, ratio = 1.0, 1.0
+    drift, ratio = None, None
     if baseline is not None:
         ref = baseline.to(h.device)
         drift = float(F.cosine_similarity(h, ref, dim=-1).clamp(-1, 1).mean())

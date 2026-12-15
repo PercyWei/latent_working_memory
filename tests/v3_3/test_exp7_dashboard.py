@@ -45,8 +45,9 @@ def _record(qid, cohort, condition, layers):
             "post_o_norm": shift + i,
         }
         rows.append({
-            "layer": i, "q_norm": (i + 1) * ratio, "q_norm_ratio_vs_d0": ratio,
-            "q_cosine_vs_d0": 1 - i / 20 if present else 1,
+            "layer": i, "q_norm": (i + 1) * ratio,
+            "q_norm_ratio_vs_d0": ratio if present else None,
+            "q_cosine_vs_d0": 1 - i / 20 if present else None,
             "regions": {
                 "sink_or_system": {"tokens": 2, "head_lse": [log(2)] * 2},
                 "evidence_soft": {"tokens": 4, "head_lse": [log(4) + 1] * 2},
@@ -370,9 +371,15 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     assert _widget(app.sidebar.checkbox, "ICAE cr4 · s").help == ICAE
     assert _widget(app.sidebar.slider, "层号范围").value == (0, 8)
     assert any("unfinished" in warning.value for warning in app.sidebar.warning)
+    q_charts = sections[2].get("vega_lite_chart")
+    for idx, chart in enumerate(q_charts):
+        rows = _chart_rows(chart, json.loads(chart.proto.spec))
+        has_d0 = any("D=0" in row["序列"] for row in rows)
+        assert has_d0 == (idx >= 3)
     overview, behavior = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [3] * 5
     assert {"L6→L7 · 2.417", "—"} <= set(overview["最大相对 Q 跳变"])
+    assert set(overview.loc[overview["条件"] == "D=0 · full", "最大相对 Q 跳变"]) == {"—"}
     assert behavior["题群"].tolist() == ["可答题", "不可答题"]
     assert behavior["题数"].tolist() == [80, 20]
     assert behavior["裁判准确率"].tolist() == [0.8, 0.45]
