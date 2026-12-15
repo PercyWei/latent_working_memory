@@ -6,6 +6,7 @@ import json
 from math import log
 import os
 from pathlib import Path
+import shutil
 
 from pyarrow.ipc import open_stream
 import pytest
@@ -204,6 +205,34 @@ def test_dashboard_prefers_fresh_summary_and_refreshes_on_raw_change(artifacts):
     os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
     assert dashboard.load_dashboard_data(root)["source"] == "records"
     assert dashboard.load_dashboard_data(report)["source"] == "summary"
+
+
+def test_dashboard_keeps_fresh_summary_when_incomplete_runs_change(artifacts, monkeypatch):
+    root, _ = artifacts
+    summary = summarize.summarize(root)
+    report = root / "report/summary.json"
+    mtime = report.stat().st_mtime_ns
+    running = root / "running"
+    (running / "s_d0_full").mkdir(parents=True)
+    write_json(running / "plan.json", {})
+    write_json(running / "s_d0_full/condition.json", {})
+    os.utime(running / "plan.json", ns=(mtime, mtime + 2_000_000_000))
+    os.utime(running / "s_d0_full/condition.json", ns=(mtime, mtime + 2_000_000_000))
+
+    monkeypatch.setattr(
+        summarize, "collect", lambda *args, **kwargs: pytest.fail("incomplete run triggered recollection"),
+    )
+    data = dashboard.load_dashboard_data(root)
+    assert data == {"source": "summary", **summary, "incomplete_runs": ["running", "unfinished"]}
+
+    shutil.rmtree(root / "unfinished")
+    data = dashboard.load_dashboard_data(root)
+    assert data == {"source": "summary", **summary, "incomplete_runs": ["running"]}
+
+    monkeypatch.undo()
+    raw = root / ICAE / "s_dall_full/records.jsonl"
+    os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
+    assert dashboard.load_dashboard_data(root)["source"] == "records"
 
 
 def _dashboard_app(root):

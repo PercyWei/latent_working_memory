@@ -62,12 +62,53 @@ def _summary_path(root):
     return root if root.suffix == ".json" and not root.is_dir() else root / "report/summary.json"
 
 
+def _scan_runs(root):
+    report = root / "report"
+    directories = sorted({
+        path.parent for name in ("plan.json", "done.json")
+        for path in root.rglob(name)
+        if not path.is_relative_to(report) and path.is_file()
+    })
+    complete, incomplete = [], []
+    for directory in directories:
+        run = str(directory.relative_to(root))
+        if not all((directory / name).is_file() for name in ("plan.json", "done.json", "geometry.json")):
+            incomplete.append(run)
+            continue
+        try:
+            plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            incomplete.append(run)
+            continue
+        conditions = plan.get("conditions")
+        if not isinstance(conditions, dict) or not all(
+            (directory / name / file).is_file()
+            for name in conditions for file in ("condition.json", "records.jsonl")
+        ):
+            incomplete.append(run)
+            continue
+        complete.append(directory)
+    return complete, incomplete
+
+
 @st.cache_data(show_spinner="正在加载实验数据…", max_entries=4)
 def _load_dashboard_cached(root, signature):
     report = _summary_path(root)
     times = {path: mtime for path, _, mtime in signature}
-    if report in times and times[report] == max(times.values()):
+    if root.suffix == ".json" and not root.is_dir():
         return {"source": "summary", **json.loads(report.read_text(encoding="utf-8"))}
+    if report in times:
+        complete, incomplete = _scan_runs(root)
+        if not complete and not incomplete:
+            return {"source": "summary", **json.loads(report.read_text(encoding="utf-8"))}
+        complete_mtimes = [
+            mtime for path, mtime in times.items()
+            if path != report and any(path.is_relative_to(directory) for directory in complete)
+        ]
+        if not complete_mtimes or times[report] >= max(complete_mtimes):
+            data = json.loads(report.read_text(encoding="utf-8"))
+            if {str(directory.relative_to(root)) for directory in complete} == set(data["geometry"]):
+                return {"source": "summary", **data, "incomplete_runs": incomplete}
     return {"source": "records", **summarize.collect(root)}
 
 
