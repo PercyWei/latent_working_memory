@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 16:05:56 Asia/Shanghai
+最后修订时间：20261215 17:27:20 Asia/Shanghai
 
 exp7 只做单步内部探测，在同一批 LongMemEval 问题上测量输入几何、残差方向、问题区隐态变化和末位注意力。外显生成行为在 [exp1](../exp1_collapse_mechanism/README.md) 中单独评估和查看。
 
@@ -67,7 +67,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 "$dashboard"
 ```
 
-`--input-root` 可指定实验目录或直接指定 `report/summary.json`。读取目录时，若汇总缺失或原始记录更新，看板在内存中重新汇总。指定文件时直接读取该文件。两种方式都不会写入报告。
+`--input-root` 可指定实验目录或直接指定 `report/summary.json`。看板仅读取 `summary.json`，不会在内存中重算原始记录或写入报告。读取目录时，若 `report/summary.json` 缺失则提示先运行 `summarize`；若磁盘上有未完成运行，或已完成运行与 `summary.json` 不同步，仅在侧栏给出提示。
 
 ```bash
 "$dashboard" --input-root "$out"

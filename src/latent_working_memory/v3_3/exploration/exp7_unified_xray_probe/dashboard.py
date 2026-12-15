@@ -69,56 +69,64 @@ def _scan_runs(root):
         for path in root.rglob(name)
         if not path.is_relative_to(report) and path.is_file()
     })
-    complete, incomplete = [], []
+    complete, incomplete = {}, []
     for directory in directories:
         run = str(directory.relative_to(root))
-        if not all((directory / name).is_file() for name in ("plan.json", "done.json", "geometry.json")):
+        meta = [directory / name for name in ("plan.json", "done.json", "geometry.json")]
+        if not all(path.is_file() for path in meta):
             incomplete.append(run)
             continue
         try:
-            plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+            plan = json.loads(meta[0].read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             incomplete.append(run)
             continue
         conditions = plan.get("conditions")
-        if not isinstance(conditions, dict) or not all(
-            (directory / name / file).is_file()
-            for name in conditions for file in ("condition.json", "records.jsonl")
-        ):
+        if not isinstance(conditions, dict):
             incomplete.append(run)
             continue
-        complete.append(directory)
+        files = [
+            directory / name / file
+            for name in conditions for file in ("condition.json", "records.jsonl")
+        ]
+        if not all(path.is_file() for path in files):
+            incomplete.append(run)
+            continue
+        complete[run] = max(path.stat().st_mtime_ns for path in (*meta, *files))
     return complete, incomplete
 
 
-@st.cache_data(show_spinner="正在加载实验数据…", max_entries=4)
-def _load_dashboard_cached(root, signature):
-    report = _summary_path(root)
-    times = {path: mtime for path, _, mtime in signature}
-    if root.suffix == ".json" and not root.is_dir():
-        return {"source": "summary", **json.loads(report.read_text(encoding="utf-8"))}
-    if report in times:
-        complete, incomplete = _scan_runs(root)
-        if not complete and not incomplete:
-            return {"source": "summary", **json.loads(report.read_text(encoding="utf-8"))}
-        complete_mtimes = [
-            mtime for path, mtime in times.items()
-            if path != report and any(path.is_relative_to(directory) for directory in complete)
-        ]
-        if not complete_mtimes or times[report] >= max(complete_mtimes):
-            data = json.loads(report.read_text(encoding="utf-8"))
-            if {str(directory.relative_to(root)) for directory in complete} == set(data["geometry"]):
-                return {"source": "summary", **data, "incomplete_runs": incomplete}
-    return {"source": "records", **summarize.collect(root)}
+@st.cache_data(show_spinner="正在加载汇总数据…", max_entries=4)
+def _load_summary_cached(report_path, size, mtime_ns):
+    return json.loads(Path(report_path).read_text(encoding="utf-8"))
 
 
 def load_dashboard_data(input_root):
     root = Path(input_root).expanduser().resolve()
-    signature = []
-    for path in sorted(summarize.artifact_paths(root)):
-        stat = path.stat()
-        signature.append((path, stat.st_size, stat.st_mtime_ns))
-    return _load_dashboard_cached(root, tuple(signature))
+    report = _summary_path(root)
+    is_json_file = root.suffix == ".json" and not root.is_dir()
+    complete, incomplete = ({}, []) if is_json_file or not root.is_dir() else _scan_runs(root)
+    if not report.is_file():
+        return {
+            "summary_exists": False,
+            "summary_path": str(report),
+            "conditions": {},
+            "geometry": {},
+            "paired": [],
+            "incomplete_runs": incomplete,
+            "stale_runs": sorted(complete),
+        }
+    stat = report.stat()
+    data = dict(_load_summary_cached(str(report), stat.st_size, stat.st_mtime_ns))
+    stale_runs = []
+    if complete or incomplete:
+        summarized = set(data["geometry"])
+        stale_runs = sorted(
+            (set(complete) ^ summarized)
+            | {run for run, mtime in complete.items() if run in summarized and mtime > stat.st_mtime_ns}
+        )
+        data["incomplete_runs"] = incomplete
+    return {**data, "summary_exists": True, "summary_path": str(report), "stale_runs": stale_runs}
 
 
 def _condition_label(option):
@@ -542,18 +550,31 @@ def main(argv=None):
     if st.sidebar.button("刷新数据"):
         st.cache_data.clear()
     data = load_dashboard_data(args.input_root)
-    source = "summary.json" if data["source"] == "summary" else "原始记录"
+    if not data["summary_exists"]:
+        st.sidebar.caption("数据源 · summary.json（缺失）")
+        if data["stale_runs"]:
+            st.sidebar.info("待汇总的已完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["stale_runs"]))
+        if data["incomplete_runs"]:
+            st.sidebar.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
+        st.info(f"未找到汇总文件 `{data['summary_path']}`。看板仅读取 `summary.json`，请先运行 `summarize` 生成汇总。")
+        return
+
     st.sidebar.caption(
-        f"数据源 · {source}  \n"
+        "数据源 · summary.json  \n"
         f"{len(data['geometry'])} 个运行 · {len(data['conditions'])} 个条件"
     )
+    if data["stale_runs"]:
+        st.sidebar.warning(
+            "以下运行与 summary.json 不同步，请运行 `summarize` 更新\n\n"
+            + "\n\n".join(f"`{run}`" for run in data["stale_runs"])
+        )
     if data["incomplete_runs"]:
         st.sidebar.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
     cohorts = [name for name in COHORTS if any(
         name in item["cohorts"] for item in data["conditions"].values()
     )]
     if not cohorts:
-        st.info("当前产物路径下暂无已完成的实验数据。")
+        st.info("当前汇总文件中暂无已完成的实验数据。")
         return
 
     view = st.sidebar.radio("看板视图", VIEWS)

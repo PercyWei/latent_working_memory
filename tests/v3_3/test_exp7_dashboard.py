@@ -188,28 +188,54 @@ def test_collect_is_read_only_and_matches_summarize(artifacts, capsys):
     assert summarize.artifact_paths(report) == {report}
 
 
-def test_dashboard_prefers_fresh_summary_and_refreshes_on_raw_change(artifacts):
+def test_dashboard_reads_summary_only_and_reports_missing_or_stale(artifacts, monkeypatch):
     root, summary_only = artifacts
-    data = dashboard.load_dashboard_data(root)
-    assert data["source"] == "records"
-    assert not (root / "report").exists()
-    summary = summarize.summarize(root)
     report = root / "report/summary.json"
-    for path in (root, report, summary_only, summary_only / "report/summary.json"):
+
+    def fail_collect(*args, **kwargs):
+        pytest.fail("dashboard called summarize.collect")
+
+    monkeypatch.setattr(summarize, "collect", fail_collect)
+    data = dashboard.load_dashboard_data(root)
+    assert data == {
+        "summary_exists": False,
+        "summary_path": str(report),
+        "conditions": {},
+        "geometry": {},
+        "paired": [],
+        "incomplete_runs": ["unfinished"],
+        "stale_runs": sorted((ICAE, LCLM)),
+    }
+    assert not report.parent.exists()
+    app = _dashboard_app(root)
+    assert not app.exception and any("summarize" in info.value for info in app.info)
+
+    monkeypatch.undo()
+    summary = summarize.summarize(root)
+    monkeypatch.setattr(summarize, "collect", fail_collect)
+    standalone = summary_only / "report/summary.json"
+    for path, expected_report in (
+        (root, report), (report, report), (summary_only, standalone), (standalone, standalone),
+    ):
         data = dashboard.load_dashboard_data(path)
-        assert data == {"source": "summary", **summary}
+        assert data == {**summary, "summary_exists": True, "summary_path": str(expected_report), "stale_runs": []}
+
     raw = root / ICAE / "s_dall_full/records.jsonl"
     mtime = report.stat().st_mtime_ns
     os.utime(raw, ns=(mtime, mtime))
-    assert dashboard.load_dashboard_data(root)["source"] == "summary"
+    assert dashboard.load_dashboard_data(root)["stale_runs"] == []
     os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
-    assert dashboard.load_dashboard_data(root)["source"] == "records"
-    assert dashboard.load_dashboard_data(report)["source"] == "summary"
+    data = dashboard.load_dashboard_data(root)
+    assert data["summary_exists"] is True and data["stale_runs"] == [ICAE]
+    assert dashboard.load_dashboard_data(report)["stale_runs"] == []
 
 
-def test_dashboard_keeps_fresh_summary_when_incomplete_runs_change(artifacts, monkeypatch):
+def test_dashboard_tracks_disk_changes_without_recollecting(artifacts, monkeypatch):
     root, _ = artifacts
     summary = summarize.summarize(root)
+    monkeypatch.setattr(
+        summarize, "collect", lambda *args, **kwargs: pytest.fail("dashboard called summarize.collect"),
+    )
     report = root / "report/summary.json"
     mtime = report.stat().st_mtime_ns
     running = root / "running"
@@ -219,20 +245,25 @@ def test_dashboard_keeps_fresh_summary_when_incomplete_runs_change(artifacts, mo
     os.utime(running / "plan.json", ns=(mtime, mtime + 2_000_000_000))
     os.utime(running / "s_d0_full/condition.json", ns=(mtime, mtime + 2_000_000_000))
 
-    monkeypatch.setattr(
-        summarize, "collect", lambda *args, **kwargs: pytest.fail("incomplete run triggered recollection"),
-    )
+    expected = {**summary, "summary_exists": True, "summary_path": str(report), "stale_runs": []}
     data = dashboard.load_dashboard_data(root)
-    assert data == {"source": "summary", **summary, "incomplete_runs": ["running", "unfinished"]}
+    assert data == {**expected, "incomplete_runs": ["running", "unfinished"]}
 
     shutil.rmtree(root / "unfinished")
     data = dashboard.load_dashboard_data(root)
-    assert data == {"source": "summary", **summary, "incomplete_runs": ["running"]}
+    assert data == {**expected, "incomplete_runs": ["running"]}
 
-    monkeypatch.undo()
-    raw = root / ICAE / "s_dall_full/records.jsonl"
-    os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
-    assert dashboard.load_dashboard_data(root)["source"] == "records"
+    new_run = root / "longmemeval/lclm/tiny-lclm/cr8_s"
+    shutil.copytree(root / LCLM, new_run)
+    data = dashboard.load_dashboard_data(root)
+    assert data["summary_exists"] is True
+    assert set(data["geometry"]) == set(summary["geometry"])
+    assert data["stale_runs"] == ["longmemeval/lclm/tiny-lclm/cr8_s"]
+    assert data["incomplete_runs"] == ["running"]
+    app = _dashboard_app(root)
+    assert not app.exception
+    assert any("longmemeval/lclm/tiny-lclm/cr8_s" in warning.value for warning in app.sidebar.warning)
+    assert any("running" in warning.value for warning in app.sidebar.warning)
 
 
 def _dashboard_app(root):
@@ -273,8 +304,8 @@ def _chart_rows(chart, spec):
 
 
 def test_dashboard_chart_contract(artifacts):
-    root, _ = artifacts
-    app = _dashboard_app(root)
+    _, summary_only = artifacts
+    app = _dashboard_app(summary_only)
     for view in dashboard.VIEWS:
         _widget(app.sidebar.radio, "看板视图").set_value(view).run()
         assert not app.exception and app.get("vega_lite_chart")
@@ -324,8 +355,8 @@ def test_dashboard_chart_contract(artifacts):
 
 
 def test_dashboard_styles_and_layer_range(artifacts):
-    root, _ = artifacts
-    app = _dashboard_app(root)
+    _, summary_only = artifacts
+    app = _dashboard_app(summary_only)
 
     def q_styles():
         assert not app.exception
@@ -353,6 +384,7 @@ def test_dashboard_styles_and_layer_range(artifacts):
 
 def test_dashboard_overview_separates_cohorts(artifacts):
     root, _ = artifacts
+    summarize.summarize(root)
     app = _dashboard_app(root)
     sections = _sections(app, "实验摘要", "H 端（历史上下文区）：L0 输入几何与相对 L0 方向余弦",
                          "Q 端（问题区）：相对 D=0 变化与相邻层模长比")
@@ -460,8 +492,8 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
 
 
 def test_dashboard_phase_and_residual_views(artifacts):
-    root, _ = artifacts
-    app = _dashboard_app(root)
+    _, summary_only = artifacts
+    app = _dashboard_app(summary_only)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
     sections = _sections(app, "干扰区注意力集中度（按干扰质量加权）",
                          "Top-10 位置归因（偏置 vs 残差、跨头重合与位置特征）",
