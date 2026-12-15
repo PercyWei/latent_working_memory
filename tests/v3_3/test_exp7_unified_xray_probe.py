@@ -737,7 +737,7 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
             assert pair["cohorts"][cohort]["samples"] == count
             assert pair["cohorts"][cohort]["slices"]["L4–L6"]["q_norm"] == pytest.approx(delta)
     report = root / "report/report.md"
-    assert all(label in report.read_text() for label in ("可答题", "护栏题", "exp1", "Asia/Shanghai"))
+    assert all(label in report.read_text() for label in ("可答题", "不可答题", "exp1", "Asia/Shanghai"))
     modified = report.stat().st_mtime_ns
     assert summarize.summarize(root, exp1) == result
     assert report.stat().st_mtime_ns == modified

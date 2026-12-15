@@ -146,6 +146,29 @@ def test_dashboard_cli():
     assert (args.input_root, args.exp1_summary) == (Path("report/summary.json"), Path("exp1.json"))
 
 
+def test_dashboard_orders_lclm_ratios_numerically():
+    runs = [
+        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
+        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
+    ]
+    data = {"conditions": {}, "geometry": {}}
+    for run, method, comp in runs:
+        data["geometry"][run] = {"vocab_baseline": {"mean_norm": 1.0}, "conditions": {"s_dall_full": {"answerable": {}}}}
+        data["conditions"][f"{run}/s_dall_full"] = {
+            "condition": {"method": method, "compression": comp, "source": "s", "distractors": "all", "variant": "full"},
+            "cohorts": {"answerable": {"samples": 1, "max_q_norm_rel_step": None, "layers": [], "slices": {}}},
+        }
+    entries = dashboard._entries(data, "answerable")
+    assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries] == [
+        ("icae", "cr4"), ("lclm", "cr4"), ("lclm", "cr8"), ("lclm", "cr16"),
+        ("lclm", "full_context"), ("sdcc", "dynamic"),
+    ]
+
+
 def test_collect_is_read_only_and_matches_summarize(artifacts, capsys):
     root, exp1, _ = artifacts
     report = root / "report/summary.json"
@@ -319,7 +342,7 @@ def test_dashboard_overview_separates_cohorts(artifacts):
                          "Q 端：问题后缀漂移与相邻层跳变", "exp1 外显行为联动")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
     assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS)
-    assert _widget(app.sidebar.radio, "题群").options == ["可答题 (answerable)", "护栏题 (guard)"]
+    assert _widget(app.sidebar.radio, "题群").options == ["可答题", "不可答题"]
     assert _widget(app.sidebar.multiselect, "运行").value == [ICAE, LCLM]
     assert _widget(app.sidebar.multiselect, "干扰与变体").value == [
         (0, "full"), ("all", "full"), ("all", "text"),
@@ -420,7 +443,7 @@ def test_single_cohort_and_zero_output_on_log_axis(artifacts):
 
     app = _dashboard_app(report)
     assert not app.exception
-    assert _widget(app.sidebar.radio, "题群").options == ["护栏题 (guard)"]
+    assert _widget(app.sidebar.radio, "题群").options == ["不可答题"]
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
     _check_log_axis(app, "post_o_norm 使用对数纵轴")
     curve = json.loads(app.get("vega_lite_chart")[2].proto.spec)

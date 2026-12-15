@@ -1,4 +1,4 @@
-"""按可答题与护栏题分别汇总统一探针、同题差值及可选的 exp1 行为结果。"""
+"""按可答题与不可答题分别汇总统一探针、同题差值及可选的 exp1 行为结果。"""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -18,7 +18,7 @@ from .. import REGIONS
 from . import EXPERIMENT_ARTIFACT_ROOT
 
 
-COHORTS = {"answerable": "可答题", "guard": "护栏题"}
+COHORTS = {"answerable": "可答题", "guard": "不可答题"}
 SOFT_REGIONS = {"evidence_soft": "证据", "distractor_soft": "干扰"}
 SLICE_NAMES = ("L0", "L1", "L2", "L4–L6", "L7", "L8+")
 ARTIFACT_NAMES = ("plan.json", "done.json", "geometry.json", "condition.json", "records.jsonl")
@@ -309,7 +309,7 @@ def _geometry_report(lines, geometry):
 
 def _report(summary):
     lines = [
-        "可答题与护栏题分别统计。逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
+        "可答题与不可答题分别统计。逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
         "破折号表示没有有效观测。Q 漂移余弦和模长比均以同题 D=0 full 为基准。",
         "",
         "四区依次为系统、证据、干扰和问题后缀。质量取各头平均，eff 为头均 LSE 减区域总长度的"
@@ -338,7 +338,7 @@ def _report(summary):
                 f"相对 D=0 的最大相邻层 Q 模长跳变比为 {_fmt(peak['value'])}，位于 L{peak['layer'] - 1}→L{peak['layer']}。"
                 if peak is not None else "相对 D=0 的最大相邻层 Q 模长跳变比为 —。"
             )
-            lines.extend(("", f"### {COHORTS[name]}（{name}） · {stats['samples']} 题", "", peak_text))
+            lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题", "", peak_text))
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
             _table(lines, ["层", "Q 模长", "Q 漂移余弦", "Q 模长比", "Q 邻层比 / 相对跳变",

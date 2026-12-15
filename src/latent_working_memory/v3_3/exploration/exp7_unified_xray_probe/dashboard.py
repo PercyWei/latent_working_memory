@@ -97,6 +97,17 @@ def _condition_label(option):
     return f"D={option[0]} · {option[1]}"
 
 
+def _run_order_key(run, condition):
+    compression = condition["compression"]
+    if compression.startswith("cr") and compression[2:].isdigit():
+        comp_key = (0, int(compression[2:]), compression)
+    elif compression == "full_context":
+        comp_key = (2, 0, compression)
+    else:
+        comp_key = (1, 0, compression)
+    return (condition["method"], comp_key, condition["source"], run)
+
+
 def _entries(data, cohort):
     entries = []
     for key, item in data["conditions"].items():
@@ -112,7 +123,7 @@ def _entries(data, cohort):
             "geometry": geometry["conditions"][path.name][cohort],
             "vocab_norm": geometry["vocab_baseline"]["mean_norm"],
         })
-    return sorted(entries, key=lambda e: (e["run"], CONDITIONS.index(e["option"])))
+    return sorted(entries, key=lambda e: (_run_order_key(e["run"], e["condition"]), CONDITIONS.index(e["option"])))
 
 
 def _run_labels(entries):
@@ -308,6 +319,8 @@ def _paired(data, runs, cohort, layer_range):
             "condition": data["conditions"][pair["target"]]["condition"],
             "layers": stats["layers"][layer_range[0]:layer_range[1] + 1],
         })
+    run_order = {run: i for i, run in enumerate(runs)}
+    entries.sort(key=lambda e: run_order[e["run"]])
 
     eff = {
         "core_minus_di_eff": "Δ(证据−干扰)", "eff_evidence_soft": "Δ证据",
@@ -524,9 +537,9 @@ def main(argv=None):
         return
 
     view = st.sidebar.radio("看板视图", VIEWS)
-    cohort = st.sidebar.radio("题群", cohorts, format_func=lambda name: f"{COHORTS[name]} ({name})")
+    cohort = st.sidebar.radio("题群", cohorts, format_func=COHORTS.__getitem__)
     entries = _entries(data, cohort)
-    available_runs = sorted({e["run"] for e in entries})
+    available_runs = list(dict.fromkeys(e["run"] for e in entries))
     runs = st.sidebar.multiselect("运行", available_runs, default=available_runs)
     if not runs:
         st.info("请选择至少一个运行。")

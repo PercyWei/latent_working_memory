@@ -161,7 +161,7 @@ def run(args):
     directory.mkdir(parents=True, exist_ok=False)
     pool = pool_path(args.pools_dir, settings.get("pool_checkpoint", checkpoint))
     print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | "
-          f"可答题 {len(answerable_ids)} | 护栏题 {len(guard_ids)}", flush=True)
+          f"可答题 {len(answerable_ids)} | 不可答题 {len(guard_ids)}", flush=True)
     print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)} | "
@@ -476,7 +476,7 @@ def main(argv=None):
     parser.add_argument("--source", choices=["s", "oracle"], default="s")
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--max-questions", type=int, help="仅取题池中的前 N 道可答题")
-    parser.add_argument("--max-guards", type=int, help="取前 N 道护栏题，默认全部，0 表示不取")
+    parser.add_argument("--max-guards", type=int, help="取前 N 道不可答题，默认全部，0 表示不取")
     args = parser.parse_args(argv)
     if len(set(args.levels)) != len(args.levels):
         parser.error("--levels must be distinct")

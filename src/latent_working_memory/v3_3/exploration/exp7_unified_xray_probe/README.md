@@ -2,9 +2,9 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261214 23:57:13 Asia/Shanghai
+最后修订时间：20261215 09:38:00 Asia/Shanghai
 
-在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与护栏题分别汇总、分别配对。**
+在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与不可答题分别汇总、分别配对。**
 
 ## 运行与汇总
 
@@ -38,7 +38,7 @@ SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解�
 | `--benchmark-data` | 默认 `data/benchmarks/longmemeval`，需要 S 和 Oracle 两份数据 |
 | `--alignment`、`--pools-dir` | 默认分别为 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 和 `pools/` |
 | `--pool-checkpoint` | 可指定共用的可答题池，默认按当前 checkpoint 取题 |
-| `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和护栏题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
+| `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和不可答题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
 | `--source` | 默认 `s`。`oracle` 使用 Oracle 核心会话与提问日期，两种来源的干扰均来自 S |
 | `--levels` | 干扰会话数 D，可从 `0`、`8`、`all` 中选择，不能重复。默认 `0 all` |
 | `--chunk-size` | 默认 8,192，至少为 1，控制预填、逆 RoPE 与离线偏置打分的块长 |
@@ -55,7 +55,7 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
 
 ## 交互式看板
 
-在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。在侧栏分别选择可答题或护栏题，按运行、干扰条件和层号查看 H/Q 跃迁、K 四区竞争与同题差值、Top-10 归因与相位、V/O 偏置与注入强度。
+在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。在侧栏分别选择可答题或不可答题，按运行、干扰条件和层号查看 H/Q 跃迁、K 四区竞争与同题差值、Top-10 归因与相位、V/O 偏置与注入强度。
 
 ```bash
 dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scripts/dashboard.sh
@@ -74,11 +74,11 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 
 ## 输入、对照与分折
 
-四区按解码器绝对位置划分为系统前缀 `sink_or_system`、核心历史 `evidence_soft`、干扰历史 `distractor_soft` 和问题后缀 `question_suffix`。护栏题的核心区指对齐的 Oracle 会话，区域名沿用共用协议。记问题后缀末位为 T，位置从 0 开始。
+四区按解码器绝对位置划分为系统前缀 `sink_or_system`、核心历史 `evidence_soft`、干扰历史 `distractor_soft` 和问题后缀 `question_suffix`。不可答题的核心区指对齐的 Oracle 会话，区域名沿用共用协议。记问题后缀末位为 T，位置从 0 开始。
 
 - `full` 使用方法原始输入。非零 D 的压缩模式另测 `text`，将每场干扰的槽替换为该场正文的普通 token embedding，按需截断或循环补齐。边界共槽优先归核心，同区内按会话顺序唯一归属。证据、位置和总长度保持不变。
 - D=0 和 LCLM `full_context` 只测 `full`。每题先取一次 D=0 的各层问题隐态。即使只传 `--levels all` 也会建立基准，仅当所选级别包含 0 时写入该条件的记录。
-- 双折样本外估计（OOS）先把同时入选的 `id` 与 `id_abs` 按题干 ID 排序，整对交替分折。其余可答题、护栏题依次补入该题群较少的折，平局选 Fold 0。
+- 双折样本外估计（OOS）先把同时入选的 `id` 与 `id_abs` 按题干 ID 排序，整对交替分折。其余可答题、不可答题依次补入该题群较少的折，平局选 Fold 0。
 - 取两折 D=all 全部会话的 SHA-1 集合交集，哈希输入为各轮角色与正文组成的有序对列表，包含核心会话。只从拟合样本中剔除命中交集的干扰会话，原题读出仍覆盖全部位置。D=all 的 `full` 和 `text` 各自按折、层和 KV 头拟合，折内两类题的有效干扰 token 共同估计均值。每题只使用对侧折的均值。对侧无有效样本时四项 OOS 指标均为 `null`。
 
 ## 采集与指标
