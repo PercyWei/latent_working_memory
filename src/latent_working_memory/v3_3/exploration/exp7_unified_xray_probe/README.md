@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 10:16:05 Asia/Shanghai
+最后修订时间：20261215 11:07:55 Asia/Shanghai
 
 在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。
 
@@ -26,10 +26,15 @@ out="$root/exp7_unified_xray_probe"
   --method lclm --checkpoint ~/models/reproductions/lclm/0.6b-4b-LCLM-8x \
   --lclm-mode compressed --source s --levels 0 all --output-root "$out"
 
+~/envs/latentpress/bin/python -u -m "$pkg.run" \
+  --method latentpress --model-path ~/models/Qwen3-4B-Instruct-2507 \
+  --checkpoint artifacts/reproductions/latentpress/train/qwen3-4b-cr8 \
+  --enc-window 512 --source s --levels 0 all --output-root "$out"
+
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
-多卡运行时，将示例中的 `CUDA_VISIBLE_DEVICES=0` 改为 `CUDA_VISIBLE_DEVICES=0,1`，或用逗号列出更多已分配的 GPU，直接启动同一命令，无需 `torchrun`。程序按题池顺序轮转分题，每张参与的卡只加载一次模型。双折 OOS 的划分与卡数无关。主进程在 CPU 上合并各卡的分折 K/V 统计量和分题群几何统计量，各卡再用全局对侧折均值并行回填。输出保留原题序，在浮点误差范围内与单卡结果一致。仅一张可见卡或仅一道题时使用单进程。
+多卡运行时，将示例中的 `CUDA_VISIBLE_DEVICES=0` 改为 `CUDA_VISIBLE_DEVICES=0,1`，直接启动同一命令，无需 `torchrun`。程序按题池顺序轮转分题，每张参与的卡只加载一次模型。双折 OOS 的划分与卡数无关。主进程在 CPU 上合并各卡的分折 K/V 统计量和分题群几何统计量，各卡再用全局对侧折均值并行回填。输出保留原题序，在浮点误差范围内与单卡结果一致。仅一张可见卡或仅一道题时使用单进程。
 
 SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解码器目录> --checkpoint <权重目录>`。默认动态压缩，指定 `--ratio` 可固定保留比例。LCLM 纯文本对照使用同一 checkpoint 和 `--lclm-mode full_context`，详见 [LCLM 统一诊断](../../../../../reproductions/lclm/README.md#统一诊断)。
 
@@ -41,6 +46,7 @@ SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解�
 | `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和不可答题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
 | `--source` | 默认 `s`。`oracle` 使用 Oracle 核心会话与提问日期，两种来源的干扰均来自 S |
 | `--levels` | 干扰会话数 D，可从 `0`、`8`、`all` 中选择，不能重复。默认 `0 all` |
+| `--enc-window` | 仅 LatentPress 可用。默认 512，正数须为 checkpoint 压缩倍率的整数倍，0 表示整篇编码。各卡使用相同窗长 |
 | `--chunk-size` | 默认 8,192，至少为 1，控制预填、逆 RoPE 与离线偏置打分的块长 |
 | `--output-root` | 默认 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。运行目录已存在时拒绝覆盖，另选题池或子集时请更换输出根目录 |
 
@@ -112,7 +118,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 | `top10_bias_lift`、`top10_residual_lift` | 在原始 Top-10 位置分别求偏置分数、残差分数（原始减偏置）相对各自可见背景均值的平均提升 |
 | `top10_session_boundary_rate`、`top10_mean_rel_distance` | 每头 Top-10 内等权，统计命中所属会话首末位置的比例和距离 $T-j$ 的均值，单位为 token |
 
-  - **周期槽位相位提升**：ICAE 相位随会话重置，段内周期为 128；LCLM 压缩模式从历史首位置起算，周期为编码窗长除以压缩倍率；SDCC 和 LCLM 纯文本无周期。对每题先按 $w_h$ 合成干扰区内位置分布，各相位分别累计概率质量与该相位占可见干扰位置的比例。`phase_lift` 为两项累计量之比，均匀分布下为 1，无曝光的相位为 `null`。
+  - **周期槽位相位提升**：ICAE 相位随会话重置，段内周期为 128。LCLM 压缩模式和 LatentPress 分窗编码均从历史首槽起算，周期为编码窗长除以压缩倍率。LatentPress 的相位类型为 `latentpress_window`，窗长 512、倍率 8× 时周期为 64 槽。LatentPress 整篇编码、SDCC 和 LCLM 纯文本无周期。对每题先按 $w_h$ 合成干扰区内位置分布，各相位分别累计概率质量与该相位占可见干扰位置的比例。`phase_lift` 为两项累计量之比，均匀分布下为 1，无曝光的相位为 `null`。
 
 ### 3. 信息读出与残差注入（`V / O` 端）
 
@@ -139,5 +145,6 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 汇总扫描 `<input-root>` 下已完成的运行，在 `report/` 中写入 `summary.json` 与 `report.md`。按条件、题群保留全层结果，并列出 L0、L1、L2、L4–L6、L7、L8+。同一运行内按题号计算 D=all 的 full − text，以及 full 的 D=all − D=0。只有两侧均有定义的值参与差分。报告正文不变时保留原修订时间。
 
 ```bash
-uv run --frozen pytest tests/v3_3/test_exp7_unified_xray_probe.py tests/v3_3/test_exp7_dashboard.py -q
+uv run --frozen pytest tests/v3_3/test_exp7_unified_xray_probe.py tests/v3_3/test_exp7_dashboard.py \
+  tests/v3_3/test_latentpress_exploration.py -q
 ```

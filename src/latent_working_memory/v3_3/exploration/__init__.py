@@ -24,7 +24,7 @@ def checkpoint_name(method: str, checkpoint: str | Path) -> str:
     path = Path(checkpoint).expanduser()
     if method == "icae":
         return validate_name(path.stem)
-    if method in {"sdcc", "lclm"}:
+    if method in {"sdcc", "lclm", "latentpress"}:
         return validate_name(path.name)
     raise ValueError(f"unknown diagnostic method: {method}")
 
@@ -43,14 +43,15 @@ def add_longmemeval_pool_args(parser):
 
 
 class DiagnosticParser(argparse.ArgumentParser):
-    """实验 1–3 共用的模型与题池选项。"""
+    """实验 1–3 和 7 共用的模型与题池选项。"""
 
     def __init__(self, description):
         super().__init__(description=description, allow_abbrev=False)
-        self.add_argument("--method", required=True, choices=["icae", "sdcc", "lclm"])
-        self.add_argument("--model-path", type=Path, help="ICAE 和 SDCC 必填，LCLM 自带解码器")
+        self.add_argument("--method", required=True, choices=["icae", "sdcc", "lclm", "latentpress"])
+        self.add_argument("--model-path", type=Path, help="ICAE、SDCC 和 LatentPress 必填，LCLM 自带解码器")
         self.add_argument("--checkpoint", required=True, type=Path)
         self.add_argument("--lclm-mode", choices=["compressed", "full_context"], default="compressed")
+        self.add_argument("--enc-window", type=int, help="LatentPress 编码窗长，默认 512，0 表示整篇编码")
         add_longmemeval_pool_args(self)
         self.add_argument("--pool-checkpoint", help="LongMemEval 可答题池名称，默认使用当前 checkpoint")
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
@@ -64,6 +65,8 @@ class DiagnosticParser(argparse.ArgumentParser):
                 self.error("--lclm-mode full_context requires --method lclm")
         if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
             self.error("--ratio requires SDCC and a retention fraction in (0, 1]")
+        if args.enc_window is not None and (args.method != "latentpress" or args.enc_window < 0):
+            self.error("--enc-window requires --method latentpress and a nonnegative integer")
         return args
 
 
@@ -86,6 +89,16 @@ def diagnostic_settings(args):
             if type(ratio) is not int or ratio < 1:
                 raise ValueError(f"{config}: compression_ratio must be a positive integer")
             compression = f"cr{ratio}"
+    elif args.method == "latentpress":
+        config = args.checkpoint.expanduser() / "config.json"
+        factor = json.loads(config.read_text(encoding="utf-8"))["factor"]
+        if type(factor) is not int or factor < 1:
+            raise ValueError(f"{config}: factor must be a positive integer")
+        enc_window = 512 if args.enc_window is None else args.enc_window
+        if enc_window < 0 or enc_window % factor:
+            raise ValueError("--enc-window must be zero or a positive multiple of factor")
+        settings["enc_window"] = enc_window
+        compression = f"cr{factor}" if enc_window == 512 else f"cr{factor}_w{enc_window}"
     elif args.method == "icae":
         compression = "cr4"
     else:

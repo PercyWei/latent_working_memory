@@ -188,6 +188,7 @@ def run(args):
         "benchmark_data": str(args.benchmark_data), "method": args.method,
         "model_path": str(args.model_path) if args.model_path else None,
         "checkpoint": str(args.checkpoint), "lclm_mode": settings.get("lclm_mode", "compressed"),
+        "enc_window": settings.get("enc_window"),
         "ratio": args.ratio, "chunk_size": args.chunk_size, "settings": settings,
         "conditions": [(d, variant, name) for (d, variant), name in conditions.items()],
         "metadata": metadata, "questions": questions, "cohorts": cohorts, "fold_by_id": fold_by_id,
@@ -201,7 +202,8 @@ def run(args):
         job.update(shards=shards, active_devices=active_devices)
         plan.update(workers=len(active_devices), devices=active_devices)
     else:
-        backend = load_backend(args.method, args.model_path, args.checkpoint, job["lclm_mode"])
+        backend = load_backend(args.method, args.model_path, args.checkpoint,
+                               job["lclm_mode"], job["enc_window"])
         plan.update(_backend_info(backend))
     write_json(directory / "plan.json", plan)
     for name, condition in metadata.items():
@@ -350,7 +352,8 @@ def _run_worker(directory, rank):
     device = job["active_devices"][rank]
     questions = {qid: job["questions"][qid] for qid in shard}
     assemble = _session_assembler(job["benchmark_data"], questions, job["settings"]["source"])
-    backend = load_backend(job["method"], job["model_path"], job["checkpoint"], job["lclm_mode"])
+    backend = load_backend(job["method"], job["model_path"], job["checkpoint"],
+                           job["lclm_mode"], job["enc_window"])
     records, oos, geometry = _scan_shard(backend, shard, assemble, job, started, device)
 
     partial = {

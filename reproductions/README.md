@@ -1,6 +1,6 @@
 # 论文复现
 
-最后修订时间：20261213 16:02:05 Asia/Shanghai
+最后修订时间：20261215 11:09:23 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
@@ -10,6 +10,7 @@
 | AutoCompressors | [autocompressors](autocompressors/README.md) | 官方 Llama-2-7B-6k 摘要向量在 LoCoMo、LongMemEval、QASPER 和 MuSiQue-Ans 上的评估 |
 | SDCC | [sdcc](sdcc/README.md) | 官方 Qwen3-4B 半动态压缩权重在 LoCoMo、LongMemEval、QASPER 和 MuSiQue-Ans 上的评估 |
 | LCLM | [lclm](lclm/README.md) | 4×、8×、16× 压缩及同一解码器的纯文本对照，支持四个公共 QA 评估和 v3.3 诊断 exp1–3 |
+| LatentPress | [latentpress](latentpress/README.md) | sourceqa 单卡训练、全历史均匀软槽压缩、四个公共 QA 评估和 v3.3 诊断 exp1–3、exp7 |
 | C-DIC | [cdic](cdic/README.md) | 多轮记忆、MSC 训练与评估 |
 | LaCT | [lact](lact/README.md) | 760M 模型的 RULER、LoCoMo 和 LongMemEval 评估 |
 | E²-TTT | [e2_ttt](e2_ttt/README.md) | 1.3B 模型的 RULER、SQuAD completion、SWDE、LoCoMo 和 LongMemEval 评估 |
@@ -23,7 +24,7 @@
 | [评估数据准备](20261108_ttt_data_preparation.md) | 三种 TTT 方法的数据规模、下载和构造命令 |
 | [评估环境](20261109_environment_setup.md) | 三种 TTT 方法的依赖版本、环境安装及安装记录 |
 | [复现状态](20261110_ttt_reproduction_status.md) | 正式评估进度、小样本验证结论、数值差异、资源测量及历史 B1 耗时外推 |
-| [setup_eval_env.sh](setup_eval_env.sh) | 安装 ICAE v2、AutoCompressors、SDCC、LCLM、LaCT、E²-TTT 或 In-Place TTT 的独立评估环境 |
+| [setup_eval_env.sh](setup_eval_env.sh) | 安装 ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、LaCT、E²-TTT 或 In-Place TTT 的独立评估环境 |
 | [evaluation_runtime.py](evaluation_runtime.py) | 三方法共用的进程清理、时间、严格 JSON、基础 Git 来源、worker 进度快照与统一展示 |
 | [reporting/](reporting/comparison.py) | 三方法共用的论文对比图表与 HTML 渲染 |
 
@@ -41,6 +42,7 @@
 | `autocompressors` | 3.11 | `~/envs/autocompressors` |
 | `sdcc` | 3.11 | `~/envs/sdcc` |
 | `lclm` | 3.11 | `~/envs/lclm` |
+| `latentpress` | 3.11 | `~/envs/latentpress` |
 | `lact` | 3.11 | `~/envs/lact` |
 | `in_place_ttt` | 3.11 | `~/envs/in_place_ttt` |
 | `e2_ttt` | 3.12 | `~/envs/e2_ttt` |
@@ -61,13 +63,13 @@ source /data/envs/icae-v2/bin/activate
 
 ## 软上下文压缩的 LoCoMo 评估
 
-[ICAE](icae/README.md)、[AutoCompressors](autocompressors/README.md)、[SDCC](sdcc/README.md) 和 [LCLM](lclm/README.md) 均使用官方模型实现。各方法的 README 提供源码、权重、独立环境和评估命令。准备公共数据：
+[ICAE](icae/README.md)、[AutoCompressors](autocompressors/README.md)、[SDCC](sdcc/README.md)、[LCLM](lclm/README.md) 和 [LatentPress](latentpress/README.md) 共用[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。各方法的 README 提供源码、权重、独立环境和评估命令。用以下命令准备数据。
 
 ```bash
 bash benchmarks/scripts/download_benchmarks.sh --benchmark locomo
 ```
 
-四种方法均接入[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。每段对话按时间顺序准备一次共享前缀，再独立回答所属问题；QA 系统提示和问题留在读出端。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `full_context_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
+每段对话按时间顺序准备一次共享前缀，再独立回答所属问题；QA 系统提示和问题留在读出端。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `full_context_locomo`、LatentPress 的 `cr8_w512_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
 
 | 产物 | 内容 |
 |---|---|
@@ -83,17 +85,19 @@ SDCC 在 Qwen3-4B-Instruct-2507 上按整段对话选择 2×、4×、8×、16× 
 
 LCLM 的压缩倍率由各自的 checkpoint 固定。纯文本对照使用相同的解码器和生成词表，记忆位置数等于正文 token 数。两种模式可在[统一诊断](lclm/README.md#统一诊断)中共用题池。
 
+LatentPress 只用连续软槽表示历史。压缩倍率由 checkpoint 固定，`--enc-window` 默认 512，设为 0 时整篇编码。训练、评估和[统一诊断](latentpress/README.md#统一诊断)复用同一个冻结解码器和压缩头。
+
 ## LongMemEval-S 与 Oracle
 
-已接入 LoCoMo 的复现方法，均可通过各自的 `scripts/eval_longmemeval.sh` 评估 S 或 Oracle。先用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longmemeval` 准备数据，并配置裁判 API。脚本生成全部回答后自动评分。ICAE、AutoCompressors、SDCC 和 LCLM 在 checkpoint 下使用默认目录名 `<压缩设置>_longmemeval_s_cleaned` 或 `<压缩设置>_longmemeval_oracle`，可用 `--output-id` 指定完整目录名；用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。三个 TTT 方法续评时须指定原 `--output-id`。各方法 README 给出对应的 checkpoint、评估命令和结果看板入口。[LongMemEval 公共评估协议](../benchmarks/longmemeval/README.md#评估约定)
+已接入 LoCoMo 的复现方法，均可通过各自的 `scripts/eval_longmemeval.sh` 评估 S 或 Oracle。先用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longmemeval` 准备数据，并配置裁判 API。脚本生成全部回答后自动评分。ICAE、AutoCompressors、SDCC、LCLM 和 LatentPress 在 checkpoint 下使用默认目录名 `<压缩设置>_longmemeval_s_cleaned` 或 `<压缩设置>_longmemeval_oracle`，可用 `--output-id` 指定完整目录名；用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。三个 TTT 方法续评时须指定原 `--output-id`。各方法 README 给出对应的 checkpoint、评估命令和结果看板入口。[LongMemEval 公共评估协议](../benchmarks/longmemeval/README.md#评估约定)
 
 ## QASPER
 
-ICAE v2、AutoCompressors、SDCC 和 LCLM 通过各自的 `scripts/eval_qasper.sh` 评估 QASPER test，可与 Full-context 比较。预测和 Answer F1 默认保存到 `<output-root>/eval/<checkpoint_name>/<压缩设置>_qasper_test/`；`--output-id` 可替换最后一级目录名。用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。[评估入口](../benchmarks/README.md#公共-qasper-评估) · [QASPER 公共评估协议](../benchmarks/qasper/README.md#评估约定)
+ICAE v2、AutoCompressors、SDCC、LCLM 和 LatentPress 通过各自的 `scripts/eval_qasper.sh` 评估 QASPER test，可与 Full-context 比较。预测和 Answer F1 默认保存到 `<output-root>/eval/<checkpoint_name>/<压缩设置>_qasper_test/`；`--output-id` 可替换最后一级目录名。用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。[评估入口](../benchmarks/README.md#公共-qasper-评估) · [QASPER 公共评估协议](../benchmarks/qasper/README.md#评估约定)
 
 ## MuSiQue-Ans
 
-四种压缩方法通过各自的 `scripts/eval_musique.sh` 评估完整 dev，按总体和跳数汇总 Answer F1、EM。结果默认写入 `<output-root>/eval/<checkpoint_name>/<压缩设置>_musique_dev/`。用 `--output-id` 可指定末级目录，用相同命令加 `--resume` 可续评。[评估入口](../benchmarks/README.md#公共-musique-评估) · [MuSiQue 评估协议](../benchmarks/musique/README.md#评估约定) · [公共看板](../benchmarks/musique/README.md#跨运行比较)
+五种压缩方法通过各自的 `scripts/eval_musique.sh` 评估完整 dev，按总体和跳数汇总 Answer F1、EM。结果默认写入 `<output-root>/eval/<checkpoint_name>/<压缩设置>_musique_dev/`。用 `--output-id` 可指定末级目录，用相同命令加 `--resume` 可续评。[评估入口](../benchmarks/README.md#公共-musique-评估) · [MuSiQue 评估协议](../benchmarks/musique/README.md#评估约定) · [公共看板](../benchmarks/musique/README.md#跨运行比较)
 
 ## TTT 模型评估
 
@@ -139,7 +143,7 @@ LaCT 的来源目录为 `source/lact/`、`source/flame/`；E²-TTT 为 `source/e
 
 ## Benchmark 结果看板
 
-各方法通过 `scripts/dashboard.sh` 在当前激活的方法环境中启动看板。ICAE、AutoCompressors、SDCC 和 LCLM 的 `--output-dir` 接收一个或多个 `<output-root>/eval/<checkpoint_name>/`，可连续列出目录或重复指定该参数。每个任务直接列出两级复选框，默认全部选中。每个 checkpoint 下始终列出各运行的 `output_id` 和已选数量。子项可单独勾选。全选时点击 checkpoint 可清空该组，只选部分或未选时点击可全选。[checkpoint 看板入口](../benchmarks/checkpoint_dashboard.py)
+各方法通过 `scripts/dashboard.sh` 在当前激活的方法环境中启动看板。ICAE、AutoCompressors、SDCC、LCLM 和 LatentPress 的 `--output-dir` 接收一个或多个 `<output-root>/eval/<checkpoint_name>/`，可连续列出目录或重复指定该参数。每个任务直接列出两级复选框，默认全部选中。每个 checkpoint 下始终列出各运行的 `output_id` 和已选数量。子项可单独勾选。全选时点击 checkpoint 可清空该组，只选部分或未选时点击可全选。[checkpoint 看板入口](../benchmarks/checkpoint_dashboard.py)
 
 ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序、压缩参数数值升序和 `output_id` 自然序排列。每个 checkpoint 使用一种色系。看板按全部输入目录、全部任务中的不同压缩设置预先分配深浅，参数从小到大对应从深到浅的等距色阶，只有一种设置时使用中等明度。同一 checkpoint 和设置跨任务同色，筛选时颜色保持固定。柱图按核心指标分组，顶部图例列出所选运行，柱顶显示百分比分数。详细统计、LoCoMo 记忆用量和逐题回答随选择同步更新。清空某个任务的选择后，该任务显示选择提示。[多目录命令示例](icae/README.md#32-结果展示)
 

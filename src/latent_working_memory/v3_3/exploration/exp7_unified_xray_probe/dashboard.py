@@ -100,8 +100,9 @@ def _condition_label(option):
 
 def _run_order_key(run, condition):
     compression = condition["compression"]
-    if compression.startswith("cr") and compression[2:].isdigit():
-        comp_key = (0, int(compression[2:]), compression)
+    ratio = compression.partition("_w")[0]
+    if ratio.startswith("cr") and ratio[2:].isdigit():
+        comp_key = (0, int(ratio[2:]), compression)
     elif compression == "full_context":
         comp_key = (2, 0, compression)
     else:
@@ -424,7 +425,8 @@ def _phase(entries, layer_range):
         if layers:
             choices[entry["label"]] = (entry, phase, layers)
     if not choices:
-        st.info("当前选中条件无周期槽位相位数据（SDCC 与 LCLM full_context 无固定槽位周期）。")
+        st.info("当前选中条件无周期槽位相位数据。SDCC、LCLM full_context 和整篇编码的 LatentPress "
+                "均无固定槽位周期。")
         return
 
     left, right = st.columns([2, 1])
@@ -495,7 +497,10 @@ def _micro(entries, layer_range):
             _chart("Top-10 会话边界命中率", entries, {"top10_session_boundary_rate": ""}, pct=True)
         with right:
             _chart("Top-10 相对问题末位距离 (T − j) · token", entries, {"top10_mean_rel_distance": ""})
-    with dashboard_section("周期槽位相位提升（ICAE / LCLM 压缩模式）"):
+    methods = {entry["condition"]["method"] for entry in entries}
+    sources = {"icae": "ICAE", "lclm": "LCLM 压缩模式", "latentpress": "LatentPress 分窗"}
+    labels = " / ".join(label for method, label in sources.items() if method in methods)
+    with dashboard_section(f"周期槽位相位提升（{labels}）" if labels else "周期槽位相位提升"):
         _phase(entries, layer_range)
 
 

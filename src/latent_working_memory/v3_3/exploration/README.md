@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261214 20:32:04 Asia/Shanghai
+最后修订时间：20261215 11:07:55 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入构造、探针和题池管理代码。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -19,7 +19,7 @@
 | 模块 | 职责 |
 |---|---|
 | `__init__.py` | 定义四个物理区域，解析模型和目录名，读取并校验 LongMemEval 对齐文件与题池 |
-| `backends.py` | 加载 ICAE、SDCC 和 LCLM，封装各自的编码与解码协议 |
+| `backends.py` | 加载 ICAE、SDCC、LCLM 和 LatentPress，封装各自的编码与解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
 | `build_subset.py` | 对齐 Oracle 与 S 的全部题目，生成共用护栏与干扰顺序，按 checkpoint 分层抽取可答题，按来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
@@ -28,9 +28,13 @@
 
 ## exp1–3 和 exp7 的模型与题池
 
-`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE 和 SDCC 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
+`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE、SDCC 和 LatentPress 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
 
-LongMemEval 默认读取当前 checkpoint 的可答题池。ICAE 取权重文件名去掉扩展名，SDCC 和 LCLM 取 checkpoint 目录名。用 `--pool-checkpoint <名称>` 可让不同模型共用指定题池，运行目录仍按实际 checkpoint 与压缩设置命名。
+`--method latentpress` 从 `--checkpoint` 目录的 `config.json` 读取压缩倍率 `factor`。全部历史在拼接后统一分词，每组 `factor` 个 token 产生一个软槽，末组不足时右侧补零。仅此方法接受 `--enc-window`，默认 512，正数须为 `factor` 的整数倍，0 表示整篇编码。默认窗长的诊断目录使用 `cr<factor>`，其他窗长使用 `cr<factor>_w<enc_window>`。例如 8× 整篇编码对应 `cr8_w0`。[LatentPress 训练、题池与诊断命令](../../../../reproductions/latentpress/README.md#统一诊断)
+
+LatentPress 的 `full` 条件将完整软槽序列放在系统前缀和问题后缀之间。存在干扰时，exp1 Step 2、exp2、exp3 和 exp7 另测 `text`，仅将干扰槽等长替换为普通文本嵌入。核心与干扰会话的共用边界槽归核心。
+
+LongMemEval 默认读取当前 checkpoint 的可答题池。ICAE 取权重文件名去掉扩展名，SDCC、LCLM 和 LatentPress 取 checkpoint 目录名。用 `--pool-checkpoint <名称>` 可让不同模型共用指定题池，运行目录仍按实际 checkpoint 与压缩设置命名。
 
 ## 构造 LongMemEval 对齐文件与题池
 

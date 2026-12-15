@@ -43,6 +43,10 @@ def run_identity(summary):
             values, setting = (1, 0), "full_context"
         else:
             values, setting = (0, settings["compression_ratio"]), f"cr{settings['compression_ratio']}"
+    elif method == "latentpress":
+        checkpoint = settings["checkpoint"]
+        values = (settings["factor"], settings["enc_window"])
+        setting = f"cr{values[0]}_w{values[1]}"
     elif method in ("lact", "e2-ttt"):
         checkpoint = settings["checkpoint"]
         values, setting = (), ""

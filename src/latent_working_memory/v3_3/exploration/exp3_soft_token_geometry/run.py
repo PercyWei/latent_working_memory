@@ -240,7 +240,7 @@ def run(args):
           flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)}", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           settings.get("lclm_mode", "compressed"))
+                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"))
     decoder = backend.decoder
     lm = _lm(decoder)
     embed = decoder.get_input_embeddings()

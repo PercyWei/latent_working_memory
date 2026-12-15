@@ -89,7 +89,7 @@ def _output(args, settings, data_dir, ids):
         "data_dir": str(data_dir.resolve()),
         "question_ids": ids,
         "dtype": "bfloat16",
-        "prefix_attention": "flash_attention_2",
+        "prefix_attention": "flash_attention_2" if torch.cuda.is_available() else "eager",
         "autocast": False,
     }
     return RunOutput(run / settings["checkpoint"] / name, plan)
@@ -202,7 +202,8 @@ def run_longmemeval(args):
     elif args.source == "oracle" and "all" in levels and args.position == "chronological":
         source_levels.append(("s", ["all"]))
     output = _output(args, settings, data, ids)
-    backend = load_backend(args.method, args.model_path, args.checkpoint, args.lclm_mode)
+    backend = load_backend(args.method, args.model_path, args.checkpoint,
+                           args.lclm_mode, settings.get("enc_window"))
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):
             entry = alignment["questions"][qid]
@@ -253,7 +254,8 @@ def run_locomo(args):
     data = args.benchmark_data or Path("data/benchmarks/locomo")
     samples = load_samples("locomo", data)
     output = _output(args, settings, data, [s.id for s in samples])
-    backend = load_backend(args.method, args.model_path, args.checkpoint, args.lclm_mode)
+    backend = load_backend(args.method, args.model_path, args.checkpoint,
+                           args.lclm_mode, settings.get("enc_window"))
     m0 = args.m0 or (128 if args.method == "icae" else 256)
     with torch.autocast("cuda", enabled=False):
         for group in conversations(samples):

@@ -48,7 +48,7 @@ def run(args):
         "question_ids": ids,
         "conditions": metadata,
         "dtype": "bfloat16",
-        "prefix_attention": "flash_attention_2",
+        "prefix_attention": "flash_attention_2" if torch.cuda.is_available() else "eager",
         "autocast": False,
     })
     for name, condition in metadata.items():
@@ -62,7 +62,7 @@ def run(args):
     print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           settings.get("lclm_mode", "compressed"))
+                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"))
     levels = [0, *dict.fromkeys(distractors for distractors, _ in conditions if distractors != 0)]
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):

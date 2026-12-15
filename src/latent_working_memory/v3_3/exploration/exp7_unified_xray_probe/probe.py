@@ -24,12 +24,13 @@ def distractor_phase_indices(history, session_spans, regions):
     meta = history.metadata
     if "session_encoder_tokens" in meta:
         kind, period = "icae_segment", 128
-    elif meta.get("mode") == "compressed":
+    elif meta.get("mode") in {"compressed", "simple"}:
         window, ratio = meta.get("encoder_window_size"), meta.get("compression_ratio")
         if (type(window) is not int or type(ratio) is not int
                 or window < 1 or ratio < 1 or window % ratio):
             return None, None, None
-        kind, period = "lclm_window", window // ratio
+        kind = "latentpress_window" if meta["mode"] == "simple" else "lclm_window"
+        period = window // ratio
     else:
         return None, None, None
 

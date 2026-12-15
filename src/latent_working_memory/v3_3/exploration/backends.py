@@ -1,4 +1,4 @@
-"""ICAE-ft 逐场缓存、SDCC 整篇双向编码及 LCLM 压缩与纯文本诊断。"""
+"""ICAE-ft、SDCC、LCLM 与 LatentPress 的历史编码和读端输入。"""
 
 from contextlib import nullcontext
 from importlib import import_module
@@ -218,8 +218,54 @@ class LCLMBackend:
         return assemble_input(history, sink, suffix, embed, control)
 
 
-def load_backend(method, model_path, checkpoint, lclm_mode="compressed"):
-    if method not in {"icae", "sdcc", "lclm"}:
+class LatentPressBackend:
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.decoder = adapter.decoder
+        self.tokenizer = adapter.tokenizer
+        self.eos_id = self.tokenizer.eos_token_id
+        self.vocab_size = None
+        self.special_ids = set(self.tokenizer.all_special_ids)
+
+    def read_mode(self):
+        return nullcontext()
+
+    @torch.inference_mode()
+    def encode(self, sessions, order, core, cache, ratio=None):
+        if ratio is not None:
+            raise ValueError("LatentPress compression factor is fixed by the checkpoint")
+        ids, bodies = session_tokenization(self.tokenizer, [sessions[i] for i in order])
+        slots = self.adapter.encode_history_ids(ids)
+        factor = self.adapter.factor
+        if len(slots) != (len(ids) + factor - 1) // factor:
+            raise ValueError("LatentPress slot count disagrees with its pooling geometry")
+        # 满窗均在池化组边界结束，只有整篇的最后一组可能需要右侧补零。
+        ranges = session_slot_spans(bodies, len(ids), factor, left_padded=False)
+        spans = dict(zip(order, ranges, strict=True))
+        token_spans = dict(zip(order, bodies, strict=True))
+        distractor_ids = [i for key, (a, b) in token_spans.items() if key not in core
+                          for i in ids[a:b] if i not in self.special_ids]
+        metadata = {
+            "memory_tokens": len(slots), "encoder_tokens": len(ids),
+            "compression_ratio": factor, "encoder_window_size": self.adapter.enc_window,
+            "mode": "simple", "session_token_spans": token_spans, "session_slot_spans": spans,
+        }
+        return SoftHistory(slots, {k: spans[k] for k in order if k in core},
+                           distractor_ids, metadata)
+
+    @torch.inference_mode()
+    def prepare(self, history, question_prompt, max_new_tokens, control=False):
+        sink_ids = self.adapter.prefix_ids
+        prefix_length = len(sink_ids) + len(history.slots)
+        suffix_ids = self.adapter.question_ids(prefix_length, question_prompt, max_new_tokens)
+        embed = self.decoder.get_input_embeddings()
+        sink = embed(torch.tensor(sink_ids, device=self.decoder.device))
+        suffix = embed(torch.tensor(suffix_ids, device=self.decoder.device))
+        return assemble_input(history, sink, suffix, embed, control)
+
+
+def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None):
+    if method not in {"icae", "sdcc", "lclm", "latentpress"}:
         raise ValueError(f"unknown diagnostic method: {method}")
     checkpoint = Path(checkpoint).expanduser()
     # 各方法使用独立的 GPU 复现环境，按所选方法加载原生模型。
@@ -228,6 +274,10 @@ def load_backend(method, model_path, checkpoint, lclm_mode="compressed"):
         settings = model.checkpoint_settings(checkpoint, lclm_mode)
         return LCLMBackend(model.load_adapter(settings))
     model_path = Path(model_path).expanduser()
+    if method == "latentpress":
+        window = 512 if enc_window is None else enc_window
+        settings = model.checkpoint_settings(model_path, checkpoint, window)
+        return LatentPressBackend(model.load_adapter(settings))
     if method == "icae":
         return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", 4, 128))
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
