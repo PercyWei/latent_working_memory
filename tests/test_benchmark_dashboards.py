@@ -51,7 +51,7 @@ def test_executable_dashboard_scripts(directory, entry):
     "benchmarks/dashboard_data", "benchmarks/comparison_runs", "benchmarks/dashboard_ui",
     "benchmarks/comparison_dashboard", "benchmarks/checkpoint_dashboard",
     "benchmarks/locomo/dashboard", "benchmarks/ruler_dashboard",
-    "src/latent_working_memory/full_context/dashboard",
+    "src/latent_working_memory/dashboard_sidebar", "src/latent_working_memory/full_context/dashboard",
 ])
 def test_no_bare_expressions_for_streamlit_magic(module):
     tree = ast.parse((ROOT / f"{module}.py").read_text(encoding="utf-8"))

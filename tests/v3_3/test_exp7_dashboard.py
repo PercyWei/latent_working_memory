@@ -13,6 +13,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from benchmarks.io import write_json, write_jsonl
+from latent_working_memory import dashboard_sidebar
 from latent_working_memory.dashboard_charts import GROUPED_BAR_CONFIG, LEGEND_TIERS
 from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
     EXPERIMENT_ARTIFACT_ROOT,
@@ -209,6 +210,9 @@ def test_dashboard_reads_summary_only_and_reports_missing_or_stale(artifacts, mo
     assert not report.parent.exists()
     app = _dashboard_app(root)
     assert not app.exception and any("summarize" in info.value for info in app.info)
+    assert app.sidebar.caption[0].value == "数据源 · summary.json（缺失）"
+    assert ICAE in app.sidebar.info[0].value and LCLM in app.sidebar.info[0].value
+    assert "unfinished" in app.sidebar.warning[0].value
 
     monkeypatch.undo()
     summary = summarize.summarize(root)
@@ -280,7 +284,7 @@ def _widget(widgets, label):
 def _sections(app, *titles):
     assert not app.exception
     sections = [
-        element for element in app
+        element for element in app.main
         if element.type == "flex_container" and element.proto.flex_container.border is True
     ]
     assert [section.subheader[0].value for section in sections] == list(titles)
@@ -301,6 +305,70 @@ def _check_log_axis(app, label):
 def _chart_rows(chart, spec):
     dataset = next(ds for ds in chart.proto.datasets if ds.name == spec["data"]["name"])
     return open_stream(dataset.data.data).read_all().to_pylist()
+
+
+def test_sidebar_bordered_cards_and_collapsible_method_groups(artifacts):
+    _, summary_only = artifacts
+    report = summary_only / "report/summary.json"
+    data = json.loads(report.read_text())
+    compressed = "longmemeval/lclm/tiny-lclm/cr4_s"
+    data["geometry"][compressed] = data["geometry"][LCLM]
+    for name in ("s_d0_full", "s_dall_full"):
+        item = data["conditions"][f"{LCLM}/{name}"]
+        data["conditions"][f"{compressed}/{name}"] = {
+            **item, "condition": {**item["condition"], "compression": "cr4", "lclm_mode": "compressed", "ratio": 4},
+        }
+    write_json(report, data)
+    app = _dashboard_app(report)
+
+    def box(label):
+        return _widget(app.sidebar.checkbox, label)
+
+    assert not app.exception
+    cards = [
+        element for element in app.sidebar
+        if element.type == "flex_container" and element.proto.flex_container.border
+    ]
+    assert [card.markdown[0].value for card in cards] == [
+        "**数据概览**", "**看板视图**", "**题群**", "**运行**", "**干扰与变体**", "**层号范围**",
+    ]
+    assert cards[0].caption[0].value == "数据源 · summary.json  \n3 个运行 · 7 个条件"
+    assert "unfinished" in cards[0].warning[0].value
+    assert cards[0].button[0].label == "刷新数据"
+    for card, prefix in ((cards[3], "exp7-run"), (cards[4], "option")):
+        assert card.button(key=f"{prefix}-select-all").label == "全选"
+        assert card.button(key=f"{prefix}-clear-all").label == "清空"
+    assert all(button.proto.type == "tertiary" for button in app.sidebar.button)
+    assert [cb.label for cb in cards[3].checkbox] == ["ICAE cr4 · s", "**LCLM**（2/2）"]
+    assert cards[3].caption[0].value == "当前选中 · 3 / 3 个运行"
+    toggle = "exp7-run-toggle:lclm"
+    assert app.sidebar.button(key=toggle).label == "▸"
+    box("**LCLM**（2/2）").uncheck().run()
+    assert not app.exception and set(app.dataframe[0].value["运行"]) == {ICAE}
+    box("**LCLM**（0/2）").check().run()
+    assert not app.exception and set(app.dataframe[0].value["运行"]) == {ICAE, LCLM, compressed}
+
+    app.sidebar.button(key=toggle).click().run()
+    assert app.sidebar.button(key=toggle).label == "▾"
+    assert box("cr4 · s").help == compressed and box("full_context · s").help == LCLM
+    box("cr4 · s").uncheck().run()
+    assert not box("**LCLM**（1/2）").value
+    app.sidebar.button(key=toggle).click().run()
+    assert app.sidebar.button(key=toggle).label == "▸"
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
+    app.sidebar.button(key=toggle).click().run()
+    assert not app.exception and not box("**LCLM**（1/2）").value
+    assert not box("cr4 · s").value and box("full_context · s").value
+
+    app.sidebar.button(key="option-clear-all").click().run()
+    assert not app.exception and app.main.info[0].value == "请勾选至少一个干扰与变体条件。"
+    app.sidebar.button(key="option-select-all").click().run()
+    assert not app.exception and app.get("vega_lite_chart") and not box("cr4 · s").value
+    assert all(box(label).value for label in ("D=0 · full", "D=all · full", "D=all · text"))
+    app.sidebar.button(key="exp7-run-clear-all").click().run()
+    assert not app.exception and app.main.info[0].value == "请勾选至少一个运行。"
+    app.sidebar.button(key="exp7-run-select-all").click().run()
+    assert not app.exception and app.get("vega_lite_chart") and all(cb.value for cb in app.sidebar.checkbox)
 
 
 def test_dashboard_chart_contract(artifacts):
@@ -591,8 +659,9 @@ def test_dashboard_script():
     assert "exp7_unified_xray_probe/dashboard.py" in script.read_text()
 
 
-def test_dashboard_has_no_bare_expressions_for_streamlit_magic():
-    tree = ast.parse(Path(dashboard.__file__).read_text(encoding="utf-8"))
+@pytest.mark.parametrize("module", [dashboard, dashboard_sidebar])
+def test_dashboard_has_no_bare_expressions_for_streamlit_magic(module):
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     docstrings = {
         node.body[0] for node in ast.walk(tree)
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))

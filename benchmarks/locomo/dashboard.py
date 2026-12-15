@@ -110,7 +110,7 @@ def run_dashboard(method, title, render_results=None, argv=None, qasper=False):
         return
     overview.caption(f"运行 · {directory.name}  \n已加载 · {len(choices)} 个任务 · "
                      + " / ".join(labels[key] for key in choices))
-    view = sidebar_view_card()
+    view = sidebar_view_card(VIEWS)
     if len(choices) > 1:
         with st.sidebar.container(border=True):
             st.markdown("**评估任务**")

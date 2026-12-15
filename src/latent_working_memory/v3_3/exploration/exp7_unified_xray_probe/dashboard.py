@@ -15,6 +15,12 @@ from latent_working_memory.dashboard_charts import (
     reference_rule_layer,
     render_vega_chart,
 )
+from latent_working_memory.dashboard_sidebar import (
+    sidebar_checkbox_card,
+    sidebar_grouped_selector,
+    sidebar_overview_card,
+    sidebar_view_card,
+)
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     _hex,
@@ -176,14 +182,12 @@ def _run_labels(entries):
     return {run: label if counts[label] == 1 else run for run, label in labels.items()}
 
 
-def _sidebar_checkboxes(title, options, key_prefix, label_fn=str, help_fn=None):
-    st.sidebar.markdown(f"**{title}**")
-    selected = []
-    for option in options:
-        tooltip = help_fn(option) if help_fn is not None else None
-        if st.sidebar.checkbox(label_fn(option), value=True, key=f"{key_prefix}:{option}", help=tooltip):
-            selected.append(option)
-    return selected
+def _method_label(method):
+    return {"full_context": "Full-context", "latentpress": "LatentPress"}.get(method, method.upper())
+
+
+def _run_child_label(run, label, method):
+    return label if label == run else label.removeprefix(f"{method.upper()} ")
 
 
 def _series_color(c, metric=0):
@@ -547,29 +551,28 @@ def main(argv=None):
     args = parse_args(argv)
     st.set_page_config(page_title="exp7 · 软上下文统一诊断", layout="wide")
     st.title("exp7 · 软上下文统一诊断")
-    if st.sidebar.button("刷新数据"):
-        st.cache_data.clear()
+    overview = sidebar_overview_card()
     data = load_dashboard_data(args.input_root)
     if not data["summary_exists"]:
-        st.sidebar.caption("数据源 · summary.json（缺失）")
+        overview.caption("数据源 · summary.json（缺失）")
         if data["stale_runs"]:
-            st.sidebar.info("待汇总的已完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["stale_runs"]))
+            overview.info("待汇总的已完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["stale_runs"]))
         if data["incomplete_runs"]:
-            st.sidebar.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
+            overview.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
         st.info(f"未找到汇总文件 `{data['summary_path']}`。看板仅读取 `summary.json`，请先运行 `summarize` 生成汇总。")
         return
 
-    st.sidebar.caption(
+    overview.caption(
         "数据源 · summary.json  \n"
         f"{len(data['geometry'])} 个运行 · {len(data['conditions'])} 个条件"
     )
     if data["stale_runs"]:
-        st.sidebar.warning(
+        overview.warning(
             "以下运行与 summary.json 不同步，请运行 `summarize` 更新\n\n"
             + "\n\n".join(f"`{run}`" for run in data["stale_runs"])
         )
     if data["incomplete_runs"]:
-        st.sidebar.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
+        overview.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
     cohorts = [name for name in COHORTS if any(
         name in item["cohorts"] for item in data["conditions"].values()
     )]
@@ -577,17 +580,23 @@ def main(argv=None):
         st.info("当前汇总文件中暂无已完成的实验数据。")
         return
 
-    view = st.sidebar.radio("看板视图", VIEWS)
-    cohort = st.sidebar.radio("题群", cohorts, format_func=COHORTS.__getitem__)
+    view = sidebar_view_card(VIEWS, label="看板视图")
+    cohort = sidebar_view_card(cohorts, label="题群", format_func=COHORTS.__getitem__)
     entries = _entries(data, cohort)
-    available_runs = list(dict.fromkeys(e["run"] for e in entries))
+    run_methods = {e["run"]: e["condition"]["method"] for e in entries}
+    available_runs = list(run_methods)
     run_labels = _run_labels(entries)
-    runs = _sidebar_checkboxes(
-        "运行",
-        available_runs,
-        key_prefix="run",
-        label_fn=run_labels.__getitem__,
+    runs = sidebar_grouped_selector(
+        items=available_runs,
+        title="运行",
+        group_key_fn=run_methods.__getitem__,
+        group_label_fn=_method_label,
+        item_label_fn=run_labels.__getitem__,
+        child_label_fn=lambda run: _run_child_label(run, run_labels[run], run_methods[run]),
+        key_fn=lambda run: f"run:{run}",
         help_fn=lambda run: None if run_labels[run] == run else run,
+        key_prefix="exp7-run",
+        footer_fn=lambda chosen: f"当前选中 · {len(chosen)} / {len(available_runs)} 个运行",
     )
     if not runs:
         st.info("请勾选至少一个运行。")
@@ -595,13 +604,17 @@ def main(argv=None):
     entries = [e for e in entries if e["run"] in runs]
     labels = _run_labels(entries)
     options = [option for option in CONDITIONS if any(e["option"] == option for e in entries)]
-    selected = _sidebar_checkboxes("干扰与变体", options, key_prefix="option", label_fn=_condition_label)
+    selected = sidebar_checkbox_card("干扰与变体", options, "option", _condition_label, bulk_actions=True)
     entries = [e for e in entries if e["option"] in selected]
     if not entries:
         st.info("请勾选至少一个干扰与变体条件。")
         return
     last = max(e["layers"][-1]["layer"] for e in entries)
-    layer_range = st.sidebar.slider("层号范围", 0, last, (0, last), format="L%d") if last else (0, 0)
+    layer_range = (0, 0)
+    if last > 0:
+        with st.sidebar.container(border=True):
+            st.markdown("**层号范围**")
+            layer_range = st.slider("层号范围", 0, last, (0, last), format="L%d", label_visibility="collapsed")
     for entry in entries:
         label = _condition_label(entry["option"])
         entry["label"] = f"{labels[entry['run']]} · {label}" if len(runs) > 1 else label

@@ -153,7 +153,7 @@ def run_dashboard(method, title, render_memory=None, argv=None):
     tasks = [task for task in task_labels if any(task in cfg["runs"] for cfg in configs)]
     total = sum(len(cfg["runs"]) for cfg in configs)
     overview.caption(f"已加载 · {len(tasks)} 个任务 · {total} 份结果")
-    view = sidebar_view_card()
+    view = sidebar_view_card(VIEWS)
     if len(tasks) > 1:
         tasks = sidebar_checkbox_card("评估任务", tasks, "checkpoint-task", task_labels.__getitem__)
         if not tasks:
