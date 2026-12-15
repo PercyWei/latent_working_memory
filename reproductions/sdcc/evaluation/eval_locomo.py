@@ -5,7 +5,7 @@ from pathlib import Path
 
 from benchmarks.locomo.evaluate import add_evaluation_arguments, run_evaluation
 from .locomo_adapter import summarize_metrics
-from .model import add_arguments, configuration, load_adapter
+from .model import add_arguments, configuration, load_adapter, setting_output_name
 
 
 def main(argv=None):
@@ -15,10 +15,9 @@ def main(argv=None):
     add_arguments(parser)
     args = parser.parse_args(argv)
     settings = configuration(parser, args)
-    scale_label = str(args.compress_ratio_scale).removesuffix(".0")
     return run_evaluation(args, "sdcc", settings, load_adapter,
                           checkpoint_name=Path(settings["checkpoint"]).name,
-                          output_name=f"scale{scale_label}",
+                          output_name=setting_output_name(settings),
                           summarize_method=summarize_metrics)
 
 

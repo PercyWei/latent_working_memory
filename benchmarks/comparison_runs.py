@@ -37,8 +37,14 @@ def run_identity(summary):
         setting = f"seg{values[0]}"
     elif method == "sdcc":
         checkpoint = settings["checkpoint"]
-        values = (settings["compress_ratio_scale"],)
-        setting = f"scale{values[0]:g}"
+        if settings.get("ratio") is None:
+            scale = settings["compress_ratio_scale"]
+            values = (0, scale)
+            setting = f"scale{scale:g}"
+        else:
+            ratio = settings["ratio"]
+            values = (1, round(1 / ratio), -ratio)
+            setting = f"ratio{ratio:g}"
     elif method == "lclm":
         checkpoint = settings["checkpoint"]
         if settings["mode"] == "full_context":

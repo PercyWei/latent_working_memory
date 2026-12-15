@@ -15,11 +15,14 @@ def show_memory(runs):
         label = run["label"]
         summary = run["summary"]
         settings = summary["settings"]
+        ratio = settings.get("ratio")
         memory = summary["method_metrics"]
         overview.append({
             "运行": label,
             "基座": Path(settings["model_path"]).name,
-            "压缩偏移": settings["compress_ratio_scale"],
+            "压缩偏移": settings["compress_ratio_scale"] if ratio is None else None,
+            "固定保留比例 (%)": 100 * ratio if ratio is not None else None,
+            "预填充分块 (token)": settings.get("prefill_chunk_size"),
             "平均记忆 token 数": memory["mean_memory_tokens"],
             "平均保留比例 (%)": 100 * memory["mean_retention_ratio"],
         })
@@ -27,7 +30,7 @@ def show_memory(runs):
             conversations.append({
                 "运行": label,
                 "对话": conversation_id,
-                "选中档位": f"{stats['compression_factor']}×",
+                "压缩倍率": f"{stats['compression_factor']}×",
                 "正文 token 数": stats["context_tokens"],
                 "记忆 token 数": stats["memory_tokens"],
                 "保留比例 (%)": 100 * stats["memory_tokens"] / stats["context_tokens"],
@@ -35,9 +38,10 @@ def show_memory(runs):
 
     render_memory_section(
         "LoCoMo 记忆用量",
-        "保留比例为每段对话的记忆 token 数除以正文 token 数，表中均值按对话等权计算。选中档位表示池化窗口大小。",
-        overview, conversations, details_label="各段对话的压缩档位与记忆用量",
+        "固定保留比例为设定值。实际保留比例为记忆 token 数除以正文 token 数，均值按对话等权计算。压缩倍率表示池化窗口大小。",
+        overview, conversations, details_label="各段对话的压缩倍率与记忆用量",
         overview_config={
+            "固定保留比例 (%)": st.column_config.NumberColumn(format="%.2f%%"),
             "平均记忆 token 数": st.column_config.NumberColumn(format="%.1f"),
             "平均保留比例 (%)": st.column_config.NumberColumn(format="%.2f%%"),
         },
