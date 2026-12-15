@@ -440,14 +440,15 @@ def show_runs(runs):
 
 
 def _sidebar_checkboxes(title, options, key_prefix, label_fn):
-    st.sidebar.markdown(f"**{title}**")
-    return [
-        option for option in options
-        if st.sidebar.checkbox(label_fn(option), value=True, key=f"{key_prefix}:{option}")
-    ]
+    with st.sidebar.container(border=True):
+        st.markdown(f"**{title}**")
+        return [
+            option for option in options
+            if st.checkbox(label_fn(option), value=True, key=f"{key_prefix}:{option}")
+        ]
 
 
-def _sidebar_configs(configs):
+def _sidebar_configs(configs, *, selected_scopes, total_runs):
     def set_selected(keys, selected):
         for key in keys:
             st.session_state[key] = selected
@@ -455,41 +456,70 @@ def _sidebar_configs(configs):
     def toggle_method(parent_key, keys):
         set_selected(keys, st.session_state[parent_key])
 
+    def toggle_expand(key):
+        st.session_state[key] = not st.session_state[key]
+
     by_method = defaultdict(list)
     for cfg in configs:
         st.session_state.setdefault(cfg["id"], True)
         by_method[cfg["method"]].append(cfg)
 
-    st.sidebar.markdown("**参与比较的配置**")
-    if len(configs) > 1:
-        keys = [cfg["id"] for cfg in configs]
-        select, clear = st.sidebar.columns(2)
-        select.button("全选", width="stretch", on_click=set_selected, args=(keys, True))
-        clear.button("清空", width="stretch", on_click=set_selected, args=(keys, False))
+    with st.sidebar.container(border=True):
+        with st.container(horizontal=True, horizontal_alignment="distribute",
+                          vertical_alignment="center", gap="xsmall"):
+            st.markdown("**参与比较的配置**", width="content")
+            if len(configs) > 1:
+                keys = [cfg["id"] for cfg in configs]
+                with st.container(horizontal=True, vertical_alignment="center",
+                                  gap="xsmall", width="content"):
+                    st.button("全选", type="tertiary", width="content",
+                              on_click=set_selected, args=(keys, True))
+                    st.button("清空", type="tertiary", width="content",
+                              on_click=set_selected, args=(keys, False))
 
-    for method, group in by_method.items():
-        if len(group) == 1:
-            cfg = group[0]
-            st.sidebar.checkbox(cfg["label"], key=cfg["id"], help=cfg["help"], persist_state="page")
-            continue
-        parent_key = f"lme-method:{method}"
-        child_keys = [cfg["id"] for cfg in group]
-        count = sum(st.session_state[key] for key in child_keys)
-        st.session_state[parent_key] = count == len(child_keys)
-        st.sidebar.checkbox(f"**{method}**（{count}/{len(child_keys)}）", key=parent_key,
+        for method, group in by_method.items():
+            if len(group) == 1:
+                cfg = group[0]
+                st.checkbox(cfg["label"], key=cfg["id"], help=cfg["help"], persist_state="page")
+                continue
+            parent_key = f"lme-method:{method}"
+            expanded_key = f"lme-expand:{method}"
+            child_keys = [cfg["id"] for cfg in group]
+            count = sum(st.session_state[key] for key in child_keys)
+            st.session_state[parent_key] = count == len(child_keys)
+            expanded = st.session_state.setdefault(expanded_key, False)
+            with st.container(horizontal=True, horizontal_alignment="distribute",
+                              vertical_alignment="center", gap="xsmall"):
+                st.checkbox(f"**{method}**（{count}/{len(child_keys)}）", key=parent_key,
                             on_change=toggle_method, args=(parent_key, child_keys))
-        with st.sidebar.columns([1, 16], gap="small")[1]:
-            for cfg in group:
-                st.checkbox(cfg["short_label"], key=cfg["id"], help=cfg["help"], persist_state="page")
-    return [cfg for cfg in configs if st.session_state[cfg["id"]]]
+                st.button("▾" if expanded else "▸", key=f"lme-toggle:{method}", type="tertiary",
+                          width="content", help="收起子项" if expanded else "展开子项",
+                          on_click=toggle_expand, args=(expanded_key,))
+            if expanded:
+                with st.columns([1, 16], gap="small")[1]:
+                    for cfg in group:
+                        st.checkbox(cfg["short_label"], key=cfg["id"], help=cfg["help"],
+                                    persist_state="page")
+
+        selected = [cfg for cfg in configs if st.session_state[cfg["id"]]]
+        selected_runs = sum(
+            1 for cfg in selected for scope in selected_scopes if scope in cfg["runs"]
+        )
+        st.caption(f"当前选中 · {selected_runs} / {total_runs} 份结果")
+    return selected
 
 
 def main(argv=None):
     paths = parse_run_paths("LongMemEval", argv)
     st.set_page_config(page_title="LongMemEval · 运行比较", layout="wide")
     st.title("LongMemEval · 运行比较")
-    if st.sidebar.button("刷新数据"):
-        st.cache_data.clear()
+    with st.sidebar.container(border=True):
+        with st.container(horizontal=True, horizontal_alignment="distribute",
+                          vertical_alignment="center", gap="xsmall"):
+            st.markdown("**数据概览**", width="content")
+            if st.button("刷新数据", type="tertiary", width="content"):
+                st.cache_data.clear()
+        overview_caption = st.empty()
     try:
         prepared = load_prepared_runs(paths)
         configs = _config_entries(prepared)
@@ -500,11 +530,13 @@ def main(argv=None):
     _assign_compact_labels(configs)
     methods = {cfg["method"] for cfg in configs}
     available_scopes = [scope for scope in SETTINGS if any(scope in cfg["runs"] for cfg in configs)]
-    st.sidebar.caption(
+    overview_caption.caption(
         f"已加载 · {len(prepared)} 份结果 · {len(methods)} 个方法  \n"
         f"{' / '.join(SETTINGS[scope] for scope in available_scopes)} · {len(prepared[0]['records'])} 题"
     )
-    view = st.sidebar.radio("看板视图", VIEWS)
+    with st.sidebar.container(border=True):
+        st.markdown("**看板视图**")
+        view = st.radio("看板视图", VIEWS, label_visibility="collapsed")
     selected_scopes = available_scopes
     if len(available_scopes) > 1:
         selected_scopes = _sidebar_checkboxes(
@@ -516,7 +548,9 @@ def main(argv=None):
     available_configs = [
         cfg for cfg in configs if any(scope in cfg["runs"] for scope in selected_scopes)
     ]
-    selected_configs = _sidebar_configs(available_configs)
+    selected_configs = _sidebar_configs(
+        available_configs, selected_scopes=selected_scopes, total_runs=len(prepared),
+    )
     if not selected_configs:
         st.info("请在左侧勾选至少一个运行配置。")
         return
@@ -537,7 +571,6 @@ def main(argv=None):
             }
             selected_runs_by_scope[scope].append(run)
             selected_runs.append(run)
-    st.sidebar.caption(f"当前选中 · {len(selected_runs)} / {len(prepared)} 份结果")
     st.caption("悬停图例可高亮对应序列，单击图例可切换显隐；侧边栏可按设置与配置筛选。")
 
     if view == VIEWS[0]:

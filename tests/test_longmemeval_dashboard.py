@@ -189,7 +189,7 @@ def _widget(widgets, label):
 
 def _sections(app):
     assert not app.exception and not app.error
-    return [element for element in app
+    return [element for element in app.main
             if element.type == "flex_container" and element.proto.flex_container.border]
 
 
@@ -330,13 +330,40 @@ def test_sidebar_selection_and_scope_switch(paths):
     def box(label):
         return _widget(app.sidebar.checkbox, label)
 
+    sidebar_boxes = [
+        element for element in app.sidebar
+        if element.type == "flex_container" and element.proto.flex_container.border
+    ]
+    assert len(sidebar_boxes) == 4
+    for action in ("全选", "清空"):
+        button = _widget(app.sidebar.button, action)
+        assert button.proto.type == "tertiary"
+
     assert all(cb.value for cb in app.sidebar.checkbox)
-    assert SDCC in box("scale0").help
+    assert [cb.label for cb in app.sidebar.checkbox] == [
+        "LongMemEval-S", "LongMemEval-Oracle", "**sdcc**（2/2）", LABELS[-1],
+    ]
+    toggle = app.sidebar.button(key="lme-toggle:sdcc")
+    assert toggle.label == "▸"
     box("**sdcc**（2/2）").uncheck().run()
-    assert not app.exception and not box("scale0").value and not box("scale1").value
+    assert not app.exception
     assert app.dataframe[0].value["运行"].tolist() == LABELS[-1:]
+
+    toggle = app.sidebar.button(key="lme-toggle:sdcc")
+    toggle.click().run()
+    assert app.sidebar.button(key="lme-toggle:sdcc").label == "▾"
+    assert SDCC in box("scale0").help
+    assert not box("scale0").value and not box("scale1").value
+
     box("scale1").check().run()
     assert not box("**sdcc**（1/2）").value
+    app.sidebar.button(key="lme-toggle:sdcc").click().run()
+    assert app.sidebar.button(key="lme-toggle:sdcc").label == "▸"
+    _widget(app.sidebar.radio, "看板视图").set_value("逐题回答对照").run()
+    _widget(app.sidebar.radio, "看板视图").set_value("总览与准确率对比").run()
+    app.sidebar.button(key="lme-toggle:sdcc").click().run()
+    assert not box("scale0").value and box("scale1").value and not box("**sdcc**（1/2）").value
+
     box("**sdcc**（1/2）").check().run()
     assert box("scale0").value and box("scale1").value and box("**sdcc**（2/2）").value
     _widget(app.sidebar.button, "清空").click().run()
@@ -362,6 +389,11 @@ def test_unpaired_results_and_single_scope(paths):
     _widget(app.sidebar.checkbox, "LongMemEval-S").uncheck().run()
     assert not app.exception and _widget(app.sidebar.checkbox, LABELS[1]).value
     app = _app(paths["s-0"])
+    single_boxes = [
+        element for element in app.sidebar
+        if element.type == "flex_container" and element.proto.flex_container.border
+    ]
+    assert len(single_boxes) == 3
     assert [cb.label for cb in app.sidebar.checkbox] == LABELS[:1]
     assert [b.label for b in app.sidebar.button] == ["刷新数据"]
     _widget(app.sidebar.radio, "看板视图").set_value("逐题回答对照").run()
