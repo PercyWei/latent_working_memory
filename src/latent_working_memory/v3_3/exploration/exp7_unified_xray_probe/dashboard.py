@@ -297,7 +297,8 @@ def _linked_region_grid(title, entries, prefix, *, pct=False, reference=None):
         x={"field": "层号", "type": "quantitative", "title": None,
            "scale": {"zero": False, "nice": False},
            "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"}},
-        y=y, colors=colors, dashes=dashes, legend_groups=list(groups.values()),
+        y=y, colors=colors, dashes=dashes,
+        legend_groups=list(groups.values()) if max(map(len, groups.values())) > 1 else None,
         panel_order=[REGION_LABELS[r] for r in REGIONS],
         y_references=() if reference is None else (reference,),
         tooltip=[
@@ -422,8 +423,8 @@ def _macro(entries, data, runs, cohort, layer_range):
             label_visibility="collapsed",
         )
         st.caption(
-            "四张子图共享图例与层号高亮：悬停图例突出对应设置，单击图例隐藏/显示，"
-            "点击图例右侧「固」按钮锁定凸显；在任意子图内移动鼠标可四图联动高亮对应层。"
+            "共享图例与层号高亮：悬停图例突出设置、单击显隐、点击右侧「固」锁定凸显；"
+            "子图内移动鼠标四图联动高亮对应层。"
         )
         if metric == "注意力质量":
             _linked_region_grid("四区注意力质量", entries, "mass", pct=True)

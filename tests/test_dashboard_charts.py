@@ -215,12 +215,13 @@ def test_linked_line_grid_legend_and_hitboxes(vega_lite_schema):
     assert spec["config"]["view"]["stroke"] is None
     legend, grid = spec["vconcat"]
     assert "sort" not in grid["facet"]
-    assert legend["width"] == 2 * grid["spec"]["width"] + 24
+    assert (grid["spec"]["width"], grid["spec"]["height"]) == (540, 260)
+    assert legend["width"] == 2 * (grid["spec"]["width"] + 44) + 24
     rows = legend["data"]["values"]
     assert [row["序列"] for row in rows] == list(colors)
-    cells = [cell for row in rows for cell in row["_legend_tiers"]]
-    assert min(cell["y0"] for cell in cells) == 0
-    assert max(cell["y1"] for cell in cells) + 4 == legend["height"]
+    active_cells = [row["_legend_tiers"][-1] for row in rows]
+    assert min(cell["y0"] for cell in active_cells) == 0
+    assert max(cell["y1"] for cell in active_cells) + 4 == legend["height"]
 
     background, swatch, label, button, text, main, pin = legend["layer"]
     assert background["mark"]["type"] == "rect" and swatch["mark"]["type"] == "point"
@@ -319,6 +320,37 @@ def test_linked_line_grid_layer_hover_and_pinning(vega_lite_schema):
     width = enc["strokeWidth"]
     assert width["value"] == 2 and width["condition"]["value"] == 2.8
     assert f"legend_pinned[{field}]" in width["condition"]["test"]
+
+
+def test_linked_line_grid_wide_legend_packs_three_columns_without_dead_gap(vega_lite_schema):
+    runs = [
+        ("Qwen3-4B-Instruct-2507 full_context · s", ("D=0 · full", "D=all · full")),
+        ("ICAE cr4 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LATENTPRESS cr4 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LATENTPRESS cr8 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LATENTPRESS cr16 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LCLM cr4 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LCLM cr8 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("LCLM cr16 · s", ("D=0 · full", "D=all · full", "D=all · text")),
+        ("SDCC dynamic · s", ("D=0 · full", "D=all · full", "D=all · text")),
+    ]
+    groups = [[f"{run} · {cond}" for cond in conds] for run, conds in runs]
+    colors = {label: "#4477AA" for group in groups for label in group}
+    spec = interactive_linked_line_grid_spec(x=X, y=Y, colors=colors, legend_groups=groups)
+    jsonschema.validate(spec, vega_lite_schema)
+
+    legend = spec["vconcat"][0]
+    rows = legend["data"]["values"]
+    wide_cells = [row["_legend_tiers"][-1] for row in rows]
+    narrow_cells = [row["_legend_tiers"][0] for row in rows]
+    assert [cell["x1"] - cell["x0"] for cell in wide_cells] == pytest.approx([1 / 3] * len(rows))
+    offset = 0
+    for group in groups:
+        group_cells = wide_cells[offset : offset + len(group)]
+        assert len({cell["y0"] for cell in group_cells}) == 1
+        offset += len(group)
+    assert legend["height"] == max(cell["y1"] for cell in wide_cells) + 4
+    assert max(cell["y1"] for cell in narrow_cells) - legend["height"] >= 200
 
 
 def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):

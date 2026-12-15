@@ -125,6 +125,7 @@ def _legend_layout(
     min_cols: int = 1,
     item_overhead_px: float = ITEM_OVERHEAD_PX,
     positive_y: bool = False,
+    tiers: Sequence[tuple[int, float]] = LEGEND_TIERS,
 ) -> tuple[int, list[dict]]:
     max_cols = max(1, max_cols)
     groups = [domain]
@@ -137,7 +138,7 @@ def _legend_layout(
 
     per_tier_infos = {label: [] for label in domain}
     max_y_extent = 0
-    for _, budget_px in LEGEND_TIERS:
+    for _, budget_px in tiers:
         if len(groups) > 1 or min_cols > 1:
             cap = min(max_cols, max(len(group) for group in groups))
             floor = min(cap, max(1, min_cols))
@@ -347,9 +348,14 @@ def _interactive_legend_group(
 ) -> dict:
     linked = linked_width is not None
     overhead = ITEM_OVERHEAD_PX + 24.0 if linked else ITEM_OVERHEAD_PX
+    tiers = (
+        (*LEGEND_TIERS[:-1], (LEGEND_TIERS[-1][0], max(LEGEND_TIERS[-1][1], float(linked_width - 16))))
+        if linked
+        else LEGEND_TIERS
+    )
     max_y_extent, legend_rows = _legend_layout(
         domain, max_cols, series_field, legend_groups, legend_min_cols,
-        item_overhead_px=overhead, positive_y=linked,
+        item_overhead_px=overhead, positive_y=linked, tiers=tiers,
     )
     x_legend = {
         "field": "_legend_x0",
@@ -357,7 +363,15 @@ def _interactive_legend_group(
         "axis": None,
         "scale": {"domain": [0, 1], "nice": False},
     }
-    legend_height = max(24, max_y_extent - LEGEND_GAP + 4)
+    if linked:
+        active_tier = max(
+            (index for index, (threshold, _) in enumerate(tiers) if linked_width >= threshold),
+            default=0,
+        )
+        active_y_max = max((row["_legend_tiers"][active_tier]["y1"] for row in legend_rows), default=20)
+        legend_height = max(24, active_y_max + 4)
+    else:
+        legend_height = max(24, max_y_extent - LEGEND_GAP + 4)
     bounds = [0, legend_height] if linked else [-max_y_extent, 0]
     y_scale = {"domain": bounds, "range": bounds, "nice": False}
     y_top = {"field": "_legend_y0", "type": "quantitative", "axis": None, "scale": y_scale}
@@ -581,8 +595,8 @@ def interactive_linked_line_grid_spec(
     dashes: dict[str, Sequence[int]] | None = None,
     tooltip: list[dict] | None = None,
     columns: int = 2,
-    panel_width: int = 428,
-    panel_height: int = 210,
+    panel_width: int = 540,
+    panel_height: int = 260,
     stroke_width: float = 2.4,
     dim_opacity: float = 0.12,
     y_references: Sequence[float | int] = (),
@@ -612,7 +626,7 @@ def interactive_linked_line_grid_spec(
             "type": "rule", "xOffset": 4, "x2Offset": 24,
             "strokeWidth": stroke_width, "tooltip": None,
         }
-    legend_width = columns * panel_width + (columns - 1) * 24
+    legend_width = columns * (panel_width + 44) + (columns - 1) * 24
     legend = _interactive_legend_group(
         domain, legend_max_cols, series_field, series_enc, {"size": 30}, rule_mark,
         legend_groups, legend_min_cols, linked_width=legend_width,
