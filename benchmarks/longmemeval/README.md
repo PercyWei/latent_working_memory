@@ -2,7 +2,7 @@
 
 创建时间：20261126 10:49:01 Asia/Shanghai
 
-最后修订时间：20261213 16:02:05 Asia/Shanghai
+最后修订时间：20261215 16:10:53 Asia/Shanghai
 
 本目录维护 LongMemEval 的数据读取、按题生成、问答评分和结果格式。[官方仓库](https://github.com/xiaowu0162/LongMemEval) · [清洗版数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f)
 
@@ -94,7 +94,7 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 
 ### 跨运行比较
 
-激活已安装 Streamlit 的环境后，在项目根目录运行以下任一命令。将 `path/to/...` 替换为实际路径。
+在项目根目录运行以下任一命令，将 `path/to/...` 替换为实际路径。[`benchmarks/longmemeval/scripts/dashboard.sh`](scripts/dashboard.sh) 直接调用项目根目录的 `.venv/bin/python`，无需激活环境。
 
 ```bash
 bash benchmarks/longmemeval/scripts/dashboard.sh --run path/to/run-a path/to/run-b
@@ -106,9 +106,13 @@ bash benchmarks/longmemeval/scripts/dashboard.sh --run-file configs/reproduction
 
 两种入口可单独或合用。结果目录须直接包含 `summary.json` 和 `details.jsonl`，相对路径以项目根目录为基准，重复目录会报错。
 
-看板按方法、checkpoint／模型和评估设置分组，默认全选。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序和评估参数数值排序。勾选会同步更新图表、统计和逐题对照。
+看板按题号核对问题、题型和参考答案，同一设置还须使用相同的数据和提问日期。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 的 `pretrained` 排在 `finetuned` 前。同一方法和阶段内按 checkpoint 名自然排序，再按评估参数数值排序。
 
-S 和 Oracle 分别比较总体、六类题型和不可回答题的准确率。统计表补充题型宏平均、题数和裁判信息，逐题区支持跨设置对照同题回答。看板按题号核对问题、题型和参考答案，同一设置还须使用相同的数据和提问日期。
+侧边栏默认全选。加载两种设置时可分别勾选 S 和 Oracle。可按方法批量选择配置，也可逐项勾选。同一配置在两种设置下共用一个勾选项和一种颜色。切换「看板视图」可查看同一批已选结果。
+
+- **总览与准确率对比**分别展示 S 和 Oracle 的总体、六类题型和不可回答题准确率。悬停图例可高亮对应序列，单击可切换显隐。统计表另列题型宏平均、题数和裁判信息，可展开「运行配置」查看详情。
+- 同时选中两种设置时，若同一配置有两份结果，总览会展示逐指标的 **S − Oracle** 准确率差值。配对表按 `question_id` 统计同对、仅 Oracle 对、仅 S 对和同错的题数。配对要求方法、checkpoint／模型、评估参数和裁判模型一致，重复运行按各设置内的顺序一一对应。
+- **逐题回答对照**可按题型、可答性和判定筛选，也可搜索题号或问题关键词。多份结果可筛出判定存在分歧、全部错误或全部正确的题目，单份结果可按正误筛选。选题后可对照参考答案、各运行回答、判定和提问日期。
 
 ### 方法看板接入
 
@@ -116,9 +120,14 @@ S 和 Oracle 分别比较总体、六类题型和不可回答题的准确率。�
 
 | 接口 | 用途 |
 |---|---|
+| `SETTINGS`、`QUESTION_TYPE_LABELS` | 分别将设置名映射为 S 或 Oracle，将六类题型映射为中文名 |
+| `comparison_scores(metrics)` | 按绘图顺序返回总体、六类题型和不可回答题的准确率映射 |
 | `show_runs(runs)` | 读取并校验结果，展示准确率、配置和逐题回答 |
+| `load_run(label, directory)` | 读取并校验单个已评分目录，返回一项运行记录 |
 | `load_runs(runs)` | 返回校验后的运行列表，每项含 `label`、`directory`、`summary` 和按 `question_id` 索引的 `records` |
-| `show_scores(runs, colors=None, show_chart=True)` | 展示已加载运行的指标。设 `show_chart=False` 时仅展示统计表 |
-| `show_answers(runs)` | 对照已加载运行的同题回答 |
+| `load_prepared_runs(paths)` | 接收标签到目录的字典或与 `load_runs` 相同的序列，按文件签名缓存校验、排序和配色后的运行列表 |
+| `show_scores(runs, colors=None, show_chart=True)` | 展示已加载运行的交互图和统计表。`colors` 可传入标签到颜色的映射，`show_chart=False` 时仅展示统计表 |
+| `show_answers(runs)` | 筛选题目，对照已加载运行的同题回答 |
+| `main(argv=None)` | 解析 `--run` 和 `--run-file`，渲染跨运行看板 |
 
 新方法接入跨运行看板时，在[运行配置解析](../comparison_runs.py)中定义模型、checkpoint 和评估参数的读取规则。
