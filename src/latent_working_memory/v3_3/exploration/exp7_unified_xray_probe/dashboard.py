@@ -137,6 +137,16 @@ def _run_labels(entries):
     return {run: label if counts[label] == 1 else run for run, label in labels.items()}
 
 
+def _sidebar_checkboxes(title, options, key_prefix, label_fn=str, help_fn=None):
+    st.sidebar.markdown(f"**{title}**")
+    selected = []
+    for option in options:
+        tooltip = help_fn(option) if help_fn is not None else None
+        if st.sidebar.checkbox(label_fn(option), value=True, key=f"{key_prefix}:{option}", help=tooltip):
+            selected.append(option)
+    return selected
+
+
 def _series_color(c, metric=0):
     key = c["method"], c["checkpoint"], c["compression"]
     if c["distractors"] == "all" and metric == 0 and c["source"] == "s":
@@ -544,17 +554,24 @@ def main(argv=None):
     cohort = st.sidebar.radio("题群", cohorts, format_func=COHORTS.__getitem__)
     entries = _entries(data, cohort)
     available_runs = list(dict.fromkeys(e["run"] for e in entries))
-    runs = st.sidebar.multiselect("运行", available_runs, default=available_runs)
+    run_labels = _run_labels(entries)
+    runs = _sidebar_checkboxes(
+        "运行",
+        available_runs,
+        key_prefix="run",
+        label_fn=run_labels.__getitem__,
+        help_fn=lambda run: None if run_labels[run] == run else run,
+    )
     if not runs:
-        st.info("请选择至少一个运行。")
+        st.info("请勾选至少一个运行。")
         return
     entries = [e for e in entries if e["run"] in runs]
     labels = _run_labels(entries)
     options = [option for option in CONDITIONS if any(e["option"] == option for e in entries)]
-    selected = st.sidebar.multiselect("干扰与变体", options, default=options, format_func=_condition_label)
+    selected = _sidebar_checkboxes("干扰与变体", options, key_prefix="option", label_fn=_condition_label)
     entries = [e for e in entries if e["option"] in selected]
     if not entries:
-        st.info("请选择至少一个干扰与变体条件。")
+        st.info("请勾选至少一个干扰与变体条件。")
         return
     last = max(e["layers"][-1]["layer"] for e in entries)
     layer_range = st.sidebar.slider("层号范围", 0, last, (0, last), format="L%d") if last else (0, 0)

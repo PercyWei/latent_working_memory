@@ -345,10 +345,15 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     cohort = _widget(app.sidebar.radio, "题群")
     assert cohort.options == ["全部", "可答题", "不可答题"]
     assert cohort.value == "all"
-    assert _widget(app.sidebar.multiselect, "运行").value == [ICAE, LCLM]
-    assert _widget(app.sidebar.multiselect, "干扰与变体").value == [
-        (0, "full"), ("all", "full"), ("all", "text"),
+    assert not app.sidebar.multiselect
+    assert [(box.label, box.value) for box in app.sidebar.checkbox] == [
+        ("ICAE cr4 · s", True),
+        ("LCLM full_context · s", True),
+        ("D=0 · full", True),
+        ("D=all · full", True),
+        ("D=all · text", True),
     ]
+    assert _widget(app.sidebar.checkbox, "ICAE cr4 · s").help == ICAE
     assert _widget(app.sidebar.slider, "层号范围").value == (0, 8)
     assert any("unfinished" in warning.value for warning in app.sidebar.warning)
     overview, behavior = (table.value for table in app.dataframe)
@@ -370,6 +375,15 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     _widget(app.sidebar.radio, "题群").set_value("answerable")
     _check_log_axis(app, "Q 模长使用对数纵轴")
     assert app.dataframe[0].value["题数"].tolist() == [2] * 5
+    _widget(app.sidebar.checkbox, "D=all · text").uncheck().run()
+    assert not app.exception
+    assert app.dataframe[0].value["题数"].tolist() == [2] * 4
+    _widget(app.sidebar.checkbox, "D=0 · full").uncheck()
+    _widget(app.sidebar.checkbox, "D=all · full").uncheck().run()
+    assert not app.exception and any(info.value == "请勾选至少一个干扰与变体条件。" for info in app.info)
+    _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck()
+    _widget(app.sidebar.checkbox, "LCLM full_context · s").uncheck().run()
+    assert not app.exception and any(info.value == "请勾选至少一个运行。" for info in app.info)
 
 
 def test_dashboard_macro_contrasts_and_full_context(artifacts):
@@ -401,7 +415,7 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     assert app.dataframe[0].value["Δpost_o_norm"].isna().all()
     _widget(app.selectbox, "配对方向").select("full_minus_text").run()
     assert not app.exception and len(app.dataframe[0].value) == n_full_text
-    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck().run()
     assert not app.exception
     geometry = _sections(app, *titles)[1]
     assert geometry.markdown[-1].value == "**干扰区 K 均值与 text 余弦**"
@@ -426,10 +440,10 @@ def test_dashboard_phase_and_residual_views(artifacts):
     phase.selectbox[1].select(1)
     _check_log_axis(app, "n_eff 使用对数纵轴")
     assert app.dataframe[0].value["phase_lift"].tolist() == [1.0] * 8
-    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck().run()
     assert not app.exception
     assert any("无周期槽位相位数据" in info.value for info in app.info)
-    _widget(app.sidebar.multiselect, "运行").set_value([ICAE, LCLM])
+    _widget(app.sidebar.checkbox, "ICAE cr4 · s").check()
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
     sections = _sections(app, "V 端静态偏置：原始 vs 双折样本外去均值",
                          "O 端实际干扰注入强度（post_o_norm）", "切片数值汇总表")
@@ -459,7 +473,7 @@ def test_single_cohort_and_zero_output_on_log_axis(artifacts):
     _check_log_axis(app, "post_o_norm 使用对数纵轴")
     curve = json.loads(app.get("vega_lite_chart")[2].proto.spec)
     assert all("LCLM" not in cell["序列"] for cell in curve["layer"][1]["data"]["values"])
-    _widget(app.sidebar.multiselect, "运行").set_value([LCLM]).run()
+    _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck().run()
     assert not app.exception and not app.sidebar.slider
     assert any("线性纵轴" in caption.value for caption in app.caption)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
