@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from contextlib import contextmanager
+from functools import lru_cache
 import hashlib
 import json
 import unicodedata
@@ -17,6 +18,84 @@ LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
 LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0))
 GROUPED_BAR_CONFIG = {"bar": {"discreteBandSize": {"band": 1}}}
+
+_CONTAINER_WIDTH_JS = """
+export default function(component) {
+    const { parentElement, setStateValue, data } = component;
+    const host = parentElement.host || parentElement;
+    const state = (host.__lwmWidthState ||= { last: null, timer: null, ro: null });
+    if (state.last === null && typeof data?.width === "number") {
+        state.last = data.width;
+    }
+
+    function emit() {
+        const raw = Math.floor(host.getBoundingClientRect().width);
+        if (!(raw >= 240)) return;
+        const snapped = Math.floor(raw / 16) * 16;
+        // 忽略滚动条显隐引起的小幅宽度变化，避免反复触发重跑。
+        if (state.last !== null && Math.abs(snapped - state.last) < 24) return;
+        state.last = snapped;
+        setStateValue("width", snapped);
+    }
+
+    clearTimeout(state.timer);
+    state.ro?.disconnect();
+    state.ro = new ResizeObserver(() => {
+        clearTimeout(state.timer);
+        state.timer = setTimeout(emit, 120);
+    });
+    state.ro.observe(host);
+    emit();
+    return () => {
+        clearTimeout(state.timer);
+        state.ro?.disconnect();
+        delete host.__lwmWidthState;
+    };
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _container_width_probe():
+    return st.components.v2.component(
+        "lwm_container_width_probe",
+        html="",
+        css=":host { display: block; width: 100%; height: 0; overflow: hidden; }",
+        js=_CONTAINER_WIDTH_JS,
+    )
+
+
+def _noop():
+    pass
+
+
+def measure_container_width(key: str, *, default: int = 1200) -> int:
+    """测量当前容器的可用宽度，首次渲染时沿用会话内的上次测量值。"""
+    cache_key = f"_lwm_container_width:{key}"
+    fallback = max(320, int(st.session_state.get(cache_key, default)))
+    result = _container_width_probe()(
+        key=key,
+        data={"width": fallback},
+        width="stretch",
+        height="content",
+        default={"width": fallback},
+        on_width_change=_noop,
+    )
+    measured = getattr(result, "width", None)
+    width = (
+        max(320, int(measured))
+        if isinstance(measured, (int, float)) and measured >= 240 else fallback
+    )
+    st.session_state[cache_key] = width
+    return width
+
+
+def linked_grid_panel_size(container_width: int, *, columns: int = 2) -> tuple[int, int]:
+    """为卡片边距、列间距和各列纵轴预留空间后计算单个分面的尺寸。"""
+    columns = max(1, columns)
+    panel_width = max(280, (int(container_width) - 24 - (columns - 1) * 24 - columns * 48) // columns)
+    panel_height = max(250, min(320, round(panel_width * 0.38)))
+    return panel_width, panel_height
 
 
 def stamp_vega_spec(data, spec) -> dict:

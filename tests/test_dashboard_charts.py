@@ -21,6 +21,7 @@ from latent_working_memory.dashboard_charts import (
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     interactive_linked_line_grid_spec,
+    linked_grid_panel_size,
     render_vega_chart,
     stamp_vega_spec,
     zero_bar_indicator_layers,
@@ -203,6 +204,33 @@ def test_interactive_line_chart_preserves_ordinal_and_log_axes(vega_lite_schema)
     jsonschema.validate(spec, vega_lite_schema)
     encoding = spec["layer"][0]["layer"][-1]["encoding"]
     assert encoding["x"] == x and encoding["y"] == y
+
+
+@pytest.mark.parametrize("container_width", [800, 1200, 1600, 2032, 2400])
+def test_linked_grid_panel_size(container_width):
+    pw, ph = linked_grid_panel_size(container_width, columns=2)
+    assert 2 * (pw + 44) + 24 <= container_width
+    assert pw >= 280
+    assert 250 <= ph <= 320
+    if container_width == 2032:
+        assert (pw, ph) == (944, 320)
+
+
+@pytest.mark.parametrize("cached_width, expected", [(None, 1200), (2032, 2032)])
+def test_measure_container_width_reuses_session_state(cached_width, expected):
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from latent_working_memory.dashboard_charts import measure_container_width\n"
+        "st.text(str(measure_container_width('test-grid')))\n"
+    )
+    cache_key = "_lwm_container_width:test-grid"
+    if cached_width is not None:
+        app.session_state[cache_key] = cached_width
+    for _ in range(2):
+        app.run()
+        assert not app.exception
+        assert app.text[0].value == str(expected)
+        assert app.session_state[cache_key] == expected
 
 
 def test_linked_line_grid_legend_and_hitboxes(vega_lite_schema):

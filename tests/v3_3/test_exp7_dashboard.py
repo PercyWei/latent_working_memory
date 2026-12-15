@@ -519,6 +519,18 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     assert not app.exception and any(info.value == "请勾选至少一个运行。" for info in app.info)
 
 
+def test_dashboard_linked_region_grid_uses_container_width(artifacts):
+    _, summary_only = artifacts
+    app = _dashboard_app(summary_only)
+    app.session_state["_lwm_container_width:exp7-linked-region-grid"] = 2032
+    _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
+    assert not app.exception
+    legend, grid = json.loads(app.get("vega_lite_chart")[0].proto.spec)["vconcat"]
+    assert grid["spec"]["width"] == 944
+    assert grid["spec"]["height"] == 320
+    assert legend["width"] == 2000
+
+
 def test_dashboard_macro_contrasts_and_full_context(artifacts):
     _, summary_only = artifacts
     app = _dashboard_app(summary_only)

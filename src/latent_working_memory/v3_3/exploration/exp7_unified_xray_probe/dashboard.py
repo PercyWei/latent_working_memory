@@ -13,6 +13,8 @@ from latent_working_memory.dashboard_charts import (
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     interactive_linked_line_grid_spec,
+    linked_grid_panel_size,
+    measure_container_width,
     reference_rule_layer,
     render_vega_chart,
 )
@@ -293,6 +295,8 @@ def _linked_region_grid(title, entries, prefix, *, pct=False, reference=None):
     y = {"field": "值", "type": "quantitative", "title": None, "scale": {"zero": pct}}
     if pct:
         y["axis"] = {"format": ".1~%"}
+    container_width = measure_container_width("exp7-linked-region-grid")
+    panel_width, panel_height = linked_grid_panel_size(container_width, columns=2)
     spec = interactive_linked_line_grid_spec(
         x={"field": "层号", "type": "quantitative", "title": None,
            "scale": {"zero": False, "nice": False},
@@ -300,6 +304,7 @@ def _linked_region_grid(title, entries, prefix, *, pct=False, reference=None):
         y=y, colors=colors, dashes=dashes,
         legend_groups=list(groups.values()) if max(map(len, groups.values())) > 1 else None,
         panel_order=[REGION_LABELS[r] for r in REGIONS],
+        panel_width=panel_width, panel_height=panel_height,
         y_references=() if reference is None else (reference,),
         tooltip=[
             {"field": "区域"}, {"field": "序列"}, {"field": "层号"},
@@ -307,6 +312,8 @@ def _linked_region_grid(title, entries, prefix, *, pct=False, reference=None):
         ],
         description=f"横轴为层号，纵轴为{title}",
     )
+    # 较宽的纵轴标签会扩展 SVG 的留白，避免背景遮住卡片右边框。
+    spec["background"] = "transparent"
     render_vega_chart(points, spec, width="content")
 
 
