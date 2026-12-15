@@ -109,19 +109,42 @@ def prepare_runs(runs):
             checkpoint_names[(method, identity)] = str(path.with_suffix("") if method == "icae" else path)
     for run in prepared:
         run["checkpoint"] = checkpoint_names[(run["method"], run["checkpoint_id"])]
+
+    has_empty_setting = {run["method"] for run in prepared if not run["setting_sort"]}
+    setting_checkpoints = defaultdict(set)
+    for run in prepared:
+        if run["setting_sort"]:
+            setting_checkpoints[(run["method"], run["setting_sort"])].add(run["checkpoint_id"])
+    merged_methods = {
+        run["method"] for run in prepared
+        if run["method"] not in has_empty_setting
+        and all(
+            len(checkpoints) == 1
+            for (method, _), checkpoints in setting_checkpoints.items()
+            if method == run["method"]
+        )
+    }
+    for run in prepared:
+        run["color_group"] = (
+            (run["method"], None) if run["method"] in merged_methods
+            else (run["method"], run["checkpoint_id"])
+        )
+
     # 按固定顺序分配色相，使调整方法的展示顺序时色相保持一致。
     prepared.sort(key=lambda run: (
-        natural_key(run["method"]), natural_key(run["checkpoint"]), run["checkpoint_id"],
+        natural_key(run["method"]),
+        run["setting_sort"] if run["method"] in merged_methods else (),
+        natural_key(run["checkpoint"]), run["checkpoint_id"],
         run["setting_sort"], natural_key(run["alias"]), str(run["directory"]),
     ))
 
-    by_checkpoint, by_label = defaultdict(list), defaultdict(list)
+    by_color_group, by_label = defaultdict(list), defaultdict(list)
     for run in prepared:
         base_label = " · ".join(part for part in (
             run["method"], run["checkpoint"], run["setting"],
         ) if part)
         by_label[base_label].append(run)
-        by_checkpoint[(run["method"], run["checkpoint_id"])].append(run)
+        by_color_group[run["color_group"]].append(run)
 
     multiple_scopes = len({scope_name(run["summary"]) for run in prepared}) > 1
     for base_label, group in by_label.items():
@@ -139,7 +162,7 @@ def prepare_runs(runs):
                 run["label"] = label
 
     color_keys, method_keys = {}, defaultdict(set)
-    for group in by_checkpoint.values():
+    for group in by_color_group.values():
         repeats = defaultdict(list)
         for run in group:
             repeats[(run["setting_sort"], scope_name(run["summary"]))].append(run)
@@ -149,7 +172,7 @@ def prepare_runs(runs):
                 if setting:
                     method_keys[run["method"]].add((setting, repeat_index))
 
-    for index, ((method, _checkpoint), group) in enumerate(by_checkpoint.items()):
+    for index, ((method, _group_id), group) in enumerate(by_color_group.items()):
         keys = sorted(method_keys[method] if group[0]["setting_sort"] else
                       {color_keys[id(run)] for run in group})
         lightness = {key: 0.50 if len(keys) == 1 else 0.28 + 0.48 * i / (len(keys) - 1)

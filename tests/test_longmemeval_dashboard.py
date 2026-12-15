@@ -1,6 +1,7 @@
 """用独立的 LongMemEval 评分产物验证跨运行看板及公共展示接口。"""
 
 import ast
+from colorsys import rgb_to_hls
 import json
 import os
 from pathlib import Path
@@ -431,6 +432,78 @@ def test_raw_runs_public_api_and_interleaved_legend(paths):
     assert bar["encoding"]["color"]["scale"] == {"domain": list(colors), "range": list(colors.values())}
     app = AppTest.from_string(source + "show_scores(runs, show_chart=False)").run()
     assert not app.exception and not app.get("vega_lite_chart") and app.dataframe[0].value.equals(table)
+
+
+def test_disjoint_setting_checkpoints_share_hue_family():
+    runs = []
+    for stage, checkpoint in (("finetuned", "ft.pt"), ("pretrained", "pt.pt")):
+        for ratio in (16, 8, 4):
+            for scope in (S, ORACLE):
+                runs.append({
+                    "label": f"icae-{stage}-{ratio}-{scope}",
+                    "directory": Path("icae", stage, str(ratio), scope),
+                    "summary": {
+                        "benchmark": scope, "method": "icae", "judge": {"model": JUDGE_MODEL},
+                        "settings": {"stage": stage, "checkpoint": checkpoint,
+                                     "fixed_mem_size": 128, "mean_compression_rate": ratio},
+                    },
+                })
+    for ratio in (16, 4, 8):
+        for scope in (S, ORACLE):
+            runs.append({
+                "label": f"lclm-{ratio}-{scope}",
+                "directory": Path("lclm", f"0.6b-4b-LCLM-{ratio}x", scope),
+                "summary": {
+                    "benchmark": scope, "method": "lclm", "judge": {"model": JUDGE_MODEL},
+                    "settings": {"mode": "compressed",
+                                 "checkpoint": f"/models/0.6b-4b-LCLM-{ratio}x",
+                                 "compression_ratio": ratio},
+                },
+            })
+    for ratio in (8, 16, 4):
+        for scope in (S, ORACLE):
+            runs.append({
+                "label": f"lp-{ratio}-{scope}",
+                "directory": Path("lp", f"qwen_cr{ratio}", scope),
+                "summary": {
+                    "benchmark": scope, "method": "latentpress", "judge": {"model": JUDGE_MODEL},
+                    "settings": {"factor": ratio, "enc_window": 512,
+                                 "checkpoint": f"/models/qwen_cr{ratio}"},
+                },
+            })
+
+    prepared = prepare_runs(runs)
+    configs = dashboard._config_entries(prepared)
+    dashboard._assign_compact_labels(configs)
+
+    def hls(hex_color):
+        r, g, b = (int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        return rgb_to_hls(r, g, b)
+
+    by_method = {}
+    for cfg in configs:
+        by_method.setdefault(cfg["method"], []).append(cfg)
+        assert cfg["runs"][S]["color"] == cfg["runs"][ORACLE]["color"] == cfg["color"]
+
+    lclm_hls = [hls(cfg["color"]) for cfg in by_method["lclm"]]
+    lp_hls = [hls(cfg["color"]) for cfg in by_method["latentpress"]]
+    icae_pt_hls = [hls(cfg["color"]) for cfg in by_method["icae"][:3]]
+    icae_ft_hls = [hls(cfg["color"]) for cfg in by_method["icae"][3:]]
+
+    for family in (lclm_hls, lp_hls, icae_pt_hls, icae_ft_hls):
+        hues = [item[0] for item in family]
+        lights = [item[1] for item in family]
+        assert max(hues) - min(hues) < 0.015
+        assert lights[0] < lights[1] < lights[2]
+
+    assert abs(lclm_hls[0][0] - lp_hls[0][0]) > 0.05
+    assert abs(icae_pt_hls[0][0] - icae_ft_hls[0][0]) > 0.05
+    assert dashboard._legend_groups(configs, "label") == [
+        [cfg["label"] for cfg in by_method["icae"][:3]],
+        [cfg["label"] for cfg in by_method["icae"][3:]],
+        [cfg["label"] for cfg in by_method["lclm"]],
+        [cfg["label"] for cfg in by_method["latentpress"]],
+    ]
 
 
 def test_dashboard_has_no_bare_expressions_for_streamlit_magic():

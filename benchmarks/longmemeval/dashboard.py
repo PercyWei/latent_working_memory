@@ -124,7 +124,8 @@ def _config_entries(prepared):
                 "checkpoint": run["checkpoint"], "setting": run["setting"],
                 "setting_sort": run["setting_sort"],
                 "stage": summary["settings"]["stage"] if method == "icae" else None,
-                "judge": judge, "color": run["color"], "runs": {},
+                "judge": judge, "color": run["color"], "color_group": run["color_group"],
+                "runs": {},
             }
         configs[key]["runs"][scope] = run
     return list(configs.values())
@@ -183,17 +184,15 @@ def _ordered_groups(groups, domain):
 
 
 def _legend_groups(runs, label_key="chart_label"):
-    by_method = defaultdict(lambda: defaultdict(list))
+    if runs and all("color_group" in run for run in runs):
+        grouped = defaultdict(list)
+        for run in runs:
+            grouped[run["color_group"]].append(run[label_key])
+        return _ordered_groups(list(grouped.values()), [run[label_key] for run in runs])
+    by_method = defaultdict(list)
     for run in runs:
-        method = run["method"] if "checkpoint_id" in run else run["summary"]["method"]
-        by_method[method][run.get("checkpoint_id")].append(run[label_key])
-    groups = []
-    for checkpoints in by_method.values():
-        if len(checkpoints) > 1 and any(len(labels) > 1 for labels in checkpoints.values()):
-            groups.extend(checkpoints.values())
-        else:
-            groups.append([label for labels in checkpoints.values() for label in labels])
-    return _ordered_groups(groups, [run[label_key] for run in runs])
+        by_method[run["summary"]["method"]].append(run[label_key])
+    return _ordered_groups(list(by_method.values()), [run[label_key] for run in runs])
 
 
 def _render_metric_bars(chart, colors, legend_groups, y, tooltip, description,
