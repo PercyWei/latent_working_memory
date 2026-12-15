@@ -24,7 +24,7 @@ def checkpoint_name(method: str, checkpoint: str | Path) -> str:
     path = Path(checkpoint).expanduser()
     if method == "icae":
         return validate_name(path.stem)
-    if method in {"sdcc", "lclm", "latentpress"}:
+    if method in {"sdcc", "lclm", "latentpress", "full_context"}:
         return validate_name(path.name)
     raise ValueError(f"unknown diagnostic method: {method}")
 
@@ -47,9 +47,13 @@ class DiagnosticParser(argparse.ArgumentParser):
 
     def __init__(self, description):
         super().__init__(description=description, allow_abbrev=False)
-        self.add_argument("--method", required=True, choices=["icae", "sdcc", "lclm", "latentpress"])
-        self.add_argument("--model-path", type=Path, help="ICAE、SDCC 和 LatentPress 必填，LCLM 自带解码器")
-        self.add_argument("--checkpoint", required=True, type=Path)
+        self.add_argument(
+            "--method", required=True, choices=["icae", "sdcc", "lclm", "latentpress", "full_context"],
+        )
+        self.add_argument(
+            "--model-path", type=Path, help="ICAE、SDCC、LatentPress 和 full_context 必填，LCLM 自带解码器",
+        )
+        self.add_argument("--checkpoint", type=Path)
         self.add_argument("--lclm-mode", choices=["compressed", "full_context"], default="compressed")
         self.add_argument("--enc-window", type=int, help="LatentPress 编码窗长，默认 512，0 表示整篇编码")
         add_longmemeval_pool_args(self)
@@ -63,6 +67,11 @@ class DiagnosticParser(argparse.ArgumentParser):
                 self.error(f"--model-path is required for {args.method}")
             if args.lclm_mode != "compressed":
                 self.error("--lclm-mode full_context requires --method lclm")
+        if args.method == "full_context":
+            if args.checkpoint is not None:
+                self.error("--checkpoint is not used with --method full_context")
+        elif args.checkpoint is None:
+            self.error(f"--checkpoint is required for {args.method}")
         if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
             self.error("--ratio requires SDCC and a retention fraction in (0, 1]")
         if args.enc_window is not None and (args.method != "latentpress" or args.enc_window < 0):
@@ -71,15 +80,18 @@ class DiagnosticParser(argparse.ArgumentParser):
 
 
 def diagnostic_settings(args):
+    model = model_name(args.model_path) if args.model_path else "Qwen3-4B-Instruct-2507"
     settings = {
         "method": args.method,
-        "checkpoint": checkpoint_name(args.method, args.checkpoint),
-        "model": model_name(args.model_path) if args.model_path else "Qwen3-4B-Instruct-2507",
+        "checkpoint": model if args.method == "full_context" else checkpoint_name(args.method, args.checkpoint),
+        "model": model,
         "ratio": args.ratio,
     }
     if getattr(args, "pool_checkpoint", None) is not None:
         settings["pool_checkpoint"] = validate_name(args.pool_checkpoint)
-    if args.method == "lclm":
+    if args.method == "full_context":
+        compression = "full_context"
+    elif args.method == "lclm":
         settings["lclm_mode"] = args.lclm_mode
         if args.lclm_mode == "full_context":
             compression = "full_context"
@@ -152,6 +164,10 @@ def load_question_pool(alignment_path, pools_dir, settings, max_questions=None):
 
 
 def diagnostic_variants(settings, distractors):
-    if distractors == 0 or settings.get("lclm_mode") == "full_context":
+    if (
+        distractors == 0
+        or settings.get("lclm_mode") == "full_context"
+        or settings.get("compression") == "full_context"
+    ):
         return ("full",)
     return ("full", "text")

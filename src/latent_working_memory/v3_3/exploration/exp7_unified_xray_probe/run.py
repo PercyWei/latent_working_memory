@@ -187,7 +187,8 @@ def run(args):
     job = {
         "benchmark_data": str(args.benchmark_data), "method": args.method,
         "model_path": str(args.model_path) if args.model_path else None,
-        "checkpoint": str(args.checkpoint), "lclm_mode": settings.get("lclm_mode", "compressed"),
+        "checkpoint": str(args.checkpoint) if args.checkpoint is not None else None,
+        "lclm_mode": settings.get("lclm_mode", "compressed"),
         "enc_window": settings.get("enc_window"),
         "ratio": args.ratio, "chunk_size": args.chunk_size, "settings": settings,
         "conditions": [(d, variant, name) for (d, variant), name in conditions.items()],

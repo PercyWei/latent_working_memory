@@ -46,7 +46,7 @@ def _record(qid, cohort, condition, layers):
         }
         rows.append({
             "layer": i, "q_norm": (i + 1) * ratio, "q_norm_ratio_vs_d0": ratio,
-            "q_drift_cosine_mean": 1 - i / 20 if present else 1,
+            "q_cosine_vs_d0": 1 - i / 20 if present else 1,
             "regions": {
                 "sink_or_system": {"tokens": 2, "head_lse": [log(2)] * 2},
                 "evidence_soft": {"tokens": 4, "head_lse": [log(4) + 1] * 2},
@@ -166,6 +166,20 @@ def test_dashboard_orders_lclm_ratios_numerically():
     assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries] == [
         ("icae", "cr4"), ("lclm", "cr4"), ("lclm", "cr8"), ("lclm", "cr16"),
         ("lclm", "full_context"), ("sdcc", "dynamic"),
+    ]
+
+
+def test_dashboard_native_full_context_label_and_order():
+    entries = [
+        {"run": method, "condition": {"method": method, "compression": compression,
+                                      "model": "Qwen3-4B-Instruct-2507", "source": "s"}}
+        for method, compression in (("sdcc", "dynamic"), ("lclm", "full_context"),
+                                    ("icae", "cr4"), ("full_context", "full_context"))
+    ]
+    labels = dashboard._run_labels(entries)
+    entries.sort(key=lambda e: dashboard._run_order_key(e["run"], e["condition"]))
+    assert [labels[e["run"]] for e in entries] == [
+        "Qwen3-4B-Instruct-2507 full_context · s", "ICAE cr4 · s", "LCLM full_context · s", "SDCC dynamic · s",
     ]
 
 
@@ -339,7 +353,7 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     root, _, _ = artifacts
     app = _dashboard_app(root)
     sections = _sections(app, "实验摘要与跃迁峰值", "H 端：L0 输入几何与全层残差惯性",
-                         "Q 端：问题后缀漂移与相邻层跳变", "exp1 外显行为联动")
+                         "Q 端：问题后缀相对 D=0 与相邻层跳变", "exp1 外显行为联动")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
     assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS)
     cohort = _widget(app.sidebar.radio, "题群")

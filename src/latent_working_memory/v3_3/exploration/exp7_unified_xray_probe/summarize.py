@@ -24,7 +24,7 @@ SOFT_REGIONS = {"evidence_soft": "证据", "distractor_soft": "干扰"}
 SLICE_NAMES = ("L0", "L1", "L2", "L4–L6", "L7", "L8+")
 ARTIFACT_NAMES = ("plan.json", "done.json", "geometry.json", "condition.json", "records.jsonl")
 Q_METRICS = (
-    "q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0",
+    "q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0",
     "q_norm_step_ratio", "q_norm_rel_step_ratio",
 )
 DI_METRICS = ("post_o_norm", "cos_to_l0", "v_r_bias_raw", "v_r_bias_debias_mean")
@@ -95,7 +95,7 @@ def _layer_metrics(layer, boundaries, last):
     # 同一头内先合并四区分母。缺席或全遮蔽区域的质量为零，有效 logit 无定义。
     lse_all = np.logaddexp.reduce(list(visible.values()))
     mass = {name: np.exp(lse - lse_all) for name, lse in visible.items()}
-    row = {key: layer[key] for key in ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")}
+    row = {key: layer[key] for key in ("q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0")}
     row["lse_all"] = float(lse_all.mean())
     for name in REGIONS:
         row[f"mass_{name}"] = float(mass[name].mean()) if name in visible else 0.0
@@ -318,7 +318,7 @@ def _report(summary):
     lines = [
         "汇总提供全部题（每题等权）以及可答题、不可答题各自的结果。"
         "逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
-        "破折号表示没有有效观测。Q 漂移余弦和模长比均以同题 D=0 full 为基准。",
+        "破折号表示没有有效观测。Q 余弦和模长比均以同题 D=0 full 为基准。",
         "",
         "四区依次为系统、证据、干扰和问题后缀。质量取各头平均，eff 为头均 LSE 减区域总长度的"
         "自然对数。Jensen 差距的长度仅计入可见位置。RoPE 前 K 几何按题群汇总各区全部 token。"
@@ -349,10 +349,10 @@ def _report(summary):
             lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题", "", peak_text))
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
-            _table(lines, ["层", "Q 模长", "Q 漂移余弦", "Q 模长比", "Q 邻层比 / 相对跳变",
+            _table(lines, ["层", "Q 模长", "Q 余弦", "Q 模长比", "Q 邻层比 / 相对跳变",
                            "干扰残差与 L0 余弦", "证据 / 干扰 K 全局占比", "证据 / 干扰 K 中心秩",
                            "干扰 K 均值与 text 余弦", "干扰投影后模长", "V 偏置比 原始 / 去偏"],
-                   ([label, *[_fmt(row[k]) for k in ("q_norm", "q_drift_cosine_mean", "q_norm_ratio_vs_d0")],
+                   ([label, *[_fmt(row[k]) for k in ("q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0")],
                      f"{_fmt(row['q_norm_step_ratio'])} / {_fmt(row['q_norm_rel_step_ratio'])}",
                      _fmt(row["cos_to_l0"]),
                      " / ".join(_fmt(row[f"k_pre_rope_p_global_{r}"]) for r in SOFT_REGIONS),
@@ -382,7 +382,7 @@ def _report(summary):
         _table(lines, ["题群", "配对数", "层", "ΔQ 模长", "ΔQ 余弦", "Δ证据质量", "Δ干扰质量",
                        "Δ证据 eff", "Δ干扰 eff", "Δ干扰投影后模长", "ΔC10"],
                ([COHORTS[name], stats["samples"], label,
-                 *[_fmt(row[k]) for k in ("q_norm", "q_drift_cosine_mean", "mass_evidence_soft",
+                 *[_fmt(row[k]) for k in ("q_norm", "q_cosine_vs_d0", "mass_evidence_soft",
                                           "mass_distractor_soft", "eff_evidence_soft",
                                           "eff_distractor_soft", "post_o_norm", "c10")]]
                 for name, stats in pair["cohorts"].items()

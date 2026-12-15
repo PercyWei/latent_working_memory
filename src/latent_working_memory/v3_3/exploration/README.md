@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261215 11:07:55 Asia/Shanghai
+最后修订时间：20261215 11:41:45 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入构造、探针和题池管理代码。各实验按 `exp<N>_<缩减名>` 建立独立子目录，专属入口、汇总与说明放在目录内。产物镜像为 `artifacts/v3-3/exploration/exp<N>_<缩减名>/`，新实验的测试镜像为 `tests/v3_3/test_exp<N>_<缩减名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -19,7 +19,7 @@
 | 模块 | 职责 |
 |---|---|
 | `__init__.py` | 定义四个物理区域，解析模型和目录名，读取并校验 LongMemEval 对齐文件与题池 |
-| `backends.py` | 加载 ICAE、SDCC、LCLM 和 LatentPress，封装各自的编码与解码协议 |
+| `backends.py` | 加载原生纯文本基线、ICAE、SDCC、LCLM 和 LatentPress，封装各自的编码与解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
 | `build_subset.py` | 对齐 Oracle 与 S 的全部题目，生成共用护栏与干扰顺序，按 checkpoint 分层抽取可答题，按来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
@@ -27,6 +27,8 @@
 | `score_subset.py` | 对 LongMemEval 子集逐条件执行官方裁判 |
 
 ## exp1–3 和 exp7 的模型与题池
+
+exp7 的原生纯文本基线在项目根目录的 `.venv/` 中运行。用 `--method full_context --model-path <基座目录> --pool-checkpoint <题池名>` 直接加载基座模型并复用指定题池，不传 `--checkpoint`。各干扰级别只运行 `full`。运行目录中的 checkpoint 和默认题池名均取基座目录名。
 
 `--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE、SDCC 和 LatentPress 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
 

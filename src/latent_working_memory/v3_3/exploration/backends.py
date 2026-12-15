@@ -1,4 +1,4 @@
-"""ICAE-ft、SDCC、LCLM 与 LatentPress 的历史编码和读端输入。"""
+"""ICAE-ft、SDCC、LCLM、LatentPress 与原生纯文本的历史编码和读端输入。"""
 
 from contextlib import nullcontext
 from importlib import import_module
@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
 from reproductions.sdcc.evaluation.locomo_adapter import sdcc_input_format
 
 from .soft_inputs import SoftHistory, assemble_input, session_slot_spans, session_tokenization
@@ -264,9 +265,69 @@ class LatentPressBackend:
         return assemble_input(history, sink, suffix, embed, control)
 
 
+class FullContextBackend:
+    def __init__(self, decoder, tokenizer, system_prompt=QA_SYSTEM_PROMPT):
+        self.decoder = decoder
+        self.tokenizer = tokenizer
+        self.eos_id = tokenizer.eos_token_id
+        self.vocab_size = None
+        self.special_ids = set(tokenizer.all_special_ids)
+        self.prompt = QAInputBuilder(tokenizer, qa_input_format(tokenizer), system_prompt)
+
+    def read_mode(self):
+        return nullcontext()
+
+    @torch.inference_mode()
+    def encode(self, sessions, order, core, cache, ratio=None):
+        if ratio is not None:
+            raise ValueError("full_context does not use a compression ratio")
+        ids, bodies = session_tokenization(self.tokenizer, [sessions[i] for i in order])
+        if len(ids) >= self.decoder.config.max_position_embeddings:
+            raise ValueError(f"full_context document fills decoder window: {len(ids)} positions")
+        slots = self.decoder.get_input_embeddings()(torch.tensor(ids, device=self.decoder.device))
+        spans = dict(zip(order, bodies, strict=True))
+        distractor_ids = [i for key, (start, end) in spans.items() if key not in core
+                          for i in ids[start:end] if i not in self.special_ids]
+        metadata = {
+            "memory_tokens": len(slots), "encoder_tokens": len(ids),
+            "compression_ratio": 1, "mode": "full_context",
+            "session_token_spans": spans, "session_slot_spans": spans,
+        }
+        return SoftHistory(slots, {k: spans[k] for k in order if k in core},
+                           distractor_ids, metadata)
+
+    @torch.inference_mode()
+    def prepare(self, history, question_prompt, max_new_tokens, control=False):
+        if control:
+            raise ValueError("full_context does not support text control")
+        parts = self.prompt.parts()
+        sink_ids = self.tokenizer.encode(
+            parts.prefix, add_special_tokens=not self.prompt.input_format["use_chat_template"],
+        )
+        suffix_ids = self.tokenizer.encode(question_prompt + parts.suffix, add_special_tokens=False)
+        length = len(sink_ids) + len(history.slots) + len(suffix_ids) + max_new_tokens
+        window = self.decoder.config.max_position_embeddings
+        if length > window:
+            raise ValueError(f"full_context reader needs {length} positions (window {window})")
+        embed = self.decoder.get_input_embeddings()
+        sink = embed(torch.tensor(sink_ids, device=self.decoder.device))
+        suffix = embed(torch.tensor(suffix_ids, device=self.decoder.device))
+        return assemble_input(history, sink, suffix, embed, control=False)
+
+
 def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None):
-    if method not in {"icae", "sdcc", "lclm", "latentpress"}:
+    if method not in {"icae", "sdcc", "lclm", "latentpress", "full_context"}:
         raise ValueError(f"unknown diagnostic method: {method}")
+    if method == "full_context":
+        if not torch.cuda.is_available():
+            raise RuntimeError("full_context evaluation requires CUDA and FlashAttention 2")
+        model_path = Path(model_path).expanduser()
+        tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+        decoder = AutoModelForCausalLM.from_pretrained(
+            model_path, local_files_only=True, dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2", device_map={"": 0},
+        ).requires_grad_(False).eval()
+        return FullContextBackend(decoder, tokenizer)
     checkpoint = Path(checkpoint).expanduser()
     # 各方法使用独立的 GPU 复现环境，按所选方法加载原生模型。
     model = import_module(f"reproductions.{method}.evaluation.model")

@@ -18,7 +18,8 @@ import torch.nn.functional as F
 from transformers import DynamicCache
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
-from latent_working_memory.v3_3.exploration.backends import LCLMBackend
+from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
+from latent_working_memory.v3_3.exploration.backends import FullContextBackend, LCLMBackend, load_backend
 from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
     mean_cosine,
@@ -27,7 +28,7 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import probe
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory, assemble_input
 from test_exp2_shallow_norm_decomp import make_decoder
 from test_exp3_soft_token_geometry import TinyGeometryBackend, assert_close, strict_json
-from test_lclm_exploration import tiny_adapter
+from test_lclm_exploration import tiny_adapter, tiny_tokenizer
 from test_subset import row, write_question_pool, write_rows
 
 
@@ -284,7 +285,7 @@ def test_offline_both_folds_match_explicit_debias_and_bias_scores():
         for i, layer in enumerate(result["layers"]):
             current = native[fold][i][1][-len(suffix):]
             drift = F.cosine_similarity(current, baseline[i]).mean()
-            assert_close(layer["q_drift_cosine_mean"], drift)
+            assert_close(layer["q_cosine_vs_d0"], drift)
             assert_close(layer["q_norm_ratio_vs_d0"],
                          current.norm(dim=-1).mean() / baseline[i].norm(dim=-1).mean())
         fits.append(fit.means())
@@ -419,7 +420,7 @@ def test_three_heads_weighted_by_distractor_mass_and_pairwise_products():
         "post_o_norm": 1, "cos_to_l0": 1, "v_r_bias_raw": 1, "v_r_bias_debias_mean": 0,
     }
     layer = {
-        "q_norm": 1, "q_drift_cosine_mean": 1, "q_norm_ratio_vs_d0": 1,
+        "q_norm": 1, "q_cosine_vs_d0": 1, "q_norm_ratio_vs_d0": 1,
         "regions": {
             "sink_or_system": {"tokens": 1, "eligible_tokens": 0, "head_lse": None},
             "evidence_soft": {"tokens": 2, "eligible_tokens": 0, "head_lse": None}, DI: di,
@@ -475,6 +476,124 @@ def _pool(path):
 def _records(directory, name):
     lines = (directory / name / "records.jsonl").read_text().splitlines()
     return {item["question_id"]: item for item in map(strict_json, lines)}
+
+
+@pytest.fixture
+def full_context_backend():
+    tokenizer = tiny_tokenizer()
+    decoder = make_decoder("qwen3")
+    decoder.resize_token_embeddings(len(tokenizer), mean_resizing=False)
+    return FullContextBackend(decoder, tokenizer)
+
+
+@torch.inference_mode()
+def test_full_context_backend(full_context_backend):
+    backend = full_context_backend
+    tokenizer, decoder = backend.tokenizer, backend.decoder
+    assert backend.eos_id == tokenizer.eos_token_id and backend.vocab_size is None
+    assert backend.special_ids == set(tokenizer.all_special_ids)
+    sessions = {0: "CDE", 1: "XY", 2: "A<eos>B"}
+    order = [2, 0, 1]
+    question = "\n\nWhy?"
+    body = "A<eos>B\n\nCDE\n\nXY"
+    history = backend.encode(sessions, order, {0}, {})
+    spans = {2: (0, 3), 0: (4, 7), 1: (8, 10)}
+    assert history.metadata == {
+        "mode": "full_context", "compression_ratio": 1, "memory_tokens": 10, "encoder_tokens": 10,
+        "session_token_spans": spans, "session_slot_spans": spans,
+    }
+    assert history.evidence_spans == {0: spans[0]}
+    assert history.distractor_ids == tokenizer.encode("ABXY", add_special_tokens=False)
+    embed = decoder.get_input_embeddings()
+    expected = embed(torch.tensor(backend.prompt.encode(body + question)))
+    decoder.config.max_position_embeddings = len(expected) + 1
+    with backend.read_mode():
+        prefix, suffix, regions = backend.prepare(history, question, 1)
+    torch.testing.assert_close(torch.cat((prefix, suffix)), expected)
+    offset = len(prefix) - len(history.slots)
+    assert regions == {
+        "sink_or_system": [(0, offset)], "evidence_soft": [(offset + 4, offset + 8)],
+        DI: [(offset, offset + 4), (offset + 8, len(prefix))],
+        "question_suffix": [(len(prefix), len(expected))],
+    }
+    with pytest.raises(ValueError, match="ratio"):
+        backend.encode(sessions, order, {0}, {}, ratio=0.5)
+    with pytest.raises(ValueError, match="control"):
+        backend.prepare(history, question, 1, control=True)
+    with pytest.raises(ValueError, match="window"):
+        backend.prepare(history, question, 2)
+    decoder.config.max_position_embeddings = len(history.slots)
+    with pytest.raises(ValueError, match="window"):
+        backend.encode(sessions, order, {0}, {})
+
+
+def test_full_context_requires_cuda(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA and FlashAttention 2"):
+        load_backend("full_context", tmp_path, None)
+
+
+@torch.inference_mode()
+def test_full_context_run(tmp_path, monkeypatch, full_context_backend):
+    model = tmp_path / "tiny-qwen3"
+    backend = full_context_backend
+    backend.tokenizer.save_pretrained(model)
+    backend.decoder.save_pretrained(model)
+    # 子进程用 CPU eager 加载本地小模型，保留真实的任务传递、分片和归并。
+    worker = f"""
+import torch
+from transformers import AutoModelForCausalLM
+from {run.__package__} import run
+load = AutoModelForCausalLM.from_pretrained
+def cpu_load(path, **kwargs):
+    assert kwargs == dict(local_files_only=True, dtype=torch.bfloat16,
+                          attn_implementation="flash_attention_2", device_map={{"": 0}})
+    return load(path, local_files_only=True, attn_implementation="eager")
+torch.cuda.is_available = lambda: True
+AutoModelForCausalLM.from_pretrained = cpu_load
+run.main()
+"""
+    def launch(command, env):
+        job = strict_json((Path(command[-3]) / ".shards/job.json").read_text())
+        assert job["checkpoint"] is None
+        return Popen([sys.executable, "-u", "-c", worker, *command[4:]], env=env)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    run.main(["--method", "full_context", "--model-path", str(model), "--pool-checkpoint", "tiny",
+              "--max-questions", "2", "--max-guards", "1", *_pool(tmp_path)])
+    directory = tmp_path / "output/longmemeval/full_context/tiny-qwen3/full_context_s"
+    plan = strict_json((directory / "plan.json").read_text())
+    assert plan["workers"] == 2 and plan["args"]["checkpoint"] is None
+    assert plan["checkpoint"] == plan["model"] == model.name
+    assert plan["pool_checkpoint"] == "tiny"
+    geometry = strict_json((directory / "geometry.json").read_text())["conditions"]
+    assert geometry.keys() == plan["conditions"].keys() == {"s_d0_full", "s_dall_full"}
+    for name, split in (("s_d0_full", "longmemeval_oracle"), ("s_dall_full", "longmemeval_s_cleaned")):
+        records = _records(directory, name)
+        assert records.keys() == {"q00", "q01", "q00_abs"}
+        assert all(row["context"]["soft_tokens"] == 0 for row in records.values())
+        group = geometry[name]["all"]
+        assert group["distractor_phase_lift"] == {"phase_kind": None, "phase_period": None, "layers": {}}
+        assert group["k_pre_rope_mean_cos_vs_text"] == {"0": None, "1": None}
+        for region in ("evidence_soft", DI):
+            count = sum(row["region_tokens"][region] for row in records.values())
+            stats = group["l0_hidden"][region]
+            if count:
+                assert stats["tokens"] == count
+            else:
+                assert stats is None
+
+        # 用同题整段前向的各层问题后缀直接计算余弦。
+        item = next(sample.input for sample in load_longmemeval(split, tmp_path) if sample.id == "q00")
+        ids = backend.prompt.encode(format_history(item) + format_question(item))
+        states = backend.decoder.model(torch.tensor([ids]), output_hidden_states=True).hidden_states
+        start, end = records["q00"]["regions"]["question_suffix"][0]
+        hidden = torch.stack([h[0, start:end] for h in states[:-1]])
+        if name == "s_d0_full":
+            baseline = hidden
+        expected = F.cosine_similarity(hidden, baseline, dim=-1).mean(-1)
+        assert_close([layer["q_cosine_vs_d0"] for layer in records["q00"]["layers"]], expected)
 
 
 class _SessionTokenizer:
@@ -668,7 +787,7 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
             assert record["cohort"] == plan["cohorts"][qid]
             for layer in record["layers"]:
                 if name == "s_d0_full":
-                    assert layer["q_drift_cosine_mean"] == layer["q_norm_ratio_vs_d0"] == 1.0
+                    assert layer["q_cosine_vs_d0"] == layer["q_norm_ratio_vs_d0"] == 1.0
                     assert layer["regions"][DI] is None
                 else:
                     assert all(layer["regions"][DI][field] is not None for field in OOS_FIELDS)
@@ -796,7 +915,7 @@ def test_only_nonzero_levels_and_empty_opposite_fold(tmp_path, monkeypatch, mode
         assert record["cohort"] == "answerable"
         assert (record["context"]["soft_tokens"] == 0) == (mode == "full_context")
         first = record["layers"][0]
-        assert first["q_drift_cosine_mean"] == pytest.approx(1)
+        assert first["q_cosine_vs_d0"] == pytest.approx(1)
         assert all(first["regions"][DI][field] is None for field in OOS_FIELDS)
     result = summarize.summarize(root)
     assert not result["exp1_behavior"]

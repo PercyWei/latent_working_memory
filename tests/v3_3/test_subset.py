@@ -15,6 +15,9 @@ from latent_working_memory.v3_3.exploration import (
     DEFAULT_ALIGNMENT,
     DEFAULT_POOLS_DIR,
     DiagnosticParser,
+    checkpoint_name,
+    diagnostic_settings,
+    diagnostic_variants,
     load_question_pool,
     pool_path,
 )
@@ -275,6 +278,38 @@ def test_pool_paths_defaults_and_checkpoint_validation(tmp_path, monkeypatch):
     assert pool_path("~/pools", SDCC) == tmp_path / "pools" / f"{SDCC}.json"
     with pytest.raises(ValueError, match="directory name"):
         pool_path(tmp_path, "../outside")
+
+
+def test_full_context_uses_base_model_and_only_full_variant():
+    args = DiagnosticParser("test").parse_args([
+        "--method", "full_context", "--model-path", "models/base.v1", "--pool-checkpoint", QWEN,
+    ])
+    assert args.checkpoint is None
+    assert checkpoint_name(args.method, args.model_path) == "base.v1"
+    settings = diagnostic_settings(args)
+    assert settings == {
+        "method": "full_context", "checkpoint": "base.v1", "model": "base.v1",
+        "compression": "full_context", "pool_checkpoint": QWEN, "ratio": None,
+    }
+    for d in (0, 2, "all"):
+        assert diagnostic_variants(settings, d) == ("full",)
+
+
+def test_full_context_requires_model_path_and_rejects_checkpoint(capsys):
+    parser = DiagnosticParser("test")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--method", "full_context"])
+    assert "--model-path is required for full_context" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--method", "full_context", "--model-path", "base", "--checkpoint", "ckpt"])
+    assert "--checkpoint is not used with --method full_context" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("method", ["icae", "sdcc", "lclm", "latentpress"])
+def test_compression_methods_require_checkpoint(method, capsys):
+    with pytest.raises(SystemExit):
+        DiagnosticParser("test").parse_args(["--method", method, "--model-path", "base"])
+    assert f"--checkpoint is required for {method}" in capsys.readouterr().err
 
 
 @pytest.fixture

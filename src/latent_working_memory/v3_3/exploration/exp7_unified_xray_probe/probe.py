@@ -364,7 +364,7 @@ def _q_metrics(hidden, baseline):
         drift = float(F.cosine_similarity(h, ref, dim=-1).clamp(-1, 1).mean())
         ref_norm = float(ref.norm(dim=-1).mean())
         ratio = norm / ref_norm if ref_norm else None
-    return {"q_norm": norm, "q_drift_cosine_mean": drift, "q_norm_ratio_vs_d0": ratio}
+    return {"q_norm": norm, "q_cosine_vs_d0": drift, "q_norm_ratio_vs_d0": ratio}
 
 
 def _post_o_norm(projection, pre_di):

@@ -2,13 +2,15 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 11:07:55 Asia/Shanghai
+最后修订时间：20261215 11:41:45 Asia/Shanghai
 
-在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。
+在同一批 LongMemEval 问题上测量输入几何、残差方向、问题后缀变化和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。
 
 ## 运行与汇总
 
 从仓库根目录运行。先按[共用说明](../README.md)准备对齐文件与题池。正式运行复用各方法的 GPU 环境和模型加载入口，权重为 BF16，标准 attention 使用 FlashAttention 2，关闭全局 autocast。
+
+原生纯文本基线使用根目录的 `.venv/`，传入 `--method full_context --model-path <基座目录> --pool-checkpoint <题池名>`，不传 `--checkpoint`。下例与 LatentPress 共用基座模型和题池。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
@@ -16,6 +18,10 @@ export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 pkg=latent_working_memory.v3_3.exploration.exp7_unified_xray_probe
 root=artifacts/v3-3/exploration
 out="$root/exp7_unified_xray_probe"
+
+uv run --frozen python -u -m "$pkg.run" \
+  --method full_context --model-path ~/models/Qwen3-4B-Instruct-2507 \
+  --pool-checkpoint qwen3-4b-cr8 --source s --levels 0 all --output-root "$out"
 
 ~/envs/icae-v2/bin/python -u -m "$pkg.run" \
   --method icae --model-path ~/models/Mistral-7B-Instruct-v0.2 \
@@ -42,7 +48,7 @@ SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解�
 |---|---|
 | `--benchmark-data` | 默认 `data/benchmarks/longmemeval`，需要 S 和 Oracle 两份数据 |
 | `--alignment`、`--pools-dir` | 默认分别为 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 和 `pools/` |
-| `--pool-checkpoint` | 可指定共用的可答题池，默认按当前 checkpoint 取题 |
+| `--pool-checkpoint` | 可指定共用的可答题池，默认按当前 checkpoint 取题。原生纯文本基线以基座目录名作为 checkpoint 名 |
 | `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和不可答题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
 | `--source` | 默认 `s`。`oracle` 使用 Oracle 核心会话与提问日期，两种来源的干扰均来自 S |
 | `--levels` | 干扰会话数 D，可从 `0`、`8`、`all` 中选择，不能重复。默认 `0 all` |
@@ -83,7 +89,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 四区按解码器绝对位置划分为系统前缀 `sink_or_system`、核心历史 `evidence_soft`、干扰历史 `distractor_soft` 和问题后缀 `question_suffix`。不可答题的核心区指对齐的 Oracle 会话，区域名沿用共用协议。记问题后缀末位为 T，位置从 0 开始。
 
 - `full` 使用方法原始输入。非零 D 的压缩模式另测 `text`，将每场干扰的槽替换为该场正文的普通 token embedding，按需截断或循环补齐。边界共槽优先归核心，同区内按会话顺序唯一归属。证据、位置和总长度保持不变。
-- D=0 和 LCLM `full_context` 只测 `full`。每题先取一次 D=0 的各层问题隐态。即使只传 `--levels all` 也会建立基准，仅当所选级别包含 0 时写入该条件的记录。
+- D=0 只测 `full`。原生纯文本基线（`--method full_context`）和 LCLM 纯文本对照（`--lclm-mode full_context`）在所有干扰级别都只测 `full`。每题先取一次 D=0 的各层问题隐态。即使只传 `--levels all` 也会建立基准，仅当所选级别包含 0 时写入该条件的记录。
 - 双折样本外估计（OOS）先把同时入选的 `id` 与 `id_abs` 按题干 ID 排序，整对交替分折。其余可答题、不可答题依次补入该题群较少的折，平局选 Fold 0。
 - 取两折 D=all 全部会话的 SHA-1 集合交集，哈希输入为各轮角色与正文组成的有序对列表，包含核心会话。只从拟合样本中剔除命中交集的干扰会话，原题读出仍覆盖全部位置。D=all 的 `full` 和 `text` 各自按折、层和 KV 头拟合，折内两类题的有效干扰 token 共同估计均值。每题只使用对侧折的均值。对侧无有效样本时四项 OOS 指标均为 `null`。
 
@@ -118,7 +124,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 | `top10_bias_lift`、`top10_residual_lift` | 在原始 Top-10 位置分别求偏置分数、残差分数（原始减偏置）相对各自可见背景均值的平均提升 |
 | `top10_session_boundary_rate`、`top10_mean_rel_distance` | 每头 Top-10 内等权，统计命中所属会话首末位置的比例和距离 $T-j$ 的均值，单位为 token |
 
-  - **周期槽位相位提升**：ICAE 相位随会话重置，段内周期为 128。LCLM 压缩模式和 LatentPress 分窗编码均从历史首槽起算，周期为编码窗长除以压缩倍率。LatentPress 的相位类型为 `latentpress_window`，窗长 512、倍率 8× 时周期为 64 槽。LatentPress 整篇编码、SDCC 和 LCLM 纯文本无周期。对每题先按 $w_h$ 合成干扰区内位置分布，各相位分别累计概率质量与该相位占可见干扰位置的比例。`phase_lift` 为两项累计量之比，均匀分布下为 1，无曝光的相位为 `null`。
+  - **周期槽位相位提升**：ICAE 相位随会话重置，段内周期为 128。LCLM 压缩模式和 LatentPress 分窗编码均从历史首槽起算，周期为编码窗长除以压缩倍率。LatentPress 的相位类型为 `latentpress_window`，窗长 512、倍率 8× 时周期为 64 槽。LatentPress 整篇编码、SDCC 和两种纯文本模式均无周期。对每题先按 $w_h$ 合成干扰区内位置分布，各相位分别累计概率质量与该相位占可见干扰位置的比例。`phase_lift` 为两项累计量之比，均匀分布下为 1，无曝光的相位为 `null`。
 
 ### 3. 信息读出与残差注入（`V / O` 端）
 
@@ -127,7 +133,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 
 ### 4. 问题查询状态与层间跃迁（`Q` 端）
 
-- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_drift_cosine_mean` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比（基准两项为 1）。
+- `q_norm` 对问题后缀的各位置输入残差取平均 L2 模长。`q_cosine_vs_d0` 对齐同题 D=0 后逐位置求余弦再取均值，`q_norm_ratio_vs_d0` 取两个平均模长之比（基准两项为 1）。
 - 汇总对所有相邻层（$\ell \ge 1$）逐题计算原始跳变比 `q_norm_step_ratio`（$\bar{H}_Q^{(\ell)} / \bar{H}_Q^{(\ell-1)}$）与相对 D=0 的归一化跳变比 `q_norm_rel_step_ratio`（$\gamma_Q^{(\ell)} / \gamma_Q^{(\ell-1)}$，L0 置 `null`），并自动记录模型无关的峰值相对跳变层摘要 `max_q_norm_rel_step`。
 
 ## 产物与解读

@@ -133,7 +133,10 @@ def _run_labels(entries):
     labels = {}
     for entry in entries:
         c = entry["condition"]
-        labels[entry["run"]] = f"{c['method'].upper()} {c['compression']} · {c['source']}"
+        if c["method"] == "full_context":
+            labels[entry["run"]] = f"{c['model']} full_context · {c['source']}"
+        else:
+            labels[entry["run"]] = f"{c['method'].upper()} {c['compression']} · {c['source']}"
     counts = Counter(labels.values())
     return {run: label if counts[label] == 1 else run for run, label in labels.items()}
 
@@ -298,10 +301,10 @@ def _overview(entries, behavior, cohort):
             _chart("L0 与词表的平均主夹角 (°)", entries, {"subspace_angle_mean_vs_vocab": ""},
                    x="区域", bars=_l0_regions)
         _chart("干扰区残差与 L0 的余弦", entries, {"cos_to_l0": ""}, reference=0)
-    with dashboard_section("Q 端：问题后缀漂移与相邻层跳变"):
+    with dashboard_section("Q 端：问题后缀相对 D=0 与相邻层跳变"):
         left, right = st.columns(2)
         with left:
-            _chart("Q 漂移余弦（相对 D=0）", entries, {"q_drift_cosine_mean": ""}, reference=1.0)
+            _chart("Q 余弦（相对 D=0）", entries, {"q_cosine_vs_d0": ""}, reference=1.0)
         with right:
             _chart("Q 模长比（相对 D=0）", entries, {"q_norm_ratio_vs_d0": ""}, reference=1.0)
         left, right = st.columns(2)
@@ -425,8 +428,8 @@ def _phase(entries, layer_range):
         if layers:
             choices[entry["label"]] = (entry, phase, layers)
     if not choices:
-        st.info("当前选中条件无周期槽位相位数据。SDCC、LCLM full_context 和整篇编码的 LatentPress "
-                "均无固定槽位周期。")
+        st.info("当前选中条件无周期槽位相位数据。原生纯文本（full_context）、SDCC、LCLM full_context "
+                "和整篇编码的 LatentPress 均无固定槽位周期。")
         return
 
     left, right = st.columns([2, 1])
