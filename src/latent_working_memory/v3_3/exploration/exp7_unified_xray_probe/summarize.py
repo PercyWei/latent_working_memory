@@ -320,15 +320,15 @@ def _report(summary):
         "逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
         "破折号表示没有有效观测。Q 余弦和模长比均以同题 D=0 full 为基准。",
         "",
-        "四区依次为系统、证据、干扰和问题后缀。质量取各头平均，eff 为头均 LSE 减区域总长度的"
+        "四区依次为系统区、证据区、干扰区和问题区。质量取各头平均，eff 为头均 LSE 减区域总长度的"
         "自然对数。Jensen 差距的长度仅计入可见位置。RoPE 前 K 几何按题群汇总各区全部 token。"
         "K 中心有效秩为去均值后协方差矩阵的谱熵指数，逐 KV 头平均。干扰区 K 均值余弦"
         "比较 `full` 与同 D 的 `text` 对照，也逐 KV 头平均。"
         "V 去偏与 K 偏置打分使用对侧折排除重叠会话后的均值。",
         "",
         "集中度与位置归因先按各头分给干扰区的注意力质量加权，再跨题平均。Jaccard 用两头"
-        "质量的乘积加权。每头取至多 10 个可见高分位置，头内等权。偏置和残差提升均相对该头"
-        "可见干扰区均值计算。会话边界指首末位置，距离为问题末位 T 与位置 j 的 token 差 T−j。",
+        "质量的乘积加权。每头取至多 10 个可见高分位置，头内等权。偏置增量和残差增量均相对该头"
+        "可见干扰区均值计算。会话边界指首末位置，距离为问题区末位 T 与位置 j 的 token 差 T−j。",
     ]
     if not summary["conditions"]:
         lines.extend(("", "尚无已完成的运行。"))
@@ -343,13 +343,13 @@ def _report(summary):
         for name, stats in item["cohorts"].items():
             peak = stats.get("max_q_norm_rel_step")
             peak_text = (
-                f"相对 D=0 的最大相邻层 Q 模长跳变比为 {_fmt(peak['value'])}，位于 L{peak['layer'] - 1}→L{peak['layer']}。"
-                if peak is not None else "相对 D=0 的最大相邻层 Q 模长跳变比为 —。"
+                f"相对 D=0 的最大相邻层 Q 相对模长比为 {_fmt(peak['value'])}，位于 L{peak['layer'] - 1}→L{peak['layer']}。"
+                if peak is not None else "相对 D=0 的最大相邻层 Q 相对模长比为 —。"
             )
             lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题", "", peak_text))
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
-            _table(lines, ["层", "Q 模长", "Q 余弦", "Q 模长比", "Q 邻层比 / 相对跳变",
+            _table(lines, ["层", "Q 模长", "Q 余弦", "Q 模长比", "Q 邻层比 / 相对比",
                            "干扰残差与 L0 余弦", "证据 / 干扰 K 全局占比", "证据 / 干扰 K 中心秩",
                            "干扰 K 均值与 text 余弦", "干扰投影后模长", "V 偏置比 原始 / 去偏"],
                    ([label, *[_fmt(row[k]) for k in ("q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0")],
@@ -370,7 +370,7 @@ def _report(summary):
                     for label, row in slices))
             if any(row["c1"] is not None for _, row in slices):
                 _table(lines, ["层", "C1", "C5", "C10", "移除前十 ΔLSE", "有效比例", "有效数",
-                               "Jaccard", "偏置提升", "残差提升", "边界率", "距离"],
+                               "Jaccard", "偏置增量", "残差增量", "边界率", "距离"],
                        ([label, *[_fmt(row[k]) for k in CONCENTRATION]] for label, row in slices))
 
     if summary["paired"]:

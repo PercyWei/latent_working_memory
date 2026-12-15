@@ -889,6 +889,14 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     body = report.read_text()
     for label, n in (("全部", 100), ("可答题", 80), ("不可答题", 20)):
         assert f"### {label} · {n} 题" in body
+    assert "四区依次为系统区、证据区、干扰区和问题区。" in body
+    assert "距离为问题区末位 T 与位置 j 的 token 差 T−j。" in body
+    assert "相对 D=0 的最大相邻层 Q 相对模长比为 —。" in body
+    peak = stats["all"]["max_q_norm_rel_step"]
+    assert (f"相对 D=0 的最大相邻层 Q 相对模长比为 {peak['value']:.4g}，"
+            f"位于 L{peak['layer'] - 1}→L{peak['layer']}。") in body
+    assert "| Q 邻层比 / 相对比 |" in body
+    assert "| 偏置增量 | 残差增量 |" in body
     assert "exp1" in body and "Asia/Shanghai" in body
     modified = report.stat().st_mtime_ns
     assert summarize.summarize(root, exp1) == result

@@ -281,6 +281,7 @@ def test_dashboard_chart_contract(artifacts):
     for view in dashboard.VIEWS:
         _widget(app.sidebar.radio, "看板视图").set_value(view).run()
         assert not app.exception and app.get("vega_lite_chart")
+        assert all("符号说明" not in caption.value for caption in app.caption)
         for chart in app.get("vega_lite_chart"):
             spec = json.loads(chart.proto.spec)
             assert "横轴" in spec["description"] and "纵轴" in spec["description"]
@@ -289,6 +290,9 @@ def test_dashboard_chart_contract(artifacts):
             if "phase_slot" in spec["description"]:
                 assert plot["encoding"]["x"]["scale"]["domain"] == list(range(8))
                 assert legend["encoding"]["y"]["datum"] == 1
+                assert set(_chart_rows(chart, spec)[0]) == {
+                    "phase_slot", "phase_lift", "phase_mass", "phase_exposure",
+                }
                 continue
             layer = next(item for item in plot["layer"] if item["mark"]["type"] != "rule")
             enc = layer["encoding"]
@@ -353,10 +357,14 @@ def test_dashboard_styles_and_layer_range(artifacts):
 def test_dashboard_overview_separates_cohorts(artifacts):
     root, _, _ = artifacts
     app = _dashboard_app(root)
-    sections = _sections(app, "实验摘要与跃迁峰值", "H 端：L0 输入几何与全层残差惯性",
-                         "Q 端：问题后缀相对 D=0 与相邻层跳变", "exp1 外显行为联动")
+    sections = _sections(app, "实验摘要", "H 端（历史上下文区）：L0 输入几何与相对 L0 方向余弦",
+                         "Q 端（问题区）：相对 D=0 变化与相邻层模长比", "exp1 外显行为联动")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
-    assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS)
+    assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS) == [
+        "总览、H 历史上下文与 Q 问题区", "K 宏观四区分配与同题配对",
+        "K 微观集中度、Top-10 归因与相位", "V/O 静态偏置与投影输出",
+    ]
+    assert any("固定切片和摘要表沿用完整汇总。" in caption.value for caption in app.caption)
     cohort = _widget(app.sidebar.radio, "题群")
     assert cohort.options == ["全部", "可答题", "不可答题"]
     assert cohort.value == "all"
@@ -371,6 +379,10 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     assert _widget(app.sidebar.checkbox, "ICAE cr4 · s").help == ICAE
     assert _widget(app.sidebar.slider, "层号范围").value == (0, 8)
     assert any("unfinished" in warning.value for warning in app.sidebar.warning)
+    assert [title.value for title in sections[2].markdown] == [
+        "**Q 余弦（相对 D=0）**", "**Q 模长比（相对 D=0）**", "**相邻层 Q 模长比（相对 D=0）**",
+        "**相邻层 Q 模长比**", "**Q 平均模长**",
+    ]
     q_charts = sections[2].get("vega_lite_chart")
     for idx, chart in enumerate(q_charts):
         rows = _chart_rows(chart, json.loads(chart.proto.spec))
@@ -378,8 +390,8 @@ def test_dashboard_overview_separates_cohorts(artifacts):
         assert has_d0 == (idx >= 3)
     overview, behavior = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [3] * 5
-    assert {"L6→L7 · 2.417", "—"} <= set(overview["最大相对 Q 跳变"])
-    assert set(overview.loc[overview["条件"] == "D=0 · full", "最大相对 Q 跳变"]) == {"—"}
+    assert {"L6→L7 · 2.417", "—"} <= set(overview["最大相邻层 Q 相对模长比"])
+    assert set(overview.loc[overview["条件"] == "D=0 · full", "最大相邻层 Q 相对模长比"]) == {"—"}
     assert behavior["题群"].tolist() == ["可答题", "不可答题"]
     assert behavior["题数"].tolist() == [80, 20]
     assert behavior["裁判准确率"].tolist() == [0.8, 0.45]
@@ -387,7 +399,7 @@ def test_dashboard_overview_separates_cohorts(artifacts):
     assert not app.exception
     overview, behavior = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [2] * 5
-    assert {"L6→L7 · 1.85", "—"} <= set(overview["最大相对 Q 跳变"])
+    assert {"L6→L7 · 1.85", "—"} <= set(overview["最大相邻层 Q 相对模长比"])
     assert behavior["题数"].tolist() == [80]
     _widget(app.sidebar.radio, "题群").set_value("guard").run()
     assert not app.exception
@@ -415,6 +427,9 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
               "同题配对差值（full − text / D=all − D=0）")
     sections = _sections(app, *titles)
     assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 6, 4]
+    for chart in sections[0].get("vega_lite_chart")[-2:]:
+        rows = _chart_rows(chart, json.loads(chart.proto.spec))
+        assert {row["区域"] for row in rows} == {"系统区", "证据区", "干扰区", "问题区"}
     rank, cosine = sections[1].get("vega_lite_chart")[-2:]
     assert "k_pre_rope_erank_centered" in json.loads(rank.proto.spec)["description"]
     spec = json.loads(cosine.proto.spec)
@@ -425,21 +440,28 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     contrast = _widget(app.selectbox, "配对方向")
     assert contrast.options == ["D=all：full − text", "full：D=all − D=0"]
     assert contrast.value == "full_minus_text"
+    assert [title.value for title in sections[-1].markdown[-2:]] == [
+        "**干扰区输出投影模长差值 Δpost_o_norm**", "**干扰区 Top-10 质量占比差值 ΔC10**",
+    ]
     full_text = sections[-1].dataframe[0].value
+    assert list(full_text.columns) == [
+        "运行", "配对数", "层切片", "Δ(证据−干扰) eff", "Δ证据 eff", "Δ干扰 eff",
+        "Δ干扰区质量", "Δ输出投影模长", "ΔTop-10 占比",
+    ]
     n_full_text = len(full_text)
     assert full_text["层切片"].tolist() == list(summarize.SLICE_NAMES)
-    assert full_text["Δpost_o_norm"].tolist() == pytest.approx([0.3] * n_full_text)
+    assert full_text["Δ输出投影模长"].tolist() == pytest.approx([0.3] * n_full_text)
     slices.select("L7")
     contrast.select("dall_minus_d0").run()
     assert not app.exception and _widget(app.selectbox, "层切片").value == "L7"
     assert len(app.dataframe[0].value) == n_full_text + 1
-    assert app.dataframe[0].value["Δpost_o_norm"].isna().all()
+    assert app.dataframe[0].value["Δ输出投影模长"].isna().all()
     _widget(app.selectbox, "配对方向").select("full_minus_text").run()
     assert not app.exception and len(app.dataframe[0].value) == n_full_text
     _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck().run()
     assert not app.exception
     geometry = _sections(app, *titles)[1]
-    assert geometry.markdown[-1].value == "**干扰区 K 均值与 text 余弦**"
+    assert geometry.markdown[-1].value == "**RoPE 前干扰区 K 均值与 text 余弦**"
     assert [info.value for info in geometry.info] == [dashboard.NO_POINTS]
     assert _widget(app.selectbox, "配对方向").options == ["full：D=all − D=0"]
     assert any("full − text" in info.value for info in app.info)
@@ -451,27 +473,40 @@ def test_dashboard_phase_and_residual_views(artifacts):
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
     sections = _sections(app, "干扰区注意力集中度（按干扰质量加权）",
                          "Top-10 位置归因（偏置 vs 残差、跨头重合与位置特征）",
-                         "周期槽位相位提升（ICAE / LCLM 压缩模式）")
+                         "周期槽位相位分布（ICAE / LCLM 压缩模式）")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 4, 1]
+    assert sections[1].markdown[0].value == "**Top-10 偏置增量 vs 残差增量（相对均值）**"
+    assert sections[1].markdown[-1].value == "**Top-10 相对问题区末位距离 (T − j) · token**"
     phase = sections[-1]
     assert len(phase.selectbox[0].options) == 2 and phase.selectbox[1].value == 7
+    assert phase.metric[2].label == "所选范围最高相位比值"
+    assert [title.value for title in phase.markdown] == [
+        "**L7 各槽位相位比值（质量 / 可见曝光）**", "**L7 相位比值最高的 10 个槽位**",
+    ]
     slots = phase.dataframe[0].value
-    assert list(slots.columns) == ["phase_slot", "phase_lift", "phase_mass", "phase_exposure"]
+    assert list(slots.columns) == ["槽位", "相位比值", "质量", "可见曝光"]
     assert len(slots) == 8 and slots.iloc[0].tolist() == [3, 2.75, 1.03125, 0.375]
     phase.selectbox[1].select(1)
     _check_log_axis(app, "n_eff 使用对数纵轴")
-    assert app.dataframe[0].value["phase_lift"].tolist() == [1.0] * 8
+    assert app.dataframe[0].value["相位比值"].tolist() == [1.0] * 8
     _widget(app.sidebar.checkbox, "ICAE cr4 · s").uncheck().run()
     assert not app.exception
     assert any("无周期槽位相位数据" in info.value for info in app.info)
     _widget(app.sidebar.checkbox, "ICAE cr4 · s").check()
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[3]).run()
-    sections = _sections(app, "V 端静态偏置：原始 vs 双折样本外去均值",
-                         "O 端实际干扰注入强度（post_o_norm）", "切片数值汇总表")
+    sections = _sections(app, "V 端（干扰区）：静态偏置原始 vs 双折样本外去均值",
+                         "O 端（干扰区）：输出投影模长（post_o_norm）", "切片数值汇总表")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [2, 2, 0]
+    assert [title.value for title in sections[0].markdown] == ["**逐层 V 偏置比**", "**各切片 V 偏置比**"]
+    assert [title.value for title in sections[1].markdown] == ["**逐层输出投影模长**", "**各切片输出投影模长**"]
     _check_log_axis(app, "post_o_norm 使用对数纵轴")
-    drops = app.dataframe[0].value["偏置降幅 (raw − debias)"].dropna().tolist()
-    assert drops and drops == pytest.approx([0.5] * len(drops))
+    table = app.dataframe[0].value
+    assert list(table.columns) == [
+        "运行", "条件", "层切片", "V 偏置比（原始）", "V 偏置比（去均值）",
+        "偏置差值 (raw − debias)", "输出投影模长", "相对 L0 余弦",
+    ]
+    differences = table["偏置差值 (raw − debias)"].dropna().tolist()
+    assert differences and differences == pytest.approx([0.5] * len(differences))
 
 
 def test_single_cohort_and_zero_output_on_log_axis(artifacts):
@@ -498,7 +533,7 @@ def test_single_cohort_and_zero_output_on_log_axis(artifacts):
     assert not app.exception and not app.sidebar.slider
     assert any("线性纵轴" in caption.value for caption in app.caption)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
-    assert not app.exception and app.dataframe[0].value["最大相对 Q 跳变"].tolist() == ["—"]
+    assert not app.exception and app.dataframe[0].value["最大相邻层 Q 相对模长比"].tolist() == ["—"]
     assert any("--exp1-summary" in info.value for info in app.info)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
     assert not app.exception
@@ -524,7 +559,7 @@ def test_phase_preserves_unexposed_slots_in_128_slot_period(artifacts):
     x = spec["layer"][0]["encoding"]["x"]
     assert x["scale"]["domain"] == list(range(128)) and x["axis"]["labelOverlap"] == "greedy"
     assert [row["phase_slot"] for row in _chart_rows(chart, spec)] == list(range(1, 128))
-    assert app.dataframe[0].value["phase_slot"].tolist() == list(range(127, 117, -1))
+    assert app.dataframe[0].value["槽位"].tolist() == list(range(127, 117, -1))
 
 
 def test_dashboard_script():

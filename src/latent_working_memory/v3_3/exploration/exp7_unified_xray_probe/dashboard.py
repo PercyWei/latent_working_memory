@@ -21,10 +21,7 @@ from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard im
     _series_hue,
     series_color,
 )
-from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import (
-    METRIC_HUES,
-    REGION_LABELS,
-)
+from latent_working_memory.v3_3.exploration.exp2_shallow_norm_decomp.dashboard import METRIC_HUES
 from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
     EXPERIMENT_ARTIFACT_ROOT,
     summarize,
@@ -37,11 +34,17 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe.summarize im
 )
 
 
+REGION_LABELS = {
+    "sink_or_system": "系统区",
+    "evidence_soft": "证据区",
+    "distractor_soft": "干扰区",
+    "question_suffix": "问题区",
+}
 VIEWS = (
-    "总览、H 入口与 Q 跃迁",
-    "K 宏观四区竞争与同题配对",
+    "总览、H 历史上下文与 Q 问题区",
+    "K 宏观四区分配与同题配对",
     "K 微观集中度、Top-10 归因与相位",
-    "V/O 偏置消退与实际残差注入",
+    "V/O 静态偏置与投影输出",
 )
 CONDITIONS = ((0, "full"), (8, "full"), (8, "text"), ("all", "full"), ("all", "text"))
 CONTRASTS = {"full_minus_text": "D=all：full − text", "dall_minus_d0": "full：D=all − D=0"}
@@ -249,7 +252,7 @@ def _overview_table(entries):
             "词表平均模长": entry["vocab_norm"],
             "L0 证据/干扰模长比": comparison("norm_ratio_vs_vocab"),
             "L0 证据/干扰主夹角 (°)": comparison("subspace_angle_mean_vs_vocab"),
-            "最大相对 Q 跳变": (
+            "最大相邻层 Q 相对模长比": (
                 f"L{peak['layer'] - 1}→L{peak['layer']} · {peak['value']:.4g}" if peak else "—"
             ),
             "L0 证据−干扰 eff": l0["core_minus_di_eff"],
@@ -290,9 +293,9 @@ def _behavior(entries, behavior, cohort):
 
 
 def _overview(entries, behavior, cohort):
-    with dashboard_section("实验摘要与跃迁峰值"):
+    with dashboard_section("实验摘要"):
         _overview_table(entries)
-    with dashboard_section("H 端：L0 输入几何与全层残差惯性"):
+    with dashboard_section("H 端（历史上下文区）：L0 输入几何与相对 L0 方向余弦"):
         left, right = st.columns(2)
         with left:
             _chart("L0 相对词表的模长比", entries, {"norm_ratio_vs_vocab": ""},
@@ -301,7 +304,7 @@ def _overview(entries, behavior, cohort):
             _chart("L0 与词表的平均主夹角 (°)", entries, {"subspace_angle_mean_vs_vocab": ""},
                    x="区域", bars=_l0_regions)
         _chart("干扰区残差与 L0 的余弦", entries, {"cos_to_l0": ""}, reference=0)
-    with dashboard_section("Q 端：问题后缀相对 D=0 与相邻层跳变"):
+    with dashboard_section("Q 端（问题区）：相对 D=0 变化与相邻层模长比"):
         left, right = st.columns(2)
         with left:
             _chart("Q 余弦（相对 D=0）", entries, {"q_cosine_vs_d0": ""}, reference=1.0)
@@ -309,11 +312,11 @@ def _overview(entries, behavior, cohort):
             _chart("Q 模长比（相对 D=0）", entries, {"q_norm_ratio_vs_d0": ""}, reference=1.0)
         left, right = st.columns(2)
         with left:
-            _chart("相邻层 Q 模长比的相对跳变", entries, {"q_norm_rel_step_ratio": ""}, reference=1.0)
+            _chart("相邻层 Q 模长比（相对 D=0）", entries, {"q_norm_rel_step_ratio": ""}, reference=1.0)
         with right:
-            _chart("相邻层 Q 模长跳变", entries, {"q_norm_step_ratio": ""}, reference=1.0)
+            _chart("相邻层 Q 模长比", entries, {"q_norm_step_ratio": ""}, reference=1.0)
         log = st.checkbox("Q 模长使用对数纵轴")
-        _chart("问题后缀 Q 平均模长", entries, {"q_norm": ""}, log=log)
+        _chart("Q 平均模长", entries, {"q_norm": ""}, log=log)
     with dashboard_section("exp1 外显行为联动"):
         _behavior(entries, behavior, cohort)
 
@@ -354,12 +357,14 @@ def _paired(data, runs, cohort, layer_range):
         _chart("干扰区注意力质量差值 Δmass", entries, {"mass_distractor_soft": ""}, reference=0)
     left, right = st.columns(2)
     with left:
-        _chart("干扰注入模长差值 Δpost_o_norm", entries, {"post_o_norm": ""}, reference=0)
+        _chart("干扰区输出投影模长差值 Δpost_o_norm", entries, {"post_o_norm": ""}, reference=0)
     with right:
-        _chart("Top-10 质量占比差值 ΔC10", entries, {"c10": ""}, reference=0)
+        _chart("干扰区 Top-10 质量占比差值 ΔC10", entries, {"c10": ""}, reference=0)
     table = [
         {"运行": e["run"], "配对数": e["samples"], "层切片": name,
-         **{f"Δ{field}": row[field] for field in (*eff, "mass_distractor_soft", "post_o_norm", "c10")}}
+         **{f"{label} eff": row[field] for field, label in eff.items()},
+         "Δ干扰区质量": row["mass_distractor_soft"], "Δ输出投影模长": row["post_o_norm"],
+         "ΔTop-10 占比": row["c10"]}
         for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
     ]
     st.dataframe(table, hide_index=True, width="stretch")
@@ -409,7 +414,7 @@ def _macro(entries, data, runs, cohort, layer_range):
             _chart("RoPE 前 K 中心有效秩", entries,
                    {f"k_pre_rope_erank_centered_{r}": REGION_LABELS[r] for r in SOFT_REGIONS})
         with right:
-            _chart("干扰区 K 均值与 text 余弦", entries, {"k_pre_rope_mean_cos_vs_text": ""}, reference=1.0)
+            _chart("RoPE 前干扰区 K 均值与 text 余弦", entries, {"k_pre_rope_mean_cos_vs_text": ""}, reference=1.0)
     with dashboard_section("同题配对差值（full − text / D=all − D=0）"):
         _paired(data, runs, cohort, layer_range)
 
@@ -442,7 +447,7 @@ def _phase(entries, layer_range):
     kind, period, lift, location = st.columns(4)
     kind.metric("相位类型", phase["phase_kind"])
     period.metric("周期", phase["phase_period"])
-    lift.metric("所选范围最高 phase_lift", f"{peak:.4g}")
+    lift.metric("所选范围最高相位比值", f"{peak:.4g}")
     location.metric("峰值位置", f"L{peak_layer} · 槽位 {peak_slot}")
 
     row = layers[layer]
@@ -451,7 +456,7 @@ def _phase(entries, layer_range):
          "phase_exposure": row["phase_exposure"][slot]}
         for slot, value in enumerate(row["phase_lift"]) if value is not None
     ]
-    st.markdown(f"**L{layer} 各槽位相位提升（质量 / 可见曝光）**")
+    st.markdown(f"**L{layer} 各槽位相位比值（质量 / 可见曝光）**")
     render_vega_chart(slots, {
         "description": f"L{layer} 横轴为周期内槽位 phase_slot，纵轴为 phase_lift，均匀分布基准为 1",
         "height": 260,
@@ -469,9 +474,13 @@ def _phase(entries, layer_range):
         ],
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     })
-    st.markdown(f"**L{layer} 提升最高的 10 个槽位**")
-    st.dataframe(sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10],
-                 hide_index=True, width="stretch")
+    st.markdown(f"**L{layer} 相位比值最高的 10 个槽位**")
+    table = [
+        {"槽位": s["phase_slot"], "相位比值": s["phase_lift"],
+         "质量": s["phase_mass"], "可见曝光": s["phase_exposure"]}
+        for s in sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10]
+    ]
+    st.dataframe(table, hide_index=True, width="stretch")
 
 
 def _micro(entries, layer_range):
@@ -491,7 +500,7 @@ def _micro(entries, layer_range):
     with dashboard_section("Top-10 位置归因（偏置 vs 残差、跨头重合与位置特征）"):
         left, right = st.columns(2)
         with left:
-            _chart("Top-10 偏置提升 vs 残差提升", entries,
+            _chart("Top-10 偏置增量 vs 残差增量（相对均值）", entries,
                    {"top10_bias_lift": "偏置", "top10_residual_lift": "残差"}, reference=0)
         with right:
             _chart("跨头 Top-10 Jaccard 重合度", entries, {"top10_head_jaccard": ""}, pct=True)
@@ -499,11 +508,11 @@ def _micro(entries, layer_range):
         with left:
             _chart("Top-10 会话边界命中率", entries, {"top10_session_boundary_rate": ""}, pct=True)
         with right:
-            _chart("Top-10 相对问题末位距离 (T − j) · token", entries, {"top10_mean_rel_distance": ""})
+            _chart("Top-10 相对问题区末位距离 (T − j) · token", entries, {"top10_mean_rel_distance": ""})
     methods = {entry["condition"]["method"] for entry in entries}
     sources = {"icae": "ICAE", "lclm": "LCLM 压缩模式", "latentpress": "LatentPress 分窗"}
     labels = " / ".join(label for method, label in sources.items() if method in methods)
-    with dashboard_section(f"周期槽位相位提升（{labels}）" if labels else "周期槽位相位提升"):
+    with dashboard_section(f"周期槽位相位分布（{labels}）" if labels else "周期槽位相位分布"):
         _phase(entries, layer_range)
 
 
@@ -511,14 +520,14 @@ def _residual(entries):
     def slices(entry):
         return {name: entry["slices"][name] for name in SLICE_NAMES}
 
-    with dashboard_section("V 端静态偏置：原始 vs 双折样本外去均值"):
+    with dashboard_section("V 端（干扰区）：静态偏置原始 vs 双折样本外去均值"):
         fields = {"v_r_bias_raw": "原始", "v_r_bias_debias_mean": "去均值"}
-        _chart("干扰区 V 偏置比", entries, fields, pct=True)
+        _chart("逐层 V 偏置比", entries, fields, pct=True)
         _chart("各切片 V 偏置比", entries, fields, pct=True, x="层切片", bars=slices)
-    with dashboard_section("O 端实际干扰注入强度（post_o_norm）"):
+    with dashboard_section("O 端（干扰区）：输出投影模长（post_o_norm）"):
         log = st.checkbox("post_o_norm 使用对数纵轴")
-        _chart("干扰区输出投影后模长", entries, {"post_o_norm": ""}, log=log)
-        _chart("各切片干扰区输出投影后模长", entries, {"post_o_norm": ""}, x="层切片", bars=slices)
+        _chart("逐层输出投影模长", entries, {"post_o_norm": ""}, log=log)
+        _chart("各切片输出投影模长", entries, {"post_o_norm": ""}, x="层切片", bars=slices)
     with dashboard_section("切片数值汇总表"):
         table = []
         for entry in entries:
@@ -528,9 +537,9 @@ def _residual(entries):
                 raw, debias = row["v_r_bias_raw"], row["v_r_bias_debias_mean"]
                 table.append({
                     "运行": entry["run"], "条件": _condition_label(entry["option"]), "层切片": name,
-                    "v_r_bias_raw": raw, "v_r_bias_debias_mean": debias,
-                    "偏置降幅 (raw − debias)": summarize._difference(raw, debias),
-                    "post_o_norm": row["post_o_norm"], "cos_to_l0": row["cos_to_l0"],
+                    "V 偏置比（原始）": raw, "V 偏置比（去均值）": debias,
+                    "偏置差值 (raw − debias)": summarize._difference(raw, debias),
+                    "输出投影模长": row["post_o_norm"], "相对 L0 余弦": row["cos_to_l0"],
                 })
         st.dataframe(table, hide_index=True, width="stretch")
 
@@ -589,7 +598,7 @@ def main(argv=None):
         entry["layers"] = entry["layers"][layer_range[0]:layer_range[1] + 1]
 
     st.caption("同一运行中，full 用深色实线，text 用浅色虚线，D=0 用点划线。"
-               "层号范围控制逐层曲线和相位分析，固定切片和跃迁摘要沿用完整汇总。")
+               "层号范围控制逐层曲线和相位分析，固定切片和摘要表沿用完整汇总。")
     if view == VIEWS[0]:
         _overview(entries, behavior, cohort)
     elif view == VIEWS[1]:
