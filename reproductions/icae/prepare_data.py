@@ -14,6 +14,7 @@ from tqdm import tqdm
 from transformers import AutoTokenizer
 
 
+RAW_DATA_DIR = Path("data/raw")
 DATA_DIR = Path("data/reproductions/icae")
 
 
@@ -115,12 +116,12 @@ def main(argv=None):
     pretrain.add_argument(
         "--input",
         type=Path,
-        default=DATA_DIR / "raw/the-pile",
+        default=RAW_DATA_DIR / "the-pile",
         help="含 train/ 和可选 val.jsonl.zst 的目录，或单个训练分片",
     )
     pretrain.add_argument("--max-samples", type=int, help="每个划分最多写入的有效样本数")
     finetune = modes.add_parser("finetune", help="整理 PwC 并按正文划分")
-    finetune.add_argument("--input", type=Path, default=DATA_DIR / "raw/pwc/PwC_train.jsonl")
+    finetune.add_argument("--input", type=Path, default=RAW_DATA_DIR / "pwc/PwC_train.jsonl")
     finetune.add_argument("--dev-ratio", type=float, default=0, help="分配至验证集的正文组比例")
     finetune.add_argument("--seed", type=int, default=42)
     for name, mode in (("pretrain", pretrain), ("finetune", finetune)):

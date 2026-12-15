@@ -2,7 +2,7 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261215 11:11:14 Asia/Shanghai
+最后修订时间：20261215 11:49:00 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目复现 §4.2 的 `sourceqa` 训练和 `simple` 均匀压缩。用户与助手的全部历史都经过压缩，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -22,16 +22,10 @@ root=artifacts/reproductions/latentpress
 
 基座目录须含 Hugging Face 模型、带聊天模板和 EOS 的 tokenizer。也可以用其他提供 `model.embed_tokens`、`model.rotary_emb` 和同类因果层接口的本地 CausalLM。训练与读出使用同一基座。需要准备示例模型时运行 `hf download Qwen/Qwen3-4B-Instruct-2507 --local-dir "$model"`。
 
-从固定提交下载约 53 MB 的训练 JSON。数据保存在 Git 忽略的 `data/` 下。
+脚本从固定提交下载训练数据，默认保存到 `data/reproductions/latentpress/longbench_sourceqa_train_balanced.json`。可用 `--output-dir PATH` 指定保存目录，训练时用 `--train-file` 指向对应文件。
 
 ```bash
-revision=$(cat reproductions/latentpress/source/revision)
-file=longbench_sourceqa_train_balanced.json
-train_dir=data/raw/latentpress
-mkdir -p "$train_dir"
-curl --fail --location --retry 3 \
-  "https://raw.githubusercontent.com/HJSang/LatentPress/$revision/experiments/vtc_memory_validation/longbench_evaluation_training_data/$file" \
-  --output "$train_dir/$file"
+bash reproductions/latentpress/scripts/download_data.sh
 ```
 
 ## 单卡训练
@@ -40,7 +34,7 @@ curl --fail --location --retry 3 \
 
 ```bash
 for factor in 4 8 16; do
-  bash "$scripts/train.sh" --model-path "$model" --train-file "$train_dir/$file" \
+  bash "$scripts/train.sh" --model-path "$model" \
     --output-dir "$root/train/qwen3-4b-cr$factor" --factor "$factor" \
     --enc-layers 2 --max-len 2048 --steps 1000 --qa-accum 8 \
     --lr 1e-4 --max-grad-norm 1.0 --seed 0 --no-abstain

@@ -15,7 +15,7 @@ from benchmarks.io import write_json
 from .modeling import LatentPressCompressor, load_decoder
 from .source.latentpress.softtoken.prompting import SOFT_CONTEXT_MARKER, split_chat_prompt
 
-TRAIN_FILE = Path("data/raw/latentpress/longbench_sourceqa_train_balanced.json")
+TRAIN_FILE = Path("data/reproductions/latentpress/longbench_sourceqa_train_balanced.json")
 
 
 def parse_args(argv=None):

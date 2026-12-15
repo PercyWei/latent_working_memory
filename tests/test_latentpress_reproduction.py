@@ -6,6 +6,7 @@ import json
 from math import ceil, isfinite
 from pathlib import Path
 from string import printable
+import subprocess
 import sys
 
 import pytest
@@ -29,6 +30,30 @@ from reproductions.latentpress.modeling import LatentPressCompressor
 from reproductions.latentpress.source.latentpress.softtoken.compressor import (
     SoftTokenCompressor, _make_causal_mask,
 )
+
+
+@pytest.fixture
+def download_command(tmp_path, monkeypatch):
+    curl = tmp_path / "curl"
+    curl.write_text("#!/bin/sh\nexit 1\n")
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    return [Path(training.__file__).parent / "scripts/download_data.sh", "--output-dir", tmp_path / "out"]
+
+
+@pytest.mark.parametrize("option,code", [("--help", 0), ("--unknown", 2)])
+def test_download_data_options(download_command, option, code):
+    result = subprocess.run([*download_command, option], capture_output=True)
+    assert result.returncode == code
+
+
+def test_download_skips_existing_train_file(tmp_path, download_command):
+    assert training.TRAIN_FILE == Path("data/reproductions/latentpress/longbench_sourceqa_train_balanced.json")
+    destination = tmp_path / "out" / training.TRAIN_FILE.name
+    destination.parent.mkdir()
+    destination.write_text("[]")
+    result = subprocess.run(download_command, check=True, capture_output=True, text=True)
+    assert f"已存在，跳过下载：{destination}" in result.stdout
 
 
 @torch.random.fork_rng(devices=[])

@@ -39,6 +39,7 @@ build-backend = "hatchling.build"
 dev = [
     "pytest>=8.4,<9",
     "ruff>=0.12,<0.14",
+    "zstandard==0.22.0",
 ]
 macos = ["flashinfer-python==0.2.5; sys_platform == 'darwin'"]
 "torch2.6-cuda12.4" = [

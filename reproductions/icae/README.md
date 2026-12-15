@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261130 09:41:44 Asia/Shanghai
+最后修订时间：20261215 11:32:00 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -66,27 +66,26 @@ hf download sggetao/icae mistral_7b_pretrained_icae.safetensors mistral_7b_ft_ic
 
 **训练数据准备**
 
-在项目根目录执行以下下载命令。`hf` CLI 安装方式见[复现总说明](../README.md#模型下载约定)。
+在项目根目录按需选择一条下载命令。`hf` CLI 安装方式见[复现总说明](../README.md#模型下载约定)。
 
-- **The Pile 来源**：训练集和可选验证集统一从[社区镜像 `xvjiarui/pile`](https://huggingface.co/datasets/xvjiarui/pile/tree/main) 下载，保留原始 JSONL 压缩分片格式。命令启用 [Xet 高性能并行下载](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables#hf_xet_high_performance)。
-- **PwC 来源**：训练集和测试集均来自[作者仓库 `sggetao/PwC`](https://huggingface.co/datasets/sggetao/PwC/tree/main)。
+- **The Pile** 从[社区镜像 `xvjiarui/pile`](https://huggingface.co/datasets/xvjiarui/pile/tree/main) 下载到 `data/raw/the-pile`，保留原始 JSONL 压缩分片。默认下载 `train/*.jsonl.zst`，加 `--with-val` 可同时下载 `val.jsonl.zst`。脚本启用 [Xet 高性能并行下载](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables#hf_xet_high_performance)。
+- **PwC** 从[作者仓库 `sggetao/PwC`](https://huggingface.co/datasets/sggetao/PwC/tree/main) 下载 `PwC_train.jsonl` 和 `PwC_test.jsonl` 到 `data/raw/pwc`。
 
 ```bash
-# The Pile 训练集：30 个压缩分片
-HF_XET_HIGH_PERFORMANCE=1 hf download xvjiarui/pile --repo-type dataset \
-  --include "train/*.jsonl.zst" \
-  --local-dir data/reproductions/icae/raw/the-pile
+# 下载 The Pile 全部训练分片及 PwC 训练集和测试集
+bash reproductions/icae/scripts/download_data.sh
 
-# The Pile 验证集：仅在需要验证时下载
-HF_XET_HIGH_PERFORMANCE=1 hf download xvjiarui/pile val.jsonl.zst --repo-type dataset \
-  --local-dir data/reproductions/icae/raw/the-pile
+# 只下载 The Pile 的一个训练分片和验证集
+bash reproductions/icae/scripts/download_data.sh --dataset pretrain --pile-include "train/00.jsonl.zst" --with-val
 
-# PwC 官方训练集和测试集
-hf download sggetao/PwC PwC_train.jsonl PwC_test.jsonl --repo-type dataset \
-  --local-dir data/reproductions/icae/raw/pwc
+# 只下载 PwC
+bash reproductions/icae/scripts/download_data.sh --dataset finetune
+
+# 自定义原始数据根目录
+bash reproductions/icae/scripts/download_data.sh --raw-root ~/datasets/raw
 ```
 
-在项目根目录用 ICAE 环境运行清洗命令。两种模式都保留原始文本，过滤缺失、空或纯空白字段。指定 `--model-path` 时，再使用本地基座 tokenizer 排除正文为零 token 的样本。
+在项目根目录用 ICAE 环境运行清洗命令。若下载时指定了 `--raw-root`，清洗时用 `--input` 指向对应的 The Pile 目录或 PwC 训练文件。两种模式都保留原始文本，过滤缺失、空或纯空白字段。指定 `--model-path` 时，再使用本地基座 tokenizer 排除正文为零 token 的样本。
 
 ```bash
 python -m reproductions.icae.prepare_data pretrain --model-path ~/models/Qwen3-4B-Instruct-2507
@@ -94,12 +93,15 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
   --model-path ~/models/Qwen3-4B-Instruct-2507
 ```
 
-| 模式 | 输入与输出 |
-|---|---|
-| `pretrain` | 默认流式解压 `raw/the-pile/train/*.jsonl.zst`，每篇输出一行 `{"text": ...}` 至 `pretrain/train.jsonl`。存在 `raw/the-pile/val.jsonl.zst` 时同样生成 `pretrain/dev.jsonl`。`--input` 可指定含 `train/` 的根目录或单个训练分片，`--max-samples` 限制每个划分写出的有效样本数。 |
-| `finetune` | 默认从 `raw/pwc/PwC_train.jsonl` 提取 `input`、`prompt`、`answer`，写入 `finetune/train.jsonl`。`--input` 可指定其他训练文件。`--dev-ratio` 默认为 0，指定正比例时按不同正文抽样写入 `finetune/dev.jsonl`。相同正文的所有指令共用划分，`--seed` 默认为 42。官方 `PwC_test.jsonl` 留作测试。 |
+| 模式 | 默认输入 | 默认输出目录 |
+|---|---|---|
+| `pretrain` | `data/raw/the-pile/train/*.jsonl.zst` 和可选的 `data/raw/the-pile/val.jsonl.zst` | `data/reproductions/icae/pretrain/` |
+| `finetune` | `data/raw/pwc/PwC_train.jsonl` | `data/reproductions/icae/finetune/` |
 
-表中默认路径均相对于 `data/reproductions/icae/`。两种模式都支持 `--output <目录>`，例如试整理时使用 `pretrain --max-samples 1000 --output /tmp/icae-pretrain-1k`。
+两种模式都在输出目录写入 `train.jsonl`，有验证集时另写 `dev.jsonl`。可用 `--output` 指定其他目录，例如试整理时使用 `pretrain --max-samples 1000 --output /tmp/icae-pretrain-1k`。
+
+- `pretrain` 流式解压分片，每篇输出一行 `{"text": ...}`。`--input` 可指定含 `train/` 的根目录或单个训练分片，`--max-samples` 限制每个划分写出的有效样本数。
+- `finetune` 提取 `input`、`prompt`、`answer`。`--dev-ratio` 默认为 0，指定正比例时按正文抽样划分验证集。相同正文的所有指令共用划分，`--seed` 默认为 42。官方 `PwC_test.jsonl` 留作测试。
 
 下表按原始数据逐条统计，包含空字段。长度为 Qwen3-4B-Instruct-2507 tokenizer 对完整字段文本的分词数，不含聊天模板或额外的特殊 token。
 
