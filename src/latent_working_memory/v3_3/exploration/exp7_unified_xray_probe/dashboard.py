@@ -142,15 +142,29 @@ def _condition_label(option):
     return f"D={option[0]} · {option[1]}"
 
 
+def _compression_factor(compression):
+    head = compression.partition("_w")[0]
+    if head.startswith("cr") and head[2:].isdigit():
+        return float(int(head[2:]))
+    if head.startswith("ratio"):
+        try:
+            value = float(head[5:])
+        except ValueError:
+            return None
+        if value > 0:
+            return 1.0 / value
+    return None
+
+
 def _run_order_key(run, condition):
     compression = condition["compression"]
-    ratio = compression.partition("_w")[0]
-    if ratio.startswith("cr") and ratio[2:].isdigit():
-        comp_key = (0, int(ratio[2:]), compression)
+    factor = _compression_factor(compression)
+    if factor is not None:
+        comp_key = (0, factor, compression)
     elif compression == "full_context":
-        comp_key = (2, 0, compression)
+        comp_key = (2, 0.0, compression)
     else:
-        comp_key = (1, 0, compression)
+        comp_key = (1, 0.0, compression)
     return (condition["method"], comp_key, condition["source"], run)
 
 

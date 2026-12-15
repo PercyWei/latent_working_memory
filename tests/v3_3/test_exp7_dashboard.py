@@ -138,6 +138,9 @@ def test_dashboard_cli():
 def test_dashboard_orders_lclm_ratios_numerically():
     runs = [
         ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
+        ("longmemeval/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
+        ("longmemeval/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
         ("longmemeval/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
         ("longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
         ("longmemeval/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
@@ -154,7 +157,8 @@ def test_dashboard_orders_lclm_ratios_numerically():
     entries = dashboard._entries(data, "answerable")
     assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries] == [
         ("icae", "cr4"), ("lclm", "cr4"), ("lclm", "cr8"), ("lclm", "cr16"),
-        ("lclm", "full_context"), ("sdcc", "dynamic"),
+        ("lclm", "full_context"),
+        ("sdcc", "ratio0.25"), ("sdcc", "ratio0.125"), ("sdcc", "ratio0.0625"), ("sdcc", "dynamic"),
     ]
 
 
