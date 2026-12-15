@@ -12,6 +12,7 @@ from latent_working_memory.dashboard_charts import (
     dashboard_section,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
+    interactive_linked_line_grid_spec,
     reference_rule_layer,
     render_vega_chart,
 )
@@ -269,6 +270,45 @@ def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层�
     render_vega_chart(points, spec)
 
 
+def _linked_region_grid(title, entries, prefix, *, pct=False, reference=None):
+    points = [
+        {"区域": REGION_LABELS[r], "层号": row["layer"], "序列": entry["label"], "值": value}
+        for r in REGIONS for entry in entries for row in entry["layers"]
+        if (value := row[f"{prefix}_{r}"]) is not None
+    ]
+    if not points:
+        st.info(NO_POINTS)
+        return
+    series = {point["序列"] for point in points}
+    colors, dashes, groups = {}, {}, {}
+    for entry in entries:
+        label = entry["label"]
+        if label not in series:
+            continue
+        c = entry["condition"]
+        colors[label] = _series_color(c)
+        dashes[label] = DASHES["d0" if c["distractors"] == 0 else c["variant"]]
+        groups.setdefault(entry["run"], []).append(label)
+
+    y = {"field": "值", "type": "quantitative", "title": None, "scale": {"zero": pct}}
+    if pct:
+        y["axis"] = {"format": ".1~%"}
+    spec = interactive_linked_line_grid_spec(
+        x={"field": "层号", "type": "quantitative", "title": None,
+           "scale": {"zero": False, "nice": False},
+           "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"}},
+        y=y, colors=colors, dashes=dashes, legend_groups=list(groups.values()),
+        panel_order=[REGION_LABELS[r] for r in REGIONS],
+        y_references=() if reference is None else (reference,),
+        tooltip=[
+            {"field": "区域"}, {"field": "序列"}, {"field": "层号"},
+            {"field": "值", "type": "quantitative", "format": ".1~%" if pct else ".4g"},
+        ],
+        description=f"横轴为层号，纵轴为{title}",
+    )
+    render_vega_chart(points, spec, width="content")
+
+
 def _l0_regions(entry):
     return {REGION_LABELS[name]: entry["geometry"]["l0_hidden"][name] for name in SOFT_REGIONS}
 
@@ -375,28 +415,20 @@ def _paired(data, runs, cohort, layer_range):
 
 def _macro(entries, data, runs, cohort, layer_range):
     with dashboard_section("四区注意力质量与有效打分"):
-        left, right = st.columns(2)
-        with left:
-            _chart("证据 vs 干扰注意力质量", entries,
-                   {f"mass_{r}": REGION_LABELS[r] for r in SOFT_REGIONS}, pct=True)
-        with right:
-            _chart("证据减干扰有效打分 (core_minus_di_eff)", entries,
-                   {"core_minus_di_eff": ""}, reference=0)
-        slices = [name for name in SLICE_NAMES if any(e["slices"][name] for e in entries)]
-        selected = st.selectbox("层切片", slices)
-
-        def region_rows(entry):
-            row = entry["slices"][selected]
-            return {
-                REGION_LABELS[r]: {key: row[f"{key}_{r}"] for key in ("mass", "eff")} if row else None
-                for r in REGIONS
-            }
-
-        left, right = st.columns(2)
-        with left:
-            _chart("四区注意力质量（选定切片）", entries, {"mass": ""}, pct=True, x="区域", bars=region_rows)
-        with right:
-            _chart("四区有效打分 eff（选定切片）", entries, {"eff": ""}, x="区域", bars=region_rows)
+        metric = st.radio(
+            "四区指标",
+            ("注意力质量", "有效打分"),
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+        st.caption(
+            "四张子图共享图例与层号高亮：悬停图例突出对应设置，单击图例隐藏/显示，"
+            "点击图例右侧「固」按钮锁定凸显；在任意子图内移动鼠标可四图联动高亮对应层。"
+        )
+        if metric == "注意力质量":
+            _linked_region_grid("四区注意力质量", entries, "mass", pct=True)
+        else:
+            _linked_region_grid("四区有效打分 eff", entries, "eff", reference=0)
     with dashboard_section("干扰区 Jensen 差距、仅偏置打分与 RoPE 前 K 几何"):
         left, right = st.columns(2)
         with left:

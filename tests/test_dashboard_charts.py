@@ -20,6 +20,8 @@ from latent_working_memory.dashboard_charts import (
     grouped_bar_x_offset_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
+    interactive_linked_line_grid_spec,
+    render_vega_chart,
     stamp_vega_spec,
     zero_bar_indicator_layers,
 )
@@ -51,6 +53,18 @@ def test_stamp_vega_spec_is_deterministic_and_preserves_metadata():
     assert stamped["usermeta"] == {"source": "test", "data_hash": digest}
     assert stamped["mark"] == "line"
     assert spec == {"mark": "line", "datasets": {"reference": []}, "usermeta": {"source": "test"}}
+
+
+def test_render_vega_chart_forwards_width(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "streamlit.vega_lite_chart", lambda chart, *, width: calls.append((chart, width))
+    )
+    data, spec = [{"step": 0, "score": 1}], {"mark": "line"}
+    render_vega_chart(data, spec)
+    render_vega_chart(data, spec, width="content")
+    stamped = stamp_vega_spec(data, spec)
+    assert calls == [(stamped, "stretch"), (stamped, "content")]
 
 
 def test_interactive_line_chart_legend_layout(vega_lite_schema):
@@ -189,6 +203,122 @@ def test_interactive_line_chart_preserves_ordinal_and_log_axes(vega_lite_schema)
     jsonschema.validate(spec, vega_lite_schema)
     encoding = spec["layer"][0]["layer"][-1]["encoding"]
     assert encoding["x"] == x and encoding["y"] == y
+
+
+def test_linked_line_grid_legend_and_hitboxes(vega_lite_schema):
+    colors = {"A": "#228833", "B": "#4477AA"}
+    spec = interactive_linked_line_grid_spec(x=X, y=Y, colors=colors)
+    jsonschema.validate(spec, vega_lite_schema)
+    assert spec["autosize"] == {"type": "pad", "contains": "padding"}
+    assert spec["spacing"] == 12
+    assert spec["resolve"]["scale"] == {"color": "shared"}
+    assert spec["config"]["view"]["stroke"] is None
+    legend, grid = spec["vconcat"]
+    assert "sort" not in grid["facet"]
+    assert legend["width"] == 2 * grid["spec"]["width"] + 24
+    rows = legend["data"]["values"]
+    assert [row["序列"] for row in rows] == list(colors)
+    cells = [cell for row in rows for cell in row["_legend_tiers"]]
+    assert min(cell["y0"] for cell in cells) == 0
+    assert max(cell["y1"] for cell in cells) + 4 == legend["height"]
+
+    background, swatch, label, button, text, main, pin = legend["layer"]
+    assert background["mark"]["type"] == "rect" and swatch["mark"]["type"] == "point"
+    assert label["mark"]["limit"] == {
+        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 58, 40)"
+    }
+    assert button["mark"]["type"] == "rect"
+    assert (button["mark"]["xOffset"], button["mark"]["x2Offset"]) == (-24, -4)
+    assert button["encoding"]["color"] == swatch["encoding"]["color"]
+    assert text["mark"]["type"] == "text" and text["mark"]["text"] == "固"
+    assert text["mark"]["xOffset"] == -14 and text["encoding"]["y"]["field"] == "_legend_ys"
+    assert main["encoding"]["x"]["field"] == "_legend_x0"
+    assert main["encoding"]["x2"]["field"] == pin["encoding"]["x"]["field"] == "_legend_x1"
+    assert main["mark"]["x2Offset"] == pin["mark"]["xOffset"] == -26
+    assert pin["mark"]["x2Offset"] == -2 and pin["encoding"]["x2"]["field"] == "_legend_x1"
+    assert pin["encoding"]["tooltip"] == {"value": "单击锁定 / 取消凸显"}
+    assert main["name"] != pin["name"]
+    for hitbox, hover, toggle in (
+        (main, "legend_hover", "legend_hidden"),
+        (pin, "legend_pin_hover", "legend_pinned"),
+    ):
+        assert hitbox["mark"]["fill"] == "transparent" and hitbox["mark"]["cursor"] == "pointer"
+        params = {param["name"]: param["select"] for param in hitbox["params"]}
+        source = f"@{hitbox['name']}_marks:"
+        selection = {"type": "point", "fields": ["序列"]}
+        assert params == {
+            hover: {**selection, "on": f"{source}pointerover", "clear": "pointerout", "toggle": False},
+            toggle: {**selection, "on": f"{source}click", "clear": False, "toggle": "true"},
+        }
+
+
+def test_linked_line_grid_layer_hover_and_pinning(vega_lite_schema):
+    series = '设置 "name"'
+    panels = ["系统区", "证据区", "干扰区", "问题区"]
+    tooltip = [{"field": series, "type": "nominal"}, X, Y]
+    spec = interactive_linked_line_grid_spec(
+        x={**X, "scale": {"zero": False, "nice": False}},
+        y=Y,
+        colors={"A": "#228833", "B": "#4477AA"},
+        series_field=series,
+        panel_field="分区",
+        panel_order=panels,
+        dashes={"B": (3, 2), "A": (1, 0)},
+        tooltip=tooltip,
+        y_references=(0,),
+        stroke_width=2,
+        dim_opacity=0.2,
+        description="四区有效打分",
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+    assert spec["description"] == "四区有效打分"
+    assert spec["resolve"]["scale"] == {"color": "shared", "strokeDash": "shared"}
+    legend, grid = spec["vconcat"]
+    assert grid["columns"] == 2 and grid["spacing"] == {"row": 18, "column": 24}
+    assert grid["facet"]["field"] == "分区" and grid["facet"]["sort"] == panels
+    assert grid["resolve"]["scale"] == {"x": "shared", "y": "independent"}
+    band, rule, line, point = grid["spec"]["layer"]
+    assert [layer["mark"]["type"] for layer in (band, rule, line, point)] == [
+        "rect", "rule", "line", "point",
+    ]
+    assert rule["encoding"]["y"]["datum"] == 0
+    aggregate, left, right = band["transform"]
+    assert "aggregate" in aggregate and aggregate["groupby"] == ["step"]
+    assert left == {"calculate": 'datum["step"] - 0.5', "as": "_lx0"}
+    assert right == {"calculate": 'datum["step"] + 0.5', "as": "_lx1"}
+    for layer, name, channel, active, idle in (
+        (band, "band_hover", "fillOpacity", 0.14, 0),
+        (point, "point_hover", "size", 64, 24),
+    ):
+        assert layer["params"] == [{
+            "name": name,
+            "select": {
+                "type": "point", "fields": ["step"], "resolve": "global",
+                "on": "pointerover", "clear": "pointerout", "toggle": False,
+            },
+        }]
+        highlight = layer["encoding"][channel]
+        assert highlight["condition"]["value"] == active and highlight["value"] == idle
+        test = json.dumps(highlight["condition"]["test"])
+        assert "band_hover" in test and "point_hover" in test
+
+    enc = line["encoding"]
+    assert enc["x"]["scale"] == {"zero": False, "nice": False}
+    assert enc["strokeDash"] == legend["layer"][1]["encoding"]["strokeDash"]
+    assert point["encoding"]["tooltip"] == tooltip
+    field = json.dumps(series, ensure_ascii=False)
+    visible = {"not": {"param": "legend_hidden", "empty": False}}
+    for layer in (line, point):
+        assert layer["transform"] == [{"filter": visible}]
+        opacity = layer["encoding"]["opacity"]
+        assert opacity["value"] == 0.2 and opacity["condition"]["value"] == 1.0
+        expr = opacity["condition"]["test"]
+        assert f"legend_hidden[{field}]" in expr
+        for param in ("legend_hover", "legend_pin_hover", "legend_pinned"):
+            assert f"indexof({param}[{field}], datum[{field}])" in expr
+    width = enc["strokeWidth"]
+    assert width["value"] == 2 and width["condition"]["value"] == 2.8
+    assert f"legend_pinned[{field}]" in width["condition"]["test"]
 
 
 def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):

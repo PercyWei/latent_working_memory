@@ -33,9 +33,9 @@ def stamp_vega_spec(data, spec) -> dict:
     }
 
 
-def render_vega_chart(data, spec) -> None:
-    """以容器宽度渲染 Vega-Lite 图表。"""
-    st.vega_lite_chart(stamp_vega_spec(data, spec), width="stretch")
+def render_vega_chart(data, spec, *, width: str = "stretch") -> None:
+    """渲染 Vega-Lite 图表，默认填满容器宽度。"""
+    st.vega_lite_chart(stamp_vega_spec(data, spec), width=width)
 
 
 @contextmanager
@@ -95,7 +95,9 @@ def _wrap_label(label: str, max_px: float) -> list[str]:
     return lines
 
 
-def _pack_rows(domain: list[str], budget_px: float, max_cols: int) -> list[list[str]]:
+def _pack_rows(
+    domain: list[str], budget_px: float, max_cols: int, item_overhead_px: float
+) -> list[list[str]]:
     rows: list[list[str]] = []
     index = 0
     total = len(domain)
@@ -107,7 +109,7 @@ def _pack_rows(domain: list[str], budget_px: float, max_cols: int) -> list[list[
             if k == 3 and total - index == 4:
                 continue
             chunk = domain[index : index + k]
-            if all(_est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / k for label in chunk):
+            if all(_est_text_px(label) + item_overhead_px <= budget_px / k for label in chunk):
                 chosen = k
                 break
         rows.append(domain[index : index + chosen])
@@ -121,6 +123,8 @@ def _legend_layout(
     series_field: str,
     legend_groups: Sequence[Sequence[str]] | None = None,
     min_cols: int = 1,
+    item_overhead_px: float = ITEM_OVERHEAD_PX,
+    positive_y: bool = False,
 ) -> tuple[int, list[dict]]:
     max_cols = max(1, max_cols)
     groups = [domain]
@@ -141,7 +145,7 @@ def _legend_layout(
                 (
                     cols for cols in range(cap, floor, -1)
                     if all(
-                        _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / cols
+                        _est_text_px(label) + item_overhead_px <= budget_px / cols
                         for label in domain
                     )
                 ),
@@ -153,14 +157,14 @@ def _legend_layout(
                 for start in range(0, len(group), uniform_cols)
             ]
         else:
-            packed = _pack_rows(domain, budget_px, max_cols)
+            packed = _pack_rows(domain, budget_px, max_cols, item_overhead_px)
             rows = []
             for row_idx, row in enumerate(packed):
                 slot_cols = len(row)
                 if row_idx == len(packed) - 1 and len(packed) > 1:
                     prev_cols = len(packed[-2])
                     if len(row) < prev_cols and all(
-                        _est_text_px(label) + ITEM_OVERHEAD_PX <= budget_px / prev_cols
+                        _est_text_px(label) + item_overhead_px <= budget_px / prev_cols
                         for label in row
                     ):
                         slot_cols = prev_cols
@@ -170,7 +174,7 @@ def _legend_layout(
         for row_idx, (row, slot_cols, gap) in enumerate(rows):
             if row_idx:
                 cursor += gap
-            max_text_px = max(budget_px / slot_cols - ITEM_OVERHEAD_PX, 80.0)
+            max_text_px = max(budget_px / slot_cols - item_overhead_px, 80.0)
             row_lines = [_wrap_label(label, max_text_px) for label in row]
             max_lines = max(len(lines) for lines in row_lines)
             box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
@@ -191,6 +195,8 @@ def _legend_layout(
 
         shift = cursor + LEGEND_GAP
         max_y_extent = max(max_y_extent, shift)
+        if positive_y:
+            continue
         for infos in per_tier_infos.values():
             item = infos[-1]
             item["y0"] -= shift
@@ -207,6 +213,127 @@ def _hidden_opacity(dim: float) -> dict:
     return {"condition": {"param": "legend_hidden", "empty": False, "value": dim}, "value": 1.0}
 
 
+def _selection_contains(param: str, field_json: str, value: str) -> str:
+    values = f"{param}[{field_json}]"
+    return f"(isDefined({param}) && isDefined({values}) && indexof({values}, {value}) >= 0)"
+
+
+def _linked_pinned_test(series_field: str) -> str:
+    field = json.dumps(series_field, ensure_ascii=False)
+    pinned = _selection_contains("legend_pinned", field, f"datum[{field}]")
+    hidden = _selection_contains("legend_hidden", field, f"datum[{field}]")
+    return f"{pinned} && !{hidden}"
+
+
+def _linked_series_opacity_expr(series_field: str, dim_opacity: float) -> dict:
+    field = json.dumps(series_field, ensure_ascii=False)
+
+    def visible_hover(param):
+        values = f"{param}[{field}]"
+        hidden = _selection_contains("legend_hidden", field, f"{values}[0]")
+        return (
+            f"(isDefined({param}) && isDefined({values}) && length({values}) > 0"
+            f" && !{hidden})"
+        )
+
+    main = visible_hover("legend_hover")
+    pin = visible_hover("legend_pin_hover")
+    test = (
+        f"(!{main} && !{pin} && !datum._has_visible_pin)"
+        f" || ({main} && indexof(legend_hover[{field}], datum[{field}]) >= 0)"
+        f" || ({pin} && indexof(legend_pin_hover[{field}], datum[{field}]) >= 0)"
+        f" || (datum._has_visible_pin && indexof(legend_pinned[{field}], datum[{field}]) >= 0)"
+    )
+    return {"condition": {"test": test, "value": 1.0}, "value": dim_opacity}
+
+
+def _legend_hitbox(series_field, encoding, hover, toggle, name=None, **offsets):
+    # 同一 layer 组共享事件作用域，双热区用各自的 mark 名限定事件来源。
+    source = f"@{name}_marks:" if name else ""
+    selection = {"type": "point", "fields": [series_field]}
+    return {
+        **({"name": name} if name else {}),
+        "params": [
+            {
+                "name": hover,
+                "select": {
+                    **selection, "on": f"{source}pointerover", "clear": "pointerout", "toggle": False,
+                },
+            },
+            {
+                "name": toggle,
+                "select": {**selection, "on": f"{source}click", "toggle": "true", "clear": False},
+            },
+        ],
+        "mark": {
+            "type": "rect", "fill": "transparent", "cursor": "pointer", "tooltip": None, **offsets,
+        },
+        "encoding": encoding,
+    }
+
+
+def _linked_legend_controls(series_field, color, cell, y_swatch):
+    field = json.dumps(series_field, ensure_ascii=False)
+    datum = f"datum[{field}]"
+    visible = f"!{_selection_contains('legend_hidden', field, datum)}"
+    pinned = _linked_pinned_test(series_field)
+    main_hover = _selection_contains("legend_hover", field, datum)
+    pin_hover = _selection_contains("legend_pin_hover", field, datum)
+    hover = f"({main_hover} || {pin_hover})"
+    right = {**cell["x"], "field": "_legend_x1"}
+    pin_cell = {**cell, "x": right}
+    background = {
+        "condition": [{"test": pinned, "value": 0.16}, {"test": hover, "value": 0.10}],
+        "value": 0,
+    }
+    controls = [
+        {
+            "mark": {
+                "type": "rect", "xOffset": -24, "x2Offset": -4, "yOffset": 2, "y2Offset": -2,
+                "cornerRadius": 4, "tooltip": None,
+            },
+            "encoding": {
+                **pin_cell,
+                "color": color,
+                "fillOpacity": {
+                    "condition": [
+                        {"test": pinned, "value": 0.90},
+                        {"test": f"{visible} && {pin_hover}", "value": 0.24},
+                        {"test": f"{visible} && {main_hover}", "value": 0.12},
+                    ],
+                    "value": 0,
+                },
+            },
+        },
+        {
+            "mark": {
+                "type": "text", "text": "固", "xOffset": -14, "align": "center",
+                "baseline": "middle", "fontSize": 10, "tooltip": None,
+            },
+            "encoding": {
+                "x": right,
+                "y": y_swatch,
+                "fill": {"condition": {"test": pinned, "value": "#ffffff"}, "value": "#334155"},
+                "opacity": {
+                    "condition": [
+                        {"test": pinned, "value": 1.0},
+                        {"test": f"{visible} && {hover}", "value": 0.9},
+                    ],
+                    "value": 0,
+                },
+            },
+        },
+        _legend_hitbox(
+            series_field, cell, "legend_hover", "legend_hidden", "series_hit", x2Offset=-26,
+        ),
+        _legend_hitbox(
+            series_field, {**pin_cell, "tooltip": {"value": "单击锁定 / 取消凸显"}},
+            "legend_pin_hover", "legend_pinned", "pin_hit", xOffset=-26, x2Offset=-2,
+        ),
+    ]
+    return background, controls
+
+
 def _interactive_legend_group(
     domain: list[str],
     max_cols: int,
@@ -216,19 +343,23 @@ def _interactive_legend_group(
     rule_mark: dict | None = None,
     legend_groups: Sequence[Sequence[str]] | None = None,
     legend_min_cols: int = 1,
+    linked_width: int | None = None,
 ) -> dict:
-    max_y_extent, legend_rows = _legend_layout(domain, max_cols, series_field, legend_groups, legend_min_cols)
+    linked = linked_width is not None
+    overhead = ITEM_OVERHEAD_PX + 24.0 if linked else ITEM_OVERHEAD_PX
+    max_y_extent, legend_rows = _legend_layout(
+        domain, max_cols, series_field, legend_groups, legend_min_cols,
+        item_overhead_px=overhead, positive_y=linked,
+    )
     x_legend = {
         "field": "_legend_x0",
         "type": "quantitative",
         "axis": None,
         "scale": {"domain": [0, 1], "nice": False},
     }
-    y_scale = {
-        "domain": [-max_y_extent, 0],
-        "range": [-max_y_extent, 0],
-        "nice": False,
-    }
+    legend_height = max(24, max_y_extent - LEGEND_GAP + 4)
+    bounds = [0, legend_height] if linked else [-max_y_extent, 0]
+    y_scale = {"domain": bounds, "range": bounds, "nice": False}
     y_top = {"field": "_legend_y0", "type": "quantitative", "axis": None, "scale": y_scale}
     y_swatch = {**y_top, "field": "_legend_ys"}
     legend_cell = {
@@ -237,6 +368,16 @@ def _interactive_legend_group(
         "y": y_top,
         "y2": {"field": "_legend_y1"},
     }
+    if linked:
+        background, controls = _linked_legend_controls(
+            series_field, series_enc["color"], legend_cell, y_swatch,
+        )
+    else:
+        background = {
+            "condition": {"param": "legend_hover", "empty": False, "value": 0.12},
+            "value": 0,
+        }
+        controls = [_legend_hitbox(series_field, legend_cell, "legend_hover", "legend_hidden")]
     tier_expr = "0"
     for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
         fallback = f"({tier_expr})" if index > 1 else tier_expr
@@ -256,11 +397,12 @@ def _interactive_legend_group(
             }
         )
     return {
+        **({"width": linked_width, "height": legend_height} if linked else {}),
         # 图例使用内联数据，保留绘图数据为 Streamlit 的首个命名数据集。
         "data": {"values": legend_rows},
         "transform": [
             {
-                "calculate": (
+                "calculate": str(linked_width) if linked else (
                     "width >= 0 && isValid(containerSize()[0]) && containerSize()[0] > 0"
                     " ? containerSize()[0] : width"
                 ),
@@ -277,13 +419,7 @@ def _interactive_legend_group(
         "layer": [
             {
                 "mark": {"type": "rect", "cornerRadius": 4, "fill": "#888888", "tooltip": None},
-                "encoding": {
-                    **legend_cell,
-                    "fillOpacity": {
-                        "condition": {"param": "legend_hover", "empty": False, "value": 0.12},
-                        "value": 0,
-                    },
-                },
+                "encoding": {**legend_cell, "fillOpacity": background},
             },
             *rule_layers,
             {
@@ -311,7 +447,7 @@ def _interactive_legend_group(
                     "fontSize": 11,
                     "lineHeight": LINE_HEIGHT,
                     "limit": {
-                        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 34, 40)"
+                        "expr": f"max((datum._legend_x1 - datum._legend_x0) * width - {overhead:g}, 40)"
                     },
                     "tooltip": None,
                 },
@@ -322,38 +458,7 @@ def _interactive_legend_group(
                     "opacity": _hidden_opacity(0.35),
                 },
             },
-            {
-                # 透明矩形置顶，以便整格图例都能接收指针事件。
-                "params": [
-                    {
-                        "name": "legend_hover",
-                        "select": {
-                            "type": "point",
-                            "fields": [series_field],
-                            "on": "pointerover",
-                            "clear": "pointerout",
-                            "toggle": False,
-                        },
-                    },
-                    {
-                        "name": "legend_hidden",
-                        "select": {
-                            "type": "point",
-                            "fields": [series_field],
-                            "on": "click",
-                            "toggle": "true",
-                            "clear": False,
-                        },
-                    },
-                ],
-                "mark": {
-                    "type": "rect",
-                    "fill": "transparent",
-                    "cursor": "pointer",
-                    "tooltip": None,
-                },
-                "encoding": legend_cell,
-            },
+            *controls,
         ],
     }
 
@@ -464,6 +569,141 @@ def interactive_line_chart_spec(
         "layer": [plot_group, legend_group],
         "config": {"view": {"stroke": None}},
     }
+
+
+def interactive_linked_line_grid_spec(
+    x: dict,
+    y: dict,
+    colors: dict[str, str],
+    panel_field: str = "区域",
+    panel_order: Sequence[str] = (),
+    series_field: str = "序列",
+    dashes: dict[str, Sequence[int]] | None = None,
+    tooltip: list[dict] | None = None,
+    columns: int = 2,
+    panel_width: int = 428,
+    panel_height: int = 210,
+    stroke_width: float = 2.4,
+    dim_opacity: float = 0.12,
+    y_references: Sequence[float | int] = (),
+    legend_max_cols: int = 4,
+    legend_min_cols: int = 1,
+    legend_groups: Sequence[Sequence[str]] | None = None,
+    description: str | None = None,
+) -> dict:
+    """生成共享可锁定图例、按整数横坐标联动高亮的分面折线图。"""
+    if not colors:
+        raise ValueError("colors must be non-empty")
+
+    domain = list(colors)
+    color = {
+        "field": series_field, "type": "nominal", "legend": None,
+        "scale": {"domain": domain, "range": list(colors.values())},
+    }
+    series_enc = {"color": color}
+    scales = {"color": "shared"}
+    rule_mark = None
+    if dashes is not None:
+        series_enc["strokeDash"] = {
+            **color, "scale": {"domain": domain, "range": [list(dashes[s]) for s in domain]},
+        }
+        scales["strokeDash"] = "shared"
+        rule_mark = {
+            "type": "rule", "xOffset": 4, "x2Offset": 24,
+            "strokeWidth": stroke_width, "tooltip": None,
+        }
+    legend_width = columns * panel_width + (columns - 1) * 24
+    legend = _interactive_legend_group(
+        domain, legend_max_cols, series_field, series_enc, {"size": 30}, rule_mark,
+        legend_groups, legend_min_cols, linked_width=legend_width,
+    )
+
+    x_field = x["field"]
+    xf = json.dumps(x_field, ensure_ascii=False)
+    x = {**x, "scale": {**x.get("scale", {}), "nice": False}}
+    hover = {
+        "type": "point", "fields": [x_field], "on": "pointerover",
+        "clear": "pointerout", "toggle": False, "resolve": "global",
+    }
+    layer_test = " || ".join(
+        _selection_contains(param, xf, f"datum[{xf}]") for param in ("band_hover", "point_hover")
+    )
+    band = {
+        "transform": [
+            {"aggregate": [], "groupby": [x_field]},
+            {"calculate": f"datum[{xf}] - 0.5", "as": "_lx0"},
+            {"calculate": f"datum[{xf}] + 0.5", "as": "_lx1"},
+        ],
+        "params": [{"name": "band_hover", "select": hover}],
+        "mark": {"type": "rect", "fill": "#64748b", "tooltip": None},
+        "encoding": {
+            "x": {**x, "field": "_lx0"},
+            "x2": {"field": "_lx1"},
+            "fillOpacity": {"condition": {"test": layer_test, "value": 0.14}, "value": 0},
+        },
+    }
+    pinned = _linked_pinned_test(series_field)
+    visible = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
+    encoding = {
+        "x": x, "y": y, "color": color,
+        "opacity": _linked_series_opacity_expr(series_field, dim_opacity),
+    }
+    line = {
+        "transform": visible,
+        "mark": {"type": "line"},
+        "encoding": {
+            **encoding,
+            **series_enc,
+            "strokeWidth": {
+                "condition": {"test": pinned, "value": stroke_width + 0.8}, "value": stroke_width,
+            },
+        },
+    }
+    point = {
+        "transform": visible,
+        "params": [{"name": "point_hover", "select": hover}],
+        "mark": {"type": "point", "filled": True},
+        "encoding": {
+            **encoding,
+            "size": {"condition": {"test": layer_test, "value": 64}, "value": 24},
+        },
+    }
+    if tooltip is not None:
+        point["encoding"]["tooltip"] = tooltip
+
+    facet = {
+        "field": panel_field, "type": "nominal",
+        "header": {"title": None, "labelFontSize": 13, "labelFontWeight": "bold", "labelPadding": 6},
+    }
+    if panel_order:
+        facet["sort"] = list(panel_order)
+    grid = {
+        # 分面前在全部序列中判断是否还有可见的锁定项，避免全部隐藏后其余曲线仍变淡。
+        "transform": [
+            {"calculate": f"{pinned} ? 1 : 0", "as": "_visible_pin"},
+            {"joinaggregate": [{"op": "max", "field": "_visible_pin", "as": "_has_visible_pin"}]},
+        ],
+        "facet": facet,
+        "columns": columns,
+        "spacing": {"row": 18, "column": 24},
+        "resolve": {"scale": {"y": "independent", "x": "shared"}},
+        "spec": {
+            "width": panel_width, "height": panel_height,
+            "layer": [band, *(reference_rule_layer("y", value) for value in y_references), line, point],
+        },
+    }
+    spec = {
+        "vconcat": [legend, grid],
+        # vconcat 的子图宽度有各自的信号，图例文本的 limit 表达式使用全局 width。
+        "params": [{"name": "width", "value": legend_width}],
+        "spacing": 12,
+        "autosize": {"type": "pad", "contains": "padding"},
+        "resolve": {"scale": scales},
+        "config": {"view": {"stroke": None}},
+    }
+    if description is not None:
+        spec["description"] = description
+    return spec
 
 
 def grouped_bar_x_encoding(x: dict) -> dict:

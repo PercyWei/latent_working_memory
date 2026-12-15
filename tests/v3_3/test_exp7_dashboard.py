@@ -382,7 +382,15 @@ def test_dashboard_chart_contract(artifacts):
             spec = json.loads(chart.proto.spec)
             assert "横轴" in spec["description"] and "纵轴" in spec["description"]
             assert spec["config"]["view"]["stroke"] is None
-            plot, legend = spec["layer"]
+            if "vconcat" in spec:
+                legend, grid = spec["vconcat"]
+                assert grid["columns"] == 2
+                assert grid["facet"]["field"] == "区域"
+                assert grid["facet"]["sort"] == ["系统区", "证据区", "干扰区", "问题区"]
+                assert grid["resolve"]["scale"] == {"x": "shared", "y": "independent"}
+                plot = grid["spec"]
+            else:
+                plot, legend = spec["layer"]
             if "phase_slot" in spec["description"]:
                 assert plot["encoding"]["x"]["scale"]["domain"] == list(range(8))
                 assert legend["encoding"]["y"]["datum"] == 1
@@ -390,7 +398,7 @@ def test_dashboard_chart_contract(artifacts):
                     "phase_slot", "phase_lift", "phase_mass", "phase_exposure",
                 }
                 continue
-            layer = next(item for item in plot["layer"] if item["mark"]["type"] != "rule")
+            layer = next(item for item in plot["layer"] if item["mark"]["type"] in ("line", "bar"))
             enc = layer["encoding"]
             assert enc["x"]["title"] is enc["y"]["title"] is None
             rows = _chart_rows(chart, spec)
@@ -405,9 +413,9 @@ def test_dashboard_chart_contract(artifacts):
                 assert cap["mark"]["yOffset"] < 0 and cap["encoding"]["y2"] == {"datum": 0}
                 assert zero_label["mark"]["text"] == "0"
                 assert cap["transform"][-1] == zero_label["transform"][-1] == {"filter": 'datum["值"] === 0'}
-                if "四区注意力质量" in spec["description"]:
-                    assert any(row["区域"] == "干扰区" and "D=0" in row["序列"] and row["值"] == 0
-                               for row in rows)
+            if "vconcat" in spec:
+                assert [name.split()[0] for name in domain] == ["ICAE"] * 3 + ["LCLM"] * 2
+                assert all(value is not None for row in rows for value in row.values())
             if not any("LCLM" in name for name in domain):
                 continue
             assert domain == sorted(domain, key=lambda s: "LCLM" in s)
@@ -518,17 +526,37 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     titles = ("四区注意力质量与有效打分", "干扰区 Jensen 差距、仅偏置打分与 RoPE 前 K 几何",
               "同题配对差值（full − text / D=all − D=0）")
     sections = _sections(app, *titles)
-    assert [len(section.get("vega_lite_chart")) for section in sections] == [4, 6, 4]
-    for chart in sections[0].get("vega_lite_chart")[-2:]:
-        rows = _chart_rows(chart, json.loads(chart.proto.spec))
-        assert {row["区域"] for row in rows} == {"系统区", "证据区", "干扰区", "问题区"}
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [1, 6, 4]
+
+    def region_grid(section, title):
+        (chart,) = section.get("vega_lite_chart")
+        spec = json.loads(chart.proto.spec)
+        assert title in spec["description"]
+        layers = spec["vconcat"][1]["spec"]["layer"]
+        line = next(layer for layer in layers if layer["mark"]["type"] == "line")
+        rows = _chart_rows(chart, spec)
+        assert {(row["区域"], row["层号"]) for row in rows} == {
+            (region, layer) for region in ("系统区", "证据区", "干扰区", "问题区") for layer in range(9)
+        }
+        return line["encoding"]["y"], rows
+
+    metric = _widget(sections[0].radio, "四区指标")
+    assert metric.options == ["注意力质量", "有效打分"] and metric.value == "注意力质量"
+    y, rows = region_grid(sections[0], "四区注意力质量")
+    assert y["scale"] == {"zero": True} and y["axis"]["format"] == ".1~%"
+    assert any(row["区域"] == "干扰区" and "D=0" in row["序列"] and row["值"] == 0 for row in rows)
+    metric.set_value("有效打分").run()
+    sections = _sections(app, *titles)
+    y, rows = region_grid(sections[0], "四区有效打分 eff")
+    assert y["scale"] == {"zero": False}
+    assert all(row["值"] == pytest.approx(1.0) for row in rows if row["区域"] == "证据区")
+    assert not any(row["区域"] == "干扰区" and "D=0" in row["序列"] for row in rows)
+
     rank, cosine = sections[1].get("vega_lite_chart")[-2:]
     assert "k_pre_rope_erank_centered" in json.loads(rank.proto.spec)["description"]
     spec = json.loads(cosine.proto.spec)
     assert "k_pre_rope_mean_cos_vs_text" in spec["description"]
     assert [row["值"] for row in _chart_rows(cosine, spec)] == [0.8] * 9
-    slices = _widget(app.selectbox, "层切片")
-    assert slices.value == "L0" and slices.options == list(summarize.SLICE_NAMES)
     contrast = _widget(app.selectbox, "配对方向")
     assert contrast.options == ["D=all：full − text", "full：D=all − D=0"]
     assert contrast.value == "full_minus_text"
@@ -543,9 +571,8 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
     n_full_text = len(full_text)
     assert full_text["层切片"].tolist() == list(summarize.SLICE_NAMES)
     assert full_text["Δ输出投影模长"].tolist() == pytest.approx([0.3] * n_full_text)
-    slices.select("L7")
     contrast.select("dall_minus_d0").run()
-    assert not app.exception and _widget(app.selectbox, "层切片").value == "L7"
+    assert not app.exception and _widget(app.radio, "四区指标").value == "有效打分"
     assert len(app.dataframe[0].value) == n_full_text + 1
     assert app.dataframe[0].value["Δ输出投影模长"].isna().all()
     _widget(app.selectbox, "配对方向").select("full_minus_text").run()
