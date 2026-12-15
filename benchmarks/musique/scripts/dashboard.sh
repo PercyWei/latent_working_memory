@@ -6,8 +6,8 @@ cd -- "$project_root"
 export PYTHONPATH="$project_root:$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  exec python -m benchmarks.musique.dashboard "$@"
+  exec .venv/bin/python -m benchmarks.musique.dashboard "$@"
 fi
 
 export STREAMLIT_SERVER_HEADLESS="${STREAMLIT_SERVER_HEADLESS:-true}"
-exec python -m streamlit run benchmarks/musique/dashboard.py -- "$@"
+exec .venv/bin/python -m streamlit run benchmarks/musique/dashboard.py -- "$@"

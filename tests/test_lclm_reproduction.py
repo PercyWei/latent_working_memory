@@ -8,10 +8,11 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import Mock, call
 
 import pytest
 from safetensors.torch import save_file
+from streamlit.testing.v1 import AppTest
 from tokenizers import Tokenizer, decoders, models
 import torch
 from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3Model
@@ -20,8 +21,9 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM,
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks import checkpoint_dashboard, comparison_runs
+from benchmarks.data import LOCOMO_COMMIT
 from benchmarks.documents import QuestionInput
-from benchmarks.locomo.records import file_identity
+from benchmarks.locomo.records import file_identity, summarize
 from benchmarks.output import evaluation_directory
 from latent_working_memory.prompts import qa_input_format
 from reproductions.lclm.evaluation import dashboard, locomo_adapter, model
@@ -401,28 +403,31 @@ def test_checkpoint_and_comparison_dashboards(tmp_path, monkeypatch):
         directory = tmp_path / label
         directory.mkdir()
         settings = {"checkpoint": str(tmp_path), "mode": mode, "compression_ratio": ratio}
-        stats = {"c": {"context_tokens": 8, "memory_tokens": 8 // ratio}}
-        summary = {"method": "lclm", "benchmark": "locomo", "settings": settings,
-                   "conversations": stats, "method_metrics": summarize_metrics([], stats)}
+        record = {
+            "id": "q", "metadata": {"category": 1, "conversation_id": "c", "question": "Where?"},
+            "references": ["Oslo"], "prediction": "Oslo", "score": 1,
+            "context": {"context_tokens": 8, "memory_tokens": 8 // ratio},
+        }
+        plan = {"method": "lclm", "benchmark": "locomo", "settings": settings,
+                "data": {"source_commit": LOCOMO_COMMIT, "samples": 1, "fingerprint": "tiny"}}
+        summary = summarize(plan, [record], summarize_metrics)
         (directory / "summary.json").write_text(json.dumps(summary))
+        (directory / "details.jsonl").write_text(json.dumps(record) + "\n")
         runs.append({"directory": directory, "summary": summary, "label": label})
         assert comparison_runs.run_identity(summary) == (str(tmp_path), tmp_path.name, sort, label)
     compared = comparison_runs.prepare_runs(runs)
     assert [row["setting"] for row in compared] == ["cr4", "full_context"]
     assert compared[0]["color"] != compared[1]["color"]
-    st = MagicMock()
-    monkeypatch.setattr(checkpoint_dashboard, "st", st)
-    monkeypatch.setattr(dashboard, "st", st)
-    select = Mock(return_value=[])
-    monkeypatch.setattr(checkpoint_dashboard, "select_runs", select)
-    checkpoint_dashboard.run_dashboard("lclm", "LCLM", dashboard.show_memory, ["--output-dir", str(tmp_path)])
-    available, method, task, has_settings = select.call_args.args
-    assert (method, task, has_settings) == ("lclm", "locomo", True)
-    assert [row["setting"] for row in available] == [("compressed", 4), ("full_context", 1)]
-    dashboard.show_memory(compared)
-    overview, details = (c.args[0] for c in st.dataframe.call_args_list)
-    assert [row["平均保留比例 (%)"] for row in overview] == [25, 100]
-    assert [row["记忆 token 数"] for row in details] == [2, 8]
+    monkeypatch.setattr(sys, "argv", [dashboard.__file__, "--output-dir", str(tmp_path)])
+    app = AppTest.from_file(dashboard.__file__).run()
+    assert not app.exception and not app.error
+    assert "LCLM" in app.title[0].value and app.subheader[0].value == "LoCoMo"
+    assert [box.label for box in app.sidebar.checkbox] == [f"**{tmp_path.name}**（2/2）"]
+    overview, details = [table.value for table in app.dataframe[-2:]]
+    assert overview["模式"].tolist() == ["compressed", "full_context"]
+    assert overview["压缩倍率"].tolist() == ["4×", "1×"]
+    assert overview["平均保留比例 (%)"].tolist() == [25, 100]
+    assert details["记忆 token 数"].tolist() == [2, 8]
 
 
 @pytest.mark.parametrize("module", [comparison_runs, checkpoint_dashboard, dashboard])

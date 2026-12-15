@@ -5,6 +5,8 @@ import json
 import streamlit as st
 
 from benchmarks.dashboard_data import load_details
+from benchmarks.dashboard_ui import matches_scores, percent_columns, render_answer_cards, select_question
+from latent_working_memory.dashboard_charts import dashboard_section
 
 
 def load_runs(runs):
@@ -22,7 +24,8 @@ def load_runs(runs):
         expected_identity = identity
 
         path = directory / "details.jsonl"
-        rows = load_details(path, path.stat().st_mtime_ns)
+        stat = path.stat()
+        rows = load_details(path, (stat.st_size, stat.st_mtime_ns))
         records = {row["id"]: row for row in rows}
         if not rows or len(records) != len(rows):
             raise ValueError(f"{label} 的 RULER 逐题记录为空或题号重复。")
@@ -55,8 +58,8 @@ def show_scores(runs):
         for group in sorted(metrics["by_length"], key=lambda row: row["length"]):
             rows.append({"运行": run["label"], "范围": f"{group['length']:,} tokens",
                          "题数": group["samples"], "准确率": group["score"]})
-    score_format = {"准确率": st.column_config.NumberColumn(format="percent")}
-    st.dataframe(rows, hide_index=True, column_config=score_format)
+    score_format = percent_columns(["准确率"])
+    st.dataframe(rows, hide_index=True, width="stretch", column_config=score_format)
     st.caption("各长度准确率按子任务等权平均，总体准确率按长度等权平均。")
 
     st.subheader("分子任务准确率")
@@ -65,27 +68,42 @@ def show_scores(runs):
     st.dataframe([
         {"运行": run["label"], "子任务": group["task"], "题数": group["samples"], "准确率": group["score"]}
         for run in runs for group in run["summary"]["metrics"]["groups"] if group["length"] == length
-    ], hide_index=True, column_config=score_format)
+    ], hide_index=True, width="stretch", column_config=score_format)
 
 
 def show_answers(runs):
-    st.subheader("逐题回答对照")
     reference = runs[0]["records"]
     metrics = runs[0]["summary"]["metrics"]
     lengths = sorted(group["length"] for group in metrics["by_length"])
-    length = st.selectbox("长度档（token）", lengths, key="ruler-answers-length")
-    tasks = [group["task"] for group in metrics["groups"] if group["length"] == length]
-    task = st.selectbox("子任务", [None, *tasks], format_func=lambda value: value or "全部",
-                        key=f"ruler-answers-task:{length}")
-    ids = [qid for qid, row in reference.items() if row["metadata"]["length"] == length
-           and (task is None or row["metadata"]["task"] == task)]
-    qid = st.selectbox("题号", ids, key=f"ruler-answers-id:{length}:{task}")
+    with dashboard_section():
+        filters = st.columns([1, 1.2, 1, 1.7])
+        length = filters[0].selectbox("长度档（token）", lengths, key="ruler-answers-length")
+        tasks = [group["task"] for group in metrics["groups"] if group["length"] == length]
+        task = filters[1].selectbox("子任务", [None, *tasks], format_func=lambda value: value or "全部")
+        options = ("存在分歧", "全部错误", "全部正确") if len(runs) > 1 else ("错误", "正确")
+        choice = filters[2].selectbox("判定筛选", ("全部", *options), help="仅满分计为正确。")
+        keyword = filters[3].text_input("关键词筛选", placeholder="题号、参考答案或回答").strip().casefold()
+        ids = []
+        for qid, row in reference.items():
+            metadata = row["metadata"]
+            if metadata["length"] != length or (task is not None and metadata["task"] != task):
+                continue
+            answers = [run["records"][qid] for run in runs]
+            if keyword:
+                texts = [qid, *row["references"], *(answer["prediction"] for answer in answers)]
+                if not any(keyword in text.casefold() for text in texts):
+                    continue
+            if matches_scores([answer["score"] == 1 for answer in answers], choice):
+                ids.append(qid)
+        qid = select_question(reference, ids, label="题号")
+    if qid is None:
+        return
     st.caption("参考答案")
     st.code("\n".join(reference[qid]["references"]), language=None, wrap_lines=True)
-    columns = st.columns(min(3, len(runs)))
-    for index, run in enumerate(runs):
+
+    def render_body(run):
         row = run["records"][qid]
-        with columns[index % len(columns)].container(border=True):
-            st.markdown(f"**{run['label']}**")
-            st.caption(f"得分 {row['score']:.2%}")
-            st.code(row["prediction"], language=None, wrap_lines=True)
+        st.caption(f"得分 {row['score']:.2%}")
+        st.code(row["prediction"], language=None, wrap_lines=True)
+
+    render_answer_cards(runs, render_body)

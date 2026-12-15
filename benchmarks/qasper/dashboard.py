@@ -5,7 +5,7 @@ import json
 
 import streamlit as st
 
-from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart
+from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart, show_score_chart
 from benchmarks.dashboard_data import (
     QASPER_ANSWER_TYPE_LABELS as ANSWER_TYPE_LABELS,
     load_details,
@@ -13,14 +13,17 @@ from benchmarks.dashboard_data import (
     show_judge_answer,
     show_judge_statistics,
 )
+from benchmarks.dashboard_ui import (
+    matches_scores,
+    percent_columns,
+    render_answer_cards,
+    render_run_configs,
+    run_columns,
+    select_question,
+)
 from benchmarks.qasper.data import SPLIT_FILES
 from benchmarks.vendor.qasper import ANSWER_TYPES
-from latent_working_memory.dashboard_charts import (
-    GROUPED_BAR_CONFIG,
-    grouped_bar_x_encoding,
-    grouped_bar_x_offset_encoding,
-    zero_bar_indicator_layers,
-)
+from latent_working_memory.dashboard_charts import dashboard_section
 
 
 TASK_LABELS = {f"qasper/{split}": f"QASPER · {split}" for split in SPLIT_FILES}
@@ -52,7 +55,8 @@ def load_runs(runs):
             raise ValueError("参与比较的运行需要使用相同的 QASPER 划分、数据和评分器。")
         identity = source
         path = directory / "details.jsonl"
-        rows = load_details(path, path.stat().st_mtime_ns)
+        stat = path.stat()
+        rows = load_details(path, (stat.st_size, stat.st_mtime_ns))
         records = {row["question_id"]: row for row in rows}
         if not records or len(records) != len(rows) or any(not qid for qid in records):
             raise ValueError(f"{label} 的逐题结果包含空题号、重复题号或没有题目。")
@@ -72,77 +76,71 @@ def load_runs(runs):
 
 
 def show_scores(runs, show_chart=True):
-    chart, totals, groups = [], [], []
-    labels = [run["label"] for run in runs]
-    for run in runs:
-        label, summary = run["label"], run["summary"]
-        metrics = summary["metrics"]
-        scores = comparison_scores(metrics)
-        if show_chart:
-            chart.extend({"运行": label, "指标": metric, "Answer F1": score}
-                         for metric, score in scores.items() if score is not None)
-        totals.append({"运行": label, "划分": summary["split"], "题数": metrics["samples"],
-                       "Answer F1": metrics["score"]})
-        by_type = {item["answer_type"]: item for item in metrics["groups"]}
-        groups.extend({"运行": label, "答案类型": ANSWER_TYPE_LABELS[kind], "题数": by_type[kind]["samples"],
-                       "Answer F1": scores[f"{ANSWER_TYPE_LABELS[kind]} F1"]} for kind in ANSWER_TYPES)
+    scores = {run["label"]: comparison_scores(run["summary"]["metrics"]) for run in runs}
     if show_chart:
         st.subheader("Answer F1 对比")
-        x = grouped_bar_x_encoding({"field": "指标", "type": "nominal", "sort": list(scores),
-                                    "axis": {"title": None, "labelAngle": 0}})
-        x_offset = grouped_bar_x_offset_encoding({"field": "运行", "type": "nominal", "sort": labels})
-        color = {"field": "运行", "type": "nominal", "scale": {"domain": labels, "scheme": "tableau20"},
-                 "legend": {"orient": "top", "direction": "vertical", "title": None,
-                            "values": labels, "labelLimit": 0}}
-        st.vega_lite_chart(chart, {
-            "config": GROUPED_BAR_CONFIG,
-            "resolve": {"legend": {"color": "independent"}},
-            "encoding": {
-                "x": x,
-                "xOffset": x_offset,
-                "y": {"field": "Answer F1", "type": "quantitative", "title": None, "scale": {"domain": [0, 1]},
-                      "axis": {"format": ".0%"}},
-                "tooltip": [{"field": "运行"}, {"field": "指标"},
-                            {"field": "Answer F1", "type": "quantitative", "format": ".2%"}],
-            },
-            "layer": [
-                {"mark": "bar", "encoding": {"color": color}},
-                *zero_bar_indicator_layers(x, x_offset, "Answer F1", color, show_label=False),
-                {"mark": {"type": "text", "dy": -7, "fontSize": 11},
-                 "encoding": {"text": {"field": "Answer F1", "type": "quantitative", "format": ".1%"}}},
-            ],
-            "height": 360,
-        }, width="stretch")
-    f1_format = {"Answer F1": st.column_config.NumberColumn(format="percent")}
+        show_score_chart(runs, scores, None, title_label="Answer F1", y_field="Answer F1")
+    totals, groups = [], []
+    for run in runs:
+        entry = run_columns(run)
+        summary = run["summary"]
+        metrics = summary["metrics"]
+        totals.append({**entry, "划分": summary["split"], "题数": metrics["samples"],
+                       "Answer F1": metrics["score"]})
+        by_type = {item["answer_type"]: item for item in metrics["groups"]}
+        for kind in ANSWER_TYPES:
+            name = ANSWER_TYPE_LABELS[kind]
+            groups.append({**entry, "答案类型": name, "题数": by_type[kind]["samples"],
+                           "Answer F1": scores[run["label"]][f"{name} F1"]})
     for title, rows in (("总体表现", totals), ("分答案类型表现", groups)):
         st.subheader(title)
-        st.dataframe(rows, hide_index=True, column_config=f1_format)
+        st.dataframe(rows, hide_index=True, width="stretch", column_config=percent_columns(["Answer F1"]))
     st.caption("每题按最高 F1 对应的人工标注归入一种答案类型；不同运行的各类题数可能不同。无题目的类型不显示分数。")
     if show_chart:
-        show_judge_accuracy_chart(runs, color_labels=labels)
+        show_judge_accuracy_chart(runs)
     show_judge_statistics(runs)
 
 
 def show_answers(runs):
-    st.subheader("逐题回答")
     questions = runs[0]["records"]
     papers = list(dict.fromkeys(row["paper_id"] for row in questions.values()))
-    paper_id = st.selectbox("论文", papers)
-    question_ids = [qid for qid, row in questions.items() if row["paper_id"] == paper_id]
-    qid = st.selectbox("问题", question_ids, format_func=lambda q: questions[q]["question"])
+    with dashboard_section():
+        filters = st.columns([1.3, 1, 1, 1.7])
+        paper_id = filters[0].selectbox("论文", [None, *papers], format_func=lambda value: value or "全部")
+        answer_type = filters[1].selectbox(
+            "答案类型", [None, *ANSWER_TYPES],
+            format_func=lambda value: "全部" if value is None else ANSWER_TYPE_LABELS[value],
+            help="任一选中运行的最高 F1 标注属于该类型即保留。",
+        )
+        options = ("存在差异", "非满分", "全满分") if len(runs) > 1 else ("非满分", "满分")
+        choice = filters[2].selectbox("得分筛选", ("全部", *options))
+        keyword = filters[3].text_input("关键词筛选", placeholder="题号或问题关键词").strip().casefold()
+        ids = []
+        for qid, row in questions.items():
+            if paper_id is not None and row["paper_id"] != paper_id:
+                continue
+            if keyword and keyword not in qid.casefold() and keyword not in row["question"].casefold():
+                continue
+            answers = [run["records"][qid] for run in runs]
+            if answer_type is not None and not any(answer["answer_type"] == answer_type for answer in answers):
+                continue
+            if matches_scores([answer["score"] for answer in answers], choice):
+                ids.append(qid)
+        qid = select_question(questions, ids, label="问题", format_func=lambda q: questions[q]["question"])
+    if qid is None:
+        return
     row = questions[qid]
     st.text(row["question"])
-    st.caption(f"题号 {qid} · 人工参考答案")
+    st.caption(f"论文 {row['paper_id']} · 题号 {qid} · 人工参考答案")
     st.code("\n".join(ref["answer"] for ref in row["references"]), language=None, wrap_lines=True)
-    for start in range(0, len(runs), 3):
-        row_runs = runs[start:start + 3]
-        for column, run in zip(st.columns(len(row_runs)), row_runs):
-            answer = run["records"][qid]
-            with column.container(border=True):
-                st.markdown(f"**{run['label']}**")
-                st.caption(f"{ANSWER_TYPE_LABELS[answer['answer_type']]} · Answer F1 {answer['score']:.2%}")
-                st.code(answer["predicted_answer"], language=None, wrap_lines=True)
-                show_judge_answer(run.get("judge"), qid)
+
+    def render_body(run):
+        answer = run["records"][qid]
+        st.caption(f"{ANSWER_TYPE_LABELS[answer['answer_type']]} · Answer F1 {answer['score']:.2%}")
+        st.code(answer["predicted_answer"], language=None, wrap_lines=True)
+        show_judge_answer(run.get("judge"), qid)
+
+    render_answer_cards(runs, render_body)
 
 
 def show_runs(runs):
@@ -151,8 +149,11 @@ def show_runs(runs):
     except (OSError, KeyError, ValueError) as error:
         st.error(str(error))
         return
-    show_scores(loaded)
-    show_answers(loaded)
+    with dashboard_section("指标对比与统计"):
+        show_scores(loaded)
+        render_run_configs(loaded)
+    with dashboard_section("逐题回答对照"):
+        show_answers(loaded)
 
 
 def main(argv=None):

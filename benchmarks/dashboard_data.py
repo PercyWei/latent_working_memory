@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
 
 import streamlit as st
 
@@ -13,14 +14,29 @@ QASPER_ANSWER_TYPE_LABELS = {
 }
 
 
+def file_signature(directories, filenames=("summary.json", "details.jsonl",
+                                           "judge_summary.json", "judge_details.jsonl")):
+    """按传入顺序记录现存结果文件，必需文件缺失由对应任务的读取函数报告。"""
+    signature = []
+    for directory in directories:
+        for name in filenames:
+            path = Path(directory) / name
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            signature.append((str(path), stat.st_size, stat.st_mtime_ns))
+    return tuple(signature)
+
+
 @st.cache_data(show_spinner=False)
-def load_details(path, modified_ns):
+def load_details(path, signature):
     with path.open(encoding="utf-8") as stream:
         return [json.loads(line) for line in stream]
 
 
 @st.cache_data(show_spinner=False)
-def details_digest(path, modified_ns):
+def details_digest(path, signature):
     return sha256(path.read_bytes()).hexdigest()
 
 
@@ -31,13 +47,15 @@ def load_judge_results(directory, benchmark, question_ids):
         return None
     summary = json.loads(path.read_text(encoding="utf-8"))
     details = directory / "details.jsonl"
-    if summary["details_sha256"] != details_digest(details, details.stat().st_mtime_ns):
+    stat = details.stat()
+    if summary["details_sha256"] != details_digest(details, (stat.st_size, stat.st_mtime_ns)):
         st.warning(f"{directory} 的逐题结果已变更，已跳过对应的 Judge Accuracy。")
         return None
     if summary["benchmark"] != benchmark or summary["metrics"]["metric"] != "judge_accuracy":
         raise ValueError(f"{path} 的 benchmark 或评分指标不一致。")
     details = directory / "judge_details.jsonl"
-    rows = load_details(details, details.stat().st_mtime_ns)
+    stat = details.stat()
+    rows = load_details(details, (stat.st_size, stat.st_mtime_ns))
     records = {row["question_id"]: row for row in rows}
     if (len(records) != len(rows) or records.keys() != question_ids
             or len(rows) != summary["metrics"]["samples"]):
@@ -78,8 +96,9 @@ def show_judge_statistics(runs):
         for scope, group in judge_groups(run["judge"])
     ]
     st.subheader("Judge Accuracy 统计")
-    st.dataframe(rows, hide_index=True,
-                 column_config={"Judge Accuracy": st.column_config.NumberColumn(format="percent")})
+    st.dataframe(rows, hide_index=True, width="stretch", column_config={
+        "Judge Accuracy": st.column_config.NumberColumn(format="percent", step=0.0001),
+    })
     if completed[0]["judge"]["summary"]["benchmark"] == "qasper":
         st.caption("答案类型沿用每题 F1 最高的人工标注。裁判独立比较全部人工参考答案。")
 
@@ -88,6 +107,6 @@ def show_judge_answer(judge, question_id):
     if judge is None:
         return
     verdict = judge["records"][question_id]
-    label = "正确" if verdict["correct"] else "错误"
-    st.caption(f"裁判判定 {label} · {judge['summary']['model']}")
+    label = ":green[正确]" if verdict["correct"] else ":red[错误]"
+    st.markdown(f"裁判判定 {label} · {judge['summary']['model']}")
     st.code(verdict["reason"], language=None, wrap_lines=True)

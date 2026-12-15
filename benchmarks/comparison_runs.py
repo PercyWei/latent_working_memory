@@ -1,7 +1,8 @@
 """从已评分运行的配置组织方法、checkpoint 和评估参数。"""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from colorsys import hls_to_rgb
+import json
 from pathlib import Path
 import re
 
@@ -21,7 +22,8 @@ def checkpoint_stage_order(summary):
 
 def run_identity(summary):
     """只读取各方法当前写入的配置，不从目录或运行标签推断参数。"""
-    method, settings = summary["method"], summary["settings"]
+    method = summary["method"]
+    settings = summary if method == "full-context" and summary["benchmark"] == "ruler" else summary["settings"]
     if method == "full-context":
         checkpoint = settings["model"]["model_name_or_path"]
         values, setting = (), ""
@@ -74,6 +76,12 @@ def scope_name(summary):
     if benchmark in ("qasper", "musique"):
         return summary["split"]
     return benchmark
+
+
+def series_color(index, lightness=0.50):
+    hue = (0.60 + index * 0.618) % 1
+    rgb = hls_to_rgb(hue, lightness, 0.65)
+    return "#" + "".join(f"{round(value * 255):02x}" for value in rgb)
 
 
 def prepare_runs(runs):
@@ -177,10 +185,75 @@ def prepare_runs(runs):
                       {color_keys[id(run)] for run in group})
         lightness = {key: 0.50 if len(keys) == 1 else 0.28 + 0.48 * i / (len(keys) - 1)
                      for i, key in enumerate(keys)}
-        hue = (0.60 + index * 0.618) % 1
         for run in group:
-            rgb = hls_to_rgb(hue, lightness[color_keys[id(run)]], 0.65)
-            run["color"] = "#" + "".join(f"{round(value * 255):02x}" for value in rgb)
+            run["color"] = series_color(index, lightness[color_keys[id(run)]])
     return sorted(prepared, key=lambda run: (
         method_order[run["method"]], checkpoint_stage_order(run["summary"]),
     ))
+
+
+def config_entries(prepared, *, id_prefix="cfg"):
+    """同配置在各设置内独立编号，按出现次序配对，保留未配对的运行。"""
+    repeats = Counter()
+    configs = {}
+    for run in prepared:
+        method, scope = run["method"], run["scope"]
+        summary = run["summary"]
+        judge = summary["judge"]["model"] if "judge" in summary else None
+        identity = (method, run["checkpoint_id"], run["setting_sort"], judge)
+        key = (*identity, repeats[identity, scope])
+        repeats[identity, scope] += 1
+        if key not in configs:
+            configs[key] = {
+                "id": f"{id_prefix}:" + json.dumps(key, ensure_ascii=False),
+                "method": method, "checkpoint_id": run["checkpoint_id"],
+                "checkpoint": run["checkpoint"], "setting": run["setting"],
+                "setting_sort": run["setting_sort"],
+                "stage": summary["settings"]["stage"] if method == "icae" else None,
+                "judge": judge, "color": run["color"], "color_group": run["color_group"],
+                "runs": {},
+            }
+        configs[key]["runs"][scope] = run
+    return list(configs.values())
+
+
+def assign_compact_labels(configs, *, scope_labels=None, omit_method=False):
+    """同一方法优先以参数区分，仅在冲突时补充阶段、模型、裁判和运行别名。"""
+    by_method = defaultdict(list)
+    for cfg in configs:
+        by_method[cfg["method"]].append(cfg)
+    for method, group in by_method.items():
+        settings = {cfg["setting"] for cfg in group}
+        distinct_settings = len(settings) == len(group) and all(settings)
+        distinct_stages = method == "icae" and len({
+            (cfg["stage"], cfg["setting"]) for cfg in group
+        }) == len(group)
+        prefix = "" if omit_method else f"{method} · "
+        for cfg in group:
+            if distinct_settings:
+                cfg["label"] = prefix + cfg["setting"]
+            elif distinct_stages:
+                cfg["label"] = f"{prefix}{cfg['stage']} · {cfg['setting']}"
+            else:
+                parts = (cfg["checkpoint"], cfg["setting"])
+                cfg["label"] = prefix + " · ".join(part for part in parts if part)
+
+    for suffix in ("judge", "alias"):
+        counts = Counter(cfg["label"] for cfg in configs)
+        for cfg in configs:
+            if counts[cfg["label"]] > 1:
+                value = cfg["judge"] if suffix == "judge" else next(iter(cfg["runs"].values()))["alias"]
+                if value is not None:
+                    cfg["label"] += f" · {value}"
+
+    for cfg in configs:
+        method, label = cfg["method"], cfg["label"]
+        cfg["short_label"] = (
+            label.removeprefix(f"{method} · ") if not omit_method and len(by_method[method]) > 1 else label
+        )
+        help_lines = [f"checkpoint / 模型 · {cfg['checkpoint_id']}"]
+        scopes = scope_labels if scope_labels is not None else {key: key for key in cfg["runs"]}
+        for scope, task in scopes.items():
+            if scope in cfg["runs"]:
+                help_lines.append(f"{task} · {cfg['runs'][scope]['directory']}")
+        cfg["help"] = "  \n".join(help_lines)

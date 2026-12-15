@@ -2,7 +2,7 @@
 
 创建时间：20261124 15:43:38 Asia/Shanghai
 
-最后修订时间：20261213 16:02:05 Asia/Shanghai
+最后修订时间：20261215 18:34:31 Asia/Shanghai
 
 本目录提供 LoCoMo 的公共评估与看板接口。公共层维护数据、调度、评分和结果格式；各方法维护模型加载、正文处理、答案生成及自己的启动脚本。数据准备见[公共 benchmark 说明](../README.md)。
 
@@ -166,7 +166,7 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 
 ### 跨运行比较
 
-激活已安装 Streamlit 的环境后，在项目根目录运行以下任一命令。将 `path/to/...` 替换为实际路径。
+在项目根目录运行以下任一命令，将 `path/to/...` 替换为实际路径。脚本直接使用根目录的 `.venv/bin/python`，无需激活环境。
 
 ```bash
 bash benchmarks/locomo/scripts/dashboard.sh --run path/to/run-a path/to/run-b
@@ -178,9 +178,14 @@ bash benchmarks/locomo/scripts/dashboard.sh --run-file configs/reproductions/ben
 
 两种入口可单独或合用。结果目录须直接包含 `summary.json` 和 `details.jsonl`，相对路径以项目根目录为基准，重复目录会报错。
 
-看板按方法、checkpoint／模型和评估设置分组，默认全选。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序和评估参数数值排序。勾选会同步更新图表、统计和逐题对照。
+侧边栏默认全选，按方法分组，多配置方法默认折叠。展开后可单独勾选，悬停可查看完整模型路径和结果目录。切换视图保留选择。文件大小或修改时间变化时，看板会在下次交互时重读结果，也可点击「刷新数据」清空缓存。
 
-主图分别比较总体和各题型的 F1、Judge Accuracy。逐题对照可按题型和对话筛选，并查看裁判判定及理由。参与比较的运行须使用相同评估数据和题目范围，逐题结果按题号核对问题及参考答案。
+方法按首次出现的顺序排列，先读 `--run`，再读 `--run-file`。ICAE 的 `pretrained` 排在 `finetuned` 前。参数可区分 checkpoint 时，同一方法用同色系的深浅表示参数设置。悬停图例可高亮对应序列，单击可切换显隐。
+
+参与比较的运行须使用相同评估数据和题目范围。看板按题号核对问题及参考答案。
+
+- **总览与指标对比**分别展示总体和各题型的 F1、Judge Accuracy。裁判配置不同时，可在统计表中分别查看裁判得分。
+- **逐题回答对照**支持按题型、对话、题号或问题关键词筛选。所有选中运行都有裁判结果时，可查看判定分歧、正误和理由。其余情况按 F1 筛选得分差异或是否满分。
 
 ### 方法看板接入
 
@@ -189,4 +194,4 @@ bash benchmarks/locomo/scripts/dashboard.sh --run-file configs/reproductions/ben
 | [单运行展示](dashboard.py) | `show_scores(metrics, extra_metrics=())` 展示 F1 和题数，`show_answers(directory, metrics)` 展示逐题结果 |
 | [多运行展示](compare.py) | `load_runs(runs)` 接收 `(标签, Path 类型的结果目录)` 序列并加载、校验结果。已加载运行可传给 `show_comparison(runs, all_labels, colors=None, show_chart=True)` 和 `show_answer_comparison(runs)` |
 
-按运行目录选任务可复用 [run_dashboard](dashboard.py)，通过 `render_results(directory, summary)` 定制 LoCoMo 页面。按 checkpoint 比较可复用 [checkpoint 看板入口](../checkpoint_dashboard.py)，其 `--output-dir` 接收一个或多个 checkpoint 目录。新方法接入公共比较时，在 [comparison_runs.py](../comparison_runs.py) 定义模型与评估参数的读取规则。
+按运行目录选任务可复用 [run_dashboard](dashboard.py)，默认提供总览与逐题视图，也可传入 `render_results(directory, summary)` 定制 LoCoMo 页面。按 checkpoint 比较可复用 [checkpoint 看板入口](../checkpoint_dashboard.py)，其 `--output-dir` 接收一个或多个 checkpoint 目录。新方法接入公共比较时，在 [comparison_runs.py](../comparison_runs.py) 定义模型与评估参数的读取规则。

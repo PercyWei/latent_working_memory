@@ -5,6 +5,7 @@ from pathlib import Path
 import streamlit as st
 
 from benchmarks.checkpoint_dashboard import run_dashboard
+from benchmarks.dashboard_ui import render_memory_section
 
 
 def show_memory(runs):
@@ -31,16 +32,18 @@ def show_memory(runs):
                 "保留比例 (%)": 100 * stats["memory_tokens"] / stats["context_tokens"],
             })
 
-    st.subheader("LoCoMo 摘要用量")
-    st.caption("保留比例为每段对话的摘要 token 数除以正文 token 数，表中均值按对话等权计算。")
-    st.dataframe(overview, hide_index=True, column_config={
-        "平均摘要 token 数": st.column_config.NumberColumn(format="%.1f"),
-        "平均保留比例 (%)": st.column_config.NumberColumn(format="%.2f%%"),
-    })
-    with st.expander("各段对话的摘要用量"):
-        st.dataframe(conversations, hide_index=True, column_config={
+    render_memory_section(
+        "LoCoMo 摘要用量",
+        "保留比例为每段对话的摘要 token 数除以正文 token 数，表中均值按对话等权计算。",
+        overview, conversations, details_label="各段对话的摘要用量",
+        overview_config={
+            "平均摘要 token 数": st.column_config.NumberColumn(format="%.1f"),
+            "平均保留比例 (%)": st.column_config.NumberColumn(format="%.2f%%"),
+        },
+        details_config={
             "保留比例 (%)": st.column_config.NumberColumn(format="%.2f%%"),
-        })
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -1,20 +1,26 @@
 """按原始问题 ID 对照 LongMemEval-S 和 Oracle 的准确率与逐题回答。"""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from colorsys import hls_to_rgb
 import json
 
 import streamlit as st
 
-from benchmarks.comparison_dashboard import parse_run_paths
-from benchmarks.comparison_runs import prepare_runs
-from benchmarks.dashboard_data import load_details
-from benchmarks.longmemeval.data import QUESTION_TYPES
-from latent_working_memory.dashboard_charts import (
-    dashboard_section,
-    interactive_bar_chart_spec,
-    render_vega_chart,
+from benchmarks.comparison_dashboard import comparison_selection, load_prepared_cached, parse_run_paths
+from benchmarks.comparison_runs import assign_compact_labels, config_entries
+from benchmarks.dashboard_data import file_signature, load_details
+from benchmarks.dashboard_ui import (
+    NO_POINTS as NO_POINTS,
+    legend_groups_from_runs as _legend_groups,
+    percent_columns,
+    render_answer_cards,
+    render_grouped_bar_chart,
+    render_run_configs,
+    select_question,
+    sidebar_overview_card,
 )
+from benchmarks.longmemeval.data import QUESTION_TYPES
+from latent_working_memory.dashboard_charts import dashboard_section
 
 
 SETTINGS = {"longmemeval_s_cleaned": "S", "longmemeval_oracle": "Oracle"}
@@ -30,7 +36,6 @@ QUESTION_TYPE_LABELS = {
 METRIC_NAMES = ("总体准确率", *(QUESTION_TYPE_LABELS[kind] for kind in QUESTION_TYPES), "不可回答")
 COHORTS = {"all": "全部", "answerable": "可答题", "unanswerable": "不可答题"}
 VIEWS = ("总览与准确率对比", "逐题回答对照")
-NO_POINTS = "当前筛选下暂无有效数据点。"
 
 
 def comparison_scores(metrics):
@@ -82,134 +87,19 @@ def load_runs(runs):
     return loaded
 
 
-@st.cache_data(show_spinner="正在加载评估结果…", max_entries=4)
-def _load_prepared_cached(items, signature):
-    prepared = prepare_runs(load_runs(items))
-    for run in prepared:
-        if run["scope"] not in SETTINGS:
-            raise ValueError(f"{run['alias']} 的 benchmark 与当前看板不一致。")
-    return prepared
-
-
 def load_prepared_runs(paths):
     """缓存整组运行，任一汇总或逐题结果变化时重新校验并排序。"""
     items = tuple(paths.items() if isinstance(paths, dict) else paths)
-    signature = []
-    for _, directory in items:
-        for name in ("summary.json", "details.jsonl"):
-            path = directory / name
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                continue  # 缺失文件由 load_runs 按读取顺序报错。
-            signature.append((str(path), stat.st_size, stat.st_mtime_ns))
-    return _load_prepared_cached(items, tuple(signature))
+    signature = file_signature((directory for _, directory in items), ("summary.json", "details.jsonl"))
+    return load_prepared_cached("LongMemEval", items, signature, load_runs)
 
 
 def _config_entries(prepared):
-    """同配置在各设置内独立编号，按出现次序配对，保留未配对的运行。"""
-    repeats = Counter()
-    configs = {}
-    for run in prepared:
-        method, scope = run["method"], run["scope"]
-        summary = run["summary"]
-        judge = summary["judge"]["model"]
-        identity = (method, run["checkpoint_id"], run["setting_sort"], judge)
-        key = (*identity, repeats[identity, scope])
-        repeats[identity, scope] += 1
-        if key not in configs:
-            configs[key] = {
-                "id": "lme-config:" + json.dumps(key, ensure_ascii=False),
-                "method": method, "checkpoint_id": run["checkpoint_id"],
-                "checkpoint": run["checkpoint"], "setting": run["setting"],
-                "setting_sort": run["setting_sort"],
-                "stage": summary["settings"]["stage"] if method == "icae" else None,
-                "judge": judge, "color": run["color"], "color_group": run["color_group"],
-                "runs": {},
-            }
-        configs[key]["runs"][scope] = run
-    return list(configs.values())
+    return config_entries(prepared, id_prefix="lme-config")
 
 
 def _assign_compact_labels(configs):
-    """同一方法优先以参数区分，仅在冲突时补充阶段、模型、裁判和运行别名。"""
-    by_method = defaultdict(list)
-    for cfg in configs:
-        by_method[cfg["method"]].append(cfg)
-    for method, group in by_method.items():
-        settings = {cfg["setting"] for cfg in group}
-        distinct_settings = len(settings) == len(group) and all(settings)
-        distinct_stages = method == "icae" and len({
-            (cfg["stage"], cfg["setting"]) for cfg in group
-        }) == len(group)
-        for cfg in group:
-            if distinct_settings:
-                cfg["label"] = f"{method} · {cfg['setting']}"
-            elif distinct_stages:
-                cfg["label"] = f"icae · {cfg['stage']} · {cfg['setting']}"
-            else:
-                parts = (method, cfg["checkpoint"], cfg["setting"])
-                cfg["label"] = " · ".join(part for part in parts if part)
-
-    for suffix in ("judge", "alias"):
-        counts = Counter(cfg["label"] for cfg in configs)
-        for cfg in configs:
-            if counts[cfg["label"]] > 1:
-                value = cfg["judge"] if suffix == "judge" else next(iter(cfg["runs"].values()))["alias"]
-                cfg["label"] += f" · {value}"
-
-    for cfg in configs:
-        method, label = cfg["method"], cfg["label"]
-        cfg["short_label"] = label.removeprefix(f"{method} · ") if len(by_method[method]) > 1 else label
-        help_lines = []
-        if cfg["checkpoint_id"] not in label:
-            help_lines.append(f"checkpoint / 模型 · {cfg['checkpoint_id']}")
-        for scope, task in SETTINGS.items():
-            if scope in cfg["runs"]:
-                help_lines.append(f"{task} · {cfg['runs'][scope]['directory']}")
-        cfg["help"] = "  \n".join(help_lines)
-
-
-def _ordered_groups(groups, domain):
-    """仅当多组图例能按原顺序完整划分可见序列时启用分组。"""
-    if not groups:
-        return None
-    visible = set(domain)
-    groups = [[label for label in group if label in visible] for group in groups]
-    groups = [group for group in groups if group]
-    if (len(groups) > 1 and max(map(len, groups)) > 1
-            and [label for group in groups for label in group] == list(domain)):
-        return groups
-    return None
-
-
-def _legend_groups(runs, label_key="chart_label"):
-    if runs and all("color_group" in run for run in runs):
-        grouped = defaultdict(list)
-        for run in runs:
-            grouped[run["color_group"]].append(run[label_key])
-        return _ordered_groups(list(grouped.values()), [run[label_key] for run in runs])
-    by_method = defaultdict(list)
-    for run in runs:
-        by_method[run["summary"]["method"]].append(run[label_key])
-    return _ordered_groups(list(by_method.values()), [run[label_key] for run in runs])
-
-
-def _render_metric_bars(chart, colors, legend_groups, y, tooltip, description,
-                        height=320, y_references=()):
-    if not chart:
-        st.info(NO_POINTS)
-        return
-    labels = dict.fromkeys(row["运行"] for row in chart)
-    palette = {label: colors[label] for label in labels}
-    spec = interactive_bar_chart_spec(
-        x={"field": "指标", "type": "nominal", "sort": list(METRIC_NAMES),
-           "axis": {"title": None, "labelAngle": 0}},
-        y=y, colors=palette, series_field="运行", tooltip=tooltip,
-        height=height, y_references=y_references, description=description,
-        legend_groups=_ordered_groups(legend_groups, palette),
-    )
-    render_vega_chart(chart, spec)
+    assign_compact_labels(configs, scope_labels=SETTINGS)
 
 
 def _render_accuracy_chart(runs, colors, *, title_label, legend_groups=None,
@@ -226,19 +116,15 @@ def _render_accuracy_chart(runs, colors, *, title_label, legend_groups=None,
     fields = ["运行", "设置"]
     if any(run.get("checkpoint") for run in runs):
         fields.append("checkpoint / 模型")
-    _render_metric_bars(
-        chart, colors, legend_groups,
-        y={"field": "准确率", "type": "quantitative", "title": None,
-           "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
+    render_grouped_bar_chart(
+        chart, colors, x_field="指标", x_order=METRIC_NAMES, y_field="准确率",
+        legend_groups=legend_groups,
+        y_encoding={"scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
         tooltip=[{"field": name} for name in (*fields, "指标")] + [
             {"field": "准确率", "type": "quantitative", "format": ".2%"},
         ],
         height=height, description=f"横轴为指标，纵轴为{title_label}准确率（0%–100%）",
     )
-
-
-def _percent_columns(names):
-    return {name: st.column_config.NumberColumn(format="percent", step=0.0001) for name in names}
 
 
 def _render_accuracy_table(runs, *, label_key="label"):
@@ -255,7 +141,7 @@ def _render_accuracy_table(runs, *, label_key="label"):
             "题型宏平均": metrics["task_averaged_accuracy"],
         })
     st.dataframe(table, hide_index=True, width="stretch",
-                 column_config=_percent_columns((*METRIC_NAMES, "题型宏平均")))
+                 column_config=percent_columns((*METRIC_NAMES, "题型宏平均")))
     st.caption("不可回答题属于六类题型中的子集，也计入所属题型及总体准确率。")
 
 
@@ -295,10 +181,11 @@ def _render_paired_delta_section(paired_configs):
         "同配置 S − Oracle 差值",
         caption="仅统计同时包含 S 与 Oracle 结果的已选配置；差值为 S 准确率减 Oracle 准确率。",
     ):
-        _render_metric_bars(
+        render_grouped_bar_chart(
             chart, {cfg["label"]: cfg["color"] for cfg in paired_configs},
-            _legend_groups(paired_configs, "label"),
-            y={"field": "差值", "type": "quantitative", "title": None, "axis": {"format": "+.0%"}},
+            x_field="指标", x_order=METRIC_NAMES, y_field="差值",
+            legend_groups=_legend_groups(paired_configs, "label"),
+            y_encoding={"axis": {"format": "+.0%"}},
             y_references=(0,),
             tooltip=[{"field": name} for name in ("运行", "checkpoint / 模型", "指标")] + [
                 {"field": "差值", "type": "quantitative", "format": "+.2%"},
@@ -307,7 +194,7 @@ def _render_paired_delta_section(paired_configs):
             ],
             description="横轴为指标，纵轴为同配置 S 减 Oracle 的准确率差值，参考线为 0",
         )
-        st.dataframe(rows, hide_index=True, width="stretch", column_config=_percent_columns(
+        st.dataframe(rows, hide_index=True, width="stretch", column_config=percent_columns(
             ("Oracle 总体", "S 总体", "Δ总体", "Δ题型宏平均", "Δ不可回答")
         ))
 
@@ -347,20 +234,14 @@ def _select_question(runs):
             continue
         correct_counts[qid] = correct
 
-    ids = list(correct_counts)
-    st.caption(f"符合筛选条件：{len(ids)} / {len(records)} 题")
-    if not ids:
-        st.info("当前筛选条件下没有题目。")
-        return None, 0
-
     def question_label(qid):
         metadata = records[qid]["metadata"]
         kind = QUESTION_TYPE_LABELS[metadata["question_type"]]
         return (f"{qid} · [{kind}{' · 不可答' if '_abs' in qid else ''}] · "
                 f"{correct_counts[qid]}/{len(runs)} 对 · {metadata['question']}")
 
-    qid = st.selectbox("题目", ids, format_func=question_label)
-    return qid, correct_counts[qid]
+    qid = select_question(records, list(correct_counts), format_func=question_label)
+    return qid, correct_counts.get(qid, 0)
 
 
 def _render_answers_content(runs, *, label_key="label"):
@@ -376,28 +257,16 @@ def _render_answers_content(runs, *, label_key="label"):
     st.text(metadata["question"])
     st.caption("参考答案")
     st.code(str(question["reference"]), language=None, wrap_lines=True)
-    for start in range(0, len(runs), 3):
-        batch = runs[start:start + 3]
-        for column, run in zip(st.columns(len(batch)), batch, strict=True):
-            row = run["records"][qid]
-            card_label = run[label_key]
-            verdict = ":green[正确]" if row["autoeval_label"]["label"] else ":red[错误]"
-            task = SETTINGS[run["summary"]["benchmark"]]
-            date = row["metadata"]["question_date"]
-            with column.container(border=True):
-                st.markdown(f"**{card_label}**")
-                st.markdown(f"判定 {verdict} · 设置 {task} · 提问日期 {date}")
-                if run.get("checkpoint") and run["checkpoint"] not in card_label:
-                    st.caption(run["checkpoint"])
-                st.code(row["hypothesis"], language=None, wrap_lines=True)
 
+    def render_body(run):
+        row = run["records"][qid]
+        verdict = ":green[正确]" if row["autoeval_label"]["label"] else ":red[错误]"
+        task = SETTINGS[run["summary"]["benchmark"]]
+        date = row["metadata"]["question_date"]
+        st.markdown(f"判定 {verdict} · 设置 {task} · 提问日期 {date}")
+        st.code(row["hypothesis"], language=None, wrap_lines=True)
 
-def _render_run_configs(runs, label_key="label"):
-    with st.expander("运行配置"):
-        for run in runs:
-            st.markdown(f"**{run[label_key]}**")
-            st.json({"目录": str(run["directory"]), "模型配置": run["summary"]["settings"],
-                     "评分配置": run["summary"]["judge"]}, expanded=False)
+    render_answer_cards(runs, render_body, label_key=label_key)
 
 
 def show_scores(runs, colors=None, show_chart=True):
@@ -434,161 +303,44 @@ def show_runs(runs):
         return
     with dashboard_section("准确率对比"):
         show_scores(runs)
-        _render_run_configs(runs)
+        render_run_configs(runs)
     with dashboard_section("逐题回答对照"):
         _render_answers_content(runs)
-
-
-def _sidebar_checkboxes(title, options, key_prefix, label_fn):
-    with st.sidebar.container(border=True):
-        st.markdown(f"**{title}**")
-        return [
-            option for option in options
-            if st.checkbox(label_fn(option), value=True, key=f"{key_prefix}:{option}")
-        ]
-
-
-def _sidebar_configs(configs, *, selected_scopes, total_runs):
-    def set_selected(keys, selected):
-        for key in keys:
-            st.session_state[key] = selected
-
-    def toggle_method(parent_key, keys):
-        set_selected(keys, st.session_state[parent_key])
-
-    def toggle_expand(key):
-        st.session_state[key] = not st.session_state[key]
-
-    by_method = defaultdict(list)
-    for cfg in configs:
-        st.session_state.setdefault(cfg["id"], True)
-        by_method[cfg["method"]].append(cfg)
-
-    with st.sidebar.container(border=True):
-        with st.container(horizontal=True, horizontal_alignment="distribute",
-                          vertical_alignment="center", gap="xsmall"):
-            st.markdown("**参与比较的配置**", width="content")
-            if len(configs) > 1:
-                keys = [cfg["id"] for cfg in configs]
-                with st.container(horizontal=True, vertical_alignment="center",
-                                  gap="xsmall", width="content"):
-                    st.button("全选", type="tertiary", width="content",
-                              on_click=set_selected, args=(keys, True))
-                    st.button("清空", type="tertiary", width="content",
-                              on_click=set_selected, args=(keys, False))
-
-        for method, group in by_method.items():
-            if len(group) == 1:
-                cfg = group[0]
-                st.checkbox(cfg["label"], key=cfg["id"], help=cfg["help"], persist_state="page")
-                continue
-            parent_key = f"lme-method:{method}"
-            expanded_key = f"lme-expand:{method}"
-            child_keys = [cfg["id"] for cfg in group]
-            count = sum(st.session_state[key] for key in child_keys)
-            st.session_state[parent_key] = count == len(child_keys)
-            expanded = st.session_state.setdefault(expanded_key, False)
-            with st.container(horizontal=True, horizontal_alignment="distribute",
-                              vertical_alignment="center", gap="xsmall"):
-                st.checkbox(f"**{method}**（{count}/{len(child_keys)}）", key=parent_key,
-                            on_change=toggle_method, args=(parent_key, child_keys))
-                st.button("▾" if expanded else "▸", key=f"lme-toggle:{method}", type="tertiary",
-                          width="content", help="收起子项" if expanded else "展开子项",
-                          on_click=toggle_expand, args=(expanded_key,))
-            if expanded:
-                with st.columns([1, 16], gap="small")[1]:
-                    for cfg in group:
-                        st.checkbox(cfg["short_label"], key=cfg["id"], help=cfg["help"],
-                                    persist_state="page")
-
-        selected = [cfg for cfg in configs if st.session_state[cfg["id"]]]
-        selected_runs = sum(
-            1 for cfg in selected for scope in selected_scopes if scope in cfg["runs"]
-        )
-        st.caption(f"当前选中 · {selected_runs} / {total_runs} 份结果")
-    return selected
 
 
 def main(argv=None):
     paths = parse_run_paths("LongMemEval", argv)
     st.set_page_config(page_title="LongMemEval · 运行比较", layout="wide")
     st.title("LongMemEval · 运行比较")
-    with st.sidebar.container(border=True):
-        with st.container(horizontal=True, horizontal_alignment="distribute",
-                          vertical_alignment="center", gap="xsmall"):
-            st.markdown("**数据概览**", width="content")
-            if st.button("刷新数据", type="tertiary", width="content"):
-                st.cache_data.clear()
-        overview_caption = st.empty()
+    overview = sidebar_overview_card()
     try:
         prepared = load_prepared_runs(paths)
         configs = _config_entries(prepared)
+        _assign_compact_labels(configs)
     except (OSError, KeyError, ValueError) as error:
         st.error(f"无法读取评估结果。{error}")
         return
 
-    _assign_compact_labels(configs)
-    methods = {cfg["method"] for cfg in configs}
-    available_scopes = [scope for scope in SETTINGS if any(scope in cfg["runs"] for cfg in configs)]
-    overview_caption.caption(
-        f"已加载 · {len(prepared)} 份结果 · {len(methods)} 个方法  \n"
-        f"{' / '.join(SETTINGS[scope] for scope in available_scopes)} · {len(prepared[0]['records'])} 题"
+    selection = comparison_selection(
+        prepared, configs, SCOPE_TITLES, overview, views=VIEWS, key_prefix="lme",
     )
-    with st.sidebar.container(border=True):
-        st.markdown("**看板视图**")
-        view = st.radio("看板视图", VIEWS, label_visibility="collapsed")
-    selected_scopes = available_scopes
-    if len(available_scopes) > 1:
-        selected_scopes = _sidebar_checkboxes(
-            "评估设置", available_scopes, key_prefix="lme-scope", label_fn=SCOPE_TITLES.__getitem__,
-        )
-        if not selected_scopes:
-            st.info("请在左侧勾选至少一个评估设置。")
-            return
-    available_configs = [
-        cfg for cfg in configs if any(scope in cfg["runs"] for scope in selected_scopes)
-    ]
-    selected_configs = _sidebar_configs(
-        available_configs, selected_scopes=selected_scopes, total_runs=len(prepared),
-    )
-    if not selected_configs:
-        st.info("请在左侧勾选至少一个运行配置。")
+    if selection is None:
         return
-
-    active_scopes = [
-        scope for scope in selected_scopes if any(scope in cfg["runs"] for cfg in selected_configs)
-    ]
-    selected_runs_by_scope = {scope: [] for scope in active_scopes}
-    selected_runs = []
-    for cfg in selected_configs:
-        for scope in active_scopes:
-            if scope not in cfg["runs"]:
-                continue
-            label = cfg["label"]
-            run = {
-                **cfg["runs"][scope], "color": cfg["color"], "chart_label": label,
-                "card_label": f"{label} · {SETTINGS[scope]}" if len(active_scopes) > 1 else label,
-            }
-            selected_runs_by_scope[scope].append(run)
-            selected_runs.append(run)
-    st.caption("悬停图例可高亮对应序列，单击图例可切换显隐；侧边栏可按设置与配置筛选。")
-
+    view, by_scope, selected, paired = selection
     if view == VIEWS[0]:
-        for scope, runs in selected_runs_by_scope.items():
+        for scope, runs in by_scope.items():
             with dashboard_section(f"{SCOPE_TITLES[scope]} · 准确率"):
                 colors = {run["chart_label"]: run["color"] for run in runs}
                 _render_accuracy_chart(runs, colors, title_label=SCOPE_TITLES[scope],
                                        legend_groups=_legend_groups(runs))
-        if len(active_scopes) == 2:
-            paired = [cfg for cfg in selected_configs if len(cfg["runs"]) == 2]
-            if paired:
-                _render_paired_delta_section(paired)
+        if paired:
+            _render_paired_delta_section(paired)
         with dashboard_section("准确率统计"):
-            _render_accuracy_table(selected_runs, label_key="chart_label")
-            _render_run_configs(selected_runs, label_key="card_label")
+            _render_accuracy_table(selected, label_key="chart_label")
+            render_run_configs(selected)
     else:
         with dashboard_section("逐题回答对照"):
-            _render_answers_content(selected_runs, label_key="card_label")
+            _render_answers_content(selected)
 
 
 if __name__ == "__main__":

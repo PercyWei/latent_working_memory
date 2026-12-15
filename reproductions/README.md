@@ -1,6 +1,6 @@
 # 论文复现
 
-最后修订时间：20261215 11:09:23 Asia/Shanghai
+最后修订时间：20261215 18:34:31 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
@@ -32,7 +32,7 @@
 
 ## 评估环境
 
-从 Linux x86-64 服务器的项目根目录运行安装器，确保 `uv` 已在 PATH 中，所需 Python 已安装。各方法使用独立环境，依赖按其 `requirements-eval.txt` 安装，其中包含[共用看板依赖](requirements-dashboard.txt)。同一环境用于评估、benchmark 看板和论文复现对照。
+从 Linux x86-64 服务器的项目根目录运行安装器，确保 `uv` 已在 PATH 中，所需 Python 已安装。各方法使用独立环境，依赖按其 `requirements-eval.txt` 安装，其中包含[共用看板依赖](requirements-dashboard.txt)。各方法环境用于评估和论文复现对照。Benchmark 看板启动脚本使用项目根目录的 `.venv/bin/python`。
 
 安装器显式读取 uv 用户配置：默认 `${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml`，通常为 `~/.config/uv/uv.toml`；可用 `UV_CONFIG_FILE` 指定其他配置文件。该文件须已存在，普通 Python 依赖沿用其中的 PyPI 索引或镜像，主项目的 `pyproject.toml` 不参与配置。PyTorch 和 FlashAttention 仍使用各方法指定的 wheel 下载地址，不随 PyPI 镜像切换。
 
@@ -143,15 +143,14 @@ LaCT 的来源目录为 `source/lact/`、`source/flame/`；E²-TTT 为 `source/e
 
 ## Benchmark 结果看板
 
-各方法通过 `scripts/dashboard.sh` 在当前激活的方法环境中启动看板。ICAE、AutoCompressors、SDCC、LCLM 和 LatentPress 的 `--output-dir` 接收一个或多个 `<output-root>/eval/<checkpoint_name>/`，可连续列出目录或重复指定该参数。每个任务直接列出两级复选框，默认全部选中。每个 checkpoint 下始终列出各运行的 `output_id` 和已选数量。子项可单独勾选。全选时点击 checkpoint 可清空该组，只选部分或未选时点击可全选。[checkpoint 看板入口](../benchmarks/checkpoint_dashboard.py)
+各方法的 `scripts/dashboard.sh` 直接调用项目根目录的 `.venv/bin/python`。侧边栏可切换「总览与指标对比」和「逐题回答对照」，也可点击「刷新数据」清空缓存。悬停图例可高亮序列，单击可切换显隐。
 
-ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序、压缩参数数值升序和 `output_id` 自然序排列。每个 checkpoint 使用一种色系。看板按全部输入目录、全部任务中的不同压缩设置预先分配深浅，参数从小到大对应从深到浅的等距色阶，只有一种设置时使用中等明度。同一 checkpoint 和设置跨任务同色，筛选时颜色保持固定。柱图按核心指标分组，顶部图例列出所选运行，柱顶显示百分比分数。详细统计、LoCoMo 记忆用量和逐题回答随选择同步更新。清空某个任务的选择后，该任务显示选择提示。[多目录命令示例](icae/README.md#32-结果展示)
+- ICAE、AutoCompressors、SDCC、LCLM 和 LatentPress 的 `--output-dir` 接收一个或多个 `<output-root>/eval/<checkpoint_name>/`，可连续列出目录或重复指定参数。任务和运行默认全选。多配置 checkpoint 默认折叠，展开后可单独勾选。总览按任务展示指标、详细统计与运行配置，LoCoMo 另列记忆用量。逐题视图可选择任务并筛选问题。[checkpoint 看板入口](../benchmarks/checkpoint_dashboard.py) · [多目录示例](icae/README.md#32-结果展示)
+- LaCT、In-Place TTT 和 E²-TTT 的 `--output-dir` 指向包含 `locomo/`、`longmemeval_s_cleaned/` 或 `longmemeval_oracle/` 的单个运行目录。加载多个任务时，在侧边栏选择一个已评分任务。
 
-LaCT、In-Place TTT 和 E²-TTT 的 `--output-dir` 指向包含 `locomo/`、`longmemeval_s_cleaned/` 或 `longmemeval_oracle/` 的运行目录，在页面中选择一个已评分任务查看。
+ICAE 的 `pretrained` 排在 `finetuned` 前。参数能区分同一方法的不同 checkpoint 时，按参数升序使用同色系由深到浅的颜色。参数重叠时用不同色系区分 checkpoint。同一设置跨任务保持配色，筛选时颜色固定。
 
-跨运行比较时，公共看板的 `--run DIR [DIR...]` 直接接收一个或多个结果目录，也可通过 `--run-file` 读取每行一个目录的 UTF-8 清单；至少提供一个参数，可同时使用。目录直接包含 `summary.json` 与 `details.jsonl`，相对路径以项目根目录为基准；运行别名自动生成，重复目录报错。LongMemEval 支持同题的 S 与 Oracle 对照，QASPER 比较 test 划分的运行。[LongMemEval 公共看板](../benchmarks/longmemeval/README.md#跨运行比较) · [QASPER 公共看板](../benchmarks/qasper/README.md#跨运行比较)
-
-总体及各题型 F1、题数和逐题回答复用[公共看板接口](../benchmarks/locomo/README.md#方法看板接入)；记忆用量等专属展示由方法维护。启动命令见各方法 README 的“查看结果”。跨运行比较使用[公共 LoCoMo 看板](../benchmarks/locomo/README.md#跨运行比较)，可在任一方法环境中启动。
+跨方法比较可使用 [LoCoMo](../benchmarks/locomo/README.md#跨运行比较)、[LongMemEval](../benchmarks/longmemeval/README.md#跨运行比较)、[MuSiQue](../benchmarks/musique/README.md#跨运行比较) 和 [QASPER](../benchmarks/qasper/README.md#跨运行比较) 公共看板。用 `--run DIR [DIR...]` 指定直接包含 `summary.json` 和 `details.jsonl` 的结果目录，也可用 `--run-file` 读取每行一个目录的 UTF-8 清单。两种入口可合用，相对路径以项目根目录为基准，重复目录报错。
 
 ## 结果对比
 

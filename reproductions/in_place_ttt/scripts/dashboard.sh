@@ -6,8 +6,8 @@ cd -- "$project_root"
 export PYTHONPATH="$project_root:$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  exec python -m reproductions.in_place_ttt.evaluation.dashboard "$@"
+  exec .venv/bin/python -m reproductions.in_place_ttt.evaluation.dashboard "$@"
 fi
 
 export STREAMLIT_SERVER_HEADLESS="${STREAMLIT_SERVER_HEADLESS:-true}"
-exec python -m streamlit run reproductions/in_place_ttt/evaluation/dashboard.py -- "$@"
+exec .venv/bin/python -m streamlit run reproductions/in_place_ttt/evaluation/dashboard.py -- "$@"

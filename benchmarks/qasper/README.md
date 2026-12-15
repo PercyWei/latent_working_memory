@@ -2,7 +2,7 @@
 
 创建时间：20261126 16:09:15 Asia/Shanghai
 
-最后修订时间：20261213 16:02:05 Asia/Shanghai
+最后修订时间：20261215 18:37:01 Asia/Shanghai
 
 QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3 测试集的读取、按论文生成回答、本地 Answer F1 评分及结果展示。[原论文](https://aclanthology.org/2021.naacl-main.365/) · [官方数据（CC BY 4.0）](https://huggingface.co/datasets/allenai/qasper)
 
@@ -63,11 +63,11 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 
 ### 跨运行比较
 
-激活已安装 Streamlit 的环境后，在项目根目录运行以下任一命令。将 `path/to/...` 替换为实际路径。
+在项目根目录运行以下任一命令，将 `path/to/...` 替换为实际路径。脚本直接使用根目录的 `.venv/bin/python`，无需激活环境。
 
 ```bash
 bash benchmarks/qasper/scripts/dashboard.sh --run path/to/run-a path/to/run-b
-bash benchmarks/qasper/scripts/dashboard.sh --run-file configs/reproductions/benchmarks/qasper.txt
+bash benchmarks/qasper/scripts/dashboard.sh --run-file configs/reproductions/benchmarks/qasper_runs.txt
 ```
 
 - `--run DIR [DIR ...]` 直接传入一个或多个结果目录，可重复使用。
@@ -75,9 +75,14 @@ bash benchmarks/qasper/scripts/dashboard.sh --run-file configs/reproductions/ben
 
 两种入口可单独或合用。结果目录须直接包含 `summary.json` 和 `details.jsonl`，相对路径以项目根目录为基准，重复目录会报错。
 
-看板按方法、checkpoint／模型和评估设置分组，默认全选。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序和评估参数数值排序。勾选会同步更新图表、统计和逐题对照。
+侧边栏默认全选，按方法分组，多配置方法默认折叠。展开后可单独勾选，悬停可查看完整模型路径和结果目录。切换视图保留选择。文件大小或修改时间变化时，看板会在下次交互时重读结果，也可点击「刷新数据」清空缓存。
 
-分图比较 test 的总体及分答案类型 Answer F1 和 Judge Accuracy，统计表保留各类题数。逐题区可按论文和问题筛选并查看判定理由。各运行须使用相同的数据与评分器，题目、所属论文和参考答案须一致。答案类型按最高 F1 的标注确定，各运行的分组题数可能不同。
+方法按首次出现的顺序排列，先读 `--run`，再读 `--run-file`。ICAE 的 `pretrained` 排在 `finetuned` 前。参数可区分 checkpoint 时，同一方法用同色系的深浅表示参数设置。悬停图例可高亮对应序列，单击可切换显隐。
+
+参与比较的运行须使用相同的 test 数据与评分器，题目、所属论文和参考答案须一致。
+
+- **总览与指标对比**分别展示总体及各答案类型的 Answer F1、Judge Accuracy。每题按最高 F1 对应的人工标注归类，各运行的分类题数可能不同。
+- **逐题回答对照**支持按论文、答案类型、F1、题号或问题关键词筛选，并展示可用的裁判判定及理由。任一选中运行命中指定答案类型即保留该题。
 
 ### 方法看板接入
 

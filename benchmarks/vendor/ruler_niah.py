@@ -36,6 +36,7 @@ import re
 import json
 import uuid
 import argparse
+from importlib import import_module
 import numpy as np
 from pathlib import Path
 from tqdm import tqdm
@@ -76,9 +77,9 @@ parser.add_argument("--model_template_token", type=int, default=0, help='used fo
 args = parser.parse_args()
 ruler_data_dir = args.ruler_source_dir / "scripts" / "data"
 sys.path.insert(0, str(ruler_data_dir))
-from tokenizer import select_tokenizer
-from manifest_utils import write_manifest
-from synthetic.constants import TASKS
+select_tokenizer = import_module("tokenizer").select_tokenizer
+write_manifest = import_module("manifest_utils").write_manifest
+TASKS = import_module("synthetic.constants").TASKS
 
 random.seed(args.random_seed)
 np.random.seed(args.random_seed)

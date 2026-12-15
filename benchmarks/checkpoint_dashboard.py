@@ -1,7 +1,6 @@
 """按任务选择并比较模型或 checkpoint 目录下的已评分运行。"""
 
 import argparse
-from colorsys import hls_to_rgb
 import json
 from pathlib import Path
 
@@ -9,56 +8,67 @@ import streamlit as st
 
 from benchmarks import ruler_dashboard as ruler
 from benchmarks.comparison_dashboard import show_judge_accuracy_chart, show_score_chart, show_score_panels
-from benchmarks.comparison_runs import checkpoint_stage_order, natural_key
-from benchmarks.dashboard_data import judge_config
+from benchmarks.comparison_runs import assign_compact_labels, config_entries, prepare_runs
+from benchmarks.dashboard_data import file_signature
+from benchmarks.dashboard_ui import (
+    VIEWS,
+    render_run_configs,
+    sidebar_checkbox_card,
+    sidebar_grouped_selector,
+    sidebar_overview_card,
+    sidebar_view_card,
+)
 from benchmarks.locomo import compare as locomo
 from benchmarks.longmemeval import dashboard as longmemeval
 from benchmarks.musique import dashboard as musique
 from benchmarks.qasper import dashboard as qasper
+from latent_working_memory.dashboard_charts import dashboard_section
 
 
 TASK_LABELS = {
     "locomo": "LoCoMo",
-    **{task: f"LongMemEval-{label}" for task, label in longmemeval.SETTINGS.items()},
+    **longmemeval.SCOPE_TITLES,
     **qasper.TASK_LABELS,
     **musique.TASK_LABELS,
 }
 
 
-def select_runs(available, method, task, has_settings):
-    """按模型或 checkpoint 全选或逐个勾选运行，沿用传入的比较顺序。"""
-    def toggle_checkpoint(parent_key, child_keys):
-        for key in child_keys:
-            st.session_state[key] = st.session_state[parent_key]
+@st.cache_data(show_spinner=False, max_entries=4)
+def _discover_configs(method, task_labels, summaries):
+    """先按所有任务的汇总确定配置、排序与配色，筛选不改变它们。"""
+    runs = []
+    for filename, _, _ in summaries:
+        path = Path(filename)
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        task = summary["benchmark"]
+        if task == "musique":
+            task = musique.task_key(summary)
+        elif task == "qasper":
+            task = f"qasper/{summary['split']}"
+        if summary["method"] != method or task not in task_labels:
+            raise ValueError(f"{path.parent} 中的方法或任务与 {method} 不一致。")
+        runs.append({
+            "label": f"{path.parent.parent.name}/{path.parent.name}", "directory": path.parent,
+            "summary": summary, "scope": task,
+        })
 
-    by_checkpoint = {}
-    for run in available:
-        directory = run["directory"]
-        by_checkpoint.setdefault(directory.parent, []).append(directory)
+    configs = config_entries(prepare_runs(runs), id_prefix="checkpoint-run")
+    assign_compact_labels(configs, omit_method=True, scope_labels=task_labels)
+    return configs
 
-    selected = set()
-    for checkpoint, directories in by_checkpoint.items():
-        parent_key = f"checkpoint-all:{method}:{task}:{checkpoint}"
-        child_keys = [f"checkpoint-run:{method}:{task}:{path}" for path in directories]
-        count = sum(st.session_state.setdefault(key, True) for key in child_keys)
-        if not has_settings and len(directories) == 1:
-            if st.checkbox(checkpoint.name, key=child_keys[0]):
-                selected.add(directories[0])
-            continue
-        all_selected = count == len(directories)
-        if st.session_state.get(parent_key) != all_selected:
-            st.session_state[parent_key] = all_selected
 
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.checkbox(checkpoint.name, key=parent_key, on_change=toggle_checkpoint,
-                        args=(parent_key, child_keys))
-            st.caption(f"已选 {count}/{len(directories)}", width="content")
-        with st.columns([1, 30], gap="small")[1]:
-            for directory, key in zip(directories, child_keys, strict=True):
-                if st.checkbox(directory.name, key=key):
-                    selected.add(directory)
-
-    return [run for run in available if run["directory"] in selected]
+@st.cache_data(show_spinner="正在加载评估结果…", max_entries=16)
+def _load_task(task, items, signature):
+    """只读取并校验当前任务参与比较的运行，允许独立选择不同数据范围。"""
+    if task == "locomo":
+        return locomo.load_runs(items)
+    if task in qasper.TASK_LABELS:
+        return qasper.load_runs(items)
+    if task in musique.TASK_LABELS:
+        return musique.load_runs(items)
+    if task == "ruler":
+        return ruler.load_runs(items)
+    return longmemeval.load_runs(items)
 
 
 def show_comparison_chart(runs, colors):
@@ -67,19 +77,49 @@ def show_comparison_chart(runs, colors):
     if task == "musique":
         show_score_panels(runs, musique.comparison_panels, colors)
         return
-    scores_by_label = {}
-    for run in runs:
-        metrics = run["summary"]["metrics"]
+    if task == "locomo":
+        scores, metric = locomo.comparison_scores, "F1"
+    elif task == "qasper":
+        scores, metric = qasper.comparison_scores, "Answer F1"
+    elif task == "ruler":
+        scores, metric = ruler.comparison_scores, "准确率"
+    else:
+        scores, metric = longmemeval.comparison_scores, "准确率"
+    scores_by_label = {run["label"]: scores(run["summary"]["metrics"]) for run in runs}
+    show_score_chart(runs, scores_by_label, colors, title_label=metric, y_field=metric)
+
+
+def _show_overview(task, runs, render_memory):
+    colors = {run["label"]: run["color"] for run in runs}
+    show_comparison_chart(runs, colors)
+    show_judge_accuracy_chart(runs, colors)
+    with st.expander("详细统计"):
         if task == "locomo":
-            scores = locomo.comparison_scores(metrics)
-        elif task == "qasper":
-            scores = qasper.comparison_scores(metrics)
+            locomo.show_comparison(runs, list(colors), show_chart=False)
+        elif task in qasper.TASK_LABELS:
+            qasper.show_scores(runs, show_chart=False)
+        elif task in musique.TASK_LABELS:
+            musique.show_scores(runs)
         elif task == "ruler":
-            scores = ruler.comparison_scores(metrics)
+            ruler.show_scores(runs)
         else:
-            scores = longmemeval.comparison_scores(metrics)
-        scores_by_label[run["label"]] = scores
-    show_score_chart(runs, scores_by_label, colors)
+            longmemeval.show_scores(runs, show_chart=False)
+    render_run_configs(runs)
+    if task == "locomo" and render_memory is not None:
+        render_memory(runs)
+
+
+def _show_answers(task, runs):
+    if task == "locomo":
+        locomo.show_answer_comparison(runs)
+    elif task in qasper.TASK_LABELS:
+        qasper.show_answers(runs)
+    elif task in musique.TASK_LABELS:
+        musique.show_answers(runs)
+    elif task == "ruler":
+        ruler.show_answers(runs)
+    else:
+        longmemeval._render_answers_content(runs)
 
 
 def run_dashboard(method, title, render_memory=None, argv=None):
@@ -95,156 +135,65 @@ def run_dashboard(method, title, render_memory=None, argv=None):
     for directory in directories:
         if not directory.is_dir():
             parser.error(f"--output-dir 必须指向已有的 {group_label} 目录：{directory}")
-    directories.sort(key=lambda path: natural_key(path.name))
-    group_names = [directory.name for directory in directories]
-    if len(set(group_names)) != len(group_names):
+    if len({directory.name for directory in directories}) != len(directories):
         parser.error(f"参与比较的 {group_label} 目录名须各不相同。")
     st.set_page_config(page_title=title, layout="wide")
-    multiple = len(directories) > 1
-    st.title(f"{title} · {group_label + ' 比较' if multiple else group_names[0]}")
-
-    parameters = {
-        "icae": ("fixed_mem_size", "mean_compression_rate"),
-        "autocompressors": ("segment_length",),
-        "sdcc": ("compress_ratio_scale",),
-        "lclm": ("mode", "compression_ratio"),
-        "latentpress": ("factor", "enc_window"),
-        "full-context": (),
-    }[method]
-    settings = set()
-    grouped = {}
+    st.title(f"{title} · {group_label + ' 比较' if len(directories) > 1 else directories[0].name}")
+    overview = sidebar_overview_card()
     try:
-        for directory in directories:
-            for path in directory.glob("*/summary.json"):
-                summary = json.loads(path.read_text(encoding="utf-8"))
-                task = summary["benchmark"]
-                if task == "musique":
-                    task = musique.task_key(summary)
-                elif task == "qasper":
-                    task = f"{task}/{summary['split']}"
-                if summary["method"] != method or task not in task_labels:
-                    raise ValueError(f"{path.parent} 中的方法或任务与 {title} 不一致。")
-                setting = tuple(summary["settings"][name] for name in parameters)
-                settings.add(setting)
-                label = f"{directory.name}/{path.parent.name}" if multiple else path.parent.name
-                grouped.setdefault(task, []).append({
-                    "label": label, "directory": path.parent, "summary": summary, "setting": setting,
-                })
-        if not grouped:
-            st.info(f"输入的 {group_label} 目录下未找到已评分的评估结果。")
-            return
+        results = sorted(path.parent for root in directories for path in root.glob("*/summary.json"))
+        configs = _discover_configs(method, task_labels, file_signature(results, ("summary.json",)))
     except (OSError, KeyError, ValueError) as error:
         st.error(f"无法读取评估结果。{error}")
         return
-
-    ordered_settings = sorted(settings)
-    setting_count = len(ordered_settings)
-    setting_lightness = {
-        setting: 0.50 if setting_count == 1 else 0.28 + 0.48 * index / (setting_count - 1)
-        for index, setting in enumerate(ordered_settings)
-    }
-    group_indices = {name: index for index, name in enumerate(group_names)}
-    st.caption(f"各任务可勾选 {group_label} 及其运行；图表、统计表和逐题回答同步更新。")
-    task_runs = {}
-    for task in task_labels:
-        if task not in grouped:
-            continue
-        available = sorted(grouped[task], key=lambda run: (
-            checkpoint_stage_order(run["summary"]),
-            natural_key(run["directory"].parent.name),
-            run["setting"],
-            natural_key(run["directory"].name),
-        ))
-        lightness_by_directory = {}
-        if parameters:
-            lightness_by_directory = {
-                run["directory"]: setting_lightness[run["setting"]] for run in available
-            }
-        else:
-            by_model = {}
-            for run in available:
-                by_model.setdefault(run["directory"].parent, []).append(run)
-            for model, model_runs in by_model.items():
-                count = len(model_runs)
-                for index, run in enumerate(model_runs):
-                    run["label"] = model.name if count == 1 else f"{model.name}/{run['directory'].name}"
-                    lightness_by_directory[run["directory"]] = (
-                        0.50 if count == 1 else 0.28 + 0.48 * index / (count - 1)
-                    )
-        with st.container(border=True):
-            st.header(task_labels[task])
-            chosen = select_runs(available, method, task, bool(parameters))
-            paths = [(run["label"], run["directory"]) for run in chosen]
-            if not paths:
-                st.info("请选择该任务中需要比较的运行。")
-                continue
-            try:
-                if task == "locomo":
-                    runs = [locomo.load_run(label, path) for label, path in paths]
-                    locomo.validate_runs(runs)
-                elif task in qasper.TASK_LABELS:
-                    runs = qasper.load_runs(paths)
-                elif task in musique.TASK_LABELS:
-                    runs = musique.load_runs(paths)
-                elif task == "ruler":
-                    runs = ruler.load_runs(paths)
-                else:
-                    runs = longmemeval.load_runs(paths)
-            except (OSError, KeyError, ValueError) as error:
-                st.error(f"无法比较所选运行。{error}")
-                continue
-            task_runs[task] = runs
-            st.caption(f"已选 {len(runs)} / {len(available)} 份结果。")
-            colors = {}
-            for run in runs:
-                group_index = group_indices[run["directory"].parent.name]
-                hue = (0.60 + group_index * 0.618) % 1
-                rgb = hls_to_rgb(hue, lightness_by_directory[run["directory"]], 0.65)
-                colors[run["label"]] = "#" + "".join(f"{round(value * 255):02x}" for value in rgb)
-            show_comparison_chart(runs, colors)
-            show_judge_accuracy_chart(runs, colors)
-            with st.expander("详细统计"):
-                if task == "locomo":
-                    locomo.show_comparison(runs, [run["label"] for run in runs], show_chart=False)
-                elif task in qasper.TASK_LABELS:
-                    qasper.show_scores(runs, show_chart=False)
-                elif task in musique.TASK_LABELS:
-                    musique.show_scores(runs)
-                elif task == "ruler":
-                    ruler.show_scores(runs)
-                else:
-                    longmemeval.show_scores(runs, show_chart=False)
-            if task == "locomo" and render_memory is not None:
-                render_memory(runs)
-
-    if not task_runs:
+    if not configs:
+        st.info(f"输入的 {group_label} 目录下未找到已评分的评估结果。")
         return
-    with st.container(border=True):
-        st.header("逐题结果")
-        task = st.selectbox("评估任务", list(task_runs), format_func=task_labels.__getitem__,
-                            key="checkpoint-task")
-        runs = task_runs[task]
-        with st.expander("评估配置"):
-            for run in runs:
-                st.markdown(f"**{run['label']}**")
-                summary = run["summary"]
-                if task == "ruler":
-                    config = {"目录": str(run["directory"]), "模型配置": summary["model"],
-                              "评估协议": summary["protocol"], "执行统计": summary["resources"]}
-                else:
-                    config = {"目录": str(run["directory"]), "模型配置": summary["settings"]}
-                if task in longmemeval.SETTINGS:
-                    config["评分配置"] = run["summary"]["judge"]
-                if run.get("judge"):
-                    config["裁判配置"] = judge_config(run["judge"])
-                st.json(config, expanded=False)
-        if task == "locomo":
-            locomo.show_answer_comparison(runs)
-        elif task in qasper.TASK_LABELS:
-            qasper.show_answers(runs)
-        elif task in musique.TASK_LABELS:
-            musique.show_answers(runs)
-        elif task == "ruler":
-            ruler.show_answers(runs)
+
+    tasks = [task for task in task_labels if any(task in cfg["runs"] for cfg in configs)]
+    total = sum(len(cfg["runs"]) for cfg in configs)
+    overview.caption(f"已加载 · {len(tasks)} 个任务 · {total} 份结果")
+    view = sidebar_view_card()
+    if len(tasks) > 1:
+        tasks = sidebar_checkbox_card("评估任务", tasks, "checkpoint-task", task_labels.__getitem__)
+        if not tasks:
+            st.info("请在左侧勾选至少一个评估任务。")
+            return
+
+    def selection_count(selected):
+        count = sum(task in cfg["runs"] for cfg in selected for task in tasks)
+        return f"当前选中 · {count} / {total} 份结果"
+
+    selected = sidebar_grouped_selector(
+        [cfg for cfg in configs if any(task in cfg["runs"] for task in tasks)],
+        title="参与比较的运行", group_key_fn=lambda cfg: cfg["checkpoint"],
+        item_label_fn=lambda cfg: cfg["label"],
+        child_label_fn=lambda cfg: cfg["short_label"].removeprefix(f"{cfg['checkpoint']} · "),
+        key_fn=lambda cfg: cfg["id"], help_fn=lambda cfg: cfg["help"], key_prefix="checkpoint",
+        footer_fn=selection_count,
+    )
+    if not selected:
+        st.info("请在左侧勾选至少一个运行。")
+        return
+
+    tasks = [task for task in tasks if any(task in cfg["runs"] for cfg in selected)]
+    if view == VIEWS[1] and len(tasks) > 1:
+        tasks = [st.selectbox("评估任务", tasks, format_func=task_labels.__getitem__)]
+    for task in tasks:
+        chosen = [cfg for cfg in selected if task in cfg["runs"]]
+        items = tuple((cfg["label"], cfg["runs"][task]["directory"]) for cfg in chosen)
+        try:
+            signature = file_signature(directory for _, directory in items)
+            runs = _load_task(task, items, signature)
+        except (OSError, KeyError, ValueError) as error:
+            st.error(f"无法比较 {task_labels[task]} 的所选运行。{error}")
+            continue
+        for run, cfg in zip(runs, chosen, strict=True):
+            run.update(checkpoint=cfg["checkpoint"], setting=cfg["setting"],
+                       color=cfg["color"], color_group=cfg["color_group"])
+        if view == VIEWS[0]:
+            with dashboard_section(task_labels[task]):
+                _show_overview(task, runs, render_memory)
         else:
-            longmemeval.show_answers(runs)
+            with dashboard_section("逐题回答对照"):
+                _show_answers(task, runs)

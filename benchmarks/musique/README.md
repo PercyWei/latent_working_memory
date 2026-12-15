@@ -2,7 +2,7 @@
 
 创建时间：20261127 15:58:00 Asia/Shanghai
 
-最后修订时间：20261213 11:17:22 Asia/Shanghai
+最后修订时间：20261215 18:34:31 Asia/Shanghai
 
 MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。本目录维护 MuSiQue-Ans v1.0 的读取、答案生成调度、本地 Answer F1／EM 评分及结果展示。[原论文](https://aclanthology.org/2022.tacl-1.31/) · [官方仓库](https://github.com/StonyBrookNLP/musique)
 
@@ -64,7 +64,7 @@ MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。�
 
 ### 跨运行比较
 
-激活已安装 Streamlit 的环境后，在项目根目录运行以下任一命令。将 `path/to/...` 替换为实际路径。
+在项目根目录运行以下任一命令，将 `path/to/...` 替换为实际路径。脚本直接使用根目录的 `.venv/bin/python`，无需激活环境。
 
 ```bash
 bash benchmarks/musique/scripts/dashboard.sh --run path/to/run-a path/to/run-b
@@ -76,9 +76,14 @@ bash benchmarks/musique/scripts/dashboard.sh --run-file path/to/runs.txt
 
 两种入口可单独或合用。结果目录须直接包含 `summary.json` 和 `details.jsonl`，相对路径以项目根目录为基准，重复目录会报错。
 
-看板按方法、checkpoint／模型和评估设置分组，默认全选。方法按首次出现的顺序排列，合用时先读 `--run`，再按行读 `--run-file`。ICAE 优先按评估配置中的训练阶段排序，`pretrained` 排在 `finetuned` 前。同一方法内再按 checkpoint 名自然排序和评估参数数值排序。勾选会同步更新图表、统计和逐题对照。
+侧边栏默认全选，按方法分组，多配置方法默认折叠。展开后可单独勾选，悬停可查看完整模型路径和结果目录。切换视图保留选择。文件大小或修改时间变化时，看板会在下次交互时重读结果，也可点击「刷新数据」清空缓存。
 
-主图分别比较 MuSiQue dev 总体和各跳数的 Answer F1、Answer EM、Judge Accuracy。逐题区可按跳数筛选并查看裁判的判定理由。同一输入协议内的运行须使用相同数据和评分器，逐题结果按题号核对问题、跳数及参考答案。
+方法按首次出现的顺序排列，先读 `--run`，再读 `--run-file`。ICAE 的 `pretrained` 排在 `finetuned` 前。参数可区分 checkpoint 时，同一方法用同色系的深浅表示参数设置。悬停图例可高亮对应序列，单击可切换显隐。
+
+同一输入协议内的运行须使用相同数据和评分器。看板跨协议按题号核对问题、跳数和参考答案。原版 dev 和扩长版 dev-ext 可分别勾选，同配置共用一个勾选项和一种颜色。
+
+- **总览与指标对比**按设置分别展示总体及各跳数的 Answer F1、Answer EM 和可用的 Judge Accuracy。两种设置同时选中时，配对图表列出同配置的总体 Answer F1 和 Answer EM 差值，按 dev-ext 减 dev 计算。
+- **逐题回答对照**支持按推理跳数、判定、题号或问题关键词筛选。所有选中运行都有裁判结果时按裁判判定筛选，其余情况按 Answer EM 筛选。
 
 ### 方法看板接入
 
@@ -86,10 +91,10 @@ bash benchmarks/musique/scripts/dashboard.sh --run-file path/to/runs.txt
 
 | 接口 | 用途 |
 |---|---|
-| `show_runs(runs)` | 加载并校验结果，展示指标表格与逐题回答 |
+| `show_runs(runs)` | 加载并校验结果，展示交互图、指标表格与逐题回答 |
 | `load_runs(runs)` | 返回经校验的运行列表，供 `show_scores(loaded)` 和 `show_answers(loaded)` 分开渲染 |
 | `comparison_panels(metrics)` | 返回 F1 与 EM 两组主图指标 |
 
 新方法接入公共比较时，在 [comparison_runs.py](../comparison_runs.py) 定义模型与评估参数的读取规则。
 
-[checkpoint 看板入口](../checkpoint_dashboard.py) 按 `MuSiQue · dev` 展示模型或 checkpoint 目录下的已评分设置。
+[checkpoint 看板入口](../checkpoint_dashboard.py) 分别展示模型或 checkpoint 目录下已评分的 dev 和 dev-ext 结果。

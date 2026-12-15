@@ -6,9 +6,25 @@ from pathlib import Path
 
 import streamlit as st
 
-from benchmarks.dashboard_data import load_details, load_judge_results, show_judge_answer, show_judge_statistics
-from benchmarks.longmemeval.dashboard import SETTINGS, show_runs
-from benchmarks.qasper.dashboard import TASK_LABELS as QASPER_LABELS, show_runs as show_qasper
+from benchmarks.comparison_dashboard import show_judge_accuracy_chart
+from benchmarks.dashboard_data import (
+    file_signature,
+    load_details,
+    load_judge_results,
+    show_judge_answer,
+    show_judge_statistics,
+)
+from benchmarks.dashboard_ui import (
+    VIEWS,
+    render_grouped_bar_chart,
+    render_run_configs,
+    sidebar_overview_card,
+    sidebar_view_card,
+)
+from benchmarks.locomo.compare import comparison_scores, select_question
+from benchmarks.longmemeval import dashboard as longmemeval
+from benchmarks.qasper import dashboard as qasper_dashboard
+from latent_working_memory.dashboard_charts import dashboard_section
 
 
 def show_scores(metrics, extra_metrics=()):
@@ -18,59 +34,63 @@ def show_scores(metrics, extra_metrics=()):
         column.metric(label, value)
     st.caption("总体及各题型 F1 均按题平均。")
 
+    scores = comparison_scores(metrics)
+    render_grouped_bar_chart(
+        [{"运行": "LoCoMo", "指标": metric, "F1": score} for metric, score in scores.items()],
+        None, x_field="指标", x_order=scores, y_field="F1",
+        y_encoding={"scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
+        tooltip=[{"field": "指标"}, {"field": "F1", "type": "quantitative", "format": ".2%"}],
+        description="横轴为总体及各题型，纵轴为 LoCoMo F1（0%–100%）",
+    )
     st.subheader("题型表现")
     st.dataframe([
         {"题型": group["category_name"], "题数": group["samples"], "F1 (%)": group["score"] * 100}
         for group in metrics["groups"]
-    ], hide_index=True, column_config={
+    ], hide_index=True, width="stretch", column_config={
         "F1 (%)": st.column_config.ProgressColumn(format="%.2f%%", min_value=0, max_value=100),
     })
 
 
-def show_answers(directory, metrics):
+def _load_answers(directory, metrics):
     path = directory / "details.jsonl"
-    records = load_details(path, path.stat().st_mtime_ns)
-    judge = load_judge_results(directory, "locomo", {row["id"] for row in records})
-    show_judge_statistics([{"label": directory.name, "judge": judge}])
-    st.subheader("逐题结果")
-    categories = {group["category"]: group["category_name"] for group in metrics["groups"]}
-    conversations = list(dict.fromkeys(row["metadata"]["conversation_id"] for row in records))
-    left, right = st.columns(2)
-    category = left.selectbox(
-        "题型", [None, *categories],
-        format_func=lambda value: "全部" if value is None else categories[value], key="category",
-    )
-    conversation = right.selectbox(
-        "对话", [None, *conversations],
-        format_func=lambda value: "全部" if value is None else value, key="conversation",
-    )
-    records = [
-        row for row in records
-        if (category is None or row["metadata"]["category"] == category)
-        and (conversation is None or row["metadata"]["conversation_id"] == conversation)
-    ]
-    if not records:
-        st.info("当前筛选条件下没有题目。")
+    stat = path.stat()
+    rows = load_details(path, (stat.st_size, stat.st_mtime_ns))
+    records = {row["id"]: row for row in rows}
+    if len(records) != len(rows) or len(records) != metrics["samples"]:
+        raise ValueError(f"{path} 的题号重复或题数与汇总不一致。")
+    judge = load_judge_results(directory, "locomo", records.keys())
+    return records, judge
+
+
+def show_answers(directory, metrics):
+    records, judge = _load_answers(directory, metrics)
+    qid = select_question([{"records": records, "judge": judge}], filter_label="得分筛选")
+    if qid is None:
         return
-    st.caption(f"符合筛选条件：{len(records):,} 道题")
-    selected = st.selectbox(
-        "题目", range(len(records)),
-        format_func=lambda index: f"{records[index]['id']} · {records[index]['metadata']['question']}",
-        key=f"question:{category}:{conversation}",
-    )
-    row = records[selected]
+    row = records[qid]
     st.text(row["metadata"]["question"])
-    st.caption(f"F1 {row['score']:.2%}")
     prediction, references = st.columns(2)
-    prediction.markdown("**模型回答**")
-    prediction.code(row["prediction"], language=None, wrap_lines=True)
-    references.markdown("**参考答案**")
-    references.code("\n".join(row["references"]), language=None, wrap_lines=True)
-    with prediction:
-        show_judge_answer(judge, row["id"])
+    with prediction.container(border=True):
+        st.markdown("**模型回答**")
+        st.caption(f"F1 {row['score']:.2%}")
+        st.code(row["prediction"], language=None, wrap_lines=True)
+        show_judge_answer(judge, qid)
+    with references.container(border=True):
+        st.markdown("**参考答案**")
+        st.code("\n".join(row["references"]), language=None, wrap_lines=True)
 
 
-def run_dashboard(method, title, render_results, argv=None, qasper=False):
+@st.cache_data(show_spinner=False, max_entries=4)
+def _load_task(task, label, directory, signature):
+    if task in qasper_dashboard.TASK_LABELS:
+        return qasper_dashboard.load_runs([(label, directory)])[0]
+    if task in longmemeval.SETTINGS:
+        return longmemeval.load_runs([(label, directory)])[0]
+    summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    return {"label": label, "directory": directory, "summary": summary}
+
+
+def run_dashboard(method, title, render_results=None, argv=None, qasper=False):
     """从方法的运行目录选择已评分的 benchmark 设置。"""
     parser = argparse.ArgumentParser(description=f"查看 {title} 的 benchmark 结果。")
     parser.add_argument("--output-dir", type=Path, required=True,
@@ -80,28 +100,59 @@ def run_dashboard(method, title, render_results, argv=None, qasper=False):
         parser.error(f"--output-dir 必须指向已有的运行目录：{directory}")
     st.set_page_config(page_title=title, layout="wide")
     st.title(f"{title} · {directory.name}")
-    labels = {"locomo": "LoCoMo", **{key: f"LongMemEval-{value}" for key, value in SETTINGS.items()}}
+    overview = sidebar_overview_card()
+    labels = {"locomo": "LoCoMo", **longmemeval.SCOPE_TITLES}
     if qasper:
-        labels.update(QASPER_LABELS)
+        labels.update(qasper_dashboard.TASK_LABELS)
     choices = [key for key in labels if (directory / key / "summary.json").is_file()]
     if not choices:
         st.info(f"在 {directory} 下未找到已评分的评估结果。")
         return
+    overview.caption(f"运行 · {directory.name}  \n已加载 · {len(choices)} 个任务 · "
+                     + " / ".join(labels[key] for key in choices))
+    view = sidebar_view_card()
     if len(choices) > 1:
-        selection = st.selectbox("评估任务", choices, format_func=labels.__getitem__)
+        with st.sidebar.container(border=True):
+            st.markdown("**评估任务**")
+            selection = st.selectbox("评估任务", choices, format_func=labels.__getitem__,
+                                     label_visibility="collapsed")
     else:
         selection = choices[0]
     task_dir = directory / selection
-    summary = json.loads((task_dir / "summary.json").read_text(encoding="utf-8"))
-    task = summary["benchmark"]
-    if task == "qasper":
-        task = f"qasper/{summary['split']}"
-    if summary["method"] != method or task != selection:
-        st.error(f"{task_dir} 中的评估结果与 {title} 的方法或任务设置不一致。")
-        return
-    if task == "locomo":
-        render_results(task_dir, summary)
-    elif task in QASPER_LABELS:
-        show_qasper([(f"{title} · {labels[task]}", task_dir)])
-    else:
-        show_runs([(f"{title} · {labels[task]}", task_dir)])
+    try:
+        run = _load_task(selection, labels[selection], task_dir, file_signature([task_dir]))
+        summary = run["summary"]
+        task = summary["benchmark"]
+        if task == "qasper":
+            task = f"qasper/{summary['split']}"
+        if summary["method"] != method or task != selection:
+            st.error(f"{task_dir} 中的评估结果与 {title} 的方法或任务设置不一致。")
+            return
+        if task == "locomo" and render_results is not None:
+            render_results(task_dir, summary)
+            return
+        if checkpoint := summary["settings"].get("checkpoint"):
+            st.caption(f"{labels[task]} · {Path(checkpoint).name}")
+        if view == VIEWS[0]:
+            with dashboard_section(labels[task]):
+                if task == "locomo":
+                    show_scores(summary["metrics"])
+                    if (task_dir / "judge_summary.json").is_file():
+                        _, run["judge"] = _load_answers(task_dir, summary["metrics"])
+                        show_judge_accuracy_chart([run])
+                        show_judge_statistics([run])
+                elif task in qasper_dashboard.TASK_LABELS:
+                    qasper_dashboard.show_scores([run])
+                else:
+                    longmemeval.show_scores([run])
+                render_run_configs([run])
+        else:
+            with dashboard_section("逐题回答对照"):
+                if task == "locomo":
+                    show_answers(task_dir, summary["metrics"])
+                elif task in qasper_dashboard.TASK_LABELS:
+                    qasper_dashboard.show_answers([run])
+                else:
+                    longmemeval._render_answers_content([run])
+    except (OSError, KeyError, ValueError) as error:
+        st.error(f"无法读取评估结果。{error}")
