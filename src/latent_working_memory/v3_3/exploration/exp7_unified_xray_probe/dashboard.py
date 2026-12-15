@@ -31,6 +31,7 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
 )
 from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe.summarize import (
     COHORTS,
+    RECORD_COHORTS,
     SLICE_NAMES,
     SOFT_REGIONS,
 )
@@ -245,19 +246,24 @@ def _overview_table(entries):
 
 def _behavior(entries, behavior, cohort):
     selected = {summarize._behavior_key(e["condition"]) for e in entries}
+    cohorts = RECORD_COHORTS if cohort == "all" else (cohort,)
     rows = []
     for item in behavior.values():
         c = item["condition"]
-        if cohort not in item["cohorts"] or summarize._behavior_key(c) not in selected:
+        if summarize._behavior_key(c) not in selected:
             continue
-        stats = item["cohorts"][cohort]
-        rows.append({
-            "步骤": c["step"], "条件": summarize._label(c), "题数": stats["samples"],
-            "空串率": stats["first_eos_rate"], "复读率": stats["repetition_rate"],
-            "ΔEOS": stats["delta_eos"], "模板拒答率": stats["refusal_rate"],
-            "裁判准确率": stats["judge_accuracy"], "已裁数": stats["judged_samples"],
-            "参考 F1": stats["local_token_f1"],
-        })
+        for name in cohorts:
+            if name not in item["cohorts"]:
+                continue
+            stats = item["cohorts"][name]
+            rows.append({
+                "步骤": c["step"], "条件": summarize._label(c),
+                **({"题群": COHORTS[name]} if cohort == "all" else {}),
+                "题数": stats["samples"], "空串率": stats["first_eos_rate"],
+                "复读率": stats["repetition_rate"], "ΔEOS": stats["delta_eos"],
+                "模板拒答率": stats["refusal_rate"], "裁判准确率": stats["judge_accuracy"],
+                "已裁数": stats["judged_samples"], "参考 F1": stats["local_token_f1"],
+            })
     if not rows:
         st.info("当前筛选下暂无匹配行为。可用 --exp1-summary 指定 exp1 的 report/summary.json。")
         return
@@ -265,7 +271,8 @@ def _behavior(entries, behavior, cohort):
         name: st.column_config.NumberColumn(format="percent", step=0.001)
         for name in ("空串率", "复读率", "模板拒答率", "裁判准确率")
     })
-    st.caption("题数取自 exp1，未与探针逐题配对。text 在 exp1 中替换整个干扰区，在 exp7 中逐会话等长替换。")
+    st.caption("“全部”视图仍分行列出可答题和不可答题的行为。题数取自 exp1，未与探针逐题配对。"
+               "text 在 exp1 中替换整个干扰区，在 exp7 中逐会话等长替换。")
 
 
 def _overview(entries, behavior, cohort):
@@ -413,10 +420,7 @@ def _phase(entries, layer_range):
     left, right = st.columns([2, 1])
     selected = left.selectbox("相位条件", list(choices))
     entry, phase, layers = choices[selected]
-    peak, peak_layer, peak_slot = max(
-        (lift, i, slot) for i, row in layers.items()
-        for slot, lift in enumerate(row["phase_lift"]) if lift is not None
-    )
+    peak, peak_layer, peak_slot = summarize._phase_peak(layers)
     indices = sorted(layers)
     layer = right.selectbox("相位层号", indices, index=indices.index(peak_layer),
                             format_func=lambda i: f"L{i}")

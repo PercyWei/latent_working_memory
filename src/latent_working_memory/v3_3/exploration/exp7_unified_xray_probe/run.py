@@ -119,6 +119,16 @@ def _backend_info(backend):
     }
 
 
+def _with_all_geometry(geometry):
+    enriched = {}
+    for name, groups in geometry.items():
+        merged = GeometryAccumulator(None, None)
+        for acc in groups.values():
+            merged.merge_state_(acc.state_dict())
+        enriched[name] = {"all": merged, **groups}
+    return enriched
+
+
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
 def run(args):
@@ -213,16 +223,17 @@ def run(args):
         for d, variant in conditions
         if variant == "full" and (d, "text") in conditions
     }
+    enriched = _with_all_geometry(geometry)
     write_json(directory / "geometry.json", {
         "vocab_baseline": baseline,
         "conditions": {
             name: {
                 cohort: acc.summary(
-                    vocab, text_reference=geometry[ref][cohort] if (ref := text_by_name.get(name)) else None,
+                    vocab, text_reference=enriched[ref][cohort] if (ref := text_by_name.get(name)) else None,
                 )
                 for cohort, acc in groups.items()
             }
-            for name, groups in geometry.items()
+            for name, groups in enriched.items()
         },
     })
     if parallel:

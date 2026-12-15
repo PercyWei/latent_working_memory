@@ -113,7 +113,7 @@ def artifacts(tmp_path):
                 _record(qid, cohort, condition, range(depth)) for qid, cohort in COHORTS.items()
             ))
             geometry[name] = {cohort: _geometry(condition, range(depth), n)
-                              for cohort, n in (("answerable", 2), ("guard", 1))}
+                              for cohort, n in (("all", 3), ("answerable", 2), ("guard", 1))}
         write_json(directory / "plan.json", {"cohorts": COHORTS, "conditions": conditions})
         write_json(directory / "geometry.json", {"vocab_baseline": {"mean_norm": 2}, "conditions": geometry})
         write_json(directory / "done.json", {"records": len(COHORTS) * len(conditions)})
@@ -342,13 +342,23 @@ def test_dashboard_overview_separates_cohorts(artifacts):
                          "Q 端：问题后缀漂移与相邻层跳变", "exp1 外显行为联动")
     assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
     assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS)
-    assert _widget(app.sidebar.radio, "题群").options == ["可答题", "不可答题"]
+    cohort = _widget(app.sidebar.radio, "题群")
+    assert cohort.options == ["全部", "可答题", "不可答题"]
+    assert cohort.value == "all"
     assert _widget(app.sidebar.multiselect, "运行").value == [ICAE, LCLM]
     assert _widget(app.sidebar.multiselect, "干扰与变体").value == [
         (0, "full"), ("all", "full"), ("all", "text"),
     ]
     assert _widget(app.sidebar.slider, "层号范围").value == (0, 8)
     assert any("unfinished" in warning.value for warning in app.sidebar.warning)
+    overview, behavior = (table.value for table in app.dataframe)
+    assert overview["题数"].tolist() == [3] * 5
+    assert {"L6→L7 · 2.417", "—"} <= set(overview["最大相对 Q 跳变"])
+    assert behavior["题群"].tolist() == ["可答题", "不可答题"]
+    assert behavior["题数"].tolist() == [80, 20]
+    assert behavior["裁判准确率"].tolist() == [0.8, 0.45]
+    cohort.set_value("answerable").run()
+    assert not app.exception
     overview, behavior = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [2] * 5
     assert {"L6→L7 · 1.85", "—"} <= set(overview["最大相对 Q 跳变"])
@@ -412,7 +422,7 @@ def test_dashboard_phase_and_residual_views(artifacts):
     assert len(phase.selectbox[0].options) == 2 and phase.selectbox[1].value == 7
     slots = phase.dataframe[0].value
     assert list(slots.columns) == ["phase_slot", "phase_lift", "phase_mass", "phase_exposure"]
-    assert len(slots) == 8 and slots.iloc[0].tolist() == [3, 2.75, 0.6875, 0.25]
+    assert len(slots) == 8 and slots.iloc[0].tolist() == [3, 2.75, 1.03125, 0.375]
     phase.selectbox[1].select(1)
     _check_log_axis(app, "n_eff 使用对数纵轴")
     assert app.dataframe[0].value["phase_lift"].tolist() == [1.0] * 8
@@ -436,6 +446,7 @@ def test_single_cohort_and_zero_output_on_log_axis(artifacts):
     del data["conditions"][f"{LCLM}/s_d0_full"]
     data["paired"] = [pair for pair in data["paired"] if pair["target"].startswith(ICAE)]
     for item in [*data["conditions"].values(), *data["paired"]]:
+        del item["cohorts"]["all"]
         del item["cohorts"]["answerable"]
     stats = data["conditions"][f"{LCLM}/s_dall_full"]["cohorts"]["guard"]
     stats["layers"][0]["post_o_norm"] = stats["slices"]["L0"]["post_o_norm"] = 0
@@ -463,11 +474,11 @@ def test_phase_preserves_unexposed_slots_in_128_slot_period(artifacts):
     _, _, summary_only = artifacts
     report = summary_only / "report/summary.json"
     data = json.loads(report.read_text())
-    geometry = data["geometry"][ICAE]["conditions"]["s_dall_full"]["answerable"]
+    geometry = data["geometry"][ICAE]["conditions"]["s_dall_full"]["all"]
     lifts = [0.5 + i / 128 for i in range(1, 128)]
     geometry["distractor_phase_lift"].update(phase_period=128, layers={"0": {
-        "phase_lift": [None, *lifts], "phase_mass": [0, *(v * 2 / 127 for v in lifts)],
-        "phase_exposure": [0] + [2 / 127] * 127,
+        "phase_lift": [None, *lifts], "phase_mass": [0, *(v * 3 / 127 for v in lifts)],
+        "phase_exposure": [0] + [3 / 127] * 127,
     }})
     write_json(report, data)
     app = _dashboard_app(report)

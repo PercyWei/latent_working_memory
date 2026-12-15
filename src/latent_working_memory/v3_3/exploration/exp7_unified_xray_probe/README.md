@@ -2,9 +2,9 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 09:38:00 Asia/Shanghai
+最后修订时间：20261215 10:16:05 Asia/Shanghai
 
-在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。**可答题与不可答题分别汇总、分别配对。**
+在同一批 LongMemEval 问题上测量输入几何、残差方向、问题表示漂移和末位注意力。探针只执行前缀预填与问题前向。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。
 
 ## 运行与汇总
 
@@ -55,7 +55,7 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
 
 ## 交互式看板
 
-在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。在侧栏分别选择可答题或不可答题，按运行、干扰条件和层号查看 H/Q 跃迁、K 四区竞争与同题差值、Top-10 归因与相位、V/O 偏置与注入强度。
+在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。侧栏「题群」默认选择「全部」，可切换到「可答题」或「不可答题」，按运行、干扰条件和层号查看 H/Q 跃迁、K 四区竞争与同题差值、Top-10 归因与相位、V/O 偏置与注入强度。「全部」视图下，exp1 行为联动表仍分行列出可答题和不可答题，保留各自的题数与指标。
 
 ```bash
 dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scripts/dashboard.sh
@@ -125,6 +125,8 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 - 汇总对所有相邻层（$\ell \ge 1$）逐题计算原始跳变比 `q_norm_step_ratio`（$\bar{H}_Q^{(\ell)} / \bar{H}_Q^{(\ell-1)}$）与相对 D=0 的归一化跳变比 `q_norm_rel_step_ratio`（$\gamma_Q^{(\ell)} / \gamma_Q^{(\ell-1)}$，L0 置 `null`），并自动记录模型无关的峰值相对跳变层摘要 `max_q_norm_rel_step`。
 
 ## 产物与解读
+
+`geometry.json`、`summary.json`、`report.md` 和看板统一提供**全部**（`all`，每题等权）、**可答题**（`answerable`）和**不可答题**（`guard`）三个题群，仅列出有样本的题群。逐题记录只标记原始题群。「全部」的逐层指标和同题差值对所有有效题目直接取均值。L0 和 K 几何由所有题目的 token 统计量合并后计算，相位提升用累计质量除以累计曝光。
 
 运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。
 

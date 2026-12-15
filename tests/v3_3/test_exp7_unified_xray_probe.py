@@ -566,6 +566,9 @@ run.main()
     monkeypatch.setattr(run.subprocess, "Popen", launch)
     monkeypatch.setattr(run, "load_backend", _load_tiny_backend)
     reference = snapshot(1)
+    assert all("all" in groups for groups in reference["geometry"]["conditions"].values())
+    assert all(c["cohorts"]["all"]["samples"] == 5
+               for c in reference["summary"]["conditions"].values())
     monkeypatch.setattr(run, "load_backend", lambda *_: pytest.fail("coordinator loaded a model"))
     for workers in (2, 3):
         _assert_json_close(snapshot(workers), reference)
@@ -607,7 +610,7 @@ def test_worker_exit_without_partial_aborts_and_terminates_sibling(tmp_path, mon
 
 
 @torch.inference_mode()
-def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch):
+def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch, capsys):
     backend = TinyBackend("icae")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
     prefills = []
@@ -626,6 +629,9 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     assert len(plan["overlap_hashes"]) == 2 and [len(f) for f in plan["folds"]] == [50, 50]
     assert plan["conditions"].keys() == {"s_d0_full", "s_dall_full", "s_dall_text"}
     geometry = strict_json((directory / "geometry.json").read_text())
+    counts = {"all": 100, "answerable": 80, "guard": 20}
+    for name in plan["conditions"]:
+        assert list(geometry["conditions"][name]) == list(counts)
     observations = {name: _records(directory, name) for name in plan["conditions"]}
     full = observations["s_dall_full"]
     assert full["q00"]["oos_excluded_sessions"] == [1, 2]
@@ -682,6 +688,7 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     stale.mkdir()
     write_rows(stale / "plan.json", {})
     summarize.main(["--input-root", str(root), "--exp1-summary", str(exp1)])
+    assert "300 条记录" in capsys.readouterr().out
     result = strict_json((root / "report/summary.json").read_text())
     json.dumps(result, allow_nan=False)
     assert result["incomplete_runs"] == ["unfinished"]
@@ -689,18 +696,27 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
     assert result["exp1_behavior"]["matched"]["cohorts"] == cohorts
     assert {p["contrast"] for p in result["paired"]} == {"full_minus_text", "dall_minus_d0"}
     conditions = result["conditions"]
+    for item in (*conditions.values(), *result["paired"]):
+        assert {k: v["samples"] for k, v in item["cohorts"].items()} == counts
     stats = conditions[str(directory.relative_to(root) / "s_dall_full")]["cohorts"]
-    for cohort, count in (("answerable", 80), ("guard", 20)):
+    for cohort, count in counts.items():
         group = stats[cohort]
-        assert group["samples"] == count
         assert group["slices"].keys() == {"L0", "L1", "L2", "L4–L6", "L7", "L8+"}
         g = geometry["conditions"]["s_dall_full"][cohort]
         assert g["l0_hidden"][DI]["tokens"] == 24 * count
-        mask = torch.tensor([plan["cohorts"][qid] == cohort for qid in plan["question_ids"]])
-        full_mean = keys["s_dall_full"][mask].mean((0, 1))
+        layers = {qid: r["layers"] for qid, r in full.items()
+                  if cohort == "all" or r["cohort"] == cohort}
+        mask = torch.tensor([qid in layers for qid in plan["question_ids"]])
+        full_keys = keys["s_dall_full"][mask]
+        full_mean = full_keys.mean((0, 1))
         text_mean = keys["s_dall_text"][mask].mean((0, 1))
         expected_cos = F.cosine_similarity(full_mean, text_mean, dim=-1).mean()
         assert_close(g["k_pre_rope_mean_cos_vs_text"]["0"], expected_cos)
+        centered = (full_keys - full_mean).flatten(0, 1).transpose(0, 1)
+        spectrum = torch.linalg.eigvalsh(centered.mT @ centered / centered.size(1)).clamp_min(0)
+        probs = spectrum / spectrum.sum(-1, keepdim=True)
+        assert_close(g["k_pre_rope_erank_centered"]["0"][DI],
+                     torch.special.entr(probs).sum(-1).exp().mean())
         for name in ("s_d0_full", "s_dall_text"):
             cosines = geometry["conditions"][name][cohort]["k_pre_rope_mean_cos_vs_text"]
             assert all(cosines[str(i)] is None for i in range(len(group["layers"])))
@@ -713,11 +729,13 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
                       "k_pre_rope_erank_centered_distractor_soft", "k_pre_rope_mean_cos_vs_text"):
             expected = fmean(layer[field] for layer in group["layers"][4:7])
             assert group["slices"]["L4–L6"][field] == pytest.approx(expected)
-        layers = {qid: r["layers"] for qid, r in full.items() if r["cohort"] == cohort}
         assert "l7_over_l6_q_norm" not in group and "l7_over_l6_q_norm_by_id" not in group
         assert group["layers"][0]["q_norm_step_ratio"] is None
         assert group["layers"][0]["q_norm_rel_step_ratio"] is None
         for idx in range(1, len(group["layers"])):
+            assert group["layers"][idx]["q_norm"] == pytest.approx(
+                fmean(x[idx]["q_norm"] for x in layers.values())
+            )
             step_expected = fmean(x[idx]["q_norm"] / x[idx - 1]["q_norm"] for x in layers.values())
             rel_expected = fmean(
                 x[idx]["q_norm_ratio_vs_d0"] / x[idx - 1]["q_norm_ratio_vs_d0"]
@@ -734,10 +752,12 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
             ref = observations[pair["baseline"].split("/")[-1]]
             delta = fmean(x[i]["q_norm"] - ref[qid]["layers"][i]["q_norm"]
                           for qid, x in layers.items() for i in (4, 5, 6))
-            assert pair["cohorts"][cohort]["samples"] == count
             assert pair["cohorts"][cohort]["slices"]["L4–L6"]["q_norm"] == pytest.approx(delta)
     report = root / "report/report.md"
-    assert all(label in report.read_text() for label in ("可答题", "不可答题", "exp1", "Asia/Shanghai"))
+    body = report.read_text()
+    for label, n in (("全部", 100), ("可答题", 80), ("不可答题", 20)):
+        assert f"### {label} · {n} 题" in body
+    assert "exp1" in body and "Asia/Shanghai" in body
     modified = report.stat().st_mtime_ns
     assert summarize.summarize(root, exp1) == result
     assert report.stat().st_mtime_ns == modified
@@ -765,6 +785,8 @@ def test_only_nonzero_levels_and_empty_opposite_fold(tmp_path, monkeypatch, mode
     assert {p.parent.name for p in directory.glob("*/records.jsonl")} == names
     geometry = strict_json((directory / "geometry.json").read_text())["conditions"]
     for name in names:
+        assert list(geometry[name]) == ["all", "answerable"]
+        assert geometry[name]["all"] == geometry[name]["answerable"]
         cosine = geometry[name]["answerable"]["k_pre_rope_mean_cos_vs_text"]["0"]
         if mode == "compressed" and name.endswith("_full"):
             assert isinstance(cosine, float) and -1 <= cosine <= 1

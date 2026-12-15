@@ -1,4 +1,4 @@
-"""按可答题与不可答题分别汇总统一探针、同题差值及可选的 exp1 行为结果。"""
+"""汇总全部题与各题群的统一探针指标和同题差值，可联动 exp1 行为结果。"""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -18,7 +18,8 @@ from .. import REGIONS
 from . import EXPERIMENT_ARTIFACT_ROOT
 
 
-COHORTS = {"answerable": "可答题", "guard": "不可答题"}
+RECORD_COHORTS = ("answerable", "guard")
+COHORTS = {"all": "全部", "answerable": "可答题", "guard": "不可答题"}
 SOFT_REGIONS = {"evidence_soft": "证据", "distractor_soft": "干扰"}
 SLICE_NAMES = ("L0", "L1", "L2", "L4–L6", "L7", "L8+")
 ARTIFACT_NAMES = ("plan.json", "done.json", "geometry.json", "condition.json", "records.jsonl")
@@ -141,7 +142,7 @@ def _step_ratios(rows):
 
 
 def _read_records(path, expected):
-    records = {name: {} for name in COHORTS}
+    records = {name: {} for name in RECORD_COHORTS}
     seen = set()
     with path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -163,7 +164,9 @@ def _read_records(path, expected):
             ])
     if seen != expected.keys():
         raise ValueError(f"{path}: question IDs disagree with plan.json")
-    return {name: group for name, group in records.items() if group}
+    present = {name: group for name, group in records.items() if group}
+    combined = {qid: layers for group in present.values() for qid, layers in group.items()}
+    return {"all": combined, **present} if present else {}
 
 
 def _means(rows):
@@ -270,7 +273,7 @@ def _exp1_behavior(path, conditions):
             "condition": c,
             "cohorts": {
                 cohort: {field: stats[field] for field in BEHAVIOR}
-                for cohort, stats in run["cohorts"].items() if cohort in COHORTS
+                for cohort, stats in run["cohorts"].items() if cohort in RECORD_COHORTS
             },
         }
     return behavior
@@ -290,17 +293,21 @@ def _label(c):
             f"· D={c['distractors']} {c['variant']}")
 
 
+def _phase_peak(layers):
+    peaks = (
+        (lift, i, slot) for i, layer in layers.items()
+        for slot, lift in enumerate(layer["phase_lift"]) if lift is not None
+    )
+    return max(peaks, default=None)
+
+
 def _geometry_report(lines, geometry):
     _table(lines, ["L0 区域", "token 数", "平均模长", "相对词表模长比", "平均主夹角（°）"],
            ([label, row["tokens"], _fmt(row["mean_norm"]), _fmt(row["norm_ratio_vs_vocab"]),
              _fmt(row["subspace_angle_mean_vs_vocab"])]
             for name, label in SOFT_REGIONS.items() if (row := geometry["l0_hidden"][name])))
     phase = geometry["distractor_phase_lift"]
-    peaks = (
-        (lift, i, b) for i, layer in phase["layers"].items()
-        for b, lift in enumerate(layer["phase_lift"]) if lift is not None
-    )
-    peak = max(peaks, default=None)
+    peak = _phase_peak(phase["layers"])
     if peak:
         lift, layer, slot = peak
         lines.extend(("", f"干扰相位 {phase['phase_kind']} 的周期为 {phase['phase_period']}。"
@@ -309,7 +316,8 @@ def _geometry_report(lines, geometry):
 
 def _report(summary):
     lines = [
-        "可答题与不可答题分别统计。逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
+        "汇总提供全部题（每题等权）以及可答题、不可答题各自的结果。"
+        "逐层按题等权平均，L4–L6 和 L8+ 对相应层等权平均。"
         "破折号表示没有有效观测。Q 漂移余弦和模长比均以同题 D=0 full 为基准。",
         "",
         "四区依次为系统、证据、干扰和问题后缀。质量取各头平均，eff 为头均 LSE 减区域总长度的"
@@ -450,7 +458,7 @@ def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
     write_json(output / "summary.json", result)
     _write_report(output / "report.md", _report(result))
     count = sum(group["samples"] for c in result["conditions"].values()
-                for group in c["cohorts"].values())
+                for name, group in c["cohorts"].items() if name in RECORD_COHORTS)
     print(f"统一诊断 {root} | 完成 {len(result['geometry'])} 个运行、{len(result['conditions'])} "
           f"个条件、{count} 条记录 | 未完成 {len(result['incomplete_runs'])} 个运行 | "
           f"{perf_counter() - started:.1f}s | {output}", flush=True)
