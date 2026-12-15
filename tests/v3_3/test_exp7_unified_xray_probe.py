@@ -734,7 +734,7 @@ def test_worker_exit_without_partial_aborts_and_terminates_sibling(tmp_path, mon
 
 
 @torch.inference_mode()
-def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch, capsys):
+def test_run_and_summary_keep_80_20_separate(tmp_path, monkeypatch, capsys):
     backend = TinyBackend("icae")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
     prefills = []
@@ -796,28 +796,15 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
                     assert layer["regions"][DI] is None
                 else:
                     assert all(layer["regions"][DI][field] is not None for field in OOS_FIELDS)
-    exp1 = tmp_path / "exp1.json"
-    condition = dict(plan["conditions"]["s_dall_full"], step=1, position="chronological",
-                     gamma=0, demean=False)
-    cohorts = {
-        name: {"samples": n, "judge_accuracy": acc, "judged_samples": n, "local_token_f1": 0.6,
-               "first_eos_rate": 0, "repetition_rate": 0, "delta_eos": -1, "refusal_rate": 0.1}
-        for name, n, acc in (("answerable", 80, 0.8), ("guard", 20, 0.45))
-    }
-    write_rows(exp1, {"runs": {
-        "matched": {"condition": condition, "cohorts": cohorts},
-        "other": {"condition": dict(condition, gamma=1), "cohorts": cohorts},
-    }})
     stale = root / "unfinished"
     stale.mkdir()
     write_rows(stale / "plan.json", {})
-    summarize.main(["--input-root", str(root), "--exp1-summary", str(exp1)])
+    summarize.main(["--input-root", str(root)])
     assert "300 条记录" in capsys.readouterr().out
     result = strict_json((root / "report/summary.json").read_text())
     json.dumps(result, allow_nan=False)
     assert result["incomplete_runs"] == ["unfinished"]
-    assert result["exp1_behavior"].keys() == {"matched"}
-    assert result["exp1_behavior"]["matched"]["cohorts"] == cohorts
+    assert "exp1_behavior" not in result
     assert {p["contrast"] for p in result["paired"]} == {"full_minus_text", "dall_minus_d0"}
     conditions = result["conditions"]
     for item in (*conditions.values(), *result["paired"]):
@@ -897,9 +884,9 @@ def test_run_and_summary_keep_80_20_separate_and_link_exp1(tmp_path, monkeypatch
             f"位于 L{peak['layer'] - 1}→L{peak['layer']}。") in body
     assert "| Q 邻层比 / 相对比 |" in body
     assert "| 偏置增量 | 残差增量 |" in body
-    assert "exp1" in body and "Asia/Shanghai" in body
+    assert "Asia/Shanghai" in body
     modified = report.stat().st_mtime_ns
-    assert summarize.summarize(root, exp1) == result
+    assert summarize.summarize(root) == result
     assert report.stat().st_mtime_ns == modified
 
 
@@ -939,7 +926,7 @@ def test_only_nonzero_levels_and_empty_opposite_fold(tmp_path, monkeypatch, mode
         assert first["q_cosine_vs_d0"] == pytest.approx(1)
         assert all(first["regions"][DI][field] is None for field in OOS_FIELDS)
     result = summarize.summarize(root)
-    assert not result["exp1_behavior"]
+    assert "exp1_behavior" not in result
     assert len(result["paired"]) == int(mode == "compressed")
 
 

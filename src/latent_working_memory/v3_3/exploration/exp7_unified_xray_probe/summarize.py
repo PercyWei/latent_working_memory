@@ -1,4 +1,4 @@
-"""汇总全部题与各题群的统一探针指标和同题差值，可联动 exp1 行为结果。"""
+"""汇总全部题与各题群的统一探针指标和同题差值。"""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -32,10 +32,6 @@ CONCENTRATION = (
     "c1", "c5", "c10", "delta_lse_drop10", "r_eff", "n_eff", "top10_head_jaccard",
     "top10_bias_lift", "top10_residual_lift", "top10_session_boundary_rate",
     "top10_mean_rel_distance",
-)
-BEHAVIOR = (
-    "samples", "first_eos_rate", "repetition_rate", "delta_eos", "refusal_rate",
-    "judge_accuracy", "judged_samples", "local_token_f1",
 )
 
 
@@ -253,32 +249,6 @@ def _collect_run(root, directory, result):
         })
 
 
-def _behavior_key(c):
-    return (
-        c["method"], c["model"], c["checkpoint"], c["compression"], c["ratio"],
-        c.get("lclm_mode"), c.get("pool_checkpoint", c["checkpoint"]),
-        c["source"], c["distractors"], c["variant"],
-    )
-
-
-def _exp1_behavior(path, conditions):
-    matching = {_behavior_key(item["condition"]) for item in conditions.values()}
-    behavior = {}
-    for name, run in json.loads(Path(path).read_text(encoding="utf-8"))["runs"].items():
-        c = run["condition"]
-        if (c["benchmark"] != "longmemeval" or c["position"] != "chronological"
-                or c["gamma"] != 0 or c["demean"] or _behavior_key(c) not in matching):
-            continue
-        behavior[name] = {
-            "condition": c,
-            "cohorts": {
-                cohort: {field: stats[field] for field in BEHAVIOR}
-                for cohort, stats in run["cohorts"].items() if cohort in RECORD_COHORTS
-            },
-        }
-    return behavior
-
-
 def _fmt(value):
     return "—" if value is None else f"{value:.4g}"
 
@@ -388,16 +358,6 @@ def _report(summary):
                 for name, stats in pair["cohorts"].items()
                 for label, row in stats["slices"].items() if row is not None))
 
-    if summary["exp1_behavior"]:
-        lines.extend(("", "## exp1 行为对照", "",
-                      "仅列同题池与同设置下按时间顺序、未经干预的 LongMemEval 条件。"
-                      "题数沿用 exp1 各题群的实际统计，未与探针逐题配对。exp1 的 text 按干扰区整体替换。"))
-        _table(lines, ["步骤", "条件", "题群", "题数", "空串率", "复读率", "ΔEOS", "模板拒答率",
-                       "裁判准确率", "已裁数", "参考 F1"],
-               ([run["condition"]["step"], _label(run["condition"]), COHORTS[name],
-                 *[_fmt(stats[k]) for k in BEHAVIOR]]
-                for run in summary["exp1_behavior"].values()
-                for name, stats in run["cohorts"].items()))
     if summary["incomplete_runs"]:
         lines.extend(("", "## 未完成运行", ""))
         lines.extend(f"- `{name}`" for name in summary["incomplete_runs"])
@@ -435,24 +395,19 @@ def artifact_paths(root: Path) -> set[Path]:
     return paths
 
 
-def collect(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None) -> dict:
+def collect(input_root=EXPERIMENT_ARTIFACT_ROOT) -> dict:
     root = Path(input_root)
-    result = {"conditions": {}, "geometry": {}, "paired": [], "incomplete_runs": [],
-              "exp1_behavior": {}}
+    result = {"conditions": {}, "geometry": {}, "paired": [], "incomplete_runs": []}
     directories = {p.parent for file in ("plan.json", "done.json") for p in root.rglob(file)}
     for directory in sorted(directories):
         _collect_run(root, directory, result)
-    if exp1_summary is not None:
-        result["exp1_behavior"] = _exp1_behavior(exp1_summary, result["conditions"])
     return result
 
 
-def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
+def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT):
     started = perf_counter()
     root = Path(input_root)
-    result = collect(root, exp1_summary)
-    if exp1_summary is not None:
-        print(f"exp1 行为表 {exp1_summary} | 匹配 {len(result['exp1_behavior'])} 个条件", flush=True)
+    result = collect(root)
     output = root / "report"
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "summary.json", result)
@@ -468,9 +423,8 @@ def summarize(input_root=EXPERIMENT_ARTIFACT_ROOT, exp1_summary=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
-    parser.add_argument("--exp1-summary", type=Path, help="联动 exp1 的 report/summary.json 行为表")
     args = parser.parse_args(argv)
-    summarize(args.input_root, args.exp1_summary)
+    summarize(args.input_root)
 
 
 if __name__ == "__main__":

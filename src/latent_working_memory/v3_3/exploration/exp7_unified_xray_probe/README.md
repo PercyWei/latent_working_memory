@@ -2,9 +2,9 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 15:36:14 Asia/Shanghai
+最后修订时间：20261215 16:05:56 Asia/Shanghai
 
-在同一批 LongMemEval 问题上测量输入几何、残差方向、问题区隐态变化和末位注意力。探针只执行系统区和历史上下文区的预填与问题区的前向计算。生成行为可从 [exp1](../exp1_collapse_mechanism/README.md) 的汇总表联动查看。
+exp7 只做单步内部探测，在同一批 LongMemEval 问题上测量输入几何、残差方向、问题区隐态变化和末位注意力。外显生成行为在 [exp1](../exp1_collapse_mechanism/README.md) 中单独评估和查看。
 
 ## 运行与汇总
 
@@ -56,20 +56,11 @@ SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解�
 | `--chunk-size` | 默认 8,192，至少为 1，控制预填、逆 RoPE 与离线偏置打分的块长 |
 | `--output-root` | 默认 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。运行目录已存在时拒绝覆盖，另选题池或子集时请更换输出根目录 |
 
-需要联动 exp1 时运行下列命令。
-
-```bash
-uv run --frozen python -m "$pkg.summarize" --input-root "$out" \
-  --exp1-summary "$root/exp1_collapse_mechanism/report/summary.json"
-```
-
-联动表匹配模型、checkpoint、压缩设置、题池、来源、D 和变体，只读 LongMemEval 时间顺序、无干预的条件。行为表保留 exp1 原有题群和样本数，尤其要留意子集大小与 `text` 替换范围的差异。exp1 按整个干扰区替换，exp7 按会话替换。
-
 ## 交互式看板
 
 在仓库根目录启动本地 Streamlit 看板。默认读取 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。可按运行、干扰条件和层号筛选，在「总览、H 历史上下文与 Q 问题区」「K 宏观四区分配与同题配对」「K 微观集中度、Top-10 归因与相位」「V/O 静态偏置与投影输出」四个视图间切换。
 
-侧栏「题群」默认选择「全部」，可切换到「可答题」或「不可答题」。选择「全部」时，exp1 行为联动表仍分行列出可答题和不可答题，保留各自的题数与指标。
+侧栏「题群」默认选择「全部」，可切换到「可答题」或「不可答题」。
 
 ```bash
 dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scripts/dashboard.sh
@@ -80,11 +71,8 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 
 ```bash
 "$dashboard" --input-root "$out"
-"$dashboard" --input-root "$out/report/summary.json" \
-  --exp1-summary "$root/exp1_collapse_mechanism/report/summary.json"
+"$dashboard" --input-root "$out/report/summary.json"
 ```
-
-`--exp1-summary` 可指定 exp1 的行为汇总。省略此参数且当前数据未包含行为结果时，看板自动查找与 exp7 目录同级的 `exp1_collapse_mechanism/report/summary.json`。
 
 ## 输入、对照与分折
 

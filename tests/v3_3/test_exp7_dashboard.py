@@ -92,7 +92,6 @@ def _geometry(condition, layers, samples):
 @pytest.fixture
 def artifacts(tmp_path):
     root = tmp_path / "exp7_unified_xray_probe"
-    runs = {}
     for run, method, compression, depth in ((ICAE, "icae", "cr4", 9), (LCLM, "lclm", "full_context", 1)):
         directory = root / run
         settings = {"benchmark": "longmemeval", "source": "s", "method": method, "model": "tiny",
@@ -118,33 +117,20 @@ def artifacts(tmp_path):
         write_json(directory / "plan.json", {"cohorts": COHORTS, "conditions": conditions})
         write_json(directory / "geometry.json", {"vocab_baseline": {"mean_norm": 2}, "conditions": geometry})
         write_json(directory / "done.json", {"records": len(COHORTS) * len(conditions)})
-        if method == "icae":
-            runs["matched"] = {
-                "condition": dict(conditions["s_dall_full"], step=1, position="chronological",
-                                  gamma=0, demean=False),
-                "cohorts": {
-                    cohort: {"samples": n, "judged_samples": n, "judge_accuracy": acc,
-                             "first_eos_rate": 0.0, "repetition_rate": 0.1, "delta_eos": -1.0,
-                             "refusal_rate": 0.2, "local_token_f1": 0.6}
-                    for cohort, n, acc in (("answerable", 80, 0.8), ("guard", 20, 0.45))
-                },
-            }
     (root / "unfinished").mkdir()
     write_json(root / "unfinished/plan.json", {})
-    exp1 = tmp_path / "exp1_collapse_mechanism/report/summary.json"
-    exp1.parent.mkdir(parents=True)
-    write_json(exp1, {"runs": runs})
     summary_only = tmp_path / "summary-only"
     (summary_only / "report").mkdir(parents=True)
     write_json(summary_only / "report/summary.json", summarize.collect(root))
-    return root, exp1, summary_only
+    return root, summary_only
 
 
 def test_dashboard_cli():
-    defaults = dashboard.parse_args([])
-    assert defaults.input_root == EXPERIMENT_ARTIFACT_ROOT and defaults.exp1_summary is None
-    args = dashboard.parse_args(["--input-root", "report/summary.json", "--exp1-summary", "exp1.json"])
-    assert (args.input_root, args.exp1_summary) == (Path("report/summary.json"), Path("exp1.json"))
+    assert dashboard.parse_args([]).input_root == EXPERIMENT_ARTIFACT_ROOT
+    args = dashboard.parse_args(["--input-root", "report/summary.json"])
+    assert args.input_root == Path("report/summary.json")
+    with pytest.raises(SystemExit):
+        dashboard.parse_args(["--exp1-summary", "x"])
 
 
 def test_dashboard_orders_lclm_ratios_numerically():
@@ -185,34 +171,32 @@ def test_dashboard_native_full_context_label_and_order():
 
 
 def test_collect_is_read_only_and_matches_summarize(artifacts, capsys):
-    root, exp1, _ = artifacts
+    root, _ = artifacts
     report = root / "report/summary.json"
     raw = {path for path in root.rglob("*") if path.is_file()}
     assert summarize.artifact_paths(root) == raw
     assert summarize.artifact_paths(report) == set()
-    data = summarize.collect(root, exp1)
+    data = summarize.collect(root)
     assert not capsys.readouterr().out and not report.parent.exists()
     assert data["incomplete_runs"] == ["unfinished"]
-    assert data["exp1_behavior"].keys() == {"matched"}
-    assert data == summarize.summarize(root, exp1) == json.loads(report.read_text())
-    assert "匹配 1 个条件" in capsys.readouterr().out
+    assert data.keys() == {"conditions", "geometry", "paired", "incomplete_runs"}
+    assert data == summarize.summarize(root) == json.loads(report.read_text())
+    assert "完成 2 个运行、5 个条件" in capsys.readouterr().out
     write_json(report.parent / "plan.json", {})
     assert summarize.artifact_paths(root) == raw | {report}
     assert summarize.artifact_paths(report) == {report}
 
 
 def test_dashboard_prefers_fresh_summary_and_refreshes_on_raw_change(artifacts):
-    root, _, summary_only = artifacts
+    root, summary_only = artifacts
     data = dashboard.load_dashboard_data(root)
-    assert data["source"] == "records" and data["exp1_behavior"].keys() == {"matched"}
+    assert data["source"] == "records"
     assert not (root / "report").exists()
     summary = summarize.summarize(root)
     report = root / "report/summary.json"
     for path in (root, report, summary_only, summary_only / "report/summary.json"):
         data = dashboard.load_dashboard_data(path)
-        assert data["source"] == "summary" and data["conditions"] == summary["conditions"]
-        assert data["exp1_behavior"].keys() == {"matched"}
-    assert not json.loads(report.read_text())["exp1_behavior"]
+        assert data == {"source": "summary", **summary}
     raw = root / ICAE / "s_dall_full/records.jsonl"
     mtime = report.stat().st_mtime_ns
     os.utime(raw, ns=(mtime, mtime))
@@ -220,22 +204,6 @@ def test_dashboard_prefers_fresh_summary_and_refreshes_on_raw_change(artifacts):
     os.utime(raw, ns=(mtime, mtime + 1_000_000_000))
     assert dashboard.load_dashboard_data(root)["source"] == "records"
     assert dashboard.load_dashboard_data(report)["source"] == "summary"
-
-
-def test_dashboard_explicit_exp1_overrides_embedded_and_tracks_changes(artifacts, tmp_path):
-    root, exp1, _ = artifacts
-    summarize.summarize(root, exp1)
-    report = root / "report/summary.json"
-    explicit = tmp_path / "other.json"
-    other = json.loads(exp1.read_text())
-    other["runs"]["matched"]["condition"]["step"] = 123
-    write_json(explicit, other)
-    for path in (report, root):
-        assert dashboard.load_dashboard_data(path, explicit)["exp1_behavior"] == other["runs"]
-    write_json(explicit, {"runs": {}})
-    assert not dashboard.load_dashboard_data(report, explicit)["exp1_behavior"]
-    write_json(exp1, {"runs": {}})
-    assert dashboard.load_dashboard_data(root)["exp1_behavior"].keys() == {"matched"}
 
 
 def _dashboard_app(root):
@@ -276,7 +244,7 @@ def _chart_rows(chart, spec):
 
 
 def test_dashboard_chart_contract(artifacts):
-    root, _, _ = artifacts
+    root, _ = artifacts
     app = _dashboard_app(root)
     for view in dashboard.VIEWS:
         _widget(app.sidebar.radio, "看板视图").set_value(view).run()
@@ -327,7 +295,7 @@ def test_dashboard_chart_contract(artifacts):
 
 
 def test_dashboard_styles_and_layer_range(artifacts):
-    root, _, _ = artifacts
+    root, _ = artifacts
     app = _dashboard_app(root)
 
     def q_styles():
@@ -355,11 +323,11 @@ def test_dashboard_styles_and_layer_range(artifacts):
 
 
 def test_dashboard_overview_separates_cohorts(artifacts):
-    root, _, _ = artifacts
+    root, _ = artifacts
     app = _dashboard_app(root)
     sections = _sections(app, "实验摘要", "H 端（历史上下文区）：L0 输入几何与相对 L0 方向余弦",
-                         "Q 端（问题区）：相对 D=0 变化与相邻层模长比", "exp1 外显行为联动")
-    assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5, 0]
+                         "Q 端（问题区）：相对 D=0 变化与相邻层模长比")
+    assert [len(section.get("vega_lite_chart")) for section in sections] == [0, 3, 5]
     assert _widget(app.sidebar.radio, "看板视图").options == list(dashboard.VIEWS) == [
         "总览、H 历史上下文与 Q 问题区", "K 宏观四区分配与同题配对",
         "K 微观集中度、Top-10 归因与相位", "V/O 静态偏置与投影输出",
@@ -388,23 +356,18 @@ def test_dashboard_overview_separates_cohorts(artifacts):
         rows = _chart_rows(chart, json.loads(chart.proto.spec))
         has_d0 = any("D=0" in row["序列"] for row in rows)
         assert has_d0 == (idx >= 3)
-    overview, behavior = (table.value for table in app.dataframe)
+    (overview,) = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [3] * 5
     assert {"L6→L7 · 2.417", "—"} <= set(overview["最大相邻层 Q 相对模长比"])
     assert set(overview.loc[overview["条件"] == "D=0 · full", "最大相邻层 Q 相对模长比"]) == {"—"}
-    assert behavior["题群"].tolist() == ["可答题", "不可答题"]
-    assert behavior["题数"].tolist() == [80, 20]
-    assert behavior["裁判准确率"].tolist() == [0.8, 0.45]
     cohort.set_value("answerable").run()
     assert not app.exception
-    overview, behavior = (table.value for table in app.dataframe)
+    (overview,) = (table.value for table in app.dataframe)
     assert overview["题数"].tolist() == [2] * 5
     assert {"L6→L7 · 1.85", "—"} <= set(overview["最大相邻层 Q 相对模长比"])
-    assert behavior["题数"].tolist() == [80]
     _widget(app.sidebar.radio, "题群").set_value("guard").run()
     assert not app.exception
     assert app.dataframe[0].value["题数"].tolist() == [1] * 5
-    assert app.dataframe[1].value["题数"].tolist() == [20]
     _widget(app.sidebar.radio, "题群").set_value("answerable")
     _check_log_axis(app, "Q 模长使用对数纵轴")
     assert app.dataframe[0].value["题数"].tolist() == [2] * 5
@@ -420,7 +383,7 @@ def test_dashboard_overview_separates_cohorts(artifacts):
 
 
 def test_dashboard_macro_contrasts_and_full_context(artifacts):
-    _, _, summary_only = artifacts
+    _, summary_only = artifacts
     app = _dashboard_app(summary_only)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
     titles = ("四区注意力质量与有效打分", "干扰区 Jensen 差距、仅偏置打分与 RoPE 前 K 几何",
@@ -468,7 +431,7 @@ def test_dashboard_macro_contrasts_and_full_context(artifacts):
 
 
 def test_dashboard_phase_and_residual_views(artifacts):
-    root, _, _ = artifacts
+    root, _ = artifacts
     app = _dashboard_app(root)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[2]).run()
     sections = _sections(app, "干扰区注意力集中度（按干扰质量加权）",
@@ -510,7 +473,7 @@ def test_dashboard_phase_and_residual_views(artifacts):
 
 
 def test_single_cohort_and_zero_output_on_log_axis(artifacts):
-    _, _, summary_only = artifacts
+    _, summary_only = artifacts
     report = summary_only / "report/summary.json"
     data = json.loads(report.read_text())
     del data["conditions"][f"{LCLM}/s_d0_full"]
@@ -534,14 +497,13 @@ def test_single_cohort_and_zero_output_on_log_axis(artifacts):
     assert any("线性纵轴" in caption.value for caption in app.caption)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[0]).run()
     assert not app.exception and app.dataframe[0].value["最大相邻层 Q 相对模长比"].tolist() == ["—"]
-    assert any("--exp1-summary" in info.value for info in app.info)
     _widget(app.sidebar.radio, "看板视图").set_value(dashboard.VIEWS[1]).run()
     assert not app.exception
     assert any(info.value == "当前筛选下暂无同题配对记录。" for info in app.info)
 
 
 def test_phase_preserves_unexposed_slots_in_128_slot_period(artifacts):
-    _, _, summary_only = artifacts
+    _, summary_only = artifacts
     report = summary_only / "report/summary.json"
     data = json.loads(report.read_text())
     geometry = data["geometry"][ICAE]["conditions"]["s_dall_full"]["all"]

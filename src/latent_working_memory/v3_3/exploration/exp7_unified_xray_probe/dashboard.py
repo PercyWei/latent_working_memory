@@ -28,7 +28,6 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
 )
 from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe.summarize import (
     COHORTS,
-    RECORD_COHORTS,
     SLICE_NAMES,
     SOFT_REGIONS,
 )
@@ -56,7 +55,6 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument("--input-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT,
                         help="实验产物目录或 summary.json 文件")
-    parser.add_argument("--exp1-summary", type=Path, help="可选的 exp1 行为表 report/summary.json")
     return parser.parse_args(argv)
 
 
@@ -64,37 +62,22 @@ def _summary_path(root):
     return root if root.suffix == ".json" and not root.is_dir() else root / "report/summary.json"
 
 
-def _sibling_exp1(root):
-    return _summary_path(root).parent.parent.parent / "exp1_collapse_mechanism/report/summary.json"
-
-
 @st.cache_data(show_spinner="正在加载实验数据…", max_entries=4)
-def _load_dashboard_cached(root, exp1_path, signature):
+def _load_dashboard_cached(root, signature):
     report = _summary_path(root)
-    candidate = exp1_path or _sibling_exp1(root)
     times = {path: mtime for path, _, mtime in signature}
-    # exp1 的修改只影响行为联动，不参与 exp7 的新旧判断。
-    linked = candidate if times.pop(candidate, None) is not None else None
     if report in times and times[report] == max(times.values()):
-        data = json.loads(report.read_text(encoding="utf-8"))
-        if linked and data["conditions"] and (exp1_path or not data["exp1_behavior"]):
-            data["exp1_behavior"] = summarize._exp1_behavior(linked, data["conditions"])
-        return {"source": "summary", **data}
-    return {"source": "records", **summarize.collect(root, exp1_summary=linked)}
+        return {"source": "summary", **json.loads(report.read_text(encoding="utf-8"))}
+    return {"source": "records", **summarize.collect(root)}
 
 
-def load_dashboard_data(input_root, exp1_summary=None):
+def load_dashboard_data(input_root):
     root = Path(input_root).expanduser().resolve()
-    exp1_path = Path(exp1_summary).expanduser().resolve() if exp1_summary is not None else None
-    paths = summarize.artifact_paths(root)
-    candidate = exp1_path or _sibling_exp1(root)
-    if candidate.is_file():
-        paths.add(candidate)
     signature = []
-    for path in sorted(paths):
+    for path in sorted(summarize.artifact_paths(root)):
         stat = path.stat()
         signature.append((path, stat.st_size, stat.st_mtime_ns))
-    return _load_dashboard_cached(root, exp1_path, tuple(signature))
+    return _load_dashboard_cached(root, tuple(signature))
 
 
 def _condition_label(option):
@@ -261,38 +244,7 @@ def _overview_table(entries):
     st.dataframe(table, hide_index=True, width="stretch")
 
 
-def _behavior(entries, behavior, cohort):
-    selected = {summarize._behavior_key(e["condition"]) for e in entries}
-    cohorts = RECORD_COHORTS if cohort == "all" else (cohort,)
-    rows = []
-    for item in behavior.values():
-        c = item["condition"]
-        if summarize._behavior_key(c) not in selected:
-            continue
-        for name in cohorts:
-            if name not in item["cohorts"]:
-                continue
-            stats = item["cohorts"][name]
-            rows.append({
-                "步骤": c["step"], "条件": summarize._label(c),
-                **({"题群": COHORTS[name]} if cohort == "all" else {}),
-                "题数": stats["samples"], "空串率": stats["first_eos_rate"],
-                "复读率": stats["repetition_rate"], "ΔEOS": stats["delta_eos"],
-                "模板拒答率": stats["refusal_rate"], "裁判准确率": stats["judge_accuracy"],
-                "已裁数": stats["judged_samples"], "参考 F1": stats["local_token_f1"],
-            })
-    if not rows:
-        st.info("当前筛选下暂无匹配行为。可用 --exp1-summary 指定 exp1 的 report/summary.json。")
-        return
-    st.dataframe(rows, hide_index=True, width="stretch", column_config={
-        name: st.column_config.NumberColumn(format="percent", step=0.001)
-        for name in ("空串率", "复读率", "模板拒答率", "裁判准确率")
-    })
-    st.caption("“全部”视图仍分行列出可答题和不可答题的行为。题数取自 exp1，未与探针逐题配对。"
-               "text 在 exp1 中替换整个干扰区，在 exp7 中逐会话等长替换。")
-
-
-def _overview(entries, behavior, cohort):
+def _overview(entries):
     with dashboard_section("实验摘要"):
         _overview_table(entries)
     with dashboard_section("H 端（历史上下文区）：L0 输入几何与相对 L0 方向余弦"):
@@ -317,8 +269,6 @@ def _overview(entries, behavior, cohort):
             _chart("相邻层 Q 模长比", entries, {"q_norm_step_ratio": ""}, reference=1.0)
         log = st.checkbox("Q 模长使用对数纵轴")
         _chart("Q 平均模长", entries, {"q_norm": ""}, log=log)
-    with dashboard_section("exp1 外显行为联动"):
-        _behavior(entries, behavior, cohort)
 
 
 def _paired(data, runs, cohort, layer_range):
@@ -550,13 +500,11 @@ def main(argv=None):
     st.title("exp7 · 软上下文统一诊断")
     if st.sidebar.button("刷新数据"):
         st.cache_data.clear()
-    data = load_dashboard_data(args.input_root, args.exp1_summary)
+    data = load_dashboard_data(args.input_root)
     source = "summary.json" if data["source"] == "summary" else "原始记录"
-    behavior = data["exp1_behavior"]
     st.sidebar.caption(
         f"数据源 · {source}  \n"
-        f"{len(data['geometry'])} 个运行 · {len(data['conditions'])} 个条件  \n"
-        f"exp1 {'已联动 ' + str(len(behavior)) + ' 个条件' if behavior else '未联动'}"
+        f"{len(data['geometry'])} 个运行 · {len(data['conditions'])} 个条件"
     )
     if data["incomplete_runs"]:
         st.sidebar.warning("未完成运行\n\n" + "\n\n".join(f"`{run}`" for run in data["incomplete_runs"]))
@@ -600,7 +548,7 @@ def main(argv=None):
     st.caption("同一运行中，full 用深色实线，text 用浅色虚线，D=0 用点划线。"
                "层号范围控制逐层曲线和相位分析，固定切片和摘要表沿用完整汇总。")
     if view == VIEWS[0]:
-        _overview(entries, behavior, cohort)
+        _overview(entries)
     elif view == VIEWS[1]:
         _macro(entries, data, labels, cohort, layer_range)
     elif view == VIEWS[2]:
