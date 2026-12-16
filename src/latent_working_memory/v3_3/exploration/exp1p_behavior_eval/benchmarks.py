@@ -1,0 +1,167 @@
+"""行为评测的题目、输入与判分协议，以及 LongMemEval 适配。"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from importlib import import_module
+from pathlib import Path
+from typing import Protocol
+
+from benchmarks.judge_pool import load_judgments
+from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
+
+from .. import diagnostic_variants, load_question_pool
+from ..build_subset import SINGLE_SESSION_TYPES
+from ..runtime import longmemeval_assembler
+
+
+@dataclass(frozen=True)
+class BehaviorItem:
+    question_id: str
+    cohort: str
+    reference: str | int
+    data: dict  # 组装输入所需的题目索引，随分片传给各进程。
+
+
+@dataclass(frozen=True)
+class PreparedItem:
+    texts: dict[int, str]
+    order: tuple[int, ...]
+    core: set[int]
+    question_prompt: str
+    metadata: dict
+
+
+class BehaviorBenchmark(Protocol):
+    """conditions 按目录名给出完整条件，build_loader 接收运行计划与本进程的 items。
+
+    加载器按题目和干扰级别组装输入。判定按题号返回 judge_correct、semantic_refusal。
+    """
+
+    name: str
+    default_max_new_tokens: int
+    default_data_dir: Path
+
+    def add_arguments(self, parser) -> None: ...
+    def plan_items(self, args, settings) -> list[BehaviorItem]: ...
+    def conditions(self, args, settings) -> dict[str, dict]: ...
+    def run_dirname(self, args, settings) -> str: ...
+    def build_loader(self, job) -> Callable[[BehaviorItem, int | str], PreparedItem]: ...
+    def load_judgments(self, cond_dir: Path, predictions: dict[str, str]) -> dict[str, dict]: ...
+    def extra_score(self, item: BehaviorItem, hypothesis: str) -> float | None: ...
+
+
+class LongMemEvalBenchmark:
+    name = "longmemeval"
+    default_max_new_tokens = 128
+    default_data_dir = Path("data/benchmarks/longmemeval")
+
+    def add_arguments(self, parser):
+        parser.add_argument("--source", choices=["s", "oracle"], default="s")
+        parser.add_argument("--levels", nargs="+", choices=["0", "2", "4", "8", "16", "32", "all"],
+                            default=["0", "all"], help="干扰会话数，默认 0 all")
+        parser.add_argument("--position", choices=["chronological", "front", "middle", "back"],
+                            default="chronological")
+        parser.add_argument("--no-text", action="store_true", help="关闭等长干扰文本对照")
+        parser.add_argument("--with-slice", action="store_true", help="固定倍率 SDCC 附加证据切片对照")
+        parser.add_argument("--max-questions", type=int, help="仅取前 N 道符合条件的可答题")
+        parser.add_argument("--max-guards", type=int, help="仅取前 N 道不可答题，0 表示不取")
+
+    def plan_items(self, args, settings):
+        if args.max_questions is not None and args.max_questions < 1:
+            raise ValueError("--max-questions must be positive")
+        if args.max_guards is not None and args.max_guards < 0:
+            raise ValueError("--max-guards must be nonnegative")
+        alignment, answerable = load_question_pool(args.alignment, args.pools_dir, settings)
+        questions = alignment["questions"]
+        guards = alignment["guards"][:args.max_guards]
+        if not set(answerable).isdisjoint(guards):
+            raise ValueError("answerable and guard question IDs must be disjoint")
+        if args.position != "chronological":
+            guards = []
+            answerable = [
+                qid for qid in answerable if "_abs" not in qid
+                and questions[qid]["question_type"] in SINGLE_SESSION_TYPES
+                and len(questions[qid]["core"]) == 1
+            ]
+            if not answerable:
+                raise ValueError("no questions match this position condition")
+        # 对齐阶段已核对 Oracle 与 S 的参考答案相同。规划只读较小的 Oracle。
+        answers = {s.id: s.answer for s in load_longmemeval("longmemeval_oracle", args.benchmark_data)}
+        return [
+            BehaviorItem(qid, cohort, answers[qid], questions[qid])
+            for cohort, ids in (("answerable", answerable[:args.max_questions]), ("guard", guards))
+            for qid in ids
+        ]
+
+    def conditions(self, args, settings):
+        if len(args.levels) != len(set(args.levels)):
+            raise ValueError("--levels must be distinct")
+        if args.with_slice and (settings["method"] != "sdcc" or settings["ratio"] is None):
+            raise ValueError("--with-slice requires --method sdcc with a fixed --ratio")
+        conditions = {}
+        for level in args.levels:
+            d = level if level == "all" else int(level)
+            variants = ("full",) if args.no_text else diagnostic_variants(settings, d)
+            if d != 0 and args.with_slice:
+                variants += ("slice",)
+            for variant in variants:
+                conditions[f"{args.source}_d{d}_{variant}"] = {
+                    **settings, "source": args.source, "position": args.position,
+                    "distractors": d, "variant": variant,
+                }
+        return conditions
+
+    def run_dirname(self, args, settings):
+        position = "" if args.position == "chronological" else f"_{args.position}"
+        return f"{settings['compression']}{position}_{args.source}"
+
+    def build_loader(self, job):
+        args = job["args"]
+        questions = {item.question_id: item.data for item in job["items"]}
+        assemble = longmemeval_assembler(
+            args["benchmark_data"], questions, args["source"], args["position"],
+        )
+
+        def load(item, distractors):
+            sample, order = assemble(item.question_id, distractors)
+            texts = {
+                idx: format_history(replace(sample, sessions=(session,)))
+                for idx, session in zip(order, sample.sessions, strict=True)
+            }
+            return PreparedItem(texts, order, set(item.data["core"]), format_question(sample), {
+                "question": sample.question, "question_date": sample.question_date,
+                "question_type": item.data["question_type"],
+            })
+
+        return load
+
+    def load_judgments(self, cond_dir, predictions):
+        # 判分依赖安装在汇总用的主环境中，与各方法的 GPU 生成环境分离。
+        judge_model = import_module("benchmarks.longmemeval.judge").JUDGE_MODEL
+        path = cond_dir / "details.jsonl"
+        labels = {}
+        for row in load_judgments(path, predictions).values():
+            qid = row["question_id"]
+            result = row["autoeval_label"]
+            if (row["hypothesis"] != predictions[qid] or result["model"] != judge_model
+                    or type(result["label"]) is not bool):
+                raise ValueError(f"{path}: invalid or mismatched judgment for {qid}")
+            refusal = None
+            if "refusal_label" in row:
+                refusal = row["refusal_label"]["label"]
+                if type(refusal) is not bool:
+                    raise ValueError(f"{path}: expected a boolean refusal judgment for {qid}")
+            labels[qid] = {"judge_correct": result["label"], "semantic_refusal": refusal}
+        return labels
+
+    def extra_score(self, item, hypothesis):
+        return None
+
+
+BENCHMARKS: dict[str, BehaviorBenchmark] = {LongMemEvalBenchmark.name: LongMemEvalBenchmark()}
+
+
+def get_benchmark(name: str) -> BehaviorBenchmark:
+    if name not in BENCHMARKS:
+        raise ValueError(f"unknown behavior benchmark: {name}")
+    return BENCHMARKS[name]

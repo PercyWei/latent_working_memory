@@ -1,0 +1,297 @@
+"""用整段原生前向核验四区分解，用小题池贯通双折回填、汇总和看板。"""
+
+import ast
+from contextlib import ExitStack
+import json
+from math import log
+from pathlib import Path
+from statistics import fmean
+
+import pytest
+from streamlit.testing.v1 import AppTest
+import torch
+import torch.nn.functional as F
+from transformers import DynamicCache
+from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
+
+from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import (
+    dashboard, probe, run, summarize,
+)
+from test_exp2_shallow_norm_decomp import make_decoder
+from test_exp3_soft_token_geometry import TinyGeometryBackend, assert_close, strict_json
+from test_probe import REGION_SPANS
+from test_subset import row, write_question_pool, write_rows
+
+
+DI = "distractor_soft"
+REGIONAL = (
+    "mass", "eff", "mean_logit", "jensen_gap", "cos_to_l0", "v_r_bias_raw", "post_o_norm",
+    "k_pre_rope_p_global", "k_pre_rope_erank_centered",
+)
+
+
+def _native(lm, x):
+    # Transformers 最后一项 hidden_states 已经经过末层 norm，额外取归一化之前的残差。
+    mid, last = [], []
+    with ExitStack() as hooks:
+        for layer in lm.model.layers:
+            hooks.enter_context(layer.post_attention_layernorm.register_forward_pre_hook(
+                lambda _, args: mid.append(args[0][0])
+            ))
+        hooks.enter_context(lm.model.norm.register_forward_pre_hook(
+            lambda _, args: last.append(args[0][0])
+        ))
+        out = lm.model(inputs_embeds=x[None], past_key_values=DynamicCache(), use_cache=True,
+                       output_hidden_states=True, output_attentions=True)
+    inputs = [state[0] for state in out.hidden_states[:-1]] + last
+    return out, torch.stack(inputs), torch.stack(mid)
+
+
+@pytest.mark.parametrize("kind,window", [("qwen3", None), ("mistral", 7)])
+@torch.inference_mode()
+@torch.random.fork_rng(devices=[])
+def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
+    lm = make_decoder(kind, layers=3, window=window)
+    # 缺省单位增益会让归一化前后的余弦相同。
+    lm.model.norm.weight.copy_(torch.linspace(0.2, 1.7, lm.config.hidden_size))
+    x = torch.randn(12, lm.config.hidden_size)
+    d0 = x[[0, 1, 2, 3, 6, 9, 10, 11]]
+    d0_regions = {"sink_or_system": [(0, 2)], "evidence_soft": [(2, 5)],
+                  DI: [], "question_suffix": [(5, 8)]}
+    base = probe.analyze_single_step(lm, d0[:5], d0[5:], d0_regions, {})
+    _, ref_in, ref_mid = _native(lm, d0)
+    assert_close(base["baseline_in"], ref_in[:, -3:])
+    assert_close(base["baseline_mid"], ref_mid[:, -3:])
+    for layer in base["layers"]:
+        assert all(layer[k] is None for k in (
+            "q_cosine_vs_d0", "q_norm_ratio_vs_d0", "q_mid_norm_ratio_vs_d0", "q_out_norm_ratio_vs_d0",
+        ))
+        empty = layer["regions"][DI]
+        assert empty["tokens"] == empty["post_o_norm"] == 0
+        assert empty["v_r_bias_raw"] is empty["cos_to_l0"] is None
+
+    acc = probe.GeometryAccumulator(None, None)
+    result = probe.analyze_single_step(
+        lm, x[:9], x[9:], REGION_SPANS, {}, accumulator=acc, chunk_size=3,
+        baseline_in=base["baseline_in"], baseline_mid=base["baseline_mid"],
+    )
+    _, vocab = probe.vocab_baseline(lm.get_input_embeddings().weight)
+    geometry = acc.summary(vocab)
+    native, inputs, mid = _native(lm, x)
+    rotary = lm.model.rotary_emb(x, torch.arange(len(x))[None])
+    rows = summarize._step_ratios([
+        summarize._layer_metrics(layer, set(), len(x) - 1) for layer in result["layers"]
+    ])
+
+    def ratio(a, b):
+        return a[-3:].norm(dim=-1).mean() / b[-3:].norm(dim=-1).mean()
+
+    layers = zip(lm.model.layers, result["layers"], rows, strict=True)
+    for i, (block, layer, metrics) in enumerate(layers):
+        h, attn = inputs[i], block.self_attn
+        assert_close(metrics["q_norm"], h[-3:].norm(dim=-1).mean())
+        assert_close(metrics["q_cosine_vs_d0"], F.cosine_similarity(h[-3:], ref_in[i, -3:]).mean())
+        start, middle = ratio(h, ref_in[i]), ratio(mid[i], ref_mid[i])
+        end = ratio(inputs[i + 1], ref_in[i + 1])
+        assert_close(metrics["q_norm_ratio_vs_d0"], start)
+        assert_close(layer["q_mid_norm_ratio_vs_d0"], middle)
+        assert_close(layer["q_out_norm_ratio_vs_d0"], end)
+        assert_close(metrics["q_attn_rel_step_ratio"], middle / start)
+        assert_close(metrics["q_mlp_rel_step_ratio"], end / middle)
+        if i + 1 < len(rows):
+            product = metrics["q_attn_rel_step_ratio"] * metrics["q_mlp_rel_step_ratio"]
+            assert product == pytest.approx(rows[i + 1]["q_norm_rel_step_ratio"], rel=1e-12)
+
+        y = block.input_layernorm(h)
+        q = attn.q_proj(y).view(len(x), -1, attn.head_dim)
+        k = attn.k_proj(y).view(len(x), -1, attn.head_dim)
+        if kind == "qwen3":
+            q, k = attn.q_norm(q), attn.k_norm(k)
+        q, _ = apply_rotary_pos_emb(q[None], k[None], *rotary, unsqueeze_dim=2)
+        keys, values = native.past_key_values[i]
+        groups = attn.num_key_value_groups
+        keys = keys[0].repeat_interleave(groups, 0)
+        scores = torch.einsum("hd,htd->ht", q[0, -1], keys) * attn.scaling
+        weights = native.attentions[i][0, :, -1]
+        contributions = []
+        for region, spans in REGION_SPANS.items():
+            pos = torch.cat([torch.arange(a, b) for a, b in spans])
+            l0 = geometry["l0_hidden"][region]
+            assert l0["tokens"] == len(pos)
+            assert_close(l0["mean_norm"], x[pos].norm(dim=-1).mean())
+            assert_close(metrics[f"cos_to_l0_{region}"], F.cosine_similarity(h[pos], x[pos]).mean())
+            assert_close(metrics[f"mass_{region}"], weights[:, pos].sum(-1).mean())
+            visible = pos[pos >= len(x) - window] if window else pos
+            raw = layer["regions"][region]
+            assert (raw["tokens"], raw["eligible_tokens"]) == (len(pos), len(visible))
+            if len(visible):
+                logits = scores[:, visible]
+                lse = logits.logsumexp(-1)
+                assert_close(raw["head_mean_logit"], logits.mean(-1))
+                assert_close(raw["head_lse"], lse)
+                assert_close(metrics[f"eff_{region}"], lse.mean() - log(len(pos)))
+                assert_close(metrics[f"mean_logit_{region}"], logits.mean())
+                gap = lse.mean() - log(len(visible)) - logits.mean()
+                assert_close(metrics[f"jensen_gap_{region}"], gap)
+            else:
+                assert raw["head_mean_logit"] is raw["head_lse"] is None
+                for key in ("eff", "mean_logit", "jensen_gap"):
+                    assert metrics[f"{key}_{region}"] is None
+                assert metrics[f"post_o_norm_{region}"] == 0.0
+
+            z = k[pos].double().transpose(0, 1)
+            energy = len(pos) * z.mean(1).square().sum() / z.square().sum()
+            spectrum = torch.linalg.svdvals(z - z.mean(1, keepdim=True)).square()
+            rank = torch.special.entr(spectrum / spectrum.sum(1, keepdim=True)).sum(1).exp().mean()
+            assert_close(geometry["k_pre_rope_p_global"][str(i)][region], energy)
+            assert_close(geometry["k_pre_rope_erank_centered"][str(i)][region], rank)
+            v = values[0, :, pos]
+            bias = v.mean(1).norm(dim=-1) / v.norm(dim=-1).mean(1)
+            assert_close(metrics[f"v_r_bias_raw_{region}"], bias.mean())
+            pre = torch.einsum("ht,htd->hd", weights[:, pos], v.repeat_interleave(groups, 0))
+            post = F.linear(pre.flatten(), attn.o_proj.weight)
+            contributions.append(post)
+            assert_close(metrics[f"post_o_norm_{region}"], post.norm())
+        assert_close(metrics["post_o_norm_all"], torch.stack(contributions).sum(0).norm())
+
+    assert geometry["final_hidden_pairs"] == 0 and geometry["final_hidden_pair_cosine"] is None
+    other = torch.randn_like(x)
+    probe.analyze_single_step(lm, other[:9], other[9:], REGION_SPANS, {}, accumulator=acc)
+    second = lm.model(inputs_embeds=other[None]).last_hidden_state[0, -1]
+    geometry = acc.summary(vocab)
+    assert geometry["final_hidden_pairs"] == 1 and geometry["zero_final_hidden_states"] == 0
+    assert_close(geometry["final_hidden_pair_cosine"],
+                 F.cosine_similarity(native.last_hidden_state[0, -1], second, dim=0))
+    acc.update_final_hidden(torch.zeros_like(second))
+    extra = acc.summary(vocab)
+    assert extra["zero_final_hidden_states"] == extra["final_hidden_pairs"] == 1
+    assert extra["final_hidden_pair_cosine"] == geometry["final_hidden_pair_cosine"]
+
+
+def test_degenerate_l0_has_no_principal_angle():
+    _, vocab = probe.vocab_baseline(torch.eye(5))
+    acc = probe.L0HiddenAccumulator(5, "cpu")
+    for _ in range(2):
+        acc.update(torch.ones(1, 5))
+        assert acc.summary(vocab)["subspace_angle_mean_vs_vocab"] is None
+    acc.update(torch.eye(5))
+    assert_close(acc.summary(vocab)["subspace_angle_mean_vs_vocab"], 0.0)
+
+
+class TinyBackend(TinyGeometryBackend):
+    def encode(self, texts, order, core, cache, ratio):
+        history = super().encode(texts, order, core, cache, ratio)
+        counts = history.metadata["session_encoder_tokens"]
+        history.metadata["encoder_tokens"] = sum(counts.values())
+        return history
+
+
+@pytest.fixture(scope="module")
+@torch.inference_mode()
+def artifacts(tmp_path_factory):
+    path = tmp_path_factory.mktemp("exp7p")
+    ids = ["a", "b", "a_abs"]
+    kind = "single-session-user"
+    entries, oracle, full = {}, [], []
+    for q in ids:
+        sessions = [(str(j), f"2023/04/0{j + 1}", "shared" if j == 1 else f"session {q} {j}")
+                    for j in range(6)]
+        answer = [] if q.endswith("_abs") else ["0"]
+        oracle.append(row(q, kind, sessions[:1], answer))
+        full.append(row(q, kind, sessions, answer))
+        entries[q] = {"core": [0], "distractors": list(range(1, 6)), "question_type": kind}
+    write_rows(path / "longmemeval_oracle.json", oracle)
+    write_rows(path / "longmemeval_s_cleaned.json", full)
+    alignment, pools = write_question_pool(path, "tiny", ids[:2], entries, ids[2:])
+    root = path / "output"
+    backend = TinyBackend("icae")
+    projection = backend.decoder.model.layers[0].self_attn.v_proj
+    prefills = []
+
+    def capture(_, args, output):
+        if output.ndim == 3:
+            prefills.append(output[0].view(output.size(1), 2, 8).double())
+
+    with pytest.MonkeyPatch.context() as patch, projection.register_forward_hook(capture):
+        patch.setenv("CUDA_VISIBLE_DEVICES", "0")
+        patch.setattr(run, "load_backend", lambda *_: backend)
+        run.main(["--method", "icae", "--model-path", "model", "--checkpoint", "tiny",
+                  "--alignment", str(alignment), "--pools-dir", str(pools),
+                  "--benchmark-data", str(path), "--output-root", str(root)])
+    # 按题依次预填 D=0、full、text。对 a 的 full 用另一折 b 拟合，跳过共有会话。
+    assert len(prefills) == 9
+    raw = prefills[1][5:]
+    axis = F.normalize(prefills[4][8:].mean(0), dim=-1)
+    residual = raw - (raw * axis).sum(-1, keepdim=True) * axis
+    expected = residual.mean(0).norm(dim=-1) / raw.norm(dim=-1).mean(0)
+    first = next(root.rglob("s_dall_full/records.jsonl")).read_text().splitlines()[0]
+    assert_close(strict_json(first)["layers"][0]["regions"][DI]["v_r_bias_debias_mean"],
+                 expected.mean())
+    summarize.summarize(root)
+    return root
+
+
+def test_oos_and_paired_summary(artifacts):
+    directory = next(artifacts.rglob("done.json")).parent
+    plan = strict_json((directory / "plan.json").read_text())
+    assert plan["folds"] == [["a", "a_abs"], ["b"]]
+    assert strict_json((directory / "done.json").read_text())["records"] == 9
+    summary = strict_json((artifacts / "report/summary.json").read_text())
+    assert "同题配对" in (artifacts / "report/report.md").read_text()
+    records = {}
+    for key, item in summary["conditions"].items():
+        path = artifacts / key
+        assert strict_json((path / "condition.json").read_text()) == item["condition"]
+        rows = list(map(strict_json, (path / "records.jsonl").read_text().splitlines()))
+        records[key] = {r["question_id"]: r["layers"] for r in rows}
+        stats = item["cohorts"]["all"]
+        assert stats["final_hidden_pairs"] == 3 and stats["final_hidden_pair_cosine"] is not None
+        assert item["cohorts"]["guard"]["final_hidden_pair_cosine"] is None
+        for layer in stats["layers"]:
+            assert all(f"{k}_{r}" in layer for k in REGIONAL for r in REGIONS)
+        if item["condition"]["distractors"] == "all":
+            assert all(r["oos_excluded_sessions"] == [1] for r in rows)
+            fields = ("v_r_bias_debias_mean", "head_lse_bias_only",
+                      "head_mean_logit_bias_only", "top10_bias_logit")
+            assert all(layer["regions"][DI][k] is not None
+                       for r in rows for layer in r["layers"] for k in fields)
+            assert stats["max_q_norm_rel_step"] is not None
+            assert all(stats["layers"][0][name] is not None for name in summarize.CONCENTRATION)
+
+    serialized = json.dumps([records, summary], allow_nan=False)
+    for key in ("c1", "c5", "delta_lse_drop10", "n_eff", "q_norm_step_ratio"):
+        assert f'"{key}":' not in serialized
+    assert {p["contrast"] for p in summary["paired"]} == {"full_minus_text", "dall_minus_d0"}
+    for pair in summary["paired"]:
+        target, ref = records[pair["target"]], records[pair["baseline"]]
+        for i, layer in enumerate(pair["cohorts"]["all"]["layers"]):
+            for k in ("q_norm", "post_o_norm_all"):
+                delta = fmean(target[q][i][k] - ref[q][i][k] for q in target)
+                assert layer[k] == pytest.approx(delta)
+
+
+def test_dashboard_has_no_magic_expressions():
+    tree = ast.parse(Path(dashboard.__file__).read_text())
+    docs = {n.body[0] for n in ast.walk(tree)
+            if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and ast.get_docstring(n) is not None}
+    assert not [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Expr) and n not in docs
+                and not isinstance(n.value, (ast.Call, ast.Yield, ast.YieldFrom))]
+
+
+def test_dashboard_views(artifacts):
+    app = AppTest.from_string(
+        f"from {dashboard.__name__} import main\nmain(['--input-root', {str(artifacts)!r}])"
+    ).run()
+    assert not app.exception and len(dashboard.VIEWS) == 4
+    cards = [e for e in app.sidebar if e.type == "flex_container" and e.proto.flex_container.border]
+    assert len(cards) == 6
+    for view in dashboard.VIEWS:
+        app.sidebar.radio[0].set_value(view).run()
+        assert not app.exception
+        assert any(e.type == "flex_container" and e.proto.flex_container.border for e in app.main)
+        specs = [json.loads(e.proto.spec) for e in app.main if e.type == "vega_lite_chart"]
+        assert specs
+        for spec in specs:
+            assert spec["description"] and spec["config"]["view"]["stroke"] is None
