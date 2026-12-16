@@ -1,4 +1,4 @@
-"""独立评估 Stage 0、A、B 的零展开、真值展开和自主循环问答。"""
+"""独立评估 Stage 0、A、B、C 的零展开与真值展开问答，B、C 另评自主展开。"""
 
 import argparse
 from collections.abc import Sequence
@@ -40,6 +40,7 @@ from .judge import VIEW_ORDER, score_qa_run
 MAX_CONTEXT_TOKENS = 32768
 FULL_CONTEXT_CHUNK_TOKENS = 512
 DISPERSION_RATIO = 0.9
+_ADAPTIVE_STAGES = ("stage_b", "stage_c")
 
 
 def default_qa_output_id(data_path: str | Path) -> str:
@@ -131,7 +132,7 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
     coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
     eos_ids = model._stop_token_ids()
     stage = model.config.stage
-    if stage == "stage_b":
+    if stage in _ADAPTIVE_STAGES:
         # 自主决策只看上下文和问题。真值展开最后执行，避免提前填入原文 KV。
         inputs = [
             {key: sample[key] for key in ("chunks", "system_ids", "question_ids")}
@@ -176,7 +177,7 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens):
             "zero_expand_ecr": _qa_ecr(sample, set(), model.config),
             "gold_expand_ecr": _qa_ecr(sample, evidence, model.config),
         }
-        if stage == "stage_b":
+        if stage in _ADAPTIVE_STAGES:
             result = adaptive[k]
             detail.update(_score_prediction(
                 tokenizer, references, result["token_ids"], result["logps"], result["margins"],
@@ -204,7 +205,7 @@ def _summarize_qa(rows, config):
             key = f"{view}_{metric}"
             if key in rows[0]:
                 summary[key] = mean(rows, key)
-    if config.stage == "stage_b":
+    if config.stage in _ADAPTIVE_STAGES:
         for metric in ("evidence_recall", "evidence_precision", "all_evidence_recall"):
             key = f"adaptive_expand_{metric}"
             summary[key] = mean(rows, key)
@@ -236,7 +237,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         raise ValueError(f"no QA samples in {data_path}")
     first_row = _normalize_qa_row(first_row)
     model, tokenizer, config, step = load_eval_model(
-        checkpoint, device, allowed_stages=("stage0", "stage_a", "stage_b"),
+        checkpoint, device, allowed_stages=("stage0", "stage_a", *_ADAPTIVE_STAGES),
     )
     read_mode = "causal" if config.stage == "stage0" else "block_prefill"
     indexed_rows = enumerate(chain((first_row,), rows))
@@ -304,8 +305,10 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "batch_size": args.batch_size,
         "read_mode": read_mode,
     })
-    if config.stage == "stage_b":
+    if config.stage in _ADAPTIVE_STAGES:
         summary["config"]["expansion"] = asdict(config.model.expansion)
+    if config.stage == "stage_c":
+        summary["config"]["attribution_control"] = config.training.objective.attribution_control
     summary.update(summarize_qa_groups(results, partial(_summarize_qa, config=config)))
 
     with atomic_output(output / "details.jsonl") as stream:
@@ -321,7 +324,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
             stream.write(f"参考\n\n<pre>{escape(references)}</pre>\n\n")
             stream.write(f"零展开生成\n\n<pre>{escape(row['zero_expand_prediction'])}</pre>\n\n")
             stream.write(f"真值展开生成\n\n<pre>{escape(row['gold_expand_prediction'])}</pre>\n\n")
-            if config.stage == "stage_b":
+            if config.stage in _ADAPTIVE_STAGES:
                 stream.write(f"自主展开生成\n\n<pre>{escape(row['adaptive_expand_prediction'])}</pre>\n\n")
                 trace = " → ".join(str(list(step)) for step in row["adaptive_expand_expansions"])
                 stream.write(f"证据块 {row['evidence_chunks']}，自主展开 {trace or '无'}（块号从 0 起）\n\n")

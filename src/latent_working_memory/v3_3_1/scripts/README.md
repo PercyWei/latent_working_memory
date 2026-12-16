@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261214 16:45:18 Asia/Shanghai
+最后修订时间：20261216 14:43:03 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -22,7 +22,7 @@
 | `prepare_ecot.sh` | `preparation.ecot` | 生成并校验显式动作轨迹，供 Stage B-Explicit 的 E-CoT 分支使用 |
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
-| `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
+| `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
 
@@ -283,7 +283,7 @@ LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用�
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
-本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
+本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
 扫描默认根目录时，看板也会读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下的[同题 Full Context 基线](../../full_context/README.md#4-musique-ans)。原版（`official`）对应 `musique_dev`，扩长版（`v331-ext`）对应 `musique-dev-ext`。看板按评估配置识别 seed 42、生成上限为 32 或 128 tokens 的结果。两档默认全选，图例在 Stage 0 前共用一行，32 用浅灰、128 用深灰。全文 ECR 为 1×，多 checkpoint 趋势图中以水平线显示，逐题区并排展示两档回答和 Judge 判定。
 
@@ -448,9 +448,9 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.7 独立 QA 评估
 
-`eval_qa.sh` 对 Stage 0、A、B 均执行零展开和真值展开，同题共享分块、粗表示和问题提示。Stage B 额外运行自主循环。
+`eval_qa.sh` 对 Stage 0、A、B、C 均执行零展开和真值展开，同题共享分块、粗表示和问题提示。Stage B 和 C 额外运行自主循环。Stage C 使用自身 checkpoint 的写入端、读取端与控制器，Dense Soft 和 Dense Hard 均按实际硬选择展开，真值展开最后执行。
 
-Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时用原文 token 原位替换证据块，沿用预训练的交错格式，每段连续粗块按 `wrap_memory` 配置添加一对记忆边界。Stage A 和 B 使用 `block_prefill` 与 decoder LoRA。跨阶段的分数差异同时包含读取方式与训练的影响。
+Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时用原文 token 原位替换证据块，沿用预训练的交错格式，每段连续粗块按 `wrap_memory` 配置添加一对记忆边界。Stage A、B、C 使用 `block_prefill` 与 decoder LoRA。跨阶段的分数差异同时包含读取方式与训练的影响。
 
 | 模式 | 读取方式 |
 | --- | --- |
@@ -461,15 +461,19 @@ Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时�
 - **原版 `musique_dev`** 采用[公共 MuSiQue 协议](../../../../benchmarks/musique/README.md#评估约定)，全部候选按官方顺序拼接，分块前不筛选、不重排。超出正文预算时直接报错。分块完成后才映射真值证据，用于真值展开和指标计算。
 - **扩长版 `musique-dev-ext`** 保留支撑段优先的选段和证据分散策略，按配置种子加题目原始序号确定段落排列。
 
-以下示例对原始和扩长的 MuSiQue 各评估完整 2,417 题。上下文预算为 32,768 token，答案最多生成 32 个 token。`--batch-size` 按单卡计，长上下文需要为原文块和批内最长混合视图的 KV 预留显存。
+训练暂停或结束后，可对该运行的 checkpoint 启动独立评估。以下示例对 Stage C 的两组第 800 步 checkpoint 分别评估 MuSiQue 原版与扩长版，每版 2,417 题。上下文预算为 32,768 token，答案最多生成 32 个 token。`--batch-size` 按单卡计，长上下文需要为原文块和批内最长混合视图的 KV 预留显存。
 
 ```bash
-ckpt=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_20261211/train/checkpoints/global_step_1600
-for data in data/benchmarks/musique/musique_ans_v1.0_dev.jsonl data/v3-3-1/musique-dev-ext/dev.jsonl; do
-  CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
-    --checkpoint "$ckpt" --data "$data" --batch-size 8
+for control in dense dense-hard; do
+  run="artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_sft_20261214"
+  for data in data/benchmarks/musique/musique_ans_v1.0_dev.jsonl data/v3-3-1/musique-dev-ext/dev.jsonl; do
+    CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
+      --checkpoint "$run/train/checkpoints/global_step_800" --data "$data" --batch-size 8
+  done
 done
 ```
+
+结果分别写入各运行的 `eval/global_step_800/{musique_dev,musique-dev-ext}/`。Stage C 的 `summary.json` 在 `config.attribution_control` 中记录训练设置，Dense Soft 为 `dense`，Dense Hard 为 `dense_hard`。评估 Stage B 时将 `--checkpoint` 指向对应运行的 `train/checkpoints/global_step_1600`，其余参数相同。
 
 每批结果写入 `details.rank<N>.jsonl`。全部进程完成后，按输入顺序合并为 `details.jsonl`。其中 `evidence_chunks` 为真值块，`adaptive_expand_expansions` 按轮记录新增块号，从 0 编号，空数组表示零轮作答。汇总按总体、来源和 MuSiQue 题目 ID 的 2/3/4 跳分组。看板把三种回答并列展示，分跳与路由诊断共用一张表。
 

@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261214 16:44:40 Asia/Shanghai
+最后修订时间：20261216 14:43:03 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -16,7 +16,7 @@
 | `losses.py`、`engine.py` | 监督损失、粗向量有效秩与块间相似度、verl 优化器、Stage C 全块直接反传与 GradCache 选块重算、分布式梯度归约与 checkpoint。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、写入端梯度诊断、SwanLab 和本地逐步指标。 |
-| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
@@ -112,7 +112,9 @@ QA 分项共用同一次前向，固定使用完整梯度选出的证据块和�
 
 ## 推理与计量
 
-独立 QA 评估在 Stage 0、A、B 均包含零展开与真值展开。Stage 0 将粗表示、展开的证据原文和 ChatML 拼成单一因果前缀，使用冻结的基座解码。Stage A 起使用 Block Attention 预填和 decoder LoRA。Stage B 再增加自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。详情见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
+独立 QA 评估在 Stage 0、A、B、C 均包含零展开与真值展开。Stage 0 将粗表示、展开的证据原文和 ChatML 拼成单一因果前缀，使用冻结的基座解码。Stage A 起使用 Block Attention 预填和 decoder LoRA。
+
+Stage B 和 C 还评估自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。Stage C 的 Dense Soft 和 Dense Hard 均使用各自 checkpoint 的路由器和停机头做硬决策，Soft Gate 仅用于训练。两种 MuSiQue 输入及评分方式见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
 
 ```python
 import torch
