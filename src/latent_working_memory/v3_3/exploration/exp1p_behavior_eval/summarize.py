@@ -61,15 +61,18 @@ def _load_records(directory, condition, expected):
 
 
 def _point(row):
+    semantic = row["semantic_refusal"]
+    template = row["template_refusal"]
     return {
         "judge_accuracy": row["judge_correct"],
-        "semantic_refusal_rate": row["semantic_refusal"],
-        "template_refusal_rate": row["template_refusal"],
+        "semantic_refusal_rate": semantic,
+        "template_refusal_rate": template,
+        "template_in_semantic_refusal_rate": (semantic and template) if semantic is not None else None,
+        "non_template_refusal_rate": (semantic and not template) if semantic is not None else None,
         "first_eos_rate": row["first_eos"],
         "repetition_rate": row["budget_repetition"],
         "abnormal_rate": row["first_eos"] or row["budget_repetition"],
         "max_new_tokens_rate": row["stop_reason"] == "max_new_tokens",
-        "budget_exceeds_window_rate": row["budget_exceeds_window"],
         "actual_exceeds_window_rate": row["actual_exceeds_window"],
         "extra_score": row.get("extra_score"),
         **{k: row[k] for k in ("delta_eos", "token_f1", "distinct_trigram_ratio",
@@ -98,7 +101,6 @@ def _cohort(rows, points):
     return {
         **_stats(points),
         "stop_reasons": dict(Counter(row["stop_reason"] for row in rows)),
-        "budget_exceeds_window": sum(r["budget_exceeds_window"] for r in rows),
         "actual_exceeds_window": sum(r["actual_exceeds_window"] for r in rows),
         "region_tokens": {k: fmean(r["region_tokens"][k] for r in rows) for k in REGIONS},
         "slice_fidelity": {k: _mean(f[k] for f in fidelity) for k in FIDELITY} if fidelity else None,
@@ -194,7 +196,7 @@ def _report(result):
         lines.extend(("", "尚无已完成的运行。"))
     else:
         headers = ["题群", "题数", "准确率", "语义拒答率", "模板拒答率", "异常率", "首步 EOS 率",
-                   "预算复读率", "EOS 余量", "Token F1"]
+                   "复读率", "EOS 余量", "Token F1"]
 
         def behavior(group, s):
             return [group, s["samples"], f"{_fmt(s['judge_accuracy'])} ({s['judged_samples']})",
@@ -204,11 +206,11 @@ def _report(result):
 
         _table(lines, "生成行为", ["条件", *headers],
                ([key, *behavior(group, s)] for key, group, s in rows))
-        _table(lines, "平均长度与超窗题数",
-               ["条件", "题群", "编码", "历史", "软槽", "有效压缩比", "读端", "生成", "预算超窗", "实际超窗"],
+        _table(lines, "平均长度与实际超窗",
+               ["条件", "题群", "编码", "历史", "软槽", "有效压缩比", "读端", "生成", "实际超窗"],
                ([key, group, *[_fmt(s[k]) for k in ("encoder_tokens", "history_tokens", "soft_tokens",
                     "effective_compression_ratio", "reader_tokens", "generated_tokens")],
-                 s["budget_exceeds_window"], s["actual_exceeds_window"]] for key, group, s in rows))
+                 s["actual_exceeds_window"]] for key, group, s in rows))
         slices = [(key, group, s["slice_fidelity"]) for key, group, s in rows if s["slice_fidelity"]]
         if slices:
             _table(lines, "证据切片保真度", ["条件", "题群", *FIDELITY.values()],

@@ -4,6 +4,7 @@ import ast
 import json
 from pathlib import Path
 
+from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 import torch
@@ -44,30 +45,35 @@ IDS = ["z", "a", "a_abs"]
 CONDITIONS = ("s_d0_full", "s_dall_full", "s_dall_text")
 
 
-@pytest.fixture
-def generated(tmp_path, monkeypatch):
-    kind = "single-session-user"
+def _generation_args(tmp_path, monkeypatch, noise_count):
+    kinds = {q: "single-session-assistant" if q == "z" else "single-session-user" for q in IDS}
     core = ("evidence", "2023/04/03", "A detail.")
-    noise = ("other", "2023/04/01", "Ω Unrelated detail.")
-    for source, sessions in (("oracle", [core]), ("s_cleaned", [noise, core])):
-        rows = [dict(row(q, kind, sessions, [] if q.endswith("_abs") else ["evidence"]),
+    noise = [(f"other{i}", f"2023/04/{i + 1:02d}", "Ω Unrelated detail.") for i in range(noise_count)]
+    for source, sessions in (("oracle", [core]), ("s_cleaned", [*noise, core])):
+        rows = [dict(row(q, kinds[q], sessions, [] if q.endswith("_abs") else ["evidence"]),
                      question=f"Which detail for {q}?") for q in IDS]
         write_json(tmp_path / f"longmemeval_{source}.json", rows)
+    indices = {"core": [noise_count], "distractors": list(range(noise_count))}
     alignment, pools = write_question_pool(
         tmp_path, "tiny", IDS[:2],
-        {q: {"core": [1], "distractors": [0], "question_type": kind} for q in IDS}, IDS[2:],
+        {q: {**indices, "question_type": kinds[q]} for q in IDS}, IDS[2:],
     )
     checkpoint = tmp_path / "tiny"
     checkpoint.mkdir()
     write_json(checkpoint / "model_config.json", {"compression_ratio": 8})
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(run, "load_backend", lambda *args: LCLMBackend(tiny_adapter("compressed")))
-    root = tmp_path / "exp1p"
-    directory = run.main([
+    return [
         "--method", "lclm", "--checkpoint", str(checkpoint), "--benchmark-data", str(tmp_path),
-        "--alignment", str(alignment), "--pools-dir", str(pools), "--output-root", str(root),
+        "--alignment", str(alignment), "--pools-dir", str(pools), "--output-root", str(tmp_path / "exp1p"),
         "--max-new-tokens", "4", "--chunk-size", "7",
-    ])
+    ]
+
+
+@pytest.fixture
+def generated(tmp_path, monkeypatch):
+    root = tmp_path / "exp1p"
+    directory = run.main(_generation_args(tmp_path, monkeypatch, 1))
     assert directory == root / "longmemeval/lclm/tiny/cr8_s"
     return root, directory
 
@@ -96,6 +102,8 @@ def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch)
         stats = raw["conditions"][str(path.relative_to(root))]["cohorts"]
         assert {k: v["samples"] for k, v in stats.items()} == {"all": 3, "answerable": 2, "guard": 1}
         assert stats["all"]["judge_accuracy"] is stats["all"]["semantic_refusal_rate"] is None
+        assert stats["all"]["template_in_semantic_refusal_rate"] is None
+        assert stats["all"]["non_template_refusal_rate"] is None
         abnormal = sum(r["first_eos"] or r["budget_repetition"] for r in records)
         assert stats["all"]["abnormal_rate"] == abnormal / 3
         for r in records:
@@ -135,6 +143,7 @@ def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch)
     assert pairs["dall_minus_d0"]["all"]["judge_accuracy"] == -2 / 3
     assert pairs["dall_minus_d0"]["answerable"]["judge_accuracy"] == -0.5
     assert pairs["full_minus_text"]["guard"]["semantic_refusal_rate"] == -1
+    assert pairs["full_minus_text"]["guard"]["non_template_refusal_rate"] == -1
     assert pairs["full_minus_text"]["all"]["judge_accuracy"] == -1 / 3
 
     details = directory / "s_dall_text/details.jsonl"
@@ -153,6 +162,27 @@ def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch)
             summarize.collect(root)
 
 
+def test_refusal_split(generated):
+    _, directory = generated
+    record = _rows(directory / "s_d0_full/records.jsonl")[0]
+    for semantic in (True, False):
+        for template in (True, False):
+            point = summarize._point({**record, "judge_correct": False, "semantic_refusal": semantic,
+                                      "template_refusal": template})
+            tmpl = point["template_in_semantic_refusal_rate"]
+            non_tmpl = point["non_template_refusal_rate"]
+            assert tmpl + non_tmpl == point["semantic_refusal_rate"] == semantic
+            assert tmpl == (semantic and template)
+
+
+@pytest.mark.parametrize("levels,series,expected", [
+    (4, 2, 4), (3, 3, 2), (5, 1, 2), (1, 5, 2), (4, 5, 2), (7, 3, 1), (9, 1, 1), (1, 11, 1),
+])
+def test_charts_per_row(levels, series, expected):
+    entries = {(d, r): {"run": r, "option": (d, "full")} for d in range(levels) for r in range(series)}
+    assert dashboard._charts_per_row(entries) == expected
+
+
 def test_dashboard_has_no_magic_expressions():
     tree = ast.parse(Path(dashboard.__file__).read_text())
     docs = {n.body[0] for n in ast.walk(tree)
@@ -162,31 +192,129 @@ def test_dashboard_has_no_magic_expressions():
                 and not isinstance(n.value, (ast.Call, ast.Yield, ast.YieldFrom))]
 
 
-def test_dashboard_views(generated):
-    root, directory = generated
-    app = AppTest.from_string(
+def _dashboard(root):
+    return AppTest.from_string(
         f"from {dashboard.__name__} import main\nmain(['--input-root', {str(root)!r}])"
     ).run()
+
+
+def test_dashboard_views(generated):
+    root, directory = generated
+    app = _dashboard(root)
 
     def sections(*expected):
         assert not app.exception
         cards = [e for e in app.main.children.values()
                  if e.type == "flex_container" and e.proto.flex_container.border]
         assert [card.subheader[0].value for card in cards] == list(expected)
-        for chart in app.main.get("vega_lite_chart"):
-            spec = json.loads(chart.proto.spec)
-            assert spec["description"] and spec["config"]["view"]["stroke"] is None
 
-    sections("条件汇总", "退化对比", "同题配对差值")
-    assert len(app.main.dataframe) == 2 and app.main.get("vega_lite_chart")
-    app.sidebar.radio[0].set_value("干扰梯度曲线").run()
-    sections("生成行为", "评分与拒答", "长度与超窗")
-    assert len(app.main.get("vega_lite_chart")) >= 3
+    assert app.sidebar.radio[0].options == ["总览与指标对比", "逐题回答对照"]
+    sections("任务表现与拒答", "异常与退化行为", "长度统计", "条件汇总", "同题配对差值")
+    assert len(app.main.dataframe) == 2 and not app.main.radio and not app.main.warning
+    charts = app.main.get("vega_lite_chart")
+    titles = [m.value.strip("*") for m in app.main.markdown]
+    assert len(charts) == len(titles) == 9
+    assert titles[:3] == ["Token F1", "拒答率（可答题）", "拒答率（不可答题）"]
+    for table in app.main.dataframe:
+        assert list(table.value.columns[5:13]) == [titles[0], "模板拒答率", *titles[3:]]
+        assert "实际超窗率" not in table.value.columns
+    for i, chart in enumerate(charts):
+        spec = json.loads(chart.proto.spec)
+        assert spec["description"] and spec["config"]["view"]["stroke"] is None
+        plot, legend = spec["layer"]
+        expected_height = 250 if i >= 7 else 240
+        assert spec["height"] == expected_height
+        assert {"type": "bar"} in [layer["mark"] for layer in plot["layer"]]
+        assert plot["layer"][-2]["mark"]["yOffset"] < 0
+        assert plot["layer"][-1]["mark"]["text"] == "0"
+        cells = legend["data"]["values"]
+        assert [c["序列"] for c in cells] == ["LCLM cr8 · s · full", "LCLM cr8 · s · text"]
+        assert cells[0]["_legend_tiers"][-1]["x1"] <= 1
+        if i in (1, 2):
+            enc = plot["layer"][0]["encoding"]
+            assert (enc["y"]["field"], enc["y2"]["field"]) == ("y1", "y0")
+            assert enc["fillOpacity"]["condition"]["value"] == 0.32
+            assert enc["stroke"] == enc["color"] and enc["strokeWidth"]["condition"]["value"] == 1.2
+        if "delta_eos" in spec["description"]:
+            assert plot["layer"][0]["encoding"]["y"]["datum"] == 0
     app.sidebar.radio[1].set_value("guard").run()
+    assert [m.value.strip("*") for m in app.main.markdown] == titles
     app.sidebar.radio[0].set_value("逐题回答对照").run()
     sections("题目与参考答案", "回答对照")
-    assert app.main.selectbox[0].options == ["a_abs"]
+    assert app.main.selectbox[-1].options == ["a_abs · [单会话·用户] · Which detail for a_abs?"]
+    assert app.main.selectbox[1].options == ["全部", "首步 EOS", "复读", "模板拒答", "判错", "判对"]
     assert [c.value for c in app.main.code] == [
         _rows(directory / name / "predictions.jsonl")[-1]["hypothesis"] or "〈空回答〉"
         for name in CONDITIONS
     ]
+    app.sidebar.radio[1].set_value("all").run()
+    app.main.selectbox[0].set_value("single-session-user").run()
+    assert len(app.main.selectbox[-1].options) == 2
+    app.main.text_input[0].set_value(" FOR A? ").run()
+    assert app.main.selectbox[-1].value == "a" and len(app.main.code) == 3
+    app.main.text_input[0].set_value("z").run()
+    assert not app.exception and app.main.info and not app.main.code
+
+
+def test_dashboard_single_series_refusals(tmp_path, monkeypatch):
+    path = run.main([*_generation_args(tmp_path, monkeypatch, 1), "--levels", "0"]) / "s_d0_full"
+    records, predictions = _rows(path / "records.jsonl"), _rows(path / "predictions.jsonl")
+    for i in (0, 2):
+        records[i].update(template_refusal=True, hypothesis="No information available")
+        predictions[i]["hypothesis"] = records[i]["hypothesis"]
+    records[0]["actual_exceeds_window"] = True
+    write_jsonl(path / "records.jsonl", records)
+    write_jsonl(path / "predictions.jsonl", predictions)
+    write_jsonl(path / "details.jsonl", [
+        {**r, "autoeval_label": {"model": judge.JUDGE_MODEL, "label": False},
+         "refusal_label": {"label": True}} for r in predictions[:2]
+    ])
+    app = _dashboard(tmp_path / "exp1p")
+    assert not app.exception and len(app.main.warning) == 1
+    assert list(app.main.dataframe[0].value.columns[7:10]) == ["拒答率", "模板拒答率", "非模板拒答率"]
+    assert "实际超窗率" in app.main.dataframe[0].value.columns
+    for chart, cohort, spans in zip(app.main.get("vega_lite_chart")[2:4], ("可答题", "不可答题"),
+                                    ([(0, 0.5), (0.5, 1)], [(0, 1)]), strict=True):
+        spec = json.loads(chart.proto.spec)
+        assert f"拒答率（{cohort}）" in spec["description"] and spec["config"]["view"]["stroke"] is None
+        enc = spec["layer"][0]["encoding"]
+        assert (enc["y"]["field"], enc["y2"]["field"]) == ("y1", "y0")
+        assert enc["color"]["field"] == "拒答构成"
+        assert enc["color"]["scale"]["range"] == ["#2b6cb0", "#ed8936"]
+        rows = open_stream(chart.proto.datasets[0].data.data).read_all().to_pylist()
+        assert [(r["y0"], r["y1"]) for r in rows] == spans
+        assert [r["拒答构成"] for r in rows] == ["模板拒答", "非模板拒答"][:len(spans)]
+
+
+def test_dashboard_lines_and_disagreement(tmp_path, monkeypatch):
+    args = _generation_args(tmp_path, monkeypatch, 2)
+    for source in ("s", "oracle"):
+        path = run.main([*args, "--source", source, "--levels", "0", "2", "all", "--no-text"])
+        condition = path / f"{source}_d2_full"
+        write_jsonl(condition / "details.jsonl", [
+            {**r, "autoeval_label": {"model": judge.JUDGE_MODEL, "label": source == "s" or i == 0},
+             "refusal_label": {"label": source == "oracle"}}
+            for i, r in enumerate(_rows(condition / "predictions.jsonl")[:2])
+        ])
+    app = _dashboard(tmp_path / "exp1p")
+    assert not app.exception and app.main.radio[0].value == "分组柱状图"
+    app.main.radio[0].set_value("折线图").run()
+    charts = app.main.get("vega_lite_chart")
+    assert len(charts) == 10
+    for i, chart in enumerate(charts):
+        spec = json.loads(chart.proto.spec)
+        assert spec["description"] and spec["config"]["view"]["stroke"] is None
+        plot, legend = spec["layer"]
+        if i in (2, 3):
+            assert plot["layer"][0]["mark"]["type"] == "bar"
+            assert plot["layer"][0]["encoding"]["y2"]["field"] == "y0"
+        else:
+            assert plot["layer"][-1]["mark"]["type"] == "line"
+        assert [c["序列"] for c in legend["data"]["values"]] == ["LCLM cr8 · oracle", "LCLM cr8 · s"]
+    app.sidebar.radio[0].set_value("逐题回答对照").run()
+    app.main.selectbox[1].set_value("判错").run()
+    assert app.main.selectbox[-1].options == ["a · [单会话·用户] · Which detail for a?"]
+    app.main.selectbox[1].set_value("存在分歧").run()
+    assert not app.exception and app.main.selectbox[-1].value == "a" and len(app.main.code) == 6
+    labels = " ".join(m.value for m in app.main.markdown)
+    assert ":green[正确]" in labels and ":red[错误]" in labels and "语义拒答" in labels
