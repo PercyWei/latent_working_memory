@@ -418,9 +418,9 @@ def _bars(charts):
         *references, bar, cap, zero_label = plot["layer"]
         assert bar["mark"] == {"type": "bar"}
         assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
-        assert [param["name"] for param in legend["layer"][-1]["params"]] == [
-            "legend_hover", "legend_hidden",
-        ]
+        main, pin = legend["layer"][-2:]
+        assert [p["name"] for p in main["params"]] == ["legend_hover", "legend_hidden"]
+        assert [p["name"] for p in pin["params"]] == ["legend_pin_hover", "legend_pinned"]
         assert {
             "type": "point", "shape": "square", "xOffset": 14, "filled": True,
             "size": 70, "tooltip": None,
@@ -478,9 +478,9 @@ def _lines(app):
         encoding = line["encoding"]
         color = encoding["color"]["scale"]
         dash = encoding["strokeDash"]["scale"]
-        assert [param["name"] for param in legend["layer"][-1]["params"]] == [
-            "legend_hover", "legend_hidden",
-        ]
+        main, pin = legend["layer"][-2:]
+        assert [p["name"] for p in main["params"]] == ["legend_hover", "legend_hidden"]
+        assert [p["name"] for p in pin["params"]] == ["legend_pin_hover", "legend_pinned"]
         field = encoding["color"]["field"]
         points = [(row[field], row[encoding["x"]["field"]]) for row in rows]
         assert len(points) == len(set(points))

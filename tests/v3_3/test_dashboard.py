@@ -228,9 +228,9 @@ def test_same_method_checkpoints_in_charts_and_selectors(tmp_path, monkeypatch):
     assert lines == {f"ICAE · {MISTRAL} (cr4)": 0, f"ICAE · {QWEN} (cr4)": 1}
     plot_group, legend_group = line_spec["layer"]
     assert {row["序列"] for row in legend_group["data"]["values"]} == set(lines)
-    assert [param["name"] for param in legend_group["layer"][-1]["params"]] == [
-        "legend_hover", "legend_hidden",
-    ]
+    main, pin = legend_group["layer"][-2:]
+    assert [p["name"] for p in main["params"]] == ["legend_hover", "legend_hidden"]
+    assert [p["name"] for p in pin["params"]] == ["legend_pin_hover", "legend_pinned"]
     assert plot_group["layer"][-1]["mark"]["type"] == "line"
     assert app.dataframe[0].value.set_index("Checkpoint")["基座模型"].to_dict() == models
 

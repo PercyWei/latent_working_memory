@@ -444,7 +444,7 @@ def _macro(entries, data, runs, cohort, layer_range):
             label_visibility="collapsed",
         )
         st.caption(
-            "共享图例与层号高亮：悬停图例突出设置、单击显隐、点击右侧「固」锁定凸显；"
+            "共享图例与层号高亮：悬停图例突出设置、单击显隐、点击右侧图钉锁定凸显；"
             "子图内移动鼠标四图联动高亮对应层。"
         )
         if metric == "注意力质量":

@@ -16,7 +16,12 @@ ROW_GAP = 2
 GROUP_GAP = 6
 LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
-LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0))
+PIN_ICON_PATH = (
+    "M -0.45,-0.80 L 0.45,-0.80 L 0.35,-0.55 L 0.35,-0.10 L 0.65,0.20 L 0.65,0.32 "
+    "L 0.12,0.32 L 0.0,0.88 L -0.12,0.32 L -0.65,0.32 L -0.65,0.20 "
+    "L -0.35,-0.10 L -0.35,-0.55 Z"
+)
+LEGEND_TIERS = ((0, 330.0), (530, 458.0), (710, 638.0), (870, 808.0), (1120, 1058.0))
 GROUPED_BAR_CONFIG = {"bar": {"discreteBandSize": {"band": 1}}}
 
 _CONTAINER_WIDTH_JS = """
@@ -305,19 +310,23 @@ def _linked_pinned_test(series_field: str) -> str:
     return f"{pinned} && !{hidden}"
 
 
-def _linked_series_opacity_expr(series_field: str, dim_opacity: float) -> dict:
+def _visible_pin_transforms(series_field: str) -> list[dict]:
+    return [
+        {"calculate": f"{_linked_pinned_test(series_field)} ? 1 : 0", "as": "_visible_pin"},
+        {"joinaggregate": [{"op": "max", "field": "_visible_pin", "as": "_has_visible_pin"}]},
+    ]
+
+
+def _visible_hover_test(param: str, field_json: str) -> str:
+    values = f"{param}[{field_json}]"
+    hidden = _selection_contains("legend_hidden", field_json, f"{values}[0]")
+    return f"(isDefined({param}) && isDefined({values}) && length({values}) > 0 && !{hidden})"
+
+
+def _series_opacity_expr(series_field: str, dim_opacity: float) -> dict:
     field = json.dumps(series_field, ensure_ascii=False)
-
-    def visible_hover(param):
-        values = f"{param}[{field}]"
-        hidden = _selection_contains("legend_hidden", field, f"{values}[0]")
-        return (
-            f"(isDefined({param}) && isDefined({values}) && length({values}) > 0"
-            f" && !{hidden})"
-        )
-
-    main = visible_hover("legend_hover")
-    pin = visible_hover("legend_pin_hover")
+    main = _visible_hover_test("legend_hover", field)
+    pin = _visible_hover_test("legend_pin_hover", field)
     test = (
         f"(!{main} && !{pin} && !datum._has_visible_pin)"
         f" || ({main} && indexof(legend_hover[{field}], datum[{field}]) >= 0)"
@@ -327,12 +336,15 @@ def _linked_series_opacity_expr(series_field: str, dim_opacity: float) -> dict:
     return {"condition": {"test": test, "value": 1.0}, "value": dim_opacity}
 
 
-def _legend_hitbox(series_field, encoding, hover, toggle, name=None, **offsets):
+_linked_series_opacity_expr = _series_opacity_expr
+
+
+def _legend_hitbox(series_field, encoding, hover, toggle, name, **offsets):
     # 同一 layer 组共享事件作用域，双热区用各自的 mark 名限定事件来源。
-    source = f"@{name}_marks:" if name else ""
+    source = f"@{name}_marks:"
     selection = {"type": "point", "fields": [series_field]}
     return {
-        **({"name": name} if name else {}),
+        "name": name,
         "params": [
             {
                 "name": hover,
@@ -352,7 +364,7 @@ def _legend_hitbox(series_field, encoding, hover, toggle, name=None, **offsets):
     }
 
 
-def _linked_legend_controls(series_field, color, cell, y_swatch):
+def _legend_pin_controls(series_field, color, cell, y_swatch):
     field = json.dumps(series_field, ensure_ascii=False)
     datum = f"datum[{field}]"
     visible = f"!{_selection_contains('legend_hidden', field, datum)}"
@@ -369,32 +381,23 @@ def _linked_legend_controls(series_field, color, cell, y_swatch):
     controls = [
         {
             "mark": {
-                "type": "rect", "xOffset": -24, "x2Offset": -4, "yOffset": 2, "y2Offset": -2,
-                "cornerRadius": 4, "tooltip": None,
-            },
-            "encoding": {
-                **pin_cell,
-                "color": color,
-                "fillOpacity": {
-                    "condition": [
-                        {"test": pinned, "value": 0.90},
-                        {"test": f"{visible} && {pin_hover}", "value": 0.24},
-                        {"test": f"{visible} && {main_hover}", "value": 0.12},
-                    ],
-                    "value": 0,
-                },
-            },
-        },
-        {
-            "mark": {
-                "type": "text", "text": "固", "xOffset": -14, "align": "center",
-                "baseline": "middle", "fontSize": 10, "tooltip": None,
+                "type": "point", "shape": PIN_ICON_PATH, "size": 110, "xOffset": -11,
+                "strokeWidth": 1.3, "opacity": 1, "tooltip": None,
             },
             "encoding": {
                 "x": right,
                 "y": y_swatch,
-                "fill": {"condition": {"test": pinned, "value": "#ffffff"}, "value": "#334155"},
-                "opacity": {
+                "fill": color,
+                "fillOpacity": {
+                    "condition": [
+                        {"test": pinned, "value": 0.95},
+                        {"test": f"{visible} && {pin_hover}", "value": 0.24},
+                        {"test": f"{visible} && {main_hover}", "value": 0.14},
+                    ],
+                    "value": 0,
+                },
+                "stroke": {"condition": {"test": pinned, **color}, "value": "#64748b"},
+                "strokeOpacity": {
                     "condition": [
                         {"test": pinned, "value": 1.0},
                         {"test": f"{visible} && {hover}", "value": 0.9},
@@ -404,11 +407,11 @@ def _linked_legend_controls(series_field, color, cell, y_swatch):
             },
         },
         _legend_hitbox(
-            series_field, cell, "legend_hover", "legend_hidden", "series_hit", x2Offset=-26,
+            series_field, cell, "legend_hover", "legend_hidden", "series_hit", x2Offset=-22,
         ),
         _legend_hitbox(
             series_field, {**pin_cell, "tooltip": {"value": "单击锁定 / 取消凸显"}},
-            "legend_pin_hover", "legend_pinned", "pin_hit", xOffset=-26, x2Offset=-2,
+            "legend_pin_hover", "legend_pinned", "pin_hit", xOffset=-20, x2Offset=-2,
         ),
     ]
     return background, controls
@@ -426,12 +429,17 @@ def _interactive_legend_group(
     linked_width: int | None = None,
 ) -> dict:
     linked = linked_width is not None
-    overhead = ITEM_OVERHEAD_PX + 24.0 if linked else ITEM_OVERHEAD_PX
-    tiers = (
-        (*LEGEND_TIERS[:-1], (LEGEND_TIERS[-1][0], max(LEGEND_TIERS[-1][1], float(linked_width - 16))))
-        if linked
-        else LEGEND_TIERS
-    )
+    overhead = ITEM_OVERHEAD_PX + 18.0
+    tiers = list(LEGEND_TIERS)
+    if linked:
+        active_tier = max(
+            (index for index, (threshold, _) in enumerate(tiers) if linked_width >= threshold),
+            default=0,
+        )
+        # 870px 起，分面图按实测宽度排版，避免中间档位浪费可用空间。
+        threshold, _ = tiers[active_tier]
+        if threshold >= 870:
+            tiers[active_tier] = (threshold, linked_width - 16)
     max_y_extent, legend_rows = _legend_layout(
         domain, max_cols, series_field, legend_groups, legend_min_cols,
         item_overhead_px=overhead, positive_y=linked, tiers=tiers,
@@ -443,11 +451,9 @@ def _interactive_legend_group(
         "scale": {"domain": [0, 1], "nice": False},
     }
     if linked:
-        active_tier = max(
-            (index for index, (threshold, _) in enumerate(tiers) if linked_width >= threshold),
-            default=0,
+        active_y_max = max(
+            (row["_legend_tiers"][active_tier]["y1"] for row in legend_rows), default=20
         )
-        active_y_max = max((row["_legend_tiers"][active_tier]["y1"] for row in legend_rows), default=20)
         legend_height = max(24, active_y_max + 4)
     else:
         legend_height = max(24, max_y_extent - LEGEND_GAP + 4)
@@ -461,16 +467,9 @@ def _interactive_legend_group(
         "y": y_top,
         "y2": {"field": "_legend_y1"},
     }
-    if linked:
-        background, controls = _linked_legend_controls(
-            series_field, series_enc["color"], legend_cell, y_swatch,
-        )
-    else:
-        background = {
-            "condition": {"param": "legend_hover", "empty": False, "value": 0.12},
-            "value": 0,
-        }
-        controls = [_legend_hitbox(series_field, legend_cell, "legend_hover", "legend_hidden")]
+    background, controls = _legend_pin_controls(
+        series_field, series_enc["color"], legend_cell, y_swatch,
+    )
     tier_expr = "0"
     for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
         fallback = f"({tier_expr})" if index > 1 else tier_expr
@@ -556,18 +555,6 @@ def _interactive_legend_group(
     }
 
 
-def _hover_opacity_expr(series_field: str, dim_opacity: float) -> dict:
-    field_json = json.dumps(series_field, ensure_ascii=False)
-    hover_expr = (
-        f"!isDefined(legend_hover) || !isDefined(legend_hover[{field_json}])"
-        f" || length(legend_hover[{field_json}]) == 0"
-        f" || (isDefined(legend_hidden) && isDefined(legend_hidden[{field_json}])"
-        f" && indexof(legend_hidden[{field_json}], legend_hover[{field_json}][0]) >= 0)"
-        f" || indexof(legend_hover[{field_json}], datum[{field_json}]) >= 0"
-    )
-    return {"condition": {"test": hover_expr, "value": 1.0}, "value": dim_opacity}
-
-
 def interactive_line_chart_spec(
     *,
     x: dict,
@@ -586,7 +573,7 @@ def interactive_line_chart_spec(
     legend_min_cols: int = 1,
     legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
-    """生成带响应式图例的折线图，悬停突出序列，单击切换可见性。"""
+    """生成带响应式图例的折线图，支持悬停凸显、单击显隐与图钉锁定。"""
     if not colors:
         raise ValueError("colors must be non-empty")
 
@@ -628,14 +615,23 @@ def interactive_line_chart_spec(
         "x": x,
         "y": y,
         **series_enc,
-        "opacity": _hover_opacity_expr(series_field, dim_opacity),
+        "opacity": _series_opacity_expr(series_field, dim_opacity),
     }
     if tooltip is not None:
         line_encoding["tooltip"] = tooltip
     line_layer = {
         "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
-        "mark": {"type": "line", "point": True, "strokeWidth": stroke_width},
-        "encoding": line_encoding,
+        "mark": {"type": "line", "point": True},
+        "encoding": {
+            **line_encoding,
+            "strokeWidth": {
+                "condition": {
+                    "test": _linked_pinned_test(series_field),
+                    "value": stroke_width + 0.8,
+                },
+                "value": stroke_width,
+            },
+        },
     }
     plot_layers = (
         [reference_rule_layer("y", value) for value in y_references]
@@ -649,11 +645,11 @@ def interactive_line_chart_spec(
             rule_encoding["tooltip"] = [t for t in tooltip if t.get("field") != x.get("field")]
         plot_layers.insert(-1, {
             "data": {"values": list(y_reference_rows)},
-            "transform": line_layer["transform"],
+            "transform": [*_visible_pin_transforms(series_field), *line_layer["transform"]],
             "mark": {"type": "rule", "strokeDash": [4, 4], "strokeWidth": 2},
             "encoding": rule_encoding,
         })
-    plot_group = {"layer": plot_layers}
+    plot_group = {"transform": _visible_pin_transforms(series_field), "layer": plot_layers}
     return {
         "height": height,
         # fit-x 将坐标轴计入 Streamlit 注入的容器宽度。
@@ -739,7 +735,7 @@ def interactive_linked_line_grid_spec(
     visible = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     encoding = {
         "x": x, "y": y, "color": color,
-        "opacity": _linked_series_opacity_expr(series_field, dim_opacity),
+        "opacity": _series_opacity_expr(series_field, dim_opacity),
     }
     line = {
         "transform": visible,
@@ -772,10 +768,7 @@ def interactive_linked_line_grid_spec(
         facet["sort"] = list(panel_order)
     grid = {
         # 分面前在全部序列中判断是否还有可见的锁定项，避免全部隐藏后其余曲线仍变淡。
-        "transform": [
-            {"calculate": f"{pinned} ? 1 : 0", "as": "_visible_pin"},
-            {"joinaggregate": [{"op": "max", "field": "_visible_pin", "as": "_has_visible_pin"}]},
-        ],
+        "transform": _visible_pin_transforms(series_field),
         "facet": facet,
         "columns": columns,
         "spacing": {"row": 18, "column": 24},
@@ -895,7 +888,7 @@ def interactive_bar_chart_spec(
     description: str | None = None,
     legend_groups: Sequence[Sequence[str]] | None = None,
 ) -> dict:
-    """生成带响应式图例的分组柱状图，悬停突出序列，单击切换可见性。"""
+    """生成带响应式图例的分组柱状图，支持悬停凸显、单击显隐与图钉锁定。"""
     if not colors:
         raise ValueError("colors must be non-empty")
 
@@ -916,7 +909,7 @@ def interactive_bar_chart_spec(
         legend_min_cols=legend_min_cols,
     )
     x_offset = grouped_bar_x_offset_encoding({"field": series_field, "type": "nominal", "sort": domain})
-    opacity = _hover_opacity_expr(series_field, dim_opacity)
+    opacity = _series_opacity_expr(series_field, dim_opacity)
     visible_series = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     bar_encoding = {
         "x": grouped_bar_x_encoding(x),
@@ -940,11 +933,12 @@ def interactive_bar_chart_spec(
                 opacity=opacity, tooltip=tooltip, extra_transforms=visible_series,
             )
         )
+    plot_group = {"transform": _visible_pin_transforms(series_field), "layer": plot_layers}
     spec = {
         "height": height,
         "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
         "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
-        "layer": [{"layer": plot_layers}, legend_group],
+        "layer": [plot_group, legend_group],
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     }
     if description is not None:

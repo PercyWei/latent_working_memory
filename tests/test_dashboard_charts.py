@@ -11,6 +11,8 @@ from streamlit.testing.v1 import AppTest
 from latent_working_memory.dashboard_charts import (
     GROUP_GAP,
     GROUPED_BAR_CONFIG,
+    LEGEND_TIERS,
+    PIN_ICON_PATH,
     ROW_GAP,
     _est_text_px,
     _legend_layout,
@@ -82,12 +84,11 @@ def test_interactive_line_chart_legend_layout(vega_lite_schema):
     rows = legend["data"]["values"]
     assert [row["序列"] for row in rows] == list(colors)
     for row, x0 in zip(rows, (0, 0.5), strict=True):
-        assert (
-            row["_legend_tiers"]
-            == [{"lines": [row["序列"]], "x0": x0, "x1": x0 + 0.5, "y0": -32, "y1": -10, "ys": -21}]
-            * 4
-        )
-    hitbox = legend["layer"][-1]["encoding"]
+        cell = {
+            "lines": [row["序列"]], "x0": x0, "x1": x0 + 0.5, "y0": -32, "y1": -10, "ys": -21,
+        }
+        assert row["_legend_tiers"] == [cell] * 5
+    hitbox = legend["layer"][-2]["encoding"]
     assert hitbox["x"]["scale"]["domain"] == [0, 1]
     assert hitbox["y"]["scale"] == {"domain": [-32, 0], "range": [-32, 0], "nice": False}
     assert [hitbox[channel]["field"] for channel in ("x", "x2", "y", "y2")] == [
@@ -97,8 +98,8 @@ def test_interactive_line_chart_legend_layout(vega_lite_schema):
         "_legend_y1",
     ]
     tier_index = (
-        "datum._legend_cw >= 870 ? 3 : "
-        "(datum._legend_cw >= 710 ? 2 : (datum._legend_cw >= 530 ? 1 : 0))"
+        "datum._legend_cw >= 1120 ? 4 : (datum._legend_cw >= 870 ? 3 : "
+        "(datum._legend_cw >= 710 ? 2 : (datum._legend_cw >= 530 ? 1 : 0)))"
     )
     assert legend["transform"] == [
         {
@@ -117,12 +118,26 @@ def test_interactive_line_chart_legend_layout(vega_lite_schema):
     text = legend["layer"][3]
     assert text["mark"]["baseline"] == "top"
     assert text["mark"]["limit"] == {
-        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 34, 40)"
+        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 52, 40)"
     }
     assert text["encoding"]["text"]["field"] == "_legend_lines"
     assert "strokeDash" not in legend["layer"][1]["encoding"]
     assert "strokeDash" not in plot["layer"][-1]["encoding"]
     assert "strokeDash" not in spec["resolve"]["scale"]
+
+
+def test_wide_legend_packs_six_outcomes_in_one_row(vega_lite_schema):
+    labels = ("答对", "错答", "拒答", "复读", "空串", "参考基线")
+    spec = interactive_line_chart_spec(
+        x=X, y=Y, colors=dict.fromkeys(labels, "#4477AA"), series_field="结局", legend_max_cols=6,
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+    assert LEGEND_TIERS[-1] == (1120, 1058.0)
+    rows = spec["layer"][1]["data"]["values"]
+    wide = [row["_legend_tiers"][4] for row in rows]
+    assert [cell["lines"] for cell in wide] == [[label] for label in labels]
+    assert len({cell["y0"] for cell in wide}) == 1
+    assert [(cell["x0"], cell["x1"]) for cell in wide] == [(i / 6, (i + 1) / 6) for i in range(6)]
 
 
 def test_interactive_line_chart_selection_and_references(vega_lite_schema):
@@ -138,6 +153,7 @@ def test_interactive_line_chart_selection_and_references(vega_lite_schema):
         tooltip=tooltip,
         x_references=(2,),
         y_references=(0,),
+        y_reference_rows=[{series_field: "B", "score": 0.5}],
     )
     jsonschema.validate(spec, vega_lite_schema)
 
@@ -148,40 +164,20 @@ def test_interactive_line_chart_selection_and_references(vega_lite_schema):
         "rule",
         "point",
         "text",
+        "point",
+        "rect",
         "rect",
     ]
-    hitbox = legend["layer"][-1]
-    assert hitbox["mark"]["fill"] == "transparent"
-    hover, hidden = hitbox["params"]
-    assert hover == {
-        "name": "legend_hover",
-        "select": {
-            "type": "point",
-            "fields": [series_field],
-            "on": "pointerover",
-            "clear": "pointerout",
-            "toggle": False,
-        },
-    }
-    assert hover["select"]["toggle"] is False
-    assert hidden == {
-        "name": "legend_hidden",
-        "select": {
-            "type": "point",
-            "fields": [series_field],
-            "on": "click",
-            "clear": False,
-            "toggle": "true",
-        },
-    }
-    assert type(hidden["select"]["toggle"]) is str
-    assert hidden["select"]["clear"] is False
+    _assert_pin_controls(legend, series_field)
 
-    y_rule, x_rule, line = plot["layer"]
+    y_rule, x_rule, baseline, line = plot["layer"]
     assert y_rule["encoding"] == {"y": {"datum": 0, "type": "quantitative"}}
     assert x_rule["encoding"] == {"x": {"datum": 2, "type": "quantitative"}}
     assert line["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     encoding = line["encoding"]
+    assert baseline["data"]["values"] == [{series_field: "B", "score": 0.5}]
+    assert baseline["transform"] == [*plot["transform"], *line["transform"]]
+    assert baseline["encoding"]["opacity"] == encoding["opacity"]
     assert encoding["color"]["legend"] is None
     assert encoding["tooltip"] == tooltip
     assert encoding["strokeDash"] == legend["layer"][1]["encoding"]["strokeDash"]
@@ -190,11 +186,24 @@ def test_interactive_line_chart_selection_and_references(vega_lite_schema):
 
     expr = encoding["opacity"]["condition"]["test"]
     field = json.dumps(series_field)
-    assert "!isDefined(legend_hover)" in expr
-    assert f"!isDefined(legend_hover[{field}])" in expr
-    assert f"length(legend_hover[{field}]) == 0" in expr
-    assert f"indexof(legend_hidden[{field}], legend_hover[{field}][0]) >= 0" in expr
-    assert f"indexof(legend_hover[{field}], datum[{field}]) >= 0" in expr
+    for hover in ("legend_hover", "legend_pin_hover"):
+        assert f"isDefined({hover})" in expr
+        assert f"isDefined({hover}[{field}])" in expr
+        assert f"length({hover}[{field}]) > 0" in expr
+        assert f"indexof(legend_hidden[{field}], {hover}[{field}][0]) >= 0" in expr
+        assert f"indexof({hover}[{field}], datum[{field}]) >= 0" in expr
+    assert "!datum._has_visible_pin" in expr
+    assert f"datum._has_visible_pin && indexof(legend_pinned[{field}], datum[{field}]) >= 0" in expr
+    width = encoding["strokeWidth"]
+    assert width["value"] == 2.4 and width["condition"]["value"] == 3.2
+    pinned = width["condition"]["test"]
+    assert f"indexof(legend_pinned[{field}], datum[{field}]) >= 0" in pinned
+    assert f"indexof(legend_hidden[{field}], datum[{field}]) >= 0" in pinned
+    assert "&& !" in pinned
+    assert plot["transform"] == [
+        {"calculate": f"{pinned} ? 1 : 0", "as": "_visible_pin"},
+        {"joinaggregate": [{"op": "max", "field": "_visible_pin", "as": "_has_visible_pin"}]},
+    ]
 
 
 def test_interactive_line_chart_preserves_ordinal_and_log_axes(vega_lite_schema):
@@ -251,34 +260,66 @@ def test_linked_line_grid_legend_and_hitboxes(vega_lite_schema):
     assert min(cell["y0"] for cell in active_cells) == 0
     assert max(cell["y1"] for cell in active_cells) + 4 == legend["height"]
 
-    background, swatch, label, button, text, main, pin = legend["layer"]
+    background, swatch, label, _, _, _ = legend["layer"]
     assert background["mark"]["type"] == "rect" and swatch["mark"]["type"] == "point"
     assert label["mark"]["limit"] == {
-        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 58, 40)"
+        "expr": "max((datum._legend_x1 - datum._legend_x0) * width - 52, 40)"
     }
-    assert button["mark"]["type"] == "rect"
-    assert (button["mark"]["xOffset"], button["mark"]["x2Offset"]) == (-24, -4)
-    assert button["encoding"]["color"] == swatch["encoding"]["color"]
-    assert text["mark"]["type"] == "text" and text["mark"]["text"] == "固"
-    assert text["mark"]["xOffset"] == -14 and text["encoding"]["y"]["field"] == "_legend_ys"
+    _assert_pin_controls(legend, "序列")
+
+
+def _assert_pin_controls(legend, series_field):
+    swatch, _, icon, main, pin = legend["layer"][-5:]
+    assert PIN_ICON_PATH.startswith("M") and PIN_ICON_PATH.count("Z") == 1
+    assert icon["mark"]["type"] == "point" and icon["mark"]["shape"] == PIN_ICON_PATH
+    assert icon["mark"]["size"] == 110 and icon["mark"]["strokeWidth"] == 1.3
+    assert icon["mark"]["xOffset"] == -11 and icon["mark"]["tooltip"] is None
+    enc = icon["encoding"]
+    assert enc["x"]["field"] == "_legend_x1" and enc["y"]["field"] == "_legend_ys"
+    assert enc["fill"] == swatch["encoding"]["color"]
+    locked, pin_hover, main_hover = enc["fillOpacity"]["condition"]
+    assert locked["value"] == 0.95 and "legend_pinned" in locked["test"]
+    assert pin_hover["value"] == 0.24 and "legend_pin_hover" in pin_hover["test"]
+    assert main_hover["value"] == 0.14 and "legend_hover" in main_hover["test"]
+    assert all("legend_hidden" in c["test"] for c in (locked, pin_hover, main_hover))
+    assert enc["stroke"] == {
+        "condition": {"test": locked["test"], **enc["fill"]}, "value": "#64748b",
+    }
+    stroke, hover = enc["strokeOpacity"]["condition"]
+    assert stroke == {**locked, "value": 1.0}
+    assert hover["value"] == 0.9
+    assert all(p in hover["test"] for p in ("legend_hidden", "legend_hover", "legend_pin_hover"))
+    assert enc["fillOpacity"]["value"] == enc["strokeOpacity"]["value"] == 0
+    background = legend["layer"][0]["encoding"]["fillOpacity"]
+    assert [c["value"] for c in background["condition"]] == [0.16, 0.10]
+    assert background["value"] == 0
     assert main["encoding"]["x"]["field"] == "_legend_x0"
     assert main["encoding"]["x2"]["field"] == pin["encoding"]["x"]["field"] == "_legend_x1"
-    assert main["mark"]["x2Offset"] == pin["mark"]["xOffset"] == -26
+    assert main["mark"]["x2Offset"] == -22 and pin["mark"]["xOffset"] == -20
     assert pin["mark"]["x2Offset"] == -2 and pin["encoding"]["x2"]["field"] == "_legend_x1"
     assert pin["encoding"]["tooltip"] == {"value": "单击锁定 / 取消凸显"}
-    assert main["name"] != pin["name"]
+    assert (main["name"], pin["name"]) == ("series_hit", "pin_hit")
     for hitbox, hover, toggle in (
         (main, "legend_hover", "legend_hidden"),
         (pin, "legend_pin_hover", "legend_pinned"),
     ):
         assert hitbox["mark"]["fill"] == "transparent" and hitbox["mark"]["cursor"] == "pointer"
-        params = {param["name"]: param["select"] for param in hitbox["params"]}
+        hover_param, toggle_param = hitbox["params"]
         source = f"@{hitbox['name']}_marks:"
-        selection = {"type": "point", "fields": ["序列"]}
-        assert params == {
-            hover: {**selection, "on": f"{source}pointerover", "clear": "pointerout", "toggle": False},
-            toggle: {**selection, "on": f"{source}click", "clear": False, "toggle": "true"},
+        selection = {"type": "point", "fields": [series_field]}
+        assert hover_param == {
+            "name": hover,
+            "select": {
+                **selection, "on": f"{source}pointerover", "clear": "pointerout", "toggle": False,
+            },
         }
+        assert toggle_param == {
+            "name": toggle,
+            "select": {**selection, "on": f"{source}click", "clear": False, "toggle": "true"},
+        }
+        assert hover_param["select"]["toggle"] is False
+        assert type(toggle_param["select"]["toggle"]) is str
+        assert toggle_param["select"]["clear"] is False
 
 
 def test_linked_line_grid_layer_hover_and_pinning(vega_lite_schema):
@@ -350,7 +391,10 @@ def test_linked_line_grid_layer_hover_and_pinning(vega_lite_schema):
     assert f"legend_pinned[{field}]" in width["condition"]["test"]
 
 
-def test_linked_line_grid_wide_legend_packs_three_columns_without_dead_gap(vega_lite_schema):
+@pytest.mark.parametrize("panel_width, tier", [(460, 3), (540, 4)])
+def test_linked_line_grid_wide_legend_packs_three_columns_without_dead_gap(
+    vega_lite_schema, panel_width, tier
+):
     runs = [
         ("Qwen3-4B-Instruct-2507 full_context · s", ("D=0 · full", "D=all · full")),
         ("ICAE cr4 · s", ("D=0 · full", "D=all · full", "D=all · text")),
@@ -364,12 +408,14 @@ def test_linked_line_grid_wide_legend_packs_three_columns_without_dead_gap(vega_
     ]
     groups = [[f"{run} · {cond}" for cond in conds] for run, conds in runs]
     colors = {label: "#4477AA" for group in groups for label in group}
-    spec = interactive_linked_line_grid_spec(x=X, y=Y, colors=colors, legend_groups=groups)
+    spec = interactive_linked_line_grid_spec(
+        x=X, y=Y, colors=colors, legend_groups=groups, panel_width=panel_width,
+    )
     jsonschema.validate(spec, vega_lite_schema)
 
     legend = spec["vconcat"][0]
     rows = legend["data"]["values"]
-    wide_cells = [row["_legend_tiers"][-1] for row in rows]
+    wide_cells = [row["_legend_tiers"][tier] for row in rows]
     narrow_cells = [row["_legend_tiers"][0] for row in rows]
     assert [cell["x1"] - cell["x0"] for cell in wide_cells] == pytest.approx([1 / 3] * len(rows))
     offset = 0
@@ -408,7 +454,7 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
 
     plot, legend = spec["layer"]
     line_plot, line_legend = line_spec["layer"]
-    background, swatch, label, hitbox = legend["layer"]
+    background, swatch, label, icon, main, pin = legend["layer"]
     assert [row[series_field] for row in legend["data"]["values"]] == list(colors)
     assert background == line_legend["layer"][0]
     assert swatch["mark"] == {
@@ -422,8 +468,8 @@ def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
     assert swatch["encoding"] == line_legend["layer"][2]["encoding"]
     assert label == line_legend["layer"][3]
     assert label["mark"]["xOffset"] == 30
-    assert hitbox == line_legend["layer"][-1]
-    assert [param["name"] for param in hitbox["params"]] == ["legend_hover", "legend_hidden"]
+    assert [icon, main, pin] == line_legend["layer"][-3:]
+    assert plot["transform"] == line_plot["transform"]
 
     zero, half, bar, cap, zero_label = plot["layer"]
     for rule, value in ((zero, 0), (half, 0.5)):
@@ -646,30 +692,30 @@ def test_interactive_chart_reflows_overview_labels_by_width(chart_spec, vega_lit
     rows = legend["data"]["values"]
     assert [row["序列"] for row in rows] == list(colors)
     narrow = [row["_legend_tiers"][0] for row in rows]
-    wide = [row["_legend_tiers"][3] for row in rows]
-    assert narrow[-1]["y1"] == wide[-1]["y1"] == -10
-    for row, cell, wide_cell in zip(rows[4:], narrow[4:], wide[4:], strict=True):
+    medium = [row["_legend_tiers"][3] for row in rows]
+    wide = [row["_legend_tiers"][4] for row in rows]
+    assert narrow[-1]["y1"] == medium[-1]["y1"] == wide[-1]["y1"] == -10
+    for row, cell, mid_cell in zip(rows[4:], narrow[4:], medium[4:], strict=True):
         lines = cell["lines"]
         assert len(lines) > 1
-        assert all(0 < _est_text_px(line) <= 330 - 34 for line in lines)
+        assert all(0 < _est_text_px(line) <= 330 - 52 for line in lines)
         assert " ".join("".join(lines).split()) == " ".join(row["序列"].split())
         assert cell["y1"] - cell["y0"] == len(lines) * 14 + 8
-        assert wide_cell["lines"] == [row["序列"]]
-        assert (wide_cell["x0"], wide_cell["x1"]) == (0, 1)
+        prefix, suffix = row["序列"].rsplit(" ", 1)
+        assert mid_cell["lines"] == [prefix + " ", suffix]
+        assert all(0 < _est_text_px(line) <= 808 - 52 for line in mid_cell["lines"])
+        assert (mid_cell["x0"], mid_cell["x1"]) == (0, 1)
+    assert [cell["lines"] for cell in wide] == [[label] for label in colors]
     assert all(
         cell["y1"] + 2 == next_cell["y0"]
         for cell, next_cell in zip(narrow[:-1], narrow[1:], strict=True)
     )
-    assert [(cell["x0"], cell["x1"]) for cell in wide] == [
-        (0, 0.5),
-        (0.5, 1),
-        (0, 0.5),
-        (0.5, 1),
-        (0, 1),
-        (0, 1),
-    ]
-    assert (wide[0]["y0"], wide[-1]["y1"]) == (-104, -10)
-    assert wide[0]["y0"] - narrow[0]["y0"] >= 100
+    for layout in (medium, wide):
+        assert [(cell["x0"], cell["x1"]) for cell in layout] == [
+            (0, 0.5), (0.5, 1), (0, 0.5), (0.5, 1), (0, 1), (0, 1),
+        ]
+    assert (medium[0]["y0"], wide[0]["y0"]) == (-132, -104)
+    assert medium[0]["y0"] - narrow[0]["y0"] >= 100
     y_scale = legend["layer"][-1]["encoding"]["y"]["scale"]
     assert y_scale["domain"] == y_scale["range"] == [narrow[0]["y0"], 0]
 
@@ -687,9 +733,10 @@ def test_interactive_line_chart_balances_stage_one_rows(vega_lite_schema):
     narrow = [row["_legend_tiers"][0] for row in rows]
     assert [cell["x0"] for cell in narrow] == [0, 0.5, 0, 0.5]
     assert [cell["y0"] for cell in narrow] == [-56, -56, -32, -32]
-    wide = [row["_legend_tiers"][3] for row in rows]
-    assert [cell["x0"] for cell in wide] == [0, 0.25, 0.5, 0.75]
-    assert all(cell["y0"] == -32 for cell in wide)
+    for tier in (3, 4):
+        wide = [row["_legend_tiers"][tier] for row in rows]
+        assert [cell["x0"] for cell in wide] == [0, 0.25, 0.5, 0.75]
+        assert all(cell["y0"] == -32 for cell in wide)
 
 
 def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lite_schema):
@@ -701,11 +748,12 @@ def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lit
     spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
     jsonschema.validate(spec, vega_lite_schema)
     rows = spec["layer"][1]["data"]["values"]
-    wide = [row["_legend_tiers"][3] for row in rows]
-    assert [cell["x0"] for cell in wide] == pytest.approx([0, 1 / 3, 2 / 3])
-    assert [cell["x1"] for cell in wide] == pytest.approx([1 / 3, 2 / 3, 1])
-    assert [cell["lines"] for cell in wide] == [[label] for label in colors]
-    assert all(cell["y0"] == -32 for cell in wide)
+    for tier in (3, 4):
+        wide = [row["_legend_tiers"][tier] for row in rows]
+        assert [cell["x0"] for cell in wide] == pytest.approx([0, 1 / 3, 2 / 3])
+        assert [cell["x1"] for cell in wide] == pytest.approx([1 / 3, 2 / 3, 1])
+        assert [cell["lines"] for cell in wide] == [[label] for label in colors]
+        assert all(cell["y0"] == -32 for cell in wide)
 
 
 @pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
@@ -724,7 +772,7 @@ def test_interactive_chart_legend_groups_share_column_width(chart_spec, vega_lit
     rows = spec["layer"][1]["data"]["values"]
     assert [row["序列"] for row in rows] == list(colors)
     tiers = zip(*(row["_legend_tiers"] for row in rows), strict=True)
-    for cols, cells in zip((1, 2, 3, 4), tiers, strict=True):
+    for cols, cells in zip((1, 2, 3, 4, 4), tiers, strict=True):
         first = cells[: len(short_labels)]
         second = cells[len(short_labels) :]
         assert min(cell["y0"] for cell in second) - max(cell["y1"] for cell in first) == GROUP_GAP

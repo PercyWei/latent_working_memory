@@ -216,9 +216,16 @@ def _check_chart(chart, field):
     assert cap["transform"][-1] == zero["transform"][-1] == {"filter": f'datum["{field}"] === 0'}
     assert "legend_hover" in enc["opacity"]["condition"]["test"]
     assert bar["transform"] == [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
-    params = {p["name"]: p["select"] for p in legend["layer"][-1]["params"]}
-    assert params["legend_hover"]["on"] == "pointerover" and params["legend_hidden"]["on"] == "click"
-    assert all(p["fields"] == ["运行"] for p in params.values())
+    main, pin = legend["layer"][-2:]
+    for hitbox, hover, click in (
+        (main, "legend_hover", "legend_hidden"),
+        (pin, "legend_pin_hover", "legend_pinned"),
+    ):
+        params = {p["name"]: p["select"] for p in hitbox["params"]}
+        source = f"@{hitbox['name']}_marks:"
+        assert params[hover]["on"] == source + "pointerover"
+        assert params[click]["on"] == source + "click"
+        assert all(p["fields"] == ["运行"] for p in params.values())
     cells = legend["data"]["values"]
     assert [cell["运行"] for cell in cells] == LABELS
     for tier in range(len(LEGEND_TIERS)):
