@@ -2,7 +2,7 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261215 11:49:00 Asia/Shanghai
+最后修订时间：20261215 12:14:00 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目复现 §4.2 的 `sourceqa` 训练和 `simple` 均匀压缩。用户与助手的全部历史都经过压缩，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -35,7 +35,7 @@ bash reproductions/latentpress/scripts/download_data.sh
 ```bash
 for factor in 4 8 16; do
   bash "$scripts/train.sh" --model-path "$model" \
-    --output-dir "$root/train/qwen3-4b-cr$factor" --factor "$factor" \
+    --output-dir "$root/train/qwen3-4b-instruct-2507_sourceqa-2048_cr$factor" --factor "$factor" \
     --enc-layers 2 --max-len 2048 --steps 1000 --qa-accum 8 \
     --lr 1e-4 --max-grad-norm 1.0 --seed 0 --no-abstain
 done
@@ -59,7 +59,7 @@ for task in locomo longmemeval qasper musique; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 
-name=qwen3-4b-cr8
+name=qwen3-4b-instruct-2507_sourceqa-2048_cr8
 checkpoint="$root/train/$name"
 args=(--model-path "$model" --checkpoint "$checkpoint" --enc-window 512 --batch-size-per-gpu 1)
 bash "$scripts/eval_locomo.sh" "${args[@]}" --no-llm-as-judge

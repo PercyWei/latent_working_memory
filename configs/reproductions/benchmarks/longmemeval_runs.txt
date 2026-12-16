@@ -16,6 +16,12 @@ artifacts/reproductions/autocompressors/eval/AutoCompressor-Llama-2-7b-6k/seg230
 artifacts/reproductions/autocompressors/eval/AutoCompressor-Llama-2-7b-6k/seg2304_longmemeval_s_cleaned
 artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0_longmemeval_oracle
 artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0_longmemeval_s_cleaned
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.25_longmemeval_oracle
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.25_longmemeval_s_cleaned
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.125_longmemeval_oracle
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.125_longmemeval_s_cleaned
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.0625_longmemeval_oracle
+artifacts/reproductions/sdcc/eval/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora/scale0.0625_longmemeval_s_cleaned
 artifacts/reproductions/lclm/eval/0.6b-4b-LCLM-4x/cr4_longmemeval_oracle
 artifacts/reproductions/lclm/eval/0.6b-4b-LCLM-4x/cr4_longmemeval_s_cleaned
 artifacts/reproductions/lclm/eval/0.6b-4b-LCLM-8x/cr8_longmemeval_oracle
