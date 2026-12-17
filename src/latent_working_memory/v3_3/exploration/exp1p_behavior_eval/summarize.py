@@ -9,7 +9,7 @@ from time import perf_counter
 
 from benchmarks.io import write_json
 
-from .. import REGIONS
+from .. import REGIONS, run_order_key
 from ..runtime import write_markdown_report
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .benchmarks import get_benchmark
@@ -133,6 +133,7 @@ def collect(input_root=EXPERIMENT_ARTIFACT_ROOT, include_records=False):
     result = {"conditions": {}, "paired": [], "incomplete_runs": []}
     paths = artifact_paths(root)
     runs = {p.parent for p in paths if p.name in RUN_FILES}
+    complete = []
     for directory in sorted(runs):
         plan_path = directory / "plan.json"
         plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path in paths else None
@@ -141,6 +142,13 @@ def collect(input_root=EXPERIMENT_ARTIFACT_ROOT, include_records=False):
         ):
             result["incomplete_runs"].append(str(directory.relative_to(root)))
             continue
+        complete.append((directory, plan))
+
+    complete.sort(key=lambda item: run_order_key(
+        str(item[0].relative_to(root)),
+        next(iter(item[1]["conditions"].values()), item[1]),
+    ))
+    for directory, plan in complete:
 
         expected = plan["cohorts"]
         groups = {"all": list(expected)}

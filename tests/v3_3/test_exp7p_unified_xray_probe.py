@@ -423,6 +423,37 @@ def test_dashboard_colors_and_labels():
         assert all(a < b for a, b in pairwise(lightness))
 
 
+def test_dashboard_run_order():
+    runs = [
+        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
+        ("longmemeval/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
+        ("longmemeval/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
+        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
+        ("longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
+        ("longmemeval/latentpress/lp1/cr8_s", "latentpress", "cr8"),
+        ("longmemeval/full_context/q3/full_context_s", "full_context", "full_context"),
+    ]
+    data = {"conditions": {}, "geometry": {}}
+    for run_dir, method, comp in runs:
+        data["geometry"][run_dir] = {"vocab_baseline": {"mean_norm": 1.0}, "conditions": {"s_dall_full": {"answerable": {}}}}
+        data["conditions"][f"{run_dir}/s_dall_full"] = {
+            "condition": {"method": method, "compression": comp, "source": "s", "distractors": "all", "variant": "full"},
+            "cohorts": {"answerable": {"samples": 1, "max_ques_h_norm_ratio": None, "layers": [], "slices": {}}},
+        }
+    entries = dashboard._entries(data, "answerable")
+    assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries] == [
+        ("full_context", "full_context"),
+        ("lclm", "cr4"), ("lclm", "cr8"), ("lclm", "cr16"), ("lclm", "full_context"),
+        ("icae", "cr4"),
+        ("sdcc", "ratio0.25"), ("sdcc", "ratio0.125"), ("sdcc", "ratio0.0625"), ("sdcc", "dynamic"),
+        ("latentpress", "cr8"),
+    ]
+
+
 def test_dashboard_views(artifacts):
     app = AppTest.from_string(
         f"from {dashboard.__name__} import main\nmain(['--input-root', {str(artifacts)!r}])"

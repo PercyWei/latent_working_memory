@@ -12,7 +12,7 @@ import numpy as np
 
 from benchmarks.io import write_json
 
-from .. import REGIONS
+from .. import REGIONS, run_order_key
 from ..runtime import write_markdown_report
 from . import EXPERIMENT_ARTIFACT_ROOT
 
@@ -198,16 +198,8 @@ def _cohort(records, geometry=None, baseline=None):
     return stats
 
 
-def _collect_run(root, directory, result):
+def _collect_run(root, directory, plan, result):
     run = str(directory.relative_to(root))
-    if not all((directory / name).is_file() for name in ("plan.json", "done.json", "geometry.json")):
-        result["incomplete_runs"].append(run)
-        return
-    plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
-    if not all((directory / name / file).is_file() for name in plan["conditions"]
-               for file in ("condition.json", "records.jsonl")):
-        result["incomplete_runs"].append(run)
-        return
     geometry = json.loads((directory / "geometry.json").read_text(encoding="utf-8"))
     result["geometry"][run] = geometry
     lookup, records = {}, {}
@@ -362,8 +354,24 @@ def collect(input_root=EXPERIMENT_ARTIFACT_ROOT) -> dict:
     root = Path(input_root)
     result = {"conditions": {}, "geometry": {}, "paired": [], "incomplete_runs": []}
     directories = {p.parent for file in ("plan.json", "done.json") for p in root.rglob(file)}
+    ready = []
     for directory in sorted(directories):
-        _collect_run(root, directory, result)
+        run = str(directory.relative_to(root))
+        if not all((directory / name).is_file() for name in ("plan.json", "done.json", "geometry.json")):
+            result["incomplete_runs"].append(run)
+            continue
+        plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+        if not all((directory / name / file).is_file() for name in plan["conditions"]
+                   for file in ("condition.json", "records.jsonl")):
+            result["incomplete_runs"].append(run)
+            continue
+        ready.append((directory, plan))
+    ready.sort(key=lambda item: run_order_key(
+        str(item[0].relative_to(root)),
+        next(iter(item[1]["conditions"].values()), item[1]),
+    ))
+    for directory, plan in ready:
+        _collect_run(root, directory, plan, result)
     return result
 
 

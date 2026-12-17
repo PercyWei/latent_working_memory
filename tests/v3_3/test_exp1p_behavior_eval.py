@@ -318,3 +318,42 @@ def test_dashboard_lines_and_disagreement(tmp_path, monkeypatch):
     assert not app.exception and app.main.selectbox[-1].value == "a" and len(app.main.code) == 6
     labels = " ".join(m.value for m in app.main.markdown)
     assert ":green[正确]" in labels and ":red[错误]" in labels and "语义拒答" in labels
+
+
+def test_dashboard_run_order(monkeypatch):
+    seen_runs = []
+    monkeypatch.setattr(dashboard, "sidebar_grouped_selector", lambda items, **kwargs: seen_runs.extend(items) or list(items))
+    monkeypatch.setattr(dashboard, "sidebar_checkbox_card", lambda label, options, *args, **kwargs: list(options))
+    specs = [
+        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
+        ("longmemeval/lclm/m16/cr16_s", "lclm", "cr16"),
+        ("longmemeval/lclm/m4/cr4_s", "lclm", "cr4"),
+        ("longmemeval/full_context/q3/full_context_s", "full_context", "full_context"),
+    ]
+    data = {
+        "conditions": {
+            f"{run_dir}/s_d0_full": {
+                "condition": {
+                    "method": method, "model": "Qwen3-4B-Instruct-2507",
+                    "checkpoint": run_dir.split("/")[2], "compression": comp,
+                    "source": "s", "position": "chronological",
+                    "distractors": 0, "variant": "full",
+                },
+                "cohorts": {"all": {"samples": 1}},
+            }
+            for run_dir, method, comp in specs
+        }
+    }
+    entries = dashboard._select_entries(data, "all")
+    expected = [
+        ("full_context", "full_context"), ("lclm", "cr4"), ("lclm", "cr16"), ("icae", "cr4"), ("sdcc", "dynamic"),
+    ]
+    assert seen_runs == [
+        "longmemeval/full_context/q3/full_context_s",
+        "longmemeval/lclm/m4/cr4_s",
+        "longmemeval/lclm/m16/cr16_s",
+        "longmemeval/icae/i1/cr4_s",
+        "longmemeval/sdcc/s1/dynamic_s",
+    ]
+    assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries.values()] == expected

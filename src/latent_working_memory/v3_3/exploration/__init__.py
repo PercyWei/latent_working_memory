@@ -8,6 +8,30 @@ ARTIFACT_ROOT = Path("artifacts/v3-3/exploration")
 DEFAULT_ALIGNMENT = ARTIFACT_ROOT / "longmemeval_alignment.json"
 DEFAULT_POOLS_DIR = ARTIFACT_ROOT / "pools"
 REGIONS = ("sink_or_system", "evidence_soft", "distractor_soft", "question_suffix")
+METHOD_ORDER = ("full_context", "lclm", "icae", "sdcc")
+_METHOD_RANK = {method: index for index, method in enumerate(METHOD_ORDER)}
+
+
+def compression_factor(compression: str) -> float | None:
+    if compression.startswith("cr"):
+        return int(compression.partition("_w")[0][2:])
+    if compression.startswith("ratio"):
+        return 1.0 / float(compression[5:])
+    return None
+
+
+def run_order_key(run: str, condition: dict) -> tuple:
+    method = condition["method"]
+    compression = condition["compression"]
+    factor = compression_factor(compression) or float("inf")
+    return (
+        _METHOD_RANK.get(method, len(METHOD_ORDER)),
+        method,
+        factor,
+        compression,
+        condition.get("source", ""),
+        run,
+    )
 
 
 def validate_name(name: str) -> str:

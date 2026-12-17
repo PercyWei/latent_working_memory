@@ -24,7 +24,7 @@ from latent_working_memory.dashboard_sidebar import (
     sidebar_overview_card,
     sidebar_view_card,
 )
-from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration import REGIONS, compression_factor, run_order_key
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import _hex, _series_hue
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import EXPERIMENT_ARTIFACT_ROOT
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize import (
@@ -305,20 +305,6 @@ def _condition_label(option):
     return f"D={option[0]} · {option[1]}"
 
 
-def _compression_factor(compression):
-    if compression.startswith("cr"):
-        return int(compression.partition("_w")[0][2:])
-    if compression.startswith("ratio"):
-        return 1.0 / float(compression[5:])
-    return None
-
-
-def _run_order_key(run, condition):
-    compression = condition["compression"]
-    factor = _compression_factor(compression) or float("inf")
-    return (condition["method"], factor, compression, condition["source"], run)
-
-
 def _entries(data, cohort):
     entries = []
     for key, item in data["conditions"].items():
@@ -334,7 +320,7 @@ def _entries(data, cohort):
             "geometry": geometry["conditions"][path.name][cohort],
             "vocab_norm": geometry["vocab_baseline"]["mean_norm"],
         })
-    return sorted(entries, key=lambda e: (_run_order_key(e["run"], e["condition"]), CONDITIONS.index(e["option"])))
+    return sorted(entries, key=lambda e: (run_order_key(e["run"], e["condition"]), CONDITIONS.index(e["option"])))
 
 
 def _run_labels(entries):
@@ -346,7 +332,7 @@ def _run_labels(entries):
             labels[entry["run"]] = f"{c['model']} full_context · {c['source']}"
         else:
             comp = c["compression"]
-            factor = _compression_factor(comp)
+            factor = compression_factor(comp)
             suffix = f" ({factor:g}×)" if factor is not None else ""
             labels[entry["run"]] = f"{_method_label(c['method'])} {comp}{suffix} · {c['source']}"
     counts = Counter(labels.values())

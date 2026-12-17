@@ -28,6 +28,7 @@ from latent_working_memory.dashboard_sidebar import (
     sidebar_overview_card,
     sidebar_view_card,
 )
+from latent_working_memory.v3_3.exploration import run_order_key
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     QUESTION_TYPE_LABELS,
     _hex,
@@ -106,13 +107,15 @@ def _select_entries(data, cohort):
             "run": run, "option": (c["distractors"], c["variant"]), "condition": c,
             "stats": item["cohorts"][cohort], "cohorts": item["cohorts"], "records": item.get("records"),
         }
-    labels = {run: _run_label(c) for run, c in runs.items()}
+    ordered_runs = sorted(runs, key=lambda r: run_order_key(r, runs[r]))
+    run_order = {run: i for i, run in enumerate(ordered_runs)}
+    labels = {run: _run_label(runs[run]) for run in ordered_runs}
     counts = Counter(labels.values())
     for index, (run, label) in enumerate(labels.items(), 1):
         if counts[label] > 1:
             labels[run] = f"{label} · {runs[run]['model']} (#{index})"
     selected = sidebar_grouped_selector(
-        list(runs), title="运行", group_key_fn=lambda r: runs[r]["method"],
+        ordered_runs, title="运行", group_key_fn=lambda r: runs[r]["method"],
         group_label_fn=_method_label, item_label_fn=labels.__getitem__,
         child_label_fn=lambda r: labels[r].removeprefix(_method_label(runs[r]["method"]) + " "),
         key_fn=lambda r: f"run:{r}", help_fn=str, key_prefix="exp1p-run",
@@ -130,7 +133,7 @@ def _select_entries(data, cohort):
         return {}
     return {
         p: {**e, "label": labels[e["run"]]}
-        for p, e in sorted(visible.items(), key=lambda kv: (kv[1]["run"], options.index(kv[1]["option"])))
+        for p, e in sorted(visible.items(), key=lambda kv: (run_order[kv[1]["run"]], options.index(kv[1]["option"])))
         if e["option"] in choices
     }
 
@@ -314,14 +317,16 @@ def _overview(data, entries, cohort):
         _table([({"运行": e["label"], "条件": _option_label(e["option"])}, e["stats"])
                 for e in entries.values()])
     with dashboard_section("同题配对差值", caption="仅比较两侧都已勾选的条件，按左减右逐题作差后取均值。"):
+        run_order = {run: i for i, run in enumerate(dict.fromkeys(e["run"] for e in entries.values()))}
         rows = []
         for pair in data["paired"]:
             target, baseline = entries.get(pair["target"]), entries.get(pair["baseline"])
             if target and baseline and cohort in pair["cohorts"]:
                 label = f"{_option_label(target['option'])} − {_option_label(baseline['option'])}"
-                rows.append(({"运行": target["label"], "配对": label}, pair["cohorts"][cohort]))
+                rows.append((run_order[target["run"]], {"运行": target["label"], "配对": label}, pair["cohorts"][cohort]))
+        rows.sort(key=lambda item: item[0])
         if rows:
-            _table(rows)
+            _table([(meta, stats) for _, meta, stats in rows])
         else:
             st.info("当前选择下没有可配对的条件。")
     slices = [{"运行": e["label"], "条件": _option_label(e["option"]),
