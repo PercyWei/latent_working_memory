@@ -203,36 +203,50 @@ def _extract_l0_spikes(records_path, plan_path=None) -> dict[str, dict]:
     return spikes
 
 
-def _load_l0_attn_hist(hist_path, plan_path=None) -> dict[str, dict]:
+def _load_l0_bins(path, plan_path, kinds, valid_field, scalars=()):
     sizes = {
         f"{mode}_{kind}": len(scheme["fine_labels"])
         for mode, scheme in ATTN_HIST_SCHEMES.items()
-        for kind in ("counts", "masses")
+        for kind in kinds
     }
     groups = {
-        name: {field: [] for field in ("question_ids", "n_di", *sizes)}
+        name: {field: [] for field in ("question_ids", "n_di", *sizes, *scalars)}
         for name in COHORTS
     }
-    with Path(hist_path).open(encoding="utf-8") as stream:
+    with Path(path).open(encoding="utf-8") as stream:
         for qid, cohort, row in _cohort_records(stream, plan_path):
-            if row["prob_counts"] is None:
+            if row[valid_field] is None:
                 continue
             n_di = row["distractor_tokens"]
-            if not isinstance(n_di, int) or n_di < 0:
-                raise ValueError(f"{hist_path}: invalid distractor_tokens for {qid}")
+            if type(n_di) is not int or n_di < 0:
+                raise ValueError(f"{path}: invalid distractor_tokens for {qid}")
             for field, size in sizes.items():
                 values = row[field]
                 if not isinstance(values, list) or len(values) != size:
-                    raise ValueError(f"{hist_path}: expected {size} bins in {field} for {qid}")
-                if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
-                    raise ValueError(f"{hist_path}: expected finite values in {field} for {qid}")
+                    raise ValueError(f"{path}: expected {size} bins in {field} for {qid}")
+                if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                    raise ValueError(f"{path}: expected finite values in {field} for {qid}")
+            for field in scalars:
+                if type(row[field]) not in (int, float) or not math.isfinite(row[field]):
+                    raise ValueError(f"{path}: expected finite value in {field} for {qid}")
             for name in (cohort, "all"):
                 group = groups[name]
                 group["question_ids"].append(qid)
                 group["n_di"].append(n_di)
-                for field in sizes:
+                for field in (*sizes, *scalars):
                     group[field].append(row[field])
     return {name: group for name, group in groups.items() if group["question_ids"]}
+
+
+def _load_l0_attn_hist(hist_path, plan_path=None) -> dict[str, dict]:
+    return _load_l0_bins(hist_path, plan_path, ("counts", "masses"), "prob_counts")
+
+
+def _load_l0_attn_attr(attr_path, plan_path=None) -> dict[str, dict]:
+    return _load_l0_bins(
+        attr_path, plan_path, ("masses", "bias_num", "total_num"), "prob_masses",
+        ("all_bias_lift", "all_res_lift", "all_total_lift"),
+    )
 
 
 def build_dashboard_data(
@@ -251,7 +265,7 @@ def build_dashboard_data(
     groups = {
         name: {
             "samples": {}, "overview": {}, "layers_full": {}, "phase_l0": {},
-            "spike_l0": {}, "attn_hist_l0": {}, "counterfactual": {},
+            "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "counterfactual": {},
         }
         for name in COHORTS
     }
@@ -267,6 +281,8 @@ def build_dashboard_data(
         spikes = _extract_l0_spikes(records_path, plan_path) if records_path.is_file() else {}
         hist_path = Path(l0_hist_root) / run / "l0_attn_hist.jsonl"
         hists = _load_l0_attn_hist(hist_path, plan_path) if hist_path.is_file() else {}
+        attr_path = hist_path.with_name("l0_attn_attr.jsonl")
+        attrs = _load_l0_attn_attr(attr_path, plan_path) if attr_path.is_file() else {}
         text = conditions.get(f"{run}/s_dall_text", {}).get("cohorts", {})
         run_geometry = summary.get("geometry", {}).get(run, {})
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
@@ -293,6 +309,8 @@ def build_dashboard_data(
                 group["spike_l0"][key] = spikes[name]
             if name in hists:
                 group["attn_hist_l0"][key] = hists[name]
+            if name in attrs:
+                group["attn_attr_l0"][key] = attrs[name]
             group["counterfactual"][key] = {"has_text": name in text}
             for metric in COUNTERFACTUAL_SPECS:
                 field = metric["key"]
@@ -331,10 +349,12 @@ def main(argv=None):
     )
     spike_settings = {key for group in data["cohorts"].values() for key in group["spike_l0"]}
     hist_settings = {key for group in data["cohorts"].values() for key in group["attn_hist_l0"]}
+    attr_settings = {key for group in data["cohorts"].values() for key in group["attn_attr_l0"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
         f"{len(data['settings'])} 个设置 / {len(data['cohorts'])} 个题群  "
-        f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置  "
+        f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
+        f"attn_attr_l0 {len(attr_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 

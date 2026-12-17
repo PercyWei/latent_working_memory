@@ -2,7 +2,7 @@
 
 创建时间：20261216 17:29:59 Asia/Shanghai
 
-最后修订时间：20261217 21:08:14 Asia/Shanghai
+最后修订时间：20261218 01:14:50 Asia/Shanghai
 
 每个主题使用独立的 `tmp/<主题>/` 目录。`spec.py` 定义设置和统计口径，`prepare.py`
 离线准备数据，`dashboard.py` 仅读取预计算结果，`scripts/dashboard.sh` 从仓库根目录启动。
@@ -60,10 +60,10 @@ src/latent_working_memory/v3_3/exploration/tmp/downstream_dynamics/scripts/dashb
 
 在仓库根目录执行以下命令，直接读取本地
 `artifacts/v3-3/exploration/exp7_unified_xray_probe/report/summary.json`，
-并在存在同目录各设置逐题 `s_dall_full/records.jsonl`（可用 `--exp7-root` 指定）时自动提取
-`L0` 干扰区 Top-10 排名占比与位置/距离分布，在存在
-`artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/l0_attn_hist.jsonl`
-（可用 `--l0-hist-root` 指定）时自动合入 `L0` 全量 token 注意力分布，将各设置实际有记录的题群写入
+从各设置已有的 `s_dall_full/records.jsonl` 提取 L0 干扰区 Top-10 命中位置与距离分布。
+在 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/` 下，
+`prepare.py` 分别读取已有的 `l0_attn_hist.jsonl`（全量注意力分布）和
+`l0_attn_attr.jsonl`（全量与分桶归因），将各设置实际有记录的题群写入
 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/dashboard_data.json`。
 可用 `--summary-path`、`--output-path`、`--exp7-root` 和 `--l0-hist-root` 指定输入与输出。
 
@@ -77,7 +77,26 @@ src/latent_working_memory/v3_3/exploration/tmp/downstream_dynamics/scripts/dashb
 src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashboard.sh
 ```
 
-前三个视图依次对照浅层触发路径、全层 RoPE 前 Key 分布和同题反事实；其中视图 1 的「L0 干扰区尖峰分布与归因」联合展示 Top-10 排名注意力占比（可切单秩/累计）、偏置与残差贡献拆解（可切柱状拆解/二维象限）以及 Top-10 命中位置分布（可切相对位置/距末位距离），并在合入补采数据时展示「L0 干扰区全量 token 注意力分布」分组柱状图 + `p10–p90` 误差线（支持绝对占比 `p` / 相对均匀倍率 `N·p`、三种纵轴与粗/细桶切换，悬停可查看中位数、`min–max` 与非零题数，无数据时自动隐藏）。看板与预计算数据统一遵循 `<区域>_<指标>` 命名规范（区域简写：`di` 为干扰区、`ev` 为证据区、`q` 为问题区），层区间保留两侧 `L`（如 `L0–L6`、`L1–L6`、`L22–L29`）。层窗口仅对窗口内有效层取均值，缺失值留空。有效秩（`di_k_erank` / `ev_k_erank`）与均值能量比（`di_k_p_global` / `ev_k_p_global`）可切换干扰区和证据区，Key 均值与 text 的余弦（`di_k_cos`）只在干扰区定义。反事实保留证据区，将干扰区替换为等长纯文本，图中差值按 `text − full` 计算，无配对的设置仅在表中保留已有数值。
+前三个视图依次对照浅层触发路径、全层 RoPE 前 Key 分布和同题反事实。视图 1 的
+「L0 干扰区归因与命中位置」已移除 Top-10 排名注意力占比图，保留 Top-10 偏置与残差拆解
+及命中位置分布（相对位置或距问题末位的距离）。全量归因有两种查看方式。
+
+- **全量偏置与残差贡献拆解（注意力加权）** 与 Top-10 并排展示，均可切换柱状拆解或二维象限。
+  对每个头，以可见干扰区的平均 logit 为基准，按区内注意力占比 `p` 加权各位置增量。
+  头间按干扰注意力质量加权，跨有效题取均值。偏置来自对侧折的公共 Key，残差为总增量减去偏置。
+  全量象限图的气泡面积表示干扰区注意力质量 `di_mass`。
+- **分桶偏置与残差增量拆解** 与上方全量 token 注意力分布共用粗细桶和横轴，可选绝对占比
+  `p` 或相对均匀倍率 `N_di · p`，其中 `N_di` 为可见干扰 token 数。分布图展示 token 数量、
+  注意力贡献占比或 token 占比的题均值和 `p10–p90` 区间，悬停可查看中位数、`min–max` 和非零题数。
+  拆解图按设置分面，先在题内合并细桶，
+  再用各桶跨题累加的增量分子除以该桶的注意力质量之和。正负堆叠柱表示偏置和残差，黑点表示
+  总增量。将各桶增量乘以该桶的题均注意力质量再求和，即得到全量拆解的题均值。
+
+看板与预计算数据统一遵循 `<区域>_<指标>` 命名规范，`di` 为干扰区、`ev` 为证据区、`q` 为问题区。
+层区间保留两侧 `L`（如 `L0–L6`、`L1–L6`、`L22–L29`）。层窗口仅对窗口内有效层取均值，缺失值留空。
+有效秩（`di_k_erank` / `ev_k_erank`）与均值能量比（`di_k_p_global` / `ev_k_p_global`）可切换干扰区和证据区，
+Key 均值与 text 的余弦（`di_k_cos`）只在干扰区定义。反事实保留证据区，将干扰区替换为等长纯文本，
+图中差值按 `text − full` 计算，无配对的设置仅在表中保留已有数值。
 
 第 4 个视图按当前题群和设置在内存中预览 5 张复合图，可选 180 或 300 DPI。
 图组对应[机理分析第三章](../../../../../notes/v3-3/exploration/20261215_exp7_mechanism_analysis.md)的 4 个小节，
@@ -95,9 +114,19 @@ src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashb
 可用 `--input-path` 和 `--output-dir` 指定输入文件和输出目录，
 `--cohort` 可选 `answerable`、`guard` 或 `all`。
 
-### 可选：补采 L0 干扰区全量 token 注意力分布
+### 补采 L0 干扰区全量 token 注意力分布与归因（可选）
 
-`collect_l0_hist.py` 在 GPU 服务器上复用各 `exp7` 运行目录下的 `plan.json`，仅计算 `D=all full` 第 0 层的末位查询与可见 Key 打分（跳过 `L1–L35`、V/O/MLP、`D=0` 与 `D=all text`），默认输出至 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/l0_attn_hist.jsonl`。服务器路径与 `plan.json` 不同时，可用 `--model-path`、`--checkpoint`、`--benchmark-data`、`--alignment` 覆盖。
+`collect_l0_hist.py` 在 GPU 服务器上复用各 exp7 设置的 `plan.json`，仅采集 `D=all full`
+第 0 层的末位查询与 Key，跳过后续层和 V/O/MLP。每份计划须包含 `folds` 与 `overlap_hashes`。
+`folds` 的两折互不重叠且恰好覆盖 `question_ids`。`overlap_hashes` 列出跨折重叠的会话哈希，
+没有重叠时填 `[]`。服务器路径与计划不同时，可用 `--model-path`、`--checkpoint`、
+`--benchmark-data`、`--alignment` 覆盖。
+
+双折样本外计算按设置汇总整个前缀的干扰区 RoPE 前 Key，拟合时排除跨折重叠会话。
+打分仍覆盖窗口内所有可见干扰位置。采集时同步累计每桶的线性系数，合并分片后用对侧折的
+Key 均值精确回填偏置，无需重跑编码器。每个设置在上述目录下同步写出 `l0_attn_hist.jsonl`
+和 `l0_attn_attr.jsonl`。无可见干扰、干扰注意力质量为零或对侧折无拟合 token 时，该题
+归因指标为空，直方图按自身有效性保留。
 
 下例使用双卡，单卡运行时改用 `CUDA_VISIBLE_DEVICES=0`。运行 SDCC 示例前，将
 `sdcc_dynamic_dir` 和 `sdcc_fixed_dir` 分别设为动态和固定比例的 exp7 设置目录，均需包含 `plan.json`。
@@ -131,7 +160,8 @@ checkpoint 名称、来源、模型与权重路径、对齐文件、评测数据
 
 采集按题集并集分卡。每道题的历史只分词一次，共用一次编码器前向，再按各目标的比例分别池化、投影和统计。
 题集可部分重叠，同一题的题群须一致。每个目录的结果按其 `question_ids` 原顺序单独写出。
-若任一输出已存在，需加 `--overwrite` 才能覆盖。
+若已采集直方图，补采归因时在对应命令末尾加 `--overwrite`。任一输出已存在时均需此参数，
+运行后会重新写入两个文件。
 
 将服务器生成的 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/` 同步回本地同一相对路径后，在本地重新运行 `prepare` 即可合入看板：
 

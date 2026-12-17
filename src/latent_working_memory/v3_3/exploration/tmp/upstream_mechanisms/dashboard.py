@@ -10,10 +10,12 @@ import numpy as np
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     _interactive_legend_group,
     _series_opacity_expr,
     _visible_pin_transforms,
     dashboard_section,
+    grouped_bar_x_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     reference_rule_layer,
@@ -43,7 +45,6 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import 
     POS_BIN_COUNT,
     RETRIEVAL_LAYERS,
     SHALLOW_LAYERS,
-    TOP_K,
 )
 
 
@@ -133,13 +134,14 @@ def _render(points, spec, description, axis_titles=None):
     render_vega_chart(points, spec)
 
 
-def _bar_chart(group, settings, metrics, title, reference=None, log=False) -> bool:
-    labels = [s["short_label"] for s in settings.values()]
+def _bar_chart(group, settings, metrics, title, reference=None, log=False, values_by_key=None) -> bool:
+    source = group["overview"] if values_by_key is None else values_by_key
+    labels = [s["short_label"] for key, s in settings.items() if key in source]
     points = [
         {"设置": s["short_label"], "指标": label, "值": value}
-        for key, s in settings.items()
+        for key, s in settings.items() if key in source
         for metric, label in metrics.items()
-        if (value := group["overview"][key][metric]) is not None and (not log or value > 0)
+        if (value := source[key][metric]) is not None and (not log or value > 0)
     ]
     if not points:
         st.info(NO_POINTS)
@@ -202,50 +204,6 @@ def _point_chart(
         "layer": [{"transform": _visible_pin_transforms("设置"), "layer": plot}, legend],
         "config": {"view": {"stroke": None}},
     }, description, axis_titles=axis_titles)
-
-
-def _spike_rank_chart(settings, spikes):
-    single, cumulative = "单秩占比 p_k", "累计占比 C_k"
-    points = [
-        {"设置": settings[key]["short_label"], "排名": rank, single: share, cumulative: total}
-        for key, spike in spikes.items()
-        for rank, (share, total) in enumerate(
-            zip(spike["rank_share"], spike["rank_cum_share"], strict=True), start=1,
-        )
-        if share is not None
-    ]
-    if not points:
-        st.info(NO_POINTS)
-        return
-    mode = st.radio(
-        "排名占比口径", [single, cumulative], horizontal=True,
-        label_visibility="collapsed", key="l0_spike_rank_mode",
-    )
-    colors, groups = _palette(settings, points)
-    spec = interactive_line_chart_spec(
-        x={
-            "field": "排名", "type": "quantitative",
-            "scale": {"domain": [0.5, TOP_K + 0.5], "nice": False},
-            "axis": {"tickMinStep": 1, "labelExpr": "'#' + datum.label"},
-        },
-        y={
-            "field": mode, "type": "quantitative", "scale": {"zero": True},
-            "axis": {"format": ".0%"},
-        },
-        series_field="设置", colors=colors, legend_groups=groups, height=280,
-        tooltip=[
-            {"field": "设置"}, {"field": "排名"},
-            {"field": single, "type": "quantitative", "format": ".2%"},
-            {"field": cumulative, "type": "quantitative", "format": ".2%"},
-        ],
-    )
-    spec["layer"][0]["layer"][-1]["mark"]["point"] = {"size": 30}
-    _render(points, spec, f"横轴为干扰区原始打分排名，纵轴为{mode}")
-    st.caption(
-        "按原始打分从高到低取干扰区前 10 个位置，统计各排名在干扰区内的归一化注意力占比"
-        "（头间按干扰注意力质量加权，跨题平均）。单秩陡降说明注意力被极少数尖峰吸走，"
-        "曲线贴近 0 且平缓说明分布更均匀。"
-    )
 
 
 def _spike_position_chart(settings, spikes):
@@ -312,27 +270,49 @@ def _spike_position_chart(settings, spikes):
     st.caption(caption)
 
 
-def _attribution(group, settings):
-    metrics = {
-        "di_top10_bias_lift": "L0 干扰区 Top-10 偏置增量",
-        "di_top10_res_lift": "L0 干扰区 Top-10 残差增量",
-        "di_c10": "L0 干扰区 Top-10 注意力占比",
-    }
-    points = []
-    for key, s in settings.items():
-        values = {field: group["overview"][key][f"l0_{field}"] for field in metrics}
-        if None not in values.values():
-            points.append({"设置": s["short_label"], **values})
+def _attribution(group, settings, summary=None):
+    if summary is None:
+        scope = "Top-10 "
+        x, y, size = "di_top10_bias_lift", "di_top10_res_lift", "di_c10"
+        metrics = {
+            x: "L0 干扰区 Top-10 偏置增量", y: "L0 干扰区 Top-10 残差增量",
+            size: "L0 干扰区 Top-10 注意力占比",
+        }
+        summary = {
+            key: {field: group["overview"][key][f"l0_{field}"] for field in metrics}
+            for key in settings
+        }
+        description = _ATTRIBUTION_DESCRIPTION
+        caption = "横轴高而纵轴接近 0 指向全局静态均值偏置驱动，纵轴高且气泡大指向少数局部或周期残差热点驱动。"
+    else:
+        scope = "全量"
+        x, y, size = "di_all_bias_lift", "di_all_res_lift", "di_mass"
+        metrics = {
+            x: "L0 干扰区全量偏置增量", y: "L0 干扰区全量残差增量",
+            "di_all_total_lift": "L0 干扰区全量总增量", size: "L0 干扰区注意力质量",
+        }
+        description = (
+            "横轴为全量偏置增量（di_all_bias_lift），纵轴为全量残差增量（di_all_res_lift）。"
+            "气泡面积表示 L0 干扰区注意力质量 di_mass。"
+        )
+        caption = (
+            "偏置由对侧折的均值 Key 在各位置旋转后打分，残差为原始打分减去偏置。"
+            "两轴之和为全部可见干扰 token 相对区内平均 logit 的增量，按注意力加权后再跨题平均。"
+        )
+    points = [
+        {"设置": settings[key]["short_label"], **values}
+        for key, values in summary.items() if None not in values.values()
+    ]
     if not points:
         st.info(NO_POINTS)
         return
     bubble = {
         "mark": {"type": "circle", "fillOpacity": 0.8, "stroke": "white", "strokeWidth": 1},
         "encoding": {
-            "x": {"field": "di_top10_bias_lift", "type": "quantitative"},
-            "y": {"field": "di_top10_res_lift", "type": "quantitative"},
+            "x": {"field": x, "type": "quantitative"},
+            "y": {"field": y, "type": "quantitative"},
             "size": {
-                "field": "di_c10", "type": "quantitative", "legend": None,
+                "field": size, "type": "quantitative", "legend": None,
                 "scale": {"range": [60, 1400], "zero": True},
             },
             "tooltip": [{"field": "设置"}] + [
@@ -342,30 +322,64 @@ def _attribution(group, settings):
         },
     }
     _point_chart(
-        settings, points, [bubble], _ATTRIBUTION_DESCRIPTION,
-        320, references=("x", "y"),
-        axis_titles={
-            "x": "Top-10 偏置增量 di_top10_bias_lift",
-            "y": "Top-10 残差增量 di_top10_res_lift",
-        },
+        settings, points, [bubble], description, 320, references=("x", "y"),
+        axis_titles={"x": f"{scope}偏置增量 {x}", "y": f"{scope}残差增量 {y}"},
     )
-    st.caption(
-        _ATTRIBUTION_DESCRIPTION
-        + "横轴高而纵轴接近 0 指向全局静态均值偏置驱动，纵轴高且气泡大指向少数局部或周期残差热点驱动。"
-    )
+    st.caption(description + caption)
 
 
-def _attn_hist_rows(hists, settings, mode, y_mode, coarse):
-    scheme = ATTN_HIST_SCHEMES[mode]
-    groups = scheme["coarse_groups"]
-    labels = [label for label, _ in groups] if coarse else list(scheme["fine_labels"])
+def _selected_l0(records, settings):
+    return {key: records[key] for key in settings if key in records and records[key]["question_ids"]}
+
+
+def _all_lifts(attr):
+    return {
+        f"di_{field}": float(np.mean(attr[field]))
+        for field in ("all_bias_lift", "all_res_lift", "all_total_lift")
+    }
+
+
+def _all_attribution(group, settings):
+    attrs = _selected_l0(group.get("attn_attr_l0", {}), settings)
+    if not attrs:
+        st.info("尚未补采全量偏置与残差拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。")
+        return
+    mode = st.radio(
+        "全量归因展示形式", ["柱状拆解", "二维象限"], horizontal=True,
+        label_visibility="collapsed", key="l0_all_attr_mode",
+    )
+    summary = {
+        key: {**_all_lifts(attr), "di_mass": group["overview"][key]["l0_di_mass"]}
+        for key, attr in attrs.items()
+    }
+    if mode == "二维象限":
+        _attribution(group, settings, summary)
+    elif _bar_chart(
+        group, settings,
+        {"di_all_bias_lift": "偏置增量 di_all_bias_lift", "di_all_res_lift": "残差增量 di_all_res_lift"},
+        "L0 干扰区全量偏置与残差贡献拆解", reference=0, values_by_key=summary,
+    ):
+        st.caption(
+            "各头对全部可见干扰 token 按注意力加权，计算相对区内平均 logit 的增量。"
+            "头间按干扰注意力质量加权，跨题取均值。"
+            "偏置增量（di_all_bias_lift）来自双折样本外估计的公共均值 Key 与 RoPE 相位对齐，"
+            "残差增量（di_all_res_lift）来自各位置剩余的 Key 分量。两者之和为总增量（di_all_total_lift）。"
+        )
+
+
+def _attn_bins(records, mode, fields, coarse):
+    # 分布和归因先按同一组边界在题内合并细桶，再分别计算跨题统计量。
+    bins = np.asarray([records[f"{mode}_{field}"] for field in fields], dtype=float)
+    if not coarse:
+        return bins
+    groups = ATTN_HIST_SCHEMES[mode]["coarse_groups"]
+    return np.stack([bins[:, :, lo:hi].sum(axis=2) for _, (lo, hi) in groups], axis=2)
+
+
+def _attn_hist_rows(hists, settings, labels, mode, y_mode, coarse):
     rows = []
     for key, hist in hists.items():
-        # 先在每题内合并细桶，再跨题取分位数，保留所有零值。
-        bins = np.asarray([hist[f"{mode}_counts"], hist[f"{mode}_masses"]], dtype=float)
-        if coarse:
-            bins = np.stack([bins[:, :, lo:hi].sum(axis=2) for _, (lo, hi) in groups], axis=2)
-        counts, masses = bins
+        counts, masses = _attn_bins(hist, mode, ("counts", "masses"), coarse)
         values = counts
         if y_mode == "注意力贡献占比":
             values = masses
@@ -384,12 +398,27 @@ def _attn_hist_rows(hists, settings, mode, y_mode, coarse):
                 "max": high, "nonzero": int(nonzero[i]), "mean_mass": float(mean_mass[i]),
                 "非零题数": f"{nonzero[i]} / {len(values)}",
             })
-    return labels, rows
+    return rows
+
+
+def _add_unit_rule(layers, mode, coarse, x):
+    boundary = ATTN_HIST_SCHEMES[mode]["unit_boundary"]
+    if boundary is not None:
+        first_at_unit = int(boundary["coarse" if coarse else "fine"] + 0.5)
+        layers.append({
+            "data": {"values": [{"区间": x["sort"][first_at_unit]}]},
+            "mark": {"type": "rule", "color": "#475569", "strokeWidth": 1.3, "strokeDash": [5, 3]},
+            "encoding": {
+                "x": {
+                    "field": "区间", "type": "nominal", "sort": x["sort"],
+                    "bandPosition": x["axis"]["bandPosition"],
+                },
+            },
+        })
 
 
 def _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse):
     colors, groups = _palette(settings, rows)
-    x_title = "干扰区注意力占比区间 p" if mode == "prob" else "相对均匀倍率区间 N_di · p"
     scale, fmt = {
         "token 数量": ({"type": "symlog", "constant": 0.1, "zero": True}, ".3g"),
         "注意力贡献占比": ({"zero": True}, ".2%"),
@@ -462,54 +491,158 @@ def _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse):
             "text": {"field": "mean", "type": "quantitative", "format": fmt},
         },
     })
-    boundary = ATTN_HIST_SCHEMES[mode]["unit_boundary"]
-    if boundary is not None:
-        first_at_unit = int(boundary["coarse" if coarse else "fine"] + 0.5)
-        plot_group["layer"].append({
-            "data": {"values": [{"区间": labels[first_at_unit]}]},
-            "mark": {"type": "rule", "color": "#475569", "strokeWidth": 1.3, "strokeDash": [5, 3]},
+    _add_unit_rule(plot_group["layer"], mode, coarse, bar_layer["encoding"]["x"])
+    return spec
+
+
+def _attn_attr_facets(attrs, settings, labels, mode, coarse):
+    facets = {}
+    lo = hi = 0.0
+    for key, attr in attrs.items():
+        rows = facets[key] = []
+        masses, bias_num, total_num = _attn_bins(
+            attr, mode, ("masses", "bias_num", "total_num"), coarse,
+        )
+        for i, label in enumerate(labels):
+            mass = float(masses[:, i].sum())
+            if mass <= 0:
+                continue
+            # 分子与质量分别跨题求和。按各桶的平均质量加权后即可还原全量题均增量。
+            bias = float(bias_num[:, i].sum()) / mass
+            total = float(total_num[:, i].sum()) / mass
+            res = total - bias
+            lo = min(lo, min(0, bias) + min(0, res))
+            hi = max(hi, max(0, bias) + max(0, res))
+            row = {
+                "设置": settings[key]["short_label"], "区间": label,
+                "偏置增量": bias, "残差增量": res, "总增量": total,
+                "mean_mass": mass / len(masses),
+                "非零题数": f"{(masses[:, i] > 0).sum()} / {len(masses)}",
+            }
+            for part in ("偏置增量", "残差增量"):
+                rows.append({**row, "分量": part, "增量": row[part]})
+    pad = (hi - lo) * 0.06 if hi > lo else 1.0
+    return facets, [lo - pad, hi + pad]
+
+
+def _attn_attr_spec(labels, mode, coarse, y_domain):
+    parts = ["偏置增量", "残差增量"]
+    color = {
+        "field": "分量", "type": "nominal", "legend": None,
+        "scale": {"domain": parts, "range": ["#3168a0", "#d88439"]},
+    }
+    legend = _interactive_legend_group(
+        parts, 2, "分量", {"color": color}, {"shape": "square", "size": 70},
+    )
+    x = grouped_bar_x_encoding({
+        "field": "区间", "type": "nominal", "sort": labels, "axis": {"labelAngle": -40},
+        "scale": {"domain": labels, "paddingInner": 0, "paddingOuter": 0},
+    })
+    y = {"type": "quantitative", "scale": {"domain": y_domain, "nice": False}}
+    tooltip = [
+        {"field": "设置"}, {"field": "区间"},
+        {"field": "偏置增量", "type": "quantitative", "format": "+.4g"},
+        {"field": "残差增量", "type": "quantitative", "format": "+.4g"},
+        {"field": "总增量", "type": "quantitative", "format": "+.4g"},
+        {"field": "mean_mass", "title": "平均注意力贡献", "type": "quantitative", "format": ".3~%"},
+        {"field": "非零题数"},
+    ]
+    zero = reference_rule_layer("y", 0)
+    zero["data"] = {"values": [{}]}
+    layers = [
+        zero,
+        {
+            "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
+            "mark": {"type": "bar", "width": {"band": 0.8}},
             "encoding": {
-                "x": {**x_enc, "bandPosition": bar_layer["encoding"]["x"]["axis"]["bandPosition"]},
+                "x": x, "y": {**y, "field": "增量", "stack": "zero"},
+                "color": color, "opacity": _series_opacity_expr("分量", 0.12), "tooltip": tooltip,
             },
-        })
-    return spec, x_title
+        },
+        {
+            # 每桶只绘一个总增量点，始终保留完整的两项之和。
+            "transform": [{"filter": "datum['分量'] === '偏置增量'"}],
+            "mark": {"type": "circle", "color": "#1f2937", "size": 38},
+            "encoding": {"x": x, "y": {**y, "field": "总增量"}, "tooltip": tooltip},
+        },
+    ]
+    _add_unit_rule(layers, mode, coarse, x)
+    return {
+        "height": 230,
+        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
+        "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
+        "layer": [{"transform": _visible_pin_transforms("分量"), "layer": layers}, legend],
+        "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
+    }
 
 
 def _attn_hist_section(group, settings):
-    hists = {
-        k: v for k, v in group.get("attn_hist_l0", {}).items()
-        if k in settings and v.get("question_ids")
-    }
-    if not hists:
+    hists = _selected_l0(group.get("attn_hist_l0", {}), settings)
+    attrs = _selected_l0(group.get("attn_attr_l0", {}), settings)
+    if not hists and not attrs:
         return
     with dashboard_section("L0 干扰区全量 token 注意力分布"):
-        left, middle, right = st.columns([1.2, 1.8, 1.0])
-        x_mode = left.radio(
+        controls = st.columns([1.2, 1.8, 1.0] if hists else 2)
+        x_mode = controls[0].radio(
             "横轴", ["绝对占比 p", "相对均匀倍率 N·p"], horizontal=True, key="l0_hist_x_mode",
         )
-        y_mode = middle.radio(
-            "纵轴", ["token 数量", "注意力贡献占比", "token 占比"],
-            horizontal=True, key="l0_hist_y_mode",
-        )
-        granularity = right.radio(
+        granularity = controls[-1].radio(
             "粒度", ["粗桶", "细桶"], horizontal=True, key="l0_hist_granularity",
         )
         mode = "prob" if x_mode == "绝对占比 p" else "ratio"
         coarse = granularity == "粗桶"
-        labels, rows = _attn_hist_rows(hists, settings, mode, y_mode, coarse)
-        spec, x_title = _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse)
-        _render(
-            rows, spec,
-            f"横轴为{x_title}，纵轴为{y_mode}。柱高为各设置跨题均值，误差线为 p10–p90 区间。",
-            axis_titles={"x": x_title},
+        scheme = ATTN_HIST_SCHEMES[mode]
+        labels = (
+            [label for label, _ in scheme["coarse_groups"]] if coarse else list(scheme["fine_labels"])
         )
-        st.caption(
-            "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
-            "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"
-            "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数，相对均匀倍率模式下虚线 1× "
-            "表示均匀分配。跨题统计包含零值；token 数量和 token 占比采用 symlog 对称对数轴，使 0 落在基线，"
-            "高数量级保持对数间隔。"
-        )
+        x_title = "干扰区注意力占比区间 p" if mode == "prob" else "相对均匀倍率区间 N_di · p"
+        if hists:
+            y_mode = controls[1].radio(
+                "纵轴", ["token 数量", "注意力贡献占比", "token 占比"],
+                horizontal=True, key="l0_hist_y_mode",
+            )
+            rows = _attn_hist_rows(hists, settings, labels, mode, y_mode, coarse)
+            spec = _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse)
+            _render(
+                rows, spec,
+                f"横轴为{x_title}，纵轴为{y_mode}。柱高为各设置跨题均值，误差线为 p10–p90 区间。",
+                axis_titles={"x": x_title},
+            )
+            st.caption(
+                "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
+                "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"
+                "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数，相对均匀倍率模式下虚线 1× "
+                "表示均匀分配。跨题统计包含零值；token 数量和 token 占比采用 symlog 对称对数轴，使 0 落在基线，"
+                "高数量级保持对数间隔。"
+            )
+        with st.container(border=True):
+            st.markdown("**分桶偏置与残差增量拆解**")
+            if not attrs:
+                st.info("尚未补采分桶偏置与残差拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。")
+                return
+            st.caption(
+                "与全量分布图共用横轴分桶和粗细粒度，各分面共用纵轴刻度。正负堆叠柱表示偏置增量与残差增量，"
+                "黑点表示总增量。各桶按注意力质量跨题加权，再按桶的平均注意力质量加权求和，"
+                "即为上方全量注意力加权拆解的结果。空桶表示落入 0 个 token。"
+            )
+            facets, y_domain = _attn_attr_facets(attrs, settings, labels, mode, coarse)
+            for i, (key, rows) in enumerate(facets.items()):
+                if i % 2 == 0:
+                    columns = st.columns(2)
+                with columns[i % 2], st.container(border=True):
+                    label = settings[key]["short_label"]
+                    st.markdown(f"**{label}**")
+                    spec = _attn_attr_spec(labels, mode, coarse, y_domain)
+                    _render(
+                        rows, spec, f"{label} 分桶偏置与残差增量拆解。横轴为{x_title}，纵轴为增量（logit）。",
+                        axis_titles={"x": x_title, "y": "增量（logit）"},
+                    )
+                    lifts = _all_lifts(attrs[key])
+                    n_q = len(attrs[key]["question_ids"])
+                    st.caption(
+                        f"全量汇总：偏置 {lifts['di_all_bias_lift']:+.2f} · 残差 {lifts['di_all_res_lift']:+.2f}"
+                        f" · 合计 {lifts['di_all_total_lift']:+.2f}（{n_q} 题）"
+                    )
 
 
 def _line_chart(
@@ -661,15 +794,14 @@ def _shallow(group, settings):
                 "- 两者均为负（如原生基线与 LCLM）：单 token 竞争力低，浅层没有异常抢占注意力。"
             )
     with dashboard_section(
-        "L0 干扰区尖峰分布与归因",
-        caption="结合三张图依次看“有没有尖峰（排名占比）”“尖峰是偏置还是残差撑起来的（偏置/残差拆解）”"
-                "以及“尖峰落在干扰区的哪里（位置与距离分布）”。",
+        "L0 干扰区归因与命中位置",
+        caption="先对照全量注意力加权与 Top-10 两种口径下的偏置与残差贡献，再看 Top-10 命中位置分布。",
     ):
         spikes = {key: row for key, row in group.get("spike_l0", {}).items() if key in settings}
         left, right = st.columns(2, border=True)
         with left:
-            st.markdown("**Top-10 排名注意力占比分布**")
-            _spike_rank_chart(settings, spikes)
+            st.markdown("**全量偏置与残差贡献拆解（注意力加权）**")
+            _all_attribution(group, settings)
         with right:
             st.markdown("**Top-10 偏置与残差贡献拆解**")
             mode = st.radio(

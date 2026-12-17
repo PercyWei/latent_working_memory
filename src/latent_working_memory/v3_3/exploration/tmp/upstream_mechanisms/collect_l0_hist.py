@@ -1,4 +1,4 @@
-"""按 exp7 设置补采 D=all 原始输入的 L0 末位查询对全部可见干扰 token 的注意力分布。"""
+"""按 exp7 设置补采 L0 全量干扰注意力分布，用对侧折的 RoPE 前 K 均值回填归因。"""
 
 import argparse
 from contextlib import ExitStack
@@ -14,13 +14,15 @@ import sys
 from time import perf_counter
 
 import torch
-from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
+from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb, rotate_half
 
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval.data import format_history, format_question
 
 from ... import REGIONS
 from ...backends import load_backend
+from ...exp3_soft_token_geometry.probe import assign_disjoint_session_spans
+from ...exp3_soft_token_geometry.run import _session_hash
 from ...exp7_unified_xray_probe.run import (
     _session_assembler,
     _wait_workers,
@@ -32,9 +34,24 @@ from . import DEFAULT_L0_HIST_ROOT
 from .hist_spec import ATTN_HIST_SCHEMES
 
 
+def _centered_rope_sums(angles, positions, probs, indices, masses, chunk_size):
+    """按头和细桶累计加权旋转因子，减去可见干扰位置的均值项。"""
+    dim = angles.shape[-1]
+    sums = probs.new_zeros(masses.numel(), dim)
+    total = probs.new_zeros(dim)
+    for start in range(0, len(positions), chunk_size):
+        sl = slice(start, start + chunk_size)
+        values = angles[0].index_select(0, positions[sl]).double()
+        total.add_(values.sum(0))
+        sums.index_add_(
+            0, indices[:, sl].flatten(), (probs[:, sl, None] * values).flatten(0, 1),
+        )
+    return sums.view(*masses.shape, dim) - masses[:, :, None] * (total / len(positions))
+
+
 @torch.inference_mode()
-def compute_l0_attention_hist(decoder, prefix, suffix, regions, chunk_size=8192) -> dict:
-    """只投影末位 Q 和可见 K，按各头在干扰区的注意力质量加权汇总。"""
+def compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size=8192, fit_mask=None):
+    """一次投影得到直方图、拟合用 K 统计及每桶关于对侧折 K 均值的线性系数。"""
     lm = _lm(decoder)
     if lm.config.model_type not in {"mistral", "qwen3"} or lm.training:
         raise ValueError("expected a Mistral or Qwen3 decoder in evaluation mode")
@@ -65,20 +82,39 @@ def compute_l0_attention_hist(decoder, prefix, suffix, regions, chunk_size=8192)
 
     lse_all = torch.full((heads,), -math.inf, dtype=torch.float64, device=device)
     lse_di = torch.full_like(lse_all, -math.inf)
+    k_sum = lse_all.new_zeros(kv_heads, dim)
+    k_count = 0
     chunks = []
     for offset, sequence in ((0, prefix), (len(prefix), suffix)):
-        for start in range(max(0, left - offset), len(sequence), chunk_size):
+        first = max(0, left - offset)
+        if offset == 0 and fit_mask is not None and left > 0 and fit_mask[:left].any():
+            first = 0
+        for start in range(first, len(sequence), chunk_size):
             block = sequence[start:start + chunk_size]
             lo = offset + start
             hi = lo + len(block)
+            fit = None
+            if offset == 0 and fit_mask is not None:
+                fit = torch.where(fit_mask[lo:hi])[0]
+            if hi <= left and (fit is None or not len(fit)):
+                continue
             k = attn.k_proj(layer.input_layernorm(block)).view(len(block), kv_heads, dim)
             if qwen3:
                 k = attn.k_norm(k)
+            # 拟合覆盖整个前缀，只有可见部分参与末位注意力打分。
+            if fit is not None and len(fit):
+                k_sum.add_(k.index_select(0, fit.to(device)).sum(0, dtype=torch.float64))
+                k_count += len(fit)
+            if hi <= left:
+                continue
+            if lo < left:
+                k = k[left - lo:]
+                lo = left
             sl = slice(lo - left, hi - left)
             _, k = apply_rotary_pos_emb(
                 k[None, :, :0], k[None], cos[:, sl], sin[:, sl], unsqueeze_dim=2,
             )
-            scores = torch.bmm(q_last, k[0].float().permute(1, 2, 0)).view(heads, len(block))
+            scores = torch.bmm(q_last, k[0].float().permute(1, 2, 0)).view(heads, hi - lo)
             scores.mul_(attn.scaling)
             lse_all = torch.logaddexp(lse_all, scores.double().logsumexp(-1))
             indices = torch.where(distractor[lo:hi])[0]
@@ -90,16 +126,20 @@ def compute_l0_attention_hist(decoder, prefix, suffix, regions, chunk_size=8192)
     n_di = sum(block.shape[1] for block in chunks)
     a = torch.exp(lse_di - lse_all)
     total = a.sum()
+    state = {"k_sum": k_sum.cpu(), "k_count": k_count, "prob_u": None, "ratio_u": None}
     if not n_di or total <= 0:
         return {
             "eligible_tokens": n_di, "prob_counts": None, "prob_masses": None,
             "ratio_counts": None, "ratio_masses": None,
-        }
+        }, state
     w = a / total
-    di_logits = torch.cat(chunks, dim=1)
-    log_p = di_logits.double() - lse_di[:, None]
+    di_logits = torch.cat(chunks, dim=1).double()
+    log_p = di_logits - lse_di[:, None]
     probs = torch.exp(log_p)
     log_ratio = log_p + math.log(n_di)
+    weighted_scores = probs * (di_logits - di_logits.mean(dim=1, keepdim=True))
+    positions = torch.where(distractor[left:])[0].to(device)
+    q_scaled = q.reshape(heads, 1, dim).double() * attn.scaling
     result = {"eligible_tokens": n_di}
     for name, log_vals in (("prob", log_p), ("ratio", log_ratio)):
         scheme = ATTN_HIST_SCHEMES[name]
@@ -110,10 +150,41 @@ def compute_l0_attention_hist(decoder, prefix, suffix, regions, chunk_size=8192)
         indices.add_(torch.arange(heads, device=device)[:, None] * bins)
         flat = indices.flatten()
         counts = torch.bincount(flat, minlength=heads * bins).view(heads, bins).double()
-        masses = torch.bincount(flat, weights=probs.flatten(), minlength=heads * bins)
+        masses = torch.bincount(flat, weights=probs.flatten(), minlength=heads * bins).view(heads, bins)
         result[f"{name}_counts"] = (w @ counts).tolist()
-        result[f"{name}_masses"] = (w @ masses.view(heads, bins)).tolist()
-    return result
+        result[f"{name}_masses"] = (w @ masses).tolist()
+        totals = torch.bincount(flat, weights=weighted_scores.flatten(), minlength=heads * bins)
+        state[f"{name}_total_num"] = (w @ totals.view(heads, bins)).tolist()
+        state[f"{name}_masses"] = result[f"{name}_masses"]
+
+        # 把位置旋转移到 Q 一侧，再按 GQA 的 KV 头合并。回填时只需与均值做内积。
+        c = _centered_rope_sums(cos, positions, probs, indices, masses, chunk_size)
+        s = _centered_rope_sums(sin, positions, probs, indices, masses, chunk_size)
+        u = (q_scaled * c - rotate_half(q_scaled) * s) * w[:, None, None]
+        u = u.view(kv_heads, heads // kv_heads, bins, dim).sum(dim=1)
+        state[f"{name}_u"] = u.transpose(0, 1).cpu()
+    return result, state
+
+
+def compute_l0_attention_hist(decoder, prefix, suffix, regions, chunk_size=8192) -> dict:
+    hist, _ = compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size)
+    return hist
+
+
+def finalize_l0_attention_attr(qid, cohort, distractor_tokens, attr_state, mu_k):
+    row = {"question_id": qid, "cohort": cohort, "distractor_tokens": distractor_tokens}
+    if mu_k is None or attr_state["prob_u"] is None:
+        for name in ATTN_HIST_SCHEMES:
+            row.update(dict.fromkeys((f"{name}_masses", f"{name}_bias_num", f"{name}_total_num")))
+        return {**row, "all_bias_lift": None, "all_res_lift": None, "all_total_lift": None}
+    for name in ATTN_HIST_SCHEMES:
+        u = attr_state[f"{name}_u"]
+        row[f"{name}_masses"] = attr_state[f"{name}_masses"]
+        row[f"{name}_bias_num"] = (u * mu_k[None].double()).sum(dim=(-2, -1)).tolist()
+        row[f"{name}_total_num"] = attr_state[f"{name}_total_num"]
+    bias = float(sum(row["prob_bias_num"]))
+    total = float(sum(row["prob_total_num"]))
+    return {**row, "all_bias_lift": bias, "all_res_lift": total - bias, "all_total_lift": total}
 
 
 def _records(job, question_ids, started):
@@ -123,6 +194,7 @@ def _records(job, question_ids, started):
         job["method"], job["model_path"], job["checkpoint_path"], job["lclm_mode"], job["enc_window"],
     )
     targets = job["targets"]
+    overlaps = [set(target["overlap_hashes"]) for target in targets]
     decoder = backend.decoder
     embed = decoder.get_input_embeddings()
     device = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
@@ -134,6 +206,12 @@ def _records(job, question_ids, started):
         }
         core = set(questions[qid]["core"])
         active = job["active_by_qid"][qid]
+        hashes = {}
+        if any(overlaps[i] for i in active):
+            hashes = {
+                idx: _session_hash(session)
+                for idx, session in zip(order, item.sessions, strict=True) if idx not in core
+            }
         if len(active) > 1 and job["method"] == "sdcc":
             histories = backend.encode_ratios(texts, order, core, [targets[i]["ratio"] for i in active])
         else:
@@ -142,13 +220,23 @@ def _records(job, question_ids, started):
         for i, history in zip(active, histories, strict=True):
             history = replace(history, slots=history.slots.to(embed.weight))
             prefix, suffix, regions = backend.prepare(history, prompt, 0)
+            fit_mask = torch.zeros(len(prefix), dtype=torch.bool)
+            for lo, hi in regions["distractor_soft"]:
+                fit_mask[lo:hi] = True
+            excluded = [idx for idx, digest in hashes.items() if digest in overlaps[i]]
+            if excluded:
+                spans = assign_disjoint_session_spans(history, order, core, regions)
+                for idx in excluded:
+                    fit_mask[spans[idx].positions] = False
             with backend.read_mode():
-                hist = compute_l0_attention_hist(decoder, prefix, suffix, regions, job["chunk_size"])
+                hist, state = compute_l0_attention_stats(
+                    decoder, prefix, suffix, regions, job["chunk_size"], fit_mask,
+                )
             del history, prefix, suffix
             yield i, {
                 "question_id": qid, "cohort": job["cohorts"][qid],
                 "distractor_tokens": hist.pop("eligible_tokens"), **hist,
-            }
+            }, state
         del histories
         print(f"[GPU {device} | {n}/{len(question_ids)}] {qid} | {len(active)} 个目标 | "
               f"{perf_counter() - started:.1f}s", flush=True)
@@ -178,13 +266,30 @@ def _run_parallel(output_dir, job, all_qids, devices):
 
         for rank, shard in enumerate(shards):
             path = directory / f"records_{rank}.jsonl"
+            states = torch.load(directory / f"attr_{rank}.pt", map_location="cpu", weights_only=True)
             expected = ((i, qid) for qid in shard for i in job["active_by_qid"][qid])
             with path.open(encoding="utf-8") as stream:
-                for (i, qid), entry in zip(expected, map(json.loads, stream), strict=True):
+                for (i, qid), entry, state in zip(expected, map(json.loads, stream), states, strict=True):
                     row = entry["record"]
                     if entry["target"] != i or row["question_id"] != qid:
                         raise ValueError(f"{path}: expected target {i}, question {qid}")
-                    yield i, row
+                    yield i, row, state
+
+
+def _attr_records(target, by_qid):
+    """各设置独立跨分片汇总，按拟合 token 数计算对侧折均值。"""
+    mu_by_qid = {}
+    for fold, qids in enumerate(target["folds"]):
+        states = [by_qid[qid][1] for qid in qids]
+        count = sum(state["k_count"] for state in states)
+        mu_k = sum(state["k_sum"] for state in states) / count if count else None
+        for qid in target["folds"][1 - fold]:
+            mu_by_qid[qid] = mu_k
+    for qid in target["question_ids"]:
+        row, state = by_qid[qid]
+        yield finalize_l0_attention_attr(
+            qid, row["cohort"], row["distractor_tokens"], state, mu_by_qid[qid],
+        )
 
 
 def _settings(plan, args):
@@ -231,7 +336,21 @@ def _prepare_job(args):
             elif "model_path" in different or "checkpoint_path" in different:
                 hint = "; use --model-path / --checkpoint to override the paths"
             raise ValueError(f"{run_dir}: SDCC targets differ in {', '.join(different)}{hint}")
-        targets.append({"ratio": plan.get("ratio"), "question_ids": plan["question_ids"]})
+        folds = plan.get("folds")
+        if (
+            not isinstance(folds, list) or len(folds) != 2
+            or not all(isinstance(fold, list) for fold in folds)
+            or not all(isinstance(qid, str) for fold in folds for qid in fold)
+            or sorted(folds[0] + folds[1]) != sorted(set(plan["question_ids"]))
+        ):
+            raise ValueError(f"{run_dir}: folds must partition question_ids into two disjoint lists")
+        overlap = plan.get("overlap_hashes")
+        if not isinstance(overlap, list) or not all(isinstance(h, str) for h in overlap):
+            raise ValueError(f"{run_dir}: expected overlap_hashes to be a list of session hashes")
+        targets.append({
+            "ratio": plan.get("ratio"), "question_ids": plan["question_ids"],
+            "folds": folds, "overlap_hashes": overlap,
+        })
         for qid in dict.fromkeys(plan["question_ids"]):
             cohort = plan["cohorts"][qid]
             if cohorts.setdefault(qid, cohort) != cohort:
@@ -241,9 +360,10 @@ def _prepare_job(args):
     if len({path.resolve() for path in output_paths}) != len(output_paths):
         raise ValueError("duplicate output path for --run-dir targets")
     if not args.overwrite:
-        for path in output_paths:
-            if path.exists():
-                raise FileExistsError(f"{path} already exists, use --overwrite to replace it")
+        for hist_path in output_paths:
+            for path in (hist_path, hist_path.with_name("l0_attn_attr.jsonl")):
+                if path.exists():
+                    raise FileExistsError(f"{path} already exists, use --overwrite to replace it")
     questions = json.loads(Path(job["alignment"]).read_text(encoding="utf-8"))["questions"]
     job.update(targets=targets, cohorts=cohorts, active_by_qid=active_by_qid,
                questions={qid: questions[qid] for qid in active_by_qid})
@@ -258,14 +378,15 @@ def run(args):
         job = json.loads((args.worker_dir / "job.json").read_text(encoding="utf-8"))
         rank = args.worker_rank
         path = args.worker_dir / f"records_{rank}.jsonl"
-        records = _records(job, job["shards"][rank], started)
-        write_jsonl(path, ({"target": i, "record": row} for i, row in records))
+        records = list(_records(job, job["shards"][rank], started))
+        write_jsonl(path, ({"target": i, "record": row} for i, row, _ in records))
+        torch.save([state for _, _, state in records], args.worker_dir / f"attr_{rank}.pt")
         return path
 
     job, output_paths = _prepare_job(args)
     all_qids = list(job["active_by_qid"])
     summary = f"{len(output_paths)} 个目标 | {len(all_qids)} 题"
-    outputs = "\n".join(f"  {path}" for path in output_paths)
+    outputs = "\n".join(f"  {path} + l0_attn_attr.jsonl" for path in output_paths)
     print(f"L0 开始 | {summary} | 输出\n{outputs}", flush=True)
     for path in output_paths:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -275,10 +396,11 @@ def run(args):
     else:
         records = _records(job, all_qids, started)
     rows = [{} for _ in output_paths]
-    for i, row in records:
-        rows[i][row["question_id"]] = row
+    for i, row, state in records:
+        rows[i][row["question_id"]] = row, state
     for path, target, by_qid in zip(output_paths, job["targets"], rows, strict=True):
-        write_jsonl(path, (by_qid[qid] for qid in target["question_ids"]))
+        write_jsonl(path, (by_qid[qid][0] for qid in target["question_ids"]))
+        write_jsonl(path.with_name("l0_attn_attr.jsonl"), _attr_records(target, by_qid))
     print(f"完成 | {summary} | {perf_counter() - started:.1f}s | 输出\n{outputs}", flush=True)
     return output_paths[0] if len(output_paths) == 1 else output_paths
 
