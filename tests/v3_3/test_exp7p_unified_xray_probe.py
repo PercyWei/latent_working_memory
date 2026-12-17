@@ -30,7 +30,7 @@ from test_subset import row, write_question_pool, write_rows
 
 DI = "distractor_soft"
 REGIONAL = (
-    "mass", "eff", "mean_logit", "jensen_gap", "cos_to_l0", "v_r_bias_raw", "post_o_norm",
+    "mass", "eff", "mean_logit", "jensen_gap", "h_cos_vs_l0", "v_r_bias_raw", "post_o_norm",
     "k_pre_rope_p_global", "k_pre_rope_erank_centered",
 )
 
@@ -125,7 +125,7 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
             l0 = geometry["l0_hidden"][region]
             assert l0["tokens"] == len(pos)
             assert_close(l0["mean_norm"], x[pos].norm(dim=-1).mean())
-            assert_close(metrics[f"{prefix}_cos_to_l0"], F.cosine_similarity(h[pos], x[pos]).mean())
+            assert_close(metrics[f"{prefix}_h_cos_vs_l0"], F.cosine_similarity(h[pos], x[pos]).mean())
             assert_close(metrics[f"{prefix}_mass"], weights[:, pos].sum(-1).mean())
             visible = pos[pos >= len(x) - window] if window else pos
             raw = layer["regions"][region]
@@ -160,10 +160,10 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
             assert_close(metrics[f"{prefix}_post_o_norm"], post.norm())
         assert_close(metrics["post_o_norm_all"], torch.stack(contributions).sum(0).norm())
 
-    assert geometry["final_hidden_pairs"] == 0 and geometry["final_hidden_pair_cosine"] is None
-    assert geometry["ques_h_last_pair_cosine"] == {
-        str(i): None for i in range(len(lm.model.layers))
-    }
+    assert geometry["final_hidden_pairs"] == 0 and geometry["final_last_ln_h_pair_cos"] is None
+    assert geometry["final_last_ln_h_erank_centered"] is None
+    for key in ("ques_last_ln_h_pair_cos", "ques_last_ln_h_erank_centered"):
+        assert geometry[key] == {str(i): None for i in range(len(lm.model.layers))}
     other = torch.randn_like(x)
     shard = probe.GeometryAccumulator(None, None)
     probe.analyze_single_step(lm, other[:9], other[9:], REGION_SPANS, {}, accumulator=shard)
@@ -174,14 +174,21 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
     for i, block in enumerate(lm.model.layers):
         a = block.input_layernorm(inputs[i, -1])
         b = block.input_layernorm(other_inputs[i, -1])
-        assert_close(geometry["ques_h_last_pair_cosine"][str(i)], F.cosine_similarity(a, b, dim=0))
+        assert_close(geometry["ques_last_ln_h_pair_cos"][str(i)], F.cosine_similarity(a, b, dim=0))
+        assert_close(geometry["ques_last_ln_h_erank_centered"][str(i)], 1.0)
     assert geometry["final_hidden_pairs"] == 1 and geometry["zero_final_hidden_states"] == 0
-    assert_close(geometry["final_hidden_pair_cosine"],
+    assert_close(geometry["final_last_ln_h_pair_cos"],
                  F.cosine_similarity(native.last_hidden_state[0, -1], second, dim=0))
+    assert_close(geometry["final_last_ln_h_erank_centered"], 1.0)
+    acc.update_ques_h_last_hidden(torch.zeros_like(inputs[:-1, -1]))
     acc.update_final_hidden(torch.zeros_like(second))
     extra = acc.summary(vocab)
     assert extra["zero_final_hidden_states"] == extra["final_hidden_pairs"] == 1
-    assert extra["final_hidden_pair_cosine"] == geometry["final_hidden_pair_cosine"]
+    for key in (
+        "ques_last_ln_h_pair_cos", "ques_last_ln_h_erank_centered",
+        "final_last_ln_h_pair_cos", "final_last_ln_h_erank_centered",
+    ):
+        assert extra[key] == geometry[key]
 
 
 @pytest.mark.parametrize("kind,window", [("qwen3", None), ("mistral", 7)])
@@ -250,9 +257,23 @@ def test_degenerate_l0_has_no_subspace_cos():
     acc = probe.L0HiddenAccumulator(5, "cpu")
     for _ in range(2):
         acc.update(torch.ones(1, 5))
-        assert acc.summary(vocab)["subspace_cos_mean_vs_vocab"] is None
+        assert acc.summary(vocab)["subspace_cos_vs_vocab"] is None
     acc.update(torch.eye(5))
-    assert_close(acc.summary(vocab)["subspace_cos_mean_vs_vocab"], 1.0)
+    assert_close(acc.summary(vocab)["subspace_cos_vs_vocab"], 1.0)
+
+
+def test_last_hidden_centered_erank():
+    vectors = torch.eye(4)[:3]
+    identical = probe._LastHiddenAccumulator()
+    identical.update(vectors[0])
+    identical.update(vectors[0])
+    assert identical.erank_centered() is None
+    assert identical.cosine() == 1.0
+
+    orthogonal = probe._LastHiddenAccumulator()
+    for vector in vectors:
+        orthogonal.update(vector)
+    assert_close(orthogonal.erank_centered(), 2.0)
 
 
 class TinyBackend(TinyGeometryBackend):
@@ -322,8 +343,10 @@ def test_oos_and_paired_summary(artifacts):
         rows = list(map(strict_json, (path / "records.jsonl").read_text().splitlines()))
         records[key] = {r["question_id"]: r for r in rows}
         stats = item["cohorts"]["all"]
-        assert stats["final_hidden_pairs"] == 3 and stats["final_hidden_pair_cosine"] is not None
-        assert item["cohorts"]["guard"]["final_hidden_pair_cosine"] is None
+        assert stats["final_hidden_pairs"] == 3 and stats["final_last_ln_h_pair_cos"] is not None
+        assert stats["final_last_ln_h_erank_centered"] is not None
+        assert item["cohorts"]["guard"]["final_last_ln_h_pair_cos"] is None
+        assert item["cohorts"]["guard"]["final_last_ln_h_erank_centered"] is None
         for layer in stats["layers"]:
             assert all(f"{summarize.REGION_PREFIX[r]}_{k}" in layer
                        for k in REGIONAL for r in REGIONS)
@@ -348,6 +371,7 @@ def test_oos_and_paired_summary(artifacts):
         "q_attn_delta_cos_vs_d0", "q_mlp_delta_cos_vs_d0",
         "q_attn_delta_norm_ratio_vs_d0", "q_mlp_delta_norm_ratio_vs_d0",
         "q_last_pair_cosine", "max_q_norm_ratio", "subspace_angle_mean_vs_vocab",
+        "subspace_cos_mean_vs_vocab", "ques_h_last_pair_cosine", "final_hidden_pair_cosine",
     ):
         assert f'"{key}":' not in serialized
     flat = json.dumps([summary["conditions"], summary["paired"]], allow_nan=False)
@@ -355,6 +379,8 @@ def test_oos_and_paired_summary(artifacts):
         "core_minus_di_eff", "mean_logit_bias_only", "v_r_bias_debias_mean",
         "k_pre_rope_mean_cos_vs_text", "c10", "r_eff", "top10_head_jaccard", "top10_bias_lift",
         "top10_residual_lift", "top10_session_boundary_rate", "top10_mean_rel_distance",
+        *(f"{summarize.REGION_PREFIX[r]}_cos_to_l0" for r in REGIONS),
+        *(f"cos_to_l0_{r}" for r in REGIONS),
         *(f"{k}_{r}" for k in REGIONAL for r in REGIONS),
     ):
         assert f'"{key}":' not in flat
@@ -401,21 +427,23 @@ def test_dashboard_views(artifacts):
     app = AppTest.from_string(
         f"from {dashboard.__name__} import main\nmain(['--input-root', {str(artifacts)!r}])"
     ).run()
-    assert not app.exception and len(dashboard.VIEWS) == 4
+    assert not app.exception and len(dashboard.VIEWS) == 5
     cards = [e for e in app.sidebar if e.type == "flex_container" and e.proto.flex_container.border]
     assert len(cards) == 6
     for view in dashboard.VIEWS:
         app.sidebar.radio[0].set_value(view).run()
         assert not app.exception
+        assert app.expander[0].label == "实验摘要"
         assert any(e.type == "flex_container" and e.proto.flex_container.border for e in app.main)
         specs = [json.loads(e.proto.spec) for e in app.main if e.type == "vega_lite_chart"]
         assert specs
         for spec in specs:
             assert spec["description"] and spec["config"]["view"]["stroke"] is None
             assert " vs " not in spec["description"]
+            assert "）（" not in spec["description"]
             if "di_r_eff" in spec["description"] or "di_v_r_bias_raw" in spec["description"]:
                 scale = spec["layer"][0]["layer"][0]["encoding"]["y"]["scale"]
-                assert scale["zero"] is True and "domain" not in scale
+                assert scale == {"zero": True}
             if "Attn / MLP" in spec["description"]:
                 plot_layers = spec["layer"][0]["layer"]
                 line_enc = plot_layers[-2]["encoding"]

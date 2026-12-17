@@ -96,7 +96,8 @@ def _layer_metrics(layer, boundaries, last):
     for name in REGIONS:
         prefix = REGION_PREFIX[name]
         region = regions[name]
-        for key in ("cos_to_l0", "v_r_bias_raw", "post_o_norm"):
+        row[f"{prefix}_h_cos_vs_l0"] = region["cos_to_l0"]
+        for key in ("v_r_bias_raw", "post_o_norm"):
             row[f"{prefix}_{key}"] = region[key]
         row[f"{prefix}_mass"] = float(mass[name].mean()) if name in visible else 0.0
         eff = mean = gap = None
@@ -174,7 +175,8 @@ def _cohort(records, geometry=None, baseline=None):
     for i, group in enumerate(zip(*observations, strict=True)):
         row = {"layer": i, **_means(group)}
         if geometry is not None:
-            row["ques_h_last_pair_cosine"] = geometry["ques_h_last_pair_cosine"][str(i)]
+            row["ques_last_ln_h_pair_cos"] = geometry["ques_last_ln_h_pair_cos"][str(i)]
+            row["ques_last_ln_h_erank_centered"] = geometry["ques_last_ln_h_erank_centered"][str(i)]
             for key in ("k_pre_rope_p_global", "k_pre_rope_erank_centered"):
                 for region in REGIONS:
                     row[f"{REGION_PREFIX[region]}_{key}"] = geometry[key][str(i)][region]
@@ -190,7 +192,8 @@ def _cohort(records, geometry=None, baseline=None):
                    for label, rows in zip(SLICE_NAMES, groups, strict=True)},
     }
     if geometry is not None:
-        stats["final_hidden_pair_cosine"] = geometry["final_hidden_pair_cosine"]
+        stats["final_last_ln_h_pair_cos"] = geometry["final_last_ln_h_pair_cos"]
+        stats["final_last_ln_h_erank_centered"] = geometry["final_last_ln_h_erank_centered"]
         stats["final_hidden_pairs"] = geometry["final_hidden_pairs"]
     return stats
 
@@ -259,7 +262,7 @@ def _phase_peak(layers):
 def _geometry_report(lines, geometry):
     _table(lines, ["L0 区域", "token 数", "平均模长", "相对词表模长比", "子空间平均主夹角余弦"],
            ([label, row["tokens"], _fmt(row["mean_norm"]), _fmt(row["norm_ratio_vs_vocab"]),
-             _fmt(row["subspace_cos_mean_vs_vocab"])]
+             _fmt(row["subspace_cos_vs_vocab"])]
             for name, label in REGION_LABELS.items() if (row := geometry["l0_hidden"][name])))
     phase = geometry["distractor_phase_lift"]
     peak = _phase_peak(phase["layers"])
@@ -275,8 +278,9 @@ def _report(summary):
         "问题区 H 模长取该区各位置层输入 H_in 的 L2 模长均值。"
         "Attn 和 MLP 的写入量分别为问题区的残差流增量 ΔH_attn 和 ΔH_mlp。"
         "层输入与两项写入量均以同题 D=0 full 为基准，余弦按位置取平均，模长比取两侧平均模长之比。"
-        "末位 H 异题余弦比较各层输入归一化后的末位 H，末层 H 异题余弦使用最终归一化后的末位输出。"
-        "两者均排除零向量，按异题对等权平均。",
+        "对各层末位归一化输入 H 和最终归一化后的末位输出 H，分别计算异题平均余弦与中心化有效秩。"
+        "两项均排除零向量，有效题少于两题时均留空。余弦按异题对等权平均。"
+        "有效秩为中心化协方差谱熵的指数，中心化后能量退化时留空。",
         "",
         "质量取各头平均。eff 为头均 log-sum-exp 减区域总位置数的自然对数，"
         "Jensen 差距则按可见位置数计算并扣除平均 logit。"
@@ -299,8 +303,9 @@ def _report(summary):
                       f"词表平均模长为 {_fmt(geometry['vocab_baseline']['mean_norm'])}。"))
         for name, stats in item["cohorts"].items():
             lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题", "",
-                          f"末层 H 异题余弦为 {_fmt(stats['final_hidden_pair_cosine'])}，"
-                          f"共 {stats['final_hidden_pairs']} 对。"))
+                          f"最终归一化后的末位 H 中心化有效秩为 {_fmt(stats['final_last_ln_h_erank_centered'])}，"
+                          f"异题平均余弦为 {_fmt(stats['final_last_ln_h_pair_cos'])}，"
+                          f"共 {stats['final_hidden_pairs']} 个有效异题对。"))
             peak = stats["max_ques_h_norm_ratio"]
             if peak is not None:
                 lines.append(f"相对 D=0 的峰值问题区 H 模长比为 {_fmt(peak['value'])}，"
@@ -309,14 +314,15 @@ def _report(summary):
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
             _table(lines, ["层", "问题区 H 模长", "问题区 H 余弦", "问题区 H 模长比",
                            "Attn 写入余弦", "MLP 写入余弦", "Attn 写入模长比", "MLP 写入模长比",
-                           "末位 H 异题余弦", "全序列投影模长"],
+                           "末位归一化输入 H 有效秩", "末位归一化输入 H 异题余弦", "全序列投影模长"],
                    ([label, *[_fmt(row[k]) for k in QUES_H_METRICS],
-                     _fmt(row["ques_h_last_pair_cosine"]), _fmt(row["post_o_norm_all"])]
+                     _fmt(row["ques_last_ln_h_erank_centered"]), _fmt(row["ques_last_ln_h_pair_cos"]),
+                     _fmt(row["post_o_norm_all"])]
                     for label, row in slices))
             _table(lines, ["层", "区域", "与 L0 余弦", "K 均值能量占比", "K 中心有效秩",
                            "质量", "eff", "平均 logit", "Jensen 差距", "V 偏置比", "投影模长"],
                    ([label, region, *[_fmt(row[f"{REGION_PREFIX[r]}_{k}"]) for k in (
-                       "cos_to_l0", "k_pre_rope_p_global", "k_pre_rope_erank_centered",
+                       "h_cos_vs_l0", "k_pre_rope_p_global", "k_pre_rope_erank_centered",
                        "mass", "eff", "mean_logit", "jensen_gap", "v_r_bias_raw", "post_o_norm",
                    )]] for label, row in slices for r, region in REGION_LABELS.items()))
             if any(row["di_v_r_bias_raw"] is not None for _, row in slices):

@@ -149,7 +149,7 @@ class L0HiddenAccumulator:
             "tokens": self.count,
             "mean_norm": norm,
             "norm_ratio_vs_vocab": norm / vocab_norm if norm is not None and vocab_norm else None,
-            "subspace_cos_mean_vs_vocab": cos,
+            "subspace_cos_vs_vocab": cos,
         }
 
 
@@ -235,42 +235,58 @@ class _KeyEnergy:
         return float(entropy.exp().mean())
 
 
-class _UnitSumAccumulator:
-    """在 CPU 上累计非零隐态的 FP64 单位向量和。"""
+class _LastHiddenAccumulator:
+    """在 CPU 上以 FP64 保存非零末位隐态，合并后计算异题余弦和中心化有效秩。"""
 
     def __init__(self):
-        self.sum = None
-        self.count = 0
+        self.vectors = []
         self.zero_count = 0
 
-    def _add(self, unit_sum, count):
-        if self.sum is None:
-            self.sum = unit_sum.clone()
-        else:
-            self.sum.add_(unit_sum)
-        self.count += count
+    @property
+    def count(self):
+        return len(self.vectors)
 
     def update(self, vector):
         norm = vector.norm()
         if norm:
-            self._add(vector / norm, 1)
+            self.vectors.append(vector.detach().to("cpu", torch.float64).clone())
         else:
             self.zero_count += 1
 
     def state_dict(self):
-        return {"sum": self.sum, "count": self.count, "zero_count": self.zero_count}
+        return {
+            "vectors": torch.stack(self.vectors) if self.vectors else None,
+            "zero_count": self.zero_count,
+        }
 
     def merge_state_(self, state):
-        if state["count"]:
-            self._add(state["sum"], state["count"])
+        if state["vectors"] is not None:
+            self.vectors.extend(state["vectors"].to("cpu", torch.float64).clone().unbind(0))
         self.zero_count += state["zero_count"]
 
     def cosine(self):
-        # 单位向量和的平方模扣除自配对，即所有有序异题对的余弦之和。
         n = self.count
         if n < 2:
             return None
-        return float(((self.sum.square().sum() - n) / (n * (n - 1))).clamp(-1, 1))
+        x = torch.stack(self.vectors)
+        u = x / x.norm(dim=-1, keepdim=True)
+        s = u.sum(dim=0)
+        # 单位向量和的平方模扣除自配对，即所有有序异题对的余弦之和。
+        return float(((s.square().sum() - n) / (n * (n - 1))).clamp(-1, 1))
+
+    def erank_centered(self):
+        n = self.count
+        if n < 2:
+            return None
+        x = torch.stack(self.vectors)
+        centered = x - x.mean(dim=0, keepdim=True)
+        scale = float(x.square().sum() / n)
+        eigenvalues = torch.linalg.svdvals(centered).square() / n
+        total = float(eigenvalues.sum())
+        if total <= scale * 1e-12:
+            return None
+        probs = eigenvalues / total
+        return float((-torch.special.xlogy(probs, probs).sum()).exp())
 
 
 class GeometryAccumulator:
@@ -282,8 +298,8 @@ class GeometryAccumulator:
         self.phase_kind = phase_kind
         self.phase_period = phase_period
         self.phase = {}
-        self.ques_h_last_hidden = defaultdict(_UnitSumAccumulator)
-        self.final_hidden = _UnitSumAccumulator()
+        self.ques_h_last_hidden = defaultdict(_LastHiddenAccumulator)
+        self.final_hidden = _LastHiddenAccumulator()
 
     def state_dict(self):
         return {
@@ -360,10 +376,14 @@ class GeometryAccumulator:
             }
         n = self.final_hidden.count
         return {
-            "ques_h_last_pair_cosine": {
+            "ques_last_ln_h_pair_cos": {
                 str(i): acc.cosine() for i, acc in sorted(self.ques_h_last_hidden.items())
             },
-            "final_hidden_pair_cosine": self.final_hidden.cosine(),
+            "ques_last_ln_h_erank_centered": {
+                str(i): acc.erank_centered() for i, acc in sorted(self.ques_h_last_hidden.items())
+            },
+            "final_last_ln_h_pair_cos": self.final_hidden.cosine(),
+            "final_last_ln_h_erank_centered": self.final_hidden.erank_centered(),
             "final_hidden_pairs": n * (n - 1) // 2,
             "zero_final_hidden_states": self.final_hidden.zero_count,
             "l0_hidden": {

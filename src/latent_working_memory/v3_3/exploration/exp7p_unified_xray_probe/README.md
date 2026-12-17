@@ -2,7 +2,7 @@
 
 创建时间：20261216 16:38:51 Asia/Shanghai
 
-最后修订时间：20261217 18:34:29 Asia/Shanghai
+最后修订时间：20261217 21:28:35 Asia/Shanghai
 
 exp7p 在 LongMemEval 的同一批题上做单步前向，观察干扰会话如何改变问题表征和末位注意力。采集、汇总、看板都使用本实验的产物，无需生成回答或运行行为评测。
 
@@ -57,7 +57,7 @@ src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dash
 
 | 对象 | 指标与计算方式 |
 |---|---|
-| H | L0 统计各区 token 数、平均模长、相对词表模长比与中心化主子空间平均主夹角余弦（前 16 个主夹角余弦均值，0 表示正交，1 表示重合）。子空间维数取 16 与隐层宽度的较小值。样本不足两个或中心能量不超过原能量的 1e-12 时余弦留空。`cos_to_l0` 逐位置比较当前层输入与 L0 后取均值。 |
+| H | L0 统计各区 token 数、平均模长、`norm_ratio_vs_vocab` 与中心化主子空间平均主夹角余弦 `subspace_cos_vs_vocab`（前 16 个主夹角余弦均值，无符号 `[0, 1]`，0 表示正交，1 表示重合；因词表为等权均匀采样，读数应横向对比 `full` 与 `text` / `full_context`）。子空间维数取 16 与隐层宽度的较小值，样本不足两个或中心能量不超过原能量的 1e-12 时余弦留空。逐层 `h_cos_vs_l0` 逐位置直接计算当前层输入与 L0 的方向余弦（不去均值，值域 `[-1, 1]`）后取均值。 |
 | K 几何 | 在旋转位置编码（RoPE）之前统计各区均值能量占比 `k_pre_rope_p_global` 和中心协方差谱熵的指数 `k_pre_rope_erank_centered`。Qwen3 在 K 归一化后取值。`di_k_pre_rope_mean_cos_vs_text` 比较同 D 的 full 与 text 干扰区 K 均值方向。 |
 | A | `mass` 为各头分给该区的注意力质量均值。`eff` 为头均 log-sum-exp（LSE）减区域总长度的自然对数。`mean_logit` 只计可见位置。`jensen_gap` 为头均 LSE 减可见长度的自然对数，再减可见平均 logit。`ev_minus_di_eff` 为证据区减干扰区的 eff。 |
 | V/O | `v_r_bias_raw` 在区域全部位置上逐 KV 头计算均值向量模长与平均模长之比，再对头平均。`post_o_norm` 使用全序列归一化的权重对该区 V 加权，拼接各头后经去偏置的 `o_proj` 取 L2 模长。`post_o_norm_all` 先求四区向量和，再与四区向量一同批量投影。 |
@@ -83,7 +83,10 @@ D=all 使用双折样本外估计（OOS）。同源题及其 `_abs` 题进入同
 
 相对指标以同题同层 D=0 full 的对应向量为基准。方向余弦按位置对齐，逐位置截到 [−1, 1] 后求平均。模长比为当前条件与基准各自的逐位置平均 L2 模长之比，分母为 0 时留空。D=0 自身的六项相对指标均留空。先逐题计算，再跨题平均。`max_ques_h_norm_ratio` 记录各层平均 `ques_h_norm_ratio_vs_d0` 的最大值及其层号，包含 L0。无有效值或做同题配对差分时留空。
 
-对深度为 L 的模型，`ques_h_last_pair_cosine` 比较各题在第 0 至 L−1 层经 `input_layernorm` 后的末位 H，`final_hidden_pair_cosine` 比较末层输出经模型最终 `norm` 后的末位 H。各层和最终输出分别排除零向量，以 FP64 累计单位向量和 s，并记录有效题数 n。异题平均余弦为 (‖s‖² − n) / (n(n − 1))，少于两题时留空。合并题群或分片时先合并向量和与计数，包含跨题群、跨分片的题对。
+对深度为 L 的模型，第 0 至 L−1 层取问题区末位输入 H 经 `input_layernorm` 后的向量，最终输出取末层末位 H 经模型最终 `norm` 后的向量。各层和最终输出分别在 CPU 上以 FP64 直接保存非零向量，合并分片或题群后再计算以下两项指标。两项均排除零向量，有效题数 n 少于 2 时均留空。
+
+- 异题平均余弦（逐层 `ques_last_ln_h_pair_cos`，最终 `final_last_ln_h_pair_cos`）对所有有效异题对等权平均。记各向量单位化后的和为 s，平均余弦为 (‖s‖² − n) / (n(n − 1))。
+- 中心化有效秩（逐层 `ques_last_ln_h_erank_centered`，最终 `final_last_ln_h_erank_centered`）保留归一化层输出的原始模长，跨题去均值后，将奇异值平方归一化为概率分布。有效秩为该分布的熵的指数，理论上限为 `n − 1`。中心化后的能量不超过原能量的 `1e-12` 时，有效秩留空。
 
 ## 产物与看板
 
@@ -93,11 +96,11 @@ D=all 使用双折样本外估计（OOS）。同源题及其 `_abs` 题进入同
 |---|---|
 | `plan.json`、`done.json` | 配置、题号、题群、折分配与重合会话，完成后的题数、条件数、记录数和耗时 |
 | `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置与逐题记录。区域、会话使用绝对位置的左闭右开区间。四区统计按共享标识嵌套在 `layers[i].regions[name]` 下。各层另存问题区 H 平均模长、层输入与 Attn/MLP 写入的方向余弦和模长比、全序列投影模长。基准隐态和末位向量不写入逐题记录 |
-| `geometry.json` | 词表基线、分条件与题群的 L0 和 K 几何、相位、按层号索引的末位 H 异题余弦 `ques_h_last_pair_cosine`，以及最终归一化输出的异题余弦 `final_hidden_pair_cosine`、有效题对数 `final_hidden_pairs` 与零向量数 `zero_final_hidden_states` |
+| `geometry.json` | 词表基线、分条件与题群的 L0 和 K 几何、相位。末位归一化输入 H 的中心化有效秩 `ques_last_ln_h_erank_centered` 与异题余弦 `ques_last_ln_h_pair_cos` 按层号索引。最终归一化输出记录 `final_last_ln_h_erank_centered`、`final_last_ln_h_pair_cos`、有效题对数 `final_hidden_pairs` 与零向量数 `zero_final_hidden_states` |
 | `<output-root>/report/summary.json`、`report/report.md` | 已完成运行的逐层汇总、层切片和同题差值，另列未完成运行 |
 
-`report/summary.json` 在 `geometry[run]` 下原样保留 `geometry.json` 的嵌套结构。`conditions` 和 `paired` 中各题群的逐层结果 `layers` 与层切片 `slices` 使用扁平字段，区域指标统一为 `<区域缩写>_<精确指标>`。例如几何统计中的 `k_pre_rope_mean_cos_vs_text` 在条件汇总中写作 `di_k_pre_rope_mean_cos_vs_text`。看板使用的英文短名仅用于展示。
+`report/summary.json` 在 `geometry[run]` 下原样保留 `geometry.json` 的嵌套结构。`conditions` 和 `paired` 中各题群的逐层结果 `layers` 与层切片 `slices` 使用扁平字段，区域指标统一为 `<区域缩写>_<精确指标>`。例如几何统计中的 `k_pre_rope_mean_cos_vs_text` 在条件汇总中写作 `di_k_pre_rope_mean_cos_vs_text`，`records.jsonl` 中的原始 `cos_to_l0` 在汇总层写作 `<区域缩写>_h_cos_vs_l0`。指标命名与看板短名遵循 [诊断指标命名与看板展示约定](../../../../../notes/v3-3/exploration/20261217_diagnostic_metric_naming_and_dashboard_conventions.md)。
 
 汇总分全部题、可答题、不可答题。逐题指标按有效题等权，L0 和 K 几何合并 token 统计后计算。配对按同一运行和题号计算 D=all 的 `full_minus_text` 与 full 的 `dall_minus_d0`，只有双方均有定义的值参与差分。
 
-看板可传实验根目录或直接传 `report/summary.json`。四个视图依次为「总览与 H 残差流」「K 几何与注意力宏观分配」「注意力微观集中度与相位」「V / O 四区偏置与投影输出」。四区网格共用图例并联动高亮层号。所选范围包含该运行的最后一层且最终余弦有效时，逐层末位 H 异题余弦曲线在层号 L 处追加最终归一化输出的读数。
+看板可传实验根目录或直接传 `report/summary.json`。顶部的「实验摘要」默认折叠，供五个视图共用。视图依次为「残差流（H）」「键（K）与打分偏置」「注意力（A）」「值（V）与输出投影（O）」「同题配对」。四区网格共用图例并联动高亮层号。「问题区 H 演化」中，末位归一化输入 H 的中心化有效秩在左，异题余弦在右。所选范围包含该运行的最后一层且最终输出至少有一项指标有效时，在层号 L 处追加最终归一化输出的有效读数。

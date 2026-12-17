@@ -38,61 +38,191 @@ from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize i
 
 
 VIEWS = (
-    "总览与 H 残差流",
-    "K 几何与注意力宏观分配",
-    "注意力微观集中度与相位",
-    "V / O 四区偏置与投影输出",
+    "残差流（H）",
+    "键（K）与打分偏置",
+    "注意力（A）",
+    "值（V）与输出投影（O）",
+    "同题配对",
 )
-MACRO_METRICS = {
-    "mass": ("mass", "注意力质量"),
-    "eff": ("eff", "有效打分"),
-    "mean_logit": ("mean_logit", "平均 logit"),
-    "jensen_gap": ("jensen_gap", "Jensen 差距"),
-    "k_pre_rope_p_global": ("k_p_global", "RoPE 前 K 均值能量占比"),
-    "k_pre_rope_erank_centered": ("k_erank", "RoPE 前 K 中心有效秩"),
-}
+ATTN_METRICS = ("mass", "eff", "mean_logit", "jensen_gap")
+K_METRICS = ("k_pre_rope_p_global", "k_pre_rope_erank_centered")
+# 以汇总字段索引英文短名、中文图题和表格帮助文字。
 REGION_METRICS = {
-    **MACRO_METRICS,
-    "cos_to_l0": ("cos_to_l0", "各层 H 输入与 L0 余弦"),
-    "v_r_bias_raw": ("v_bias_raw", "原始 V 偏置比"),
-    "post_o_norm": ("o_norm", "O 投影模长"),
+    "mass": (
+        "mass", "注意力占比",
+        "问题末位分给该区域的注意力权重之和，再对注意力头取平均。",
+    ),
+    "eff": (
+        "eff", "有效打分",
+        "各头区域 LSE 均值减去区域总位置数的自然对数。",
+    ),
+    "mean_logit": (
+        "mean_logit", "平均 logit",
+        "区域内可见位置的注意力 logit 算术平均，再对头平均。",
+    ),
+    "jensen_gap": (
+        "jensen_gap", "Jensen 差距",
+        "头均 LSE 减去可见位置数的自然对数，再减去平均 logit。",
+    ),
+    "k_pre_rope_p_global": (
+        "k_p_global", "K 均值的能量占比",
+        "RoPE 前各 KV 头 K 均值向量能量之和占 K 总平均能量的比例。",
+    ),
+    "k_pre_rope_erank_centered": (
+        "k_erank", "中心化 K 的有效秩",
+        "RoPE 前逐 KV 头计算中心化 K 协方差谱熵的指数，再对有效头平均。",
+    ),
+    "h_cos_vs_l0": (
+        "h_cos_vs_l0", "各层输入 H 的余弦相似度",
+        "当前层输入 H 与 L0 输入 H 在相同位置的余弦相似度，逐位置计算后取平均。",
+    ),
+    "v_r_bias_raw": (
+        "v_bias_raw", "原始 V 偏置比",
+        "在区域全部位置上，逐 KV 头计算 V 均值向量模长与 V 平均模长之比，再对头平均。",
+    ),
+    "post_o_norm": (
+        "o_norm", "O 投影模长",
+        "使用全序列归一化注意力权重汇总该区 V，拼接各头并经无偏置 O 投影后取 L2 模长。",
+    ),
 }
-# 以汇总字段索引展示短名和中文含义，四区共用同一套指标。
 METRIC_SPECS = {
     **{
-        f"{REGION_PREFIX[r]}_{metric}": (f"{REGION_PREFIX[r]}_{short}", f"{REGION_LABELS[r]}{name}")
-        for r in REGIONS for metric, (short, name) in REGION_METRICS.items()
+        f"{REGION_PREFIX[r]}_{metric}": (
+            f"{REGION_PREFIX[r]}_{short}", title, f"{REGION_LABELS[r]}：{help_desc}",
+        )
+        for r in REGIONS
+        for metric, (short, title, help_desc) in REGION_METRICS.items()
     },
-    "norm_ratio_vs_vocab": ("l0_norm_ratio_vs_vocab", "L0 相对词表模长比"),
-    "subspace_cos_mean_vs_vocab": ("l0_subspace_cos_mean_vs_vocab", "L0 与词表子空间平均主夹角余弦"),
-    "final_hidden_pair_cosine": ("final_h_last_pair_cos", "最终归一化后末位 H 的异题平均余弦"),
-    "final_hidden_pairs": ("final_h_pairs", "排除零向量后的有效异题对数"),
-    "max_ques_h_norm_ratio": ("max_ques_h_norm_ratio_vs_d0", "相对同题 D=0 的问题区 H 模长比峰值及层号"),
-    "vocab_baseline.mean_norm": ("vocab_mean_norm", "词表嵌入向量的平均模长"),
-    "ques_h_cosine_vs_d0": ("ques_h_cos_vs_d0", "问题区 H 方向余弦（相对 D=0）"),
-    "ques_h_norm_ratio_vs_d0": ("ques_h_norm_ratio_vs_d0", "问题区 H 模长比（相对 D=0）"),
-    "ques_h_attn_delta_cos_vs_d0": ("ques_h_attn_delta_cos_vs_d0", "问题区 Attn 写入方向余弦（相对 D=0）"),
-    "ques_h_mlp_delta_cos_vs_d0": ("ques_h_mlp_delta_cos_vs_d0", "问题区 MLP 写入方向余弦（相对 D=0）"),
-    "ques_h_attn_delta_norm_ratio_vs_d0": ("ques_h_attn_delta_norm_ratio_vs_d0", "问题区 Attn 写入模长比（相对 D=0）"),
-    "ques_h_mlp_delta_norm_ratio_vs_d0": ("ques_h_mlp_delta_norm_ratio_vs_d0", "问题区 MLP 写入模长比（相对 D=0）"),
-    "ques_h_last_pair_cosine": ("ques_h_last_pair_cos", "问题区末位 H 异题余弦"),
-    "ques_h_norm": ("ques_h_norm", "问题区 H 平均模长"),
-    "ev_minus_di_eff": ("ev_minus_di_eff", "证据区 − 干扰区有效打分"),
-    "di_eff_bias_only": ("di_eff_bias", "干扰区仅偏置有效打分"),
-    "di_mean_logit_bias_only": ("di_mean_logit_bias", "干扰区仅偏置平均 logit"),
-    "di_k_pre_rope_mean_cos_vs_text": ("di_k_mean_cos_vs_text", "RoPE 前干扰区 K 均值与 text 余弦"),
-    "di_c10": ("di_c10", "干扰区 Top-10 质量占比"),
-    "di_r_eff": ("di_r_eff", "干扰区有效位置比例"),
-    "di_top10_bias_lift": ("di_top10_bias_lift", "Top-10 偏置增量"),
-    "di_top10_residual_lift": ("di_top10_res_lift", "Top-10 残差增量"),
-    "di_top10_head_jaccard": ("di_top10_jaccard", "跨头 Top-10 Jaccard 重合度"),
-    "di_top10_session_boundary_rate": ("di_top10_boundary_rate", "Top-10 会话边界命中率"),
-    "di_top10_mean_rel_distance": ("di_top10_rel_dist", "Top-10 距末位距离"),
-    "di_v_r_bias_debias_mean": ("di_v_bias_debias", "干扰区 V 经双折样本外去均值后的偏置比"),
-    "post_o_norm_all": ("o_norm_all", "全序列 O 投影模长"),
-    "phase_lift": ("phase_lift", "相位比值"),
-    "phase_mass": ("phase_mass", "槽位累计注意力质量"),
-    "phase_exposure": ("phase_exposure", "槽位累计可见曝光"),
+    "norm_ratio_vs_vocab": (
+        "l0_h_norm_ratio_vs_vocab", "L0 输入 H 的模长比",
+        "各区 L0 输入 H 平均模长除以词表嵌入平均模长，按 sys / ev / di / ques 顺序排列。",
+    ),
+    "subspace_cos_vs_vocab": (
+        "l0_h_subspace_cos_vs_vocab", "L0 输入 H 的子空间主夹角余弦",
+        "分别对区域输入 H 与等权词表嵌入中心化，取前 16 主成分子空间的主夹角余弦均值"
+        "（0 正交，1 重合），按 sys / ev / di / ques 顺序排列。",
+    ),
+    "final_last_ln_h_erank_centered": (
+        "final_last_ln_h_erank", "最终输出的中心化有效秩",
+        "最终归一化后的末位 H 跨有效题中心化协方差谱熵的指数，理论上限为有效题数 n − 1。",
+    ),
+    "final_last_ln_h_pair_cos": (
+        "final_last_ln_h_pair_cos", "最终输出的异题余弦相似度",
+        "最终归一化后的末位 H 在所有有效异题对上的平均余弦相似度。",
+    ),
+    "final_hidden_pairs": (
+        "final_h_pairs", "有效异题对数",
+        "排除最终末位 H 为零向量的题目后的有效异题对数。",
+    ),
+    "max_ques_h_norm_ratio": (
+        "max_ques_h_norm_ratio_vs_d0", "问题区输入 H 的模长比峰值",
+        "问题区输入 H 相对同题 D=0 full 的模长比先跨题平均，再取各层最大值及层号（含 L0）。",
+    ),
+    "vocab_baseline.mean_norm": (
+        "vocab_mean_norm", "词表嵌入的平均模长",
+        "词表中所有词条嵌入向量的等权平均 L2 模长。",
+    ),
+    "ques_h_cosine_vs_d0": (
+        "ques_h_cos_vs_d0", "输入 H 的余弦相似度",
+        "问题区输入 H 与同题同层 D=0 full 输入 H 的逐位置余弦相似度均值。",
+    ),
+    "ques_h_norm_ratio_vs_d0": (
+        "ques_h_norm_ratio_vs_d0", "输入 H 的模长比",
+        "问题区输入 H 平均模长与同题同层 D=0 full 平均模长之比。",
+    ),
+    "ques_h_attn_delta_cos_vs_d0": (
+        "ques_h_attn_delta_cos_vs_d0", "Attn 写入 H 的余弦相似度",
+        "当前条件与 D=0 full 的 Attn 写入增量 H_mid − H_in 的逐位置余弦相似度均值。",
+    ),
+    "ques_h_mlp_delta_cos_vs_d0": (
+        "ques_h_mlp_delta_cos_vs_d0", "MLP 写入 H 的余弦相似度",
+        "当前条件与 D=0 full 的 MLP 写入增量 H_out − H_mid 的逐位置余弦相似度均值。",
+    ),
+    "ques_h_attn_delta_norm_ratio_vs_d0": (
+        "ques_h_attn_delta_norm_ratio_vs_d0", "Attn 写入 H 的模长比",
+        "当前条件与 D=0 full 的 Attn 写入增量平均模长之比。",
+    ),
+    "ques_h_mlp_delta_norm_ratio_vs_d0": (
+        "ques_h_mlp_delta_norm_ratio_vs_d0", "MLP 写入 H 的模长比",
+        "当前条件与 D=0 full 的 MLP 写入增量平均模长之比。",
+    ),
+    "ques_last_ln_h_erank_centered": (
+        "ques_last_ln_h_erank", "中心化有效秩",
+        "各层经 input_layernorm 后的问题区末位输入 H 跨有效题中心化协方差谱熵的指数，"
+        "理论上限为有效题数 n − 1。",
+    ),
+    "ques_last_ln_h_pair_cos": (
+        "ques_last_ln_h_pair_cos", "异题余弦相似度",
+        "各层经 input_layernorm 后的问题区末位输入 H 在所有有效异题对上的平均余弦相似度。",
+    ),
+    "ques_h_norm": (
+        "ques_h_norm", "输入 H 的平均模长",
+        "问题区各位置输入 H 的平均 L2 模长。",
+    ),
+    "ev_minus_di_eff": (
+        "ev_minus_di_eff", "证据区与干扰区的有效打分差",
+        "证据区有效打分减去干扰区有效打分。",
+    ),
+    "di_eff_bias_only": (
+        "di_eff_bias", "仅保留 K 偏置时的有效打分",
+        "用另一折估计的干扰区 K 均值重新旋转并计算的有效打分。",
+    ),
+    "di_mean_logit_bias_only": (
+        "di_mean_logit_bias", "仅保留 K 偏置时的平均 logit",
+        "用另一折估计的干扰区 K 均值重新打分计算的可见位置平均 logit。",
+    ),
+    "di_k_pre_rope_mean_cos_vs_text": (
+        "di_k_mean_cos_vs_text", "full 与 text 的 K 均值余弦相似度",
+        "同 D 下 full 与 text 干扰区 RoPE 前 K 均值向量的逐 KV 头余弦均值，记录在 full 条件下。",
+    ),
+    "di_c10": (
+        "di_c10", "Top-10 注意力占比",
+        "各头干扰区内注意力最高的 10 个位置占干扰区内部注意力总量的比例。",
+    ),
+    "di_r_eff": (
+        "di_r_eff", "有效位置占比",
+        "干扰区内注意力分布熵的指数除以可见位置数。",
+    ),
+    "di_top10_bias_lift": (
+        "di_top10_bias_lift", "偏置项增量",
+        "Top-10 位置偏置 logit 均值减去干扰区可见位置偏置 logit 均值。",
+    ),
+    "di_top10_residual_lift": (
+        "di_top10_res_lift", "残差项增量",
+        "Top-10 总 logit 增量减去偏置项增量。",
+    ),
+    "di_top10_head_jaccard": (
+        "di_top10_jaccard", "跨头位置重合度",
+        "不同注意力头 Top-10 位置集合的 Jaccard 相似度，按两头干扰区注意力占比乘积加权。",
+    ),
+    "di_top10_session_boundary_rate": (
+        "di_top10_boundary_rate", "会话首尾位置占比",
+        "Top-10 位置中落在会话首个或末个 token 上的比例。",
+    ),
+    "di_top10_mean_rel_distance": (
+        "di_top10_rel_dist", "到问题末位的平均距离",
+        "Top-10 位置到问题末位的平均 token 距离 T − j。",
+    ),
+    "di_v_r_bias_debias_mean": (
+        "di_v_bias_debias", "去偏后的 V 偏置比",
+        "D=all 下从本题干扰区 V 均值中移除沿另一折 V 均值方向的投影，剩余模长除以原始 V 平均模长。",
+    ),
+    "post_o_norm_all": (
+        "o_norm_all", "全序列 O 投影模长",
+        "四区加权汇总向量相加后经无偏置 O 投影得到的 L2 模长。",
+    ),
+    "phase_lift": (
+        "phase_lift", "注意力富集倍数",
+        "该槽位累计注意力权重除以均匀分配下的累计期望权重，1 倍为均匀基准。",
+    ),
+    "phase_mass": (
+        "phase_mass", "累计注意力权重",
+        "跨题累计分配到该槽位的干扰区内注意力权重。",
+    ),
+    "phase_exposure": (
+        "phase_exposure", "均匀分配期望权重",
+        "假设注意力在每题干扰区可见位置均匀分配时，该槽位的累计期望权重。",
+    ),
 }
 CONDITIONS = ((0, "full"), (8, "full"), (8, "text"), ("all", "full"), ("all", "text"))
 CONTRASTS = {"full_minus_text": "D=all · full − text", "dall_minus_d0": "full · D=all − D=0"}
@@ -257,15 +387,20 @@ def _series_color(c):
 
 
 def _metric_spec(field, delta=False):
-    short, name = METRIC_SPECS[field]
-    return (f"Δ{short}", f"{name}差值") if delta else (short, name)
+    short, title, help_desc = METRIC_SPECS[field]
+    if delta:
+        return f"Δ{short}", f"{title}差值", help_desc
+    return short, title, help_desc
 
 
-def _metric_columns(fields, delta=False, pct_fields=(), int_fields=(), text_fields=()):
+def _metric_columns(fields, delta=False, pct_fields=(), int_fields=(), text_fields=(),
+                    contrast_label=None):
     columns = {}
     for field in fields:
-        short, name = _metric_spec(field, delta)
-        help_text = f"{name} · {field}"
+        short, _, help_desc = _metric_spec(field, delta)
+        if delta and contrast_label:
+            help_desc = f"配对方向 {contrast_label} 下的差值（Δ 为展示标记）。{help_desc}"
+        help_text = f"{help_desc} · {field}"
         if field in text_fields:
             columns[field] = st.column_config.TextColumn(short, help=help_text)
         else:
@@ -278,8 +413,12 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
            bars=None, caption=None, delta=False, legend_labels=None):
     """默认绘制逐层曲线。柱状图由 bars 提供横轴各组对应的指标行。"""
     labels = {field: _metric_spec(field, delta)[0] for field in fields}
-    title = f"{title or _metric_spec(fields[0], delta)[1]} {' / '.join(labels.values())}"
-    st.markdown(f"**{title}**")
+    heading = title or _metric_spec(fields[0], delta)[1]
+    if len(fields) == 1:
+        st.markdown(f"**{heading}（{labels[fields[0]]}）**")
+    else:
+        st.markdown(f"**{heading}**")
+        st.caption(f"（{' / '.join(labels.values())}）")
     if caption:
         st.caption(caption)
     if log:
@@ -336,7 +475,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
         {"field": "序列"}, {"field": x},
         {"field": "值", "type": "quantitative", "format": fmt},
     ]
-    description = f"横轴为{x}，纵轴为{title}（{'、'.join(fields)}）"
+    description = f"横轴为{x}，纵轴为{heading}（{' / '.join(labels.values())}）；字段：{'、'.join(fields)}"
     if log:
         description += "，对数刻度，仅显示正值"
     options = {
@@ -360,8 +499,8 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
 
 
 def _linked_region_grid(entries, metric, pct=False, reference=None):
-    short, title = REGION_METRICS[metric]
-    panels = {r: f"{REGION_LABELS[r]} {REGION_PREFIX[r]}_{short}" for r in REGIONS}
+    short, title, _ = REGION_METRICS[metric]
+    panels = {r: f"{REGION_LABELS[r]}（{REGION_PREFIX[r]}_{short}）" for r in REGIONS}
     points = [
         {"区域": panels[r], "层号": row["layer"], "序列": entry["label"], "值": value}
         for r in REGIONS for entry in entries for row in entry["layers"]
@@ -399,7 +538,7 @@ def _linked_region_grid(entries, metric, pct=False, reference=None):
             {"field": "区域"}, {"field": "序列"}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".1~%" if pct else ".4g"},
         ],
-        description=f"横轴为层号，纵轴为{title}（{metric}），四区共用图例与层号高亮",
+        description=f"横轴为层号，纵轴为{title}；字段：{metric}",
     )
     # 较宽的纵轴标签会扩展 SVG 的留白，避免背景遮住卡片右边框。
     spec["background"] = "transparent"
@@ -410,75 +549,96 @@ def _l0_regions(entry):
     return {REGION_LABELS[name]: entry["geometry"]["l0_hidden"][name] for name in REGIONS}
 
 
-def _overview(entries):
-    with dashboard_section("实验摘要", caption="L0 四区顺序：sys / ev / di / ques；“—” 表示无有效观测。"):
-        l0_fields = ("norm_ratio_vs_vocab", "subspace_cos_mean_vs_vocab")
-        table = []
-        for entry in entries:
-            peak = entry["max_ques_h_norm_ratio"]
-            regions = _l0_regions(entry).values()
-            table.append({
-                "运行": entry["run_label"], "条件": _condition_label(entry["option"]),
-                "题数": entry["samples"],
-                "final_hidden_pair_cosine": entry["final_hidden_pair_cosine"],
-                "final_hidden_pairs": entry["final_hidden_pairs"],
-                "max_ques_h_norm_ratio": f"L{peak['layer']} · {peak['value']:.4g}" if peak else "—",
-                "vocab_baseline.mean_norm": entry["vocab_norm"],
-                **{field: " / ".join(_fmt(r[field]) if r else "—" for r in regions)
-                   for field in l0_fields},
-            })
-        st.dataframe(table, hide_index=True, width="stretch", column_config={
-            "运行": st.column_config.TextColumn(pinned=True),
-            "条件": st.column_config.TextColumn(help="干扰会话数与输入变体 · condition"),
-            "题数": st.column_config.NumberColumn(help="当前题群的题数 · samples"),
-            **_metric_columns((
-                "final_hidden_pair_cosine", "final_hidden_pairs", "max_ques_h_norm_ratio",
-                "vocab_baseline.mean_norm", *l0_fields,
-            ), text_fields=("max_ques_h_norm_ratio", *l0_fields), int_fields=("final_hidden_pairs",)),
+def _summary_table(entries):
+    l0_fields = ("norm_ratio_vs_vocab", "subspace_cos_vs_vocab")
+    table = []
+    for entry in entries:
+        peak = entry["max_ques_h_norm_ratio"]
+        regions = _l0_regions(entry).values()
+        table.append({
+            "运行": entry["run_label"], "条件": _condition_label(entry["option"]),
+            "题数": entry["samples"],
+            "final_last_ln_h_erank_centered": entry["final_last_ln_h_erank_centered"],
+            "final_last_ln_h_pair_cos": entry["final_last_ln_h_pair_cos"],
+            "final_hidden_pairs": entry["final_hidden_pairs"],
+            "max_ques_h_norm_ratio": f"L{peak['layer']} · {peak['value']:.4g}" if peak else "—",
+            "vocab_baseline.mean_norm": entry["vocab_norm"],
+            **{field: " / ".join(_fmt(r[field]) if r else "—" for r in regions)
+               for field in l0_fields},
         })
-    with dashboard_section("四区 H 输入几何"):
-        left, right = st.columns(2)
-        with left:
-            _chart(entries, "norm_ratio_vs_vocab", x="区域", bars=_l0_regions, reference=1.0)
-        with right:
-            _chart(entries, "subspace_cos_mean_vs_vocab", x="区域", bars=_l0_regions,
-                   caption="前 16 维中心化主子空间平均主夹角余弦；0 = 正交，1 = 重合。")
-        short, name = REGION_METRICS["cos_to_l0"]
-        st.markdown(f"**{name} {short}**")
-        _linked_region_grid(entries, "cos_to_l0", reference=0)
-    with dashboard_section(
-        "问题区 H 残差流动力学",
-        caption="相对指标以同题 D=0 full 为基准，逐题计算后跨题平均。",
-    ):
-        left, right = st.columns(2)
-        with left:
-            _chart(entries, "ques_h_cosine_vs_d0", reference=1.0, caption="cos(H_in, H_in,0)")
-        with right:
-            _chart(entries, "ques_h_norm_ratio_vs_d0", reference=1.0, caption="‖H_in‖ / ‖H_in,0‖")
-        left, right = st.columns(2)
-        with left:
-            _chart(entries, "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
-                   title="问题区 Attn / MLP 写入方向余弦（相对 D=0）",
-                   reference=1.0, caption="cos(ΔH, ΔH_0)", legend_labels=("Attn", "MLP"))
-        with right:
-            _chart(entries, "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
-                   title="问题区 Attn / MLP 写入模长比（相对 D=0）",
-                   reference=1.0, caption="‖ΔH‖ / ‖ΔH_0‖", legend_labels=("Attn", "MLP"))
-        pair_entries = []
+    st.dataframe(table, hide_index=True, width="stretch", column_config={
+        "运行": st.column_config.TextColumn(pinned=True),
+        "条件": st.column_config.TextColumn(help="干扰会话数与输入变体 · condition"),
+        "题数": st.column_config.NumberColumn(help="当前题群的题数 · samples"),
+        **_metric_columns((
+            "final_last_ln_h_erank_centered", "final_last_ln_h_pair_cos", "final_hidden_pairs",
+            "max_ques_h_norm_ratio", "vocab_baseline.mean_norm", *l0_fields,
+        ), text_fields=("max_ques_h_norm_ratio", *l0_fields), int_fields=("final_hidden_pairs",)),
+    })
+
+
+def _residual(entries):
+    with dashboard_section("四区输入 H 几何"):
+        with st.container(border=True):
+            st.markdown("**与词表的比较**")
+            st.caption("以词表等权嵌入为基准。")
+            left, right = st.columns(2)
+            with left:
+                _chart(entries, "norm_ratio_vs_vocab", x="区域", bars=_l0_regions, reference=1.0)
+            with right:
+                _chart(entries, "subspace_cos_vs_vocab", x="区域", bars=_l0_regions,
+                       caption="中心化前 16 主成分子空间的主夹角余弦均值（0 正交，1 重合）；"
+                               "建议横向对比 full、text 与 full_context。")
+        with st.container(border=True):
+            st.markdown("**与 L0 输入 H 的比较**")
+            st.caption("逐位置计算当前层输入 H 与 L0 输入 H 的余弦相似度，再对位置和题目取平均。")
+            st.markdown(f"**{REGION_METRICS['h_cos_vs_l0'][1]}**")
+            _linked_region_grid(entries, "h_cos_vs_l0", reference=0)
+    with dashboard_section("问题区 H 演化"):
+        with st.container(border=True):
+            st.markdown("**与同题 D=0 full 的比较**")
+            st.caption("同层对齐；模长比取两组平均模长之比，余弦相似度逐位置平均。"
+                       "Attn 写入增量 ΔH_attn = H_mid − H_in，MLP 写入增量 ΔH_mlp = H_out − H_mid。")
+            left, right = st.columns(2)
+            with left:
+                _chart(entries, "ques_h_norm_ratio_vs_d0", reference=1.0)
+            with right:
+                _chart(entries, "ques_h_cosine_vs_d0", reference=1.0)
+            left, right = st.columns(2)
+            with left:
+                _chart(entries, "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
+                       title="Attn / MLP 写入 H 的模长比", reference=1.0, legend_labels=("Attn", "MLP"))
+            with right:
+                _chart(entries, "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
+                       title="Attn / MLP 写入 H 的余弦相似度", reference=1.0, legend_labels=("Attn", "MLP"))
+        last_entries = []
         max_layer = 0
         for entry in entries:
-            depth = len(entry["geometry"]["ques_h_last_pair_cosine"])
+            depth = len(entry["geometry"]["ques_last_ln_h_pair_cos"])
             max_layer = max(max_layer, depth - 1)
             layers = entry["layers"].copy()
-            final = entry["final_hidden_pair_cosine"]
-            if layers and layers[-1]["layer"] == depth - 1 and final is not None:
-                layers.append({"layer": depth, "ques_h_last_pair_cosine": final})
-            pair_entries.append({**entry, "layers": layers})
-        _chart(pair_entries, "ques_h_last_pair_cosine", reference=0,
-               caption=f"L0–L{max_layer} 为各层 input_layernorm 后的末位 H。"
-                       "末点为最终 norm 后输出（即汇总表 final_h_last_pair_cos）。")
-        with st.expander("问题区 H 平均模长（绝对尺度参考）", expanded=False):
-            log = st.checkbox("问题区 H 模长使用对数纵轴")
+            final_cos = entry["final_last_ln_h_pair_cos"]
+            final_erank = entry["final_last_ln_h_erank_centered"]
+            if (layers and layers[-1]["layer"] == depth - 1
+                    and (final_cos is not None or final_erank is not None)):
+                layers.append({
+                    "layer": depth, "ques_last_ln_h_pair_cos": final_cos,
+                    "ques_last_ln_h_erank_centered": final_erank,
+                })
+            last_entries.append({**entry, "layers": layers})
+        with st.container(border=True):
+            st.markdown("**不同题目的末位归一化输入 H**")
+            st.caption(f"各层取 input_layernorm 后的问题区末位输入 H（L0–L{max_layer}）；"
+                       f"当层号范围包含最后一层且最终输出有效时，在 L{max_layer + 1} 追加最终 norm 后的结果"
+                       "（对应 final_last_ln_h_erank / final_last_ln_h_pair_cos）。")
+            left, right = st.columns(2)
+            with left:
+                _chart(last_entries, "ques_last_ln_h_erank_centered",
+                       caption="中心化协方差谱熵的指数，理论上限为有效题数 n − 1。")
+            with right:
+                _chart(last_entries, "ques_last_ln_h_pair_cos", reference=0)
+        with st.expander("输入 H 的绝对模长", expanded=False):
+            log = st.checkbox("使用对数纵轴")
             _chart(entries, "ques_h_norm", log=log)
 
 
@@ -492,7 +652,7 @@ def _paired(data, runs, cohort, layer_range):
     if "full_minus_text" not in options:
         st.info("当前运行没有 D=all 的 full − text 配对。")
     contrast = st.selectbox("配对方向", options, format_func=CONTRASTS.__getitem__)
-    st.caption("按所选运行和题群配对。逐题、逐层作差后取均值，任一侧无定义的指标留空。")
+    st.caption("按所选运行和题群配对，逐题、逐层作差后取均值，任一侧无定义的指标留空。")
     entries = []
     for pair in pairs:
         if pair["contrast"] != contrast:
@@ -511,53 +671,52 @@ def _paired(data, runs, cohort, layer_range):
     with left:
         _chart(entries, "ev_eff", "di_eff", "ev_minus_di_eff",
                title="有效打分差值", delta=True, reference=0,
-               legend_labels=("Δev_eff", "Δdi_eff", "Δ(ev−di)"))
+               caption="Δ(ev−di) 表示证据区与干扰区打分差在两条件间的变化。",
+               legend_labels=("Δev", "Δdi", "Δ(ev−di)"))
     with right:
-        _chart(entries, "ev_mass", "di_mass", title="注意力质量差值", delta=True, pct=True,
-               reference=0, legend_labels=("Δev_mass", "Δdi_mass"))
+        _chart(entries, "ev_mass", "di_mass", title="注意力占比差值", delta=True, pct=True,
+               reference=0, legend_labels=("Δev", "Δdi"))
     left, right = st.columns(2)
     with left:
         _chart(entries, "post_o_norm_all", delta=True, reference=0)
     with right:
-        _chart(entries, "di_c10", delta=True, pct=True, reference=0)
+        _chart(entries, "di_c10", title="干扰区 Top-10 注意力占比差值", delta=True, pct=True, reference=0)
     fields = [
         *(f"{REGION_PREFIX[r]}_{metric}" for metric in ("eff", "mass") for r in REGIONS),
         "ev_minus_di_eff", "post_o_norm_all", "di_c10",
     ]
     table = [
-        {"运行": e["label"], "配对数": e["samples"], "层切片": name,
+        {"运行": e["label"], "配对题数": e["samples"], "层段": name,
          **{field: row[field] for field in fields}}
         for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
     ]
     st.dataframe(table, hide_index=True, width="stretch", column_config={
         "运行": st.column_config.TextColumn(pinned=True),
-        "配对数": st.column_config.NumberColumn(help="两条件下的同题配对数 · samples"),
-        "层切片": st.column_config.TextColumn(help="切片内各层等权平均 · slices"),
-        **_metric_columns(fields, delta=True,
+        "配对题数": st.column_config.NumberColumn(help="两条件下的同题配对数 · samples"),
+        "层段": st.column_config.TextColumn(help="层段内各层等权平均 · slices"),
+        **_metric_columns(fields, delta=True, contrast_label=CONTRASTS[contrast],
                           pct_fields=(*(f"{REGION_PREFIX[r]}_mass" for r in REGIONS), "di_c10")),
     })
 
 
-def _macro(entries, data, runs, cohort, layer_range):
-    with dashboard_section("四区注意力分配与 RoPE 前 K 几何"):
-        metric = st.radio("四区指标", list(MACRO_METRICS), format_func=lambda k: MACRO_METRICS[k][1],
+def _keys(entries):
+    with dashboard_section("四区 K 几何", caption="K 在 RoPE 前统计，合并当前题群全部 token 后计算。"):
+        metric = st.radio("四区 K 指标", K_METRICS, format_func=lambda k: REGION_METRICS[k][1],
                           horizontal=True, label_visibility="collapsed")
-        if metric in ("eff", "jensen_gap"):
-            st.caption("有效打分以区域总位置数归一化，Jensen 差距仅计入可见位置。")
-        _linked_region_grid(
-            entries, metric, pct=metric in ("mass", "k_pre_rope_p_global"),
-            reference=0 if metric in ("eff", "mean_logit", "jensen_gap") else None,
-        )
-    with dashboard_section("干扰区样本外偏置对照与 K 均值方向",
-                           caption="两组打分均对比原始值与仅保留对侧折 K 均值的偏置估计。"):
+        _linked_region_grid(entries, metric, pct=metric == "k_pre_rope_p_global")
+    with dashboard_section("干扰区 K 均值方向"):
+        _chart(entries, "di_k_pre_rope_mean_cos_vs_text", reference=1.0,
+               caption="同 D 下比较 full 与 text 干扰区 RoPE 前 K 均值向量，逐 KV 头平均；记录在 full 条件下。")
+    with dashboard_section(
+        "干扰区 K 偏置对打分的影响",
+        caption="D=all 下用另一折估计的 K 均值重新旋转并打分；raw 为原始结果，bias 为仅保留 K 偏置的结果。",
+    ):
         left, right = st.columns(2)
         with left:
-            _chart(entries, "di_eff", "di_eff_bias_only", legend_labels=("raw", "bias"))
+            _chart(entries, "di_eff", "di_eff_bias_only", title="有效打分", legend_labels=("raw", "bias"))
         with right:
-            _chart(entries, "di_mean_logit", "di_mean_logit_bias_only", legend_labels=("raw", "bias"))
-        _chart(entries, "di_k_pre_rope_mean_cos_vs_text", reference=1.0)
-    with dashboard_section("同题配对差值"):
-        _paired(data, runs, cohort, layer_range)
+            _chart(entries, "di_mean_logit", "di_mean_logit_bias_only", title="平均 logit",
+                   legend_labels=("raw", "bias"))
 
 
 def _phase(entries, layer_range):
@@ -579,16 +738,16 @@ def _phase(entries, layer_range):
         return
 
     left, right = st.columns([2, 1])
-    selected = left.selectbox("相位条件", list(choices))
+    selected = left.selectbox("实验条件", list(choices))
     entry, phase, layers = choices[selected]
     peak, peak_layer, peak_slot = _phase_peak(layers)
     indices = sorted(layers)
-    layer = right.selectbox("相位层号", indices, index=indices.index(peak_layer),
+    layer = right.selectbox("层号", indices, index=indices.index(peak_layer),
                             format_func=lambda i: f"L{i}")
     kind, period, lift, location = st.columns(4)
     kind.metric("相位类型", phase["phase_kind"])
-    period.metric("周期", phase["phase_period"])
-    lift.metric("所选范围最高相位比值", f"{peak:.4g}")
+    period.metric("周期长度", phase["phase_period"])
+    lift.metric("所选范围最高富集倍数", f"{peak:.4g}")
     location.metric("峰值位置", f"L{peak_layer} · 槽位 {peak_slot}")
 
     row = layers[layer]
@@ -597,11 +756,11 @@ def _phase(entries, layer_range):
          "phase_exposure": row["phase_exposure"][slot]}
         for slot, value in enumerate(row["phase_lift"]) if value is not None
     ]
-    short, name = METRIC_SPECS["phase_lift"]
-    st.markdown(f"**L{layer} 各槽位{name} {short}**")
-    st.caption("累计注意力质量 / 可见曝光，均匀分布基准为 1。")
+    short, title, _ = METRIC_SPECS["phase_lift"]
+    st.markdown(f"**L{layer} 各槽位{title}（{short}）**")
+    st.caption("累计注意力权重除以均匀分配下的累计期望权重，1 倍为均匀基准。")
     render_vega_chart(slots, {
-        "description": f"L{layer} 横轴为周期内槽位 phase_slot，纵轴为 phase_lift，均匀分布基准为 1",
+        "description": f"L{layer} 横轴为周期内槽位 phase_slot，纵轴为{title}（{short}），均匀分布基准为 1",
         "height": 260,
         "layer": [
             {"mark": {"type": "bar", "color": _series_color(entry["condition"])},
@@ -617,53 +776,71 @@ def _phase(entries, layer_range):
         ],
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     })
-    st.markdown(f"**L{layer} 相位比值最高的 10 个槽位**")
+    st.markdown(f"**L{layer} {title}最高的 10 个槽位**")
     table = sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10]
     st.dataframe(table, hide_index=True, width="stretch", column_config={
         "phase_slot": st.column_config.NumberColumn(
             "槽位", pinned=True, help="周期内槽位编号 · phase_lift 数组下标",
         ),
-        "phase_lift": st.column_config.NumberColumn(
-            short, format="%.4g", help="相位比值（累计注意力质量 / 可见曝光） · phase_lift",
-        ),
-        **_metric_columns(("phase_mass", "phase_exposure")),
+        **_metric_columns(("phase_lift", "phase_mass", "phase_exposure")),
     })
 
 
-def _micro(entries, layer_range):
-    with dashboard_section("干扰区注意力集中度（按干扰区质量加权）"):
+def _attention(entries, layer_range):
+    with dashboard_section("四区注意力分配"):
+        metric = st.radio("四区注意力指标", ATTN_METRICS, format_func=lambda k: REGION_METRICS[k][1],
+                          horizontal=True, label_visibility="collapsed")
+        if metric in ("eff", "jensen_gap"):
+            st.caption("有效打分以区域总位置数归一化，Jensen 差距仅计入可见位置。")
+        _linked_region_grid(
+            entries, metric, pct=metric == "mass",
+            reference=0 if metric in ("eff", "mean_logit", "jensen_gap") else None,
+        )
+    with dashboard_section("干扰区注意力集中度", caption="各头按分给干扰区的注意力占比加权。"):
         left, right = st.columns(2)
         with left:
-            _chart(entries, "di_c10", pct=True)
+            _chart(entries, "di_c10", pct=True, caption="分母为干扰区内部注意力总量。")
         with right:
             _chart(entries, "di_r_eff", pct=True, caption="exp(熵) / 可见位置数。")
-    with dashboard_section("干扰区 Top-10 位置归因"):
+    with dashboard_section(
+        "干扰区 Top-10 位置分析",
+        caption="各头分别取原始 logit 最高的 10 个可见位置；头间按干扰区注意力占比加权，头对按乘积加权。",
+    ):
         left, right = st.columns(2)
         with left:
             _chart(entries, "di_top10_bias_lift", "di_top10_residual_lift",
-                   title="Top-10 偏置与残差增量", reference=0,
-                   caption="Top-10 均值 − 干扰区可见位置均值。", legend_labels=("bias", "res"))
+                   title="logit 增量分解", reference=0,
+                   caption="增量为 Top-10 均值减去干扰区可见位置均值；残差项为总增量减偏置项。",
+                   legend_labels=("bias", "res"))
         with right:
             _chart(entries, "di_top10_head_jaccard", pct=True)
         left, right = st.columns(2)
         with left:
-            _chart(entries, "di_top10_session_boundary_rate", pct=True)
+            _chart(entries, "di_top10_session_boundary_rate", pct=True,
+                   caption="落在会话首个或末个 token 上的比例。")
         with right:
-            _chart(entries, "di_top10_mean_rel_distance", caption="从问题区末位向前计算 T − j，单位为 token。")
-    with dashboard_section("周期槽位相位分布"):
+            _chart(entries, "di_top10_mean_rel_distance", caption="从问题末位向前计算 T − j，单位为 token。")
+    with dashboard_section("干扰区槽位相位分布"):
         _phase(entries, layer_range)
 
 
-def _residual(entries):
-    with dashboard_section("四区 V 原始偏置比"):
+def _values_and_output(entries):
+    with dashboard_section(
+        "四区 V 偏置比",
+        caption="四区展示原始 V 偏置比；逐 KV 头计算 V 均值向量模长与 V 平均模长之比。",
+    ):
         _linked_region_grid(entries, "v_r_bias_raw", pct=True)
         _chart(entries, "di_v_r_bias_raw", "di_v_r_bias_debias_mean", title="干扰区 V 偏置比",
-               pct=True, caption="对比原始值与双折样本外去均值后的偏置比。", legend_labels=("raw", "debias"))
-    with dashboard_section("四区 O 投影输出", caption="四区共用全序列归一化权重。全序列模长由四区向量相加后投影得到。"):
+               pct=True, caption="D=all 下从本题 V 均值中移除沿另一折 V 均值方向的投影，分母沿用原始 V 平均模长。",
+               legend_labels=("raw", "debias"))
+    with dashboard_section(
+        "四区与全序列的 O 投影模长",
+        caption="四区共用全序列归一化注意力权重；全序列结果先将四区向量相加再投影。",
+    ):
         _linked_region_grid(entries, "post_o_norm")
-        log = st.checkbox("全序列投影模长使用对数纵轴")
+        log = st.checkbox("全序列图使用对数纵轴")
         _chart(entries, "post_o_norm_all", log=log)
-    with dashboard_section("V / O 层切片汇总"):
+    with dashboard_section("V 与 O 的分层汇总"):
         pct_fields = (
             *(f"{REGION_PREFIX[r]}_v_r_bias_raw" for r in REGIONS),
             "di_v_r_bias_debias_mean",
@@ -674,14 +851,14 @@ def _residual(entries):
             "post_o_norm_all",
         ]
         table = [
-            {"运行": e["run_label"], "条件": _condition_label(e["option"]), "层切片": name,
+            {"运行": e["run_label"], "条件": _condition_label(e["option"]), "层段": name,
              **{field: row[field] for field in fields}}
             for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
         ]
         st.dataframe(table, hide_index=True, width="stretch", column_config={
             "运行": st.column_config.TextColumn(pinned=True),
             "条件": st.column_config.TextColumn(help="干扰会话数与输入变体 · condition"),
-            "层切片": st.column_config.TextColumn(help="切片内各层等权平均 · slices"),
+            "层段": st.column_config.TextColumn(help="层段内各层等权平均 · slices"),
             **_metric_columns(fields, pct_fields=pct_fields),
         })
 
@@ -762,17 +939,21 @@ def main(argv=None):
         entry["label"] = f"{entry['run_label']} · {label}" if len(runs) > 1 else label
         entry["layers"] = entry["layers"][layer_range[0]:layer_range[1] + 1]
 
-    st.caption("图例支持悬停高亮和单击显隐，四区图联动高亮同一层。同一条件下各指标同色，以线型和点型区分。"
-               "同一设置中 full 较深，text 较浅。"
-               "层号范围控制逐层曲线和相位分析，固定切片和摘要表沿用完整汇总。")
+    with st.expander("实验摘要", expanded=False):
+        st.caption("L0 指标按 sys / ev / di / ques 顺序排列；“—” 表示无有效观测。")
+        _summary_table(entries)
+
     if view == VIEWS[0]:
-        _overview(entries)
-    elif view == VIEWS[1]:
-        _macro(entries, data, labels, cohort, layer_range)
-    elif view == VIEWS[2]:
-        _micro(entries, layer_range)
-    else:
         _residual(entries)
+    elif view == VIEWS[1]:
+        _keys(entries)
+    elif view == VIEWS[2]:
+        _attention(entries, layer_range)
+    elif view == VIEWS[3]:
+        _values_and_output(entries)
+    else:
+        with dashboard_section("同题配对比较"):
+            _paired(data, labels, cohort, layer_range)
 
 
 if __name__ == "__main__":
