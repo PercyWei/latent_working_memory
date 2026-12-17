@@ -7,7 +7,6 @@ from dataclasses import replace
 import heapq
 import json
 from pathlib import Path
-import random
 import time
 
 import numpy as np
@@ -21,9 +20,9 @@ from latent_working_memory.runtime import initialize_device
 from ..config import QA_LENGTHS, config_from_dict
 from ..model import MemoryCoupledLatentLoopModel
 from ..training.data import qa_group
-from ..training.samples import _order_qa_paragraphs, pack_qa, pack_qa_order
+from ..training.samples import pack_qa, pack_qa_order, qa_length_orders
 from ._distributed import launch_shards, merge_distributed_shards, shard_output, shard_rank
-from .records import atomic_output, batches, paragraph_text, read_rows, separate_output, write_row
+from .records import atomic_output, batches, read_rows, separate_output, write_row
 
 
 def _require_stage_a(config):
@@ -84,54 +83,12 @@ def _score_batches(model, tokenizer, rows, max_tokens, batch_size):
             yield {"index": index, "id": str(row["id"]), **_score_view(model, tokenizer, sample, encoded)}
 
 
-def _length_orders(row, tokenizer, config, index):
-    """原版按原序读取。扩长档保留全部原生段落，只从本题已有的额外干扰段补足预算。"""
-    native = row["native_paragraph_count"]
-    paragraphs = row["paragraphs"]
-    support = set(row["supporting_indices"])
-    if not 0 < native <= len(paragraphs) or not support or not support <= set(range(native)):
-        raise ValueError(f"{row['id']}: multi-length QA requires native gold evidence")
-    texts = [paragraph_text(p) for p in paragraphs]
-    sizes = list(map(len, tokenizer(texts, add_special_tokens=False)["input_ids"]))
-    if not 16384 <= sum(sizes) <= 32768:
-        raise ValueError(f"{row['id']}: expected a 16K–32K expanded QA pool")
-    original = dict(enumerate(sizes[:native]))
-    base = sum(original.values())
-    seed = config.seed + index
-    rng = random.Random(seed)
-    orders = {"original": list(original)}
-    extras = list(range(native, len(sizes)))
-    rng.shuffle(extras)
-    for name, cap in (("4k", 4096), ("8k", 8192), ("8k-16k", 16384), ("16k-32k", 32768)):
-        if base > cap:
-            continue
-        selected = original.copy()
-        used = base
-        # 长档直接复用 QA 池中已按题随机扩至 16K–32K 的完整段落集合。
-        target = rng.randint(8193, 16384) if name == "8k-16k" else cap
-        for j in extras:
-            if used >= target:
-                break
-            if used + sizes[j] <= cap:
-                selected[j] = sizes[j]
-                used += sizes[j]
-        if name in {"4k", "8k"} and (used < cap - 512 or used == base):
-            continue
-        if name == "8k-16k" and used <= 8192:
-            continue
-        orders[name] = _order_qa_paragraphs(
-            selected, support, index, config.model.encoding.max_chunk_tokens,
-            config.training.data.dispersion_ratio, seed,
-        )
-    return orders
-
-
 @torch.inference_mode()
 def _score_lengths(model, tokenizer, rows, batch_size):
     model.eval()
     config = model.config
     for batch in batches(rows, batch_size):
-        orders = [_length_orders(row, tokenizer, config, i) for i, row in batch]
+        orders = [qa_length_orders(row, tokenizer, config, i) for i, row in batch]
         results = [
             {"index": i, "id": str(row["id"]), "source": row["source"], "lengths": {}}
             for i, row in batch

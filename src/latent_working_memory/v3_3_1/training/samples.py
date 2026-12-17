@@ -201,6 +201,50 @@ def _order_qa_paragraphs(selected, support_set, multihop_index, max_chunk_tokens
     return [j for unit in units for j in unit]
 
 
+def qa_length_orders(row, tokenizer, config, index, requested=None):
+    """原版按原序读取。扩长档保留全部原生段落，只从本题已有的额外干扰段补足预算。"""
+    native = row["native_paragraph_count"]
+    paragraphs = row["paragraphs"]
+    support = set(row["supporting_indices"])
+    if not 0 < native <= len(paragraphs) or not support or not support <= set(range(native)):
+        raise ValueError(f"{row['id']}: multi-length QA requires native gold evidence")
+    if requested == "original":
+        return {"original": list(range(native))}
+    texts = [paragraph_text(p) for p in paragraphs]
+    sizes = list(map(len, _encode_batch(tokenizer, texts)))
+    if not 16384 <= sum(sizes) <= 32768:
+        raise ValueError(f"{row['id']}: expected a 16K–32K expanded QA pool")
+    original = dict(enumerate(sizes[:native]))
+    base = sum(original.values())
+    seed = config.seed + index
+    rng = random.Random(seed)
+    orders = {"original": list(original)}
+    extras = list(range(native, len(sizes)))
+    rng.shuffle(extras)
+    for name, cap in (("4k", 4096), ("8k", 8192), ("8k-16k", 16384), ("16k-32k", 32768)):
+        if base > cap or (requested is not None and requested != name):
+            continue
+        selected = original.copy()
+        used = base
+        # 长档直接复用 QA 池中已按题随机扩至 16K–32K 的完整段落集合。
+        target = rng.randint(8193, 16384) if name == "8k-16k" else cap
+        for j in extras:
+            if used >= target:
+                break
+            if used + sizes[j] <= cap:
+                selected[j] = sizes[j]
+                used += sizes[j]
+        if name in {"4k", "8k"} and (used < cap - 512 or used == base):
+            continue
+        if name == "8k-16k" and used <= 8192:
+            continue
+        orders[name] = _order_qa_paragraphs(
+            selected, support, index, config.model.encoding.max_chunk_tokens,
+            config.training.data.dispersion_ratio, seed,
+        )
+    return orders
+
+
 def _pack_actions(actions, paragraph_chunks):
     expanded, packed = set(), []
     for action in actions:
@@ -256,7 +300,8 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
     if "qa_view" in row:
         length, tokens, order = row["qa_view"]
         sample = pack_qa_order(row, tokenizer, config, order)
-        if tokens > max_tokens or tokens != sum(len(c.token_ids) for c in sample["chunks"]):
+        actual = sum(len(c.token_ids) for c in sample["chunks"])
+        if actual > max_tokens or (not config.training.online_gain and tokens != actual):
             raise ValueError(f"{row['id']}: {length} differs from its scored context or exceeds budget")
         sample["qa_length"] = length
         return sample

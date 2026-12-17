@@ -397,7 +397,8 @@ class TrainingDataConfig:
                 raise ValueError("qa_length_ratios must sum to one")
             if self.max_context_tokens != 32768:
                 raise ValueError("multi-length QA requires max_context_tokens=32768")
-            _number("qa_no_expand_ratio", self.qa_no_expand_ratio, maximum=1, positive=True, exclusive_max=True)
+            if self.qa_no_expand_ratio is not None:
+                _number("qa_no_expand_ratio", self.qa_no_expand_ratio, maximum=1, positive=True, exclusive_max=True)
         elif self.qa_no_expand_ratio is not None:
             raise ValueError("qa_no_expand_ratio requires qa_length_ratios")
         if self.length_curriculum is not None:
@@ -567,6 +568,58 @@ class StageCObjectiveConfig:
         return self.attribution_control not in {"c3_single_step_q", "c4_route_only", "dense_hard"}
 
 
+@dataclass(frozen=True)
+class OnlineGainObjective:
+    """各轮按后续回答净收益监督 M9，R0 与最终状态共同监督阅读。"""
+
+    halt_supervision: str = "online_gain"
+    qa_ratio: float = 0.75
+    zero_expand_ratio: float = 0.10
+    instruct_ratio: float = 0.15
+    route_weight: float = 1.0
+    halt_weight: float = 0.5
+    halt_expand_cost: float = 0.05
+    r0_answer_weight: float = 0.10
+    loo_temperature: float = 1.0
+
+    def __post_init__(self):
+        _choice("halt_supervision", self.halt_supervision, ("online_gain",))
+        _validate_mix(self)
+        for name in ("route_weight", "halt_weight", "r0_answer_weight", "halt_expand_cost"):
+            _number(name, getattr(self, name))
+        _number("loo_temperature", self.loo_temperature, positive=True)
+
+
+@dataclass(frozen=True)
+class OnlineStageBObjectiveConfig(OnlineGainObjective):
+    b1_ratio: float = 0.40
+    max_self_prob: float = 0.80
+
+    def __post_init__(self):
+        super().__post_init__()
+        _number("b1_ratio", self.b1_ratio, maximum=1, exclusive_max=True)
+        _number("max_self_prob", self.max_self_prob, maximum=1)
+
+
+@dataclass(frozen=True)
+class OnlineStageCObjectiveConfig(OnlineGainObjective):
+    attribution_control: str = "dense_hard"
+    self_expand_prob: float = 0.5
+    r0_answer_weight: float = 0.025
+    zero_expand_weight: float = 0.25
+    instruct_weight: float = 0.25
+    use_soft_gate = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        _choice("attribution_control", self.attribution_control, ("dense_hard",))
+        _number("self_expand_prob", self.self_expand_prob, maximum=1)
+        _number("zero_expand_weight", self.zero_expand_weight)
+        _number("instruct_weight", self.instruct_weight)
+
+
+_ONLINE_OBJECTIVES = {"stage_b": OnlineStageBObjectiveConfig, "stage_c": OnlineStageCObjectiveConfig}
+_OFFLINE_GAIN_FIELDS = ("qa_gain_path", "dev_qa_gain_path", "qa_no_expand_ratio")
 _OBJECTIVES = {
     "stage0": Stage0ObjectiveConfig,
     "stage_a": StageAObjectiveConfig,
@@ -574,7 +627,9 @@ _OBJECTIVES = {
     "stage_b_explicit": StageBExplicitObjectiveConfig,
     "stage_c": StageCObjectiveConfig,
 }
-_OBJECTIVE_STAGES = {cls: stage for stage, cls in _OBJECTIVES.items()}
+_OBJECTIVE_STAGES = {
+    cls: stage for objectives in (_OBJECTIVES, _ONLINE_OBJECTIVES) for stage, cls in objectives.items()
+}
 
 
 @dataclass(frozen=True)
@@ -704,6 +759,7 @@ class TrainingConfig:
     objective: (
         Stage0ObjectiveConfig | StageAObjectiveConfig | StageBObjectiveConfig
         | StageBExplicitObjectiveConfig | StageCObjectiveConfig
+        | OnlineStageBObjectiveConfig | OnlineStageCObjectiveConfig
     ) = field(default_factory=Stage0ObjectiveConfig)
     loop: TrainingLoopConfig = field(default_factory=TrainingLoopConfig)
     optimizer: OptimizerConfig = field(
@@ -726,6 +782,10 @@ class TrainingConfig:
         config._validate_stage(stage)
         return config
 
+    @property
+    def online_gain(self):
+        return isinstance(self.objective, OnlineGainObjective)
+
     def __post_init__(self):
         _validate_groups(self, _TRAINING_GROUPS)
         stage = _OBJECTIVE_STAGES.get(type(self.objective))
@@ -733,6 +793,13 @@ class TrainingConfig:
             raise ValueError("objective must be a stage objective config")
         _validate_scoped_fields(self.data, stage, _DATA_DEFAULTS[stage], _SCOPED_DATA_FIELDS)
         _validate_scoped_fields(self.optimizer, stage, _LR_DEFAULTS[stage], _SCOPED_LR_FIELDS)
+        if self.online_gain:
+            if self.data.qa_length_ratios is None:
+                raise ValueError("online_gain requires qa_length_ratios")
+            if any(getattr(self.data, name) is not None for name in _OFFLINE_GAIN_FIELDS):
+                raise ValueError("online_gain does not use offline QA gains or quotas")
+        elif self.data.qa_length_ratios is not None and self.data.qa_no_expand_ratio is None:
+            raise ValueError("offline multi-length QA requires qa_no_expand_ratio")
         if stage == "stage0":
             if self.run.init_checkpoint is not None:
                 raise ValueError("init_checkpoint is forbidden in stage0")
@@ -746,9 +813,8 @@ class TrainingConfig:
             _integer("warmup_steps", self.scheduler.warmup_steps, 0, self.loop.total_steps - 1)
 
     def _validate_stage(self, stage):
-        objective_cls = _OBJECTIVES[stage]
-        if type(self.objective) is not objective_cls:
-            raise ValueError(f"{stage} requires objective {objective_cls.__name__}")
+        if _OBJECTIVE_STAGES[type(self.objective)] != stage:
+            raise ValueError(f"{stage} requires objective {_OBJECTIVES[stage].__name__}")
 
 
 @dataclass(frozen=True)
@@ -794,10 +860,12 @@ def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):
     return payload.copy()
 
 
-def _excluded_training_fields(stage):
+def _excluded_training_fields(stage, online_gain):
     return {
         "run": ("init_checkpoint",) if stage == "stage0" else (),
-        "data": _SCOPED_DATA_FIELDS - _DATA_DEFAULTS[stage].keys(),
+        "data": (_SCOPED_DATA_FIELDS - _DATA_DEFAULTS[stage].keys()).union(
+            _OFFLINE_GAIN_FIELDS if online_gain else ()
+        ),
         "optimizer": _SCOPED_LR_FIELDS - _LR_DEFAULTS[stage].keys(),
     }
 
@@ -845,7 +913,13 @@ def config_from_dict(payload) -> ExperimentConfig:
         top["training"], TrainingConfig, "training", required=groups,
         excluded=("dev",) if stage == "stage0" else (),
     )
-    excluded = _excluded_training_fields(stage)
+    online_gain = (
+        stage in _ONLINE_OBJECTIVES and isinstance(training["objective"], dict)
+        and training["objective"].get("halt_supervision") == "online_gain"
+    )
+    if online_gain:
+        groups["objective"] = _ONLINE_OBJECTIVES[stage]
+    excluded = _excluded_training_fields(stage, online_gain)
     defaults = {
         "data": _DATA_DEFAULTS[stage],
         "optimizer": _LR_DEFAULTS[stage],
@@ -881,7 +955,7 @@ def config_to_dict(config: ExperimentConfig) -> dict:
         del training["dev"]
     if config.stage == "stage_a":
         training["data"]["length_curriculum"] = list(training["data"]["length_curriculum"])
-    for group, names in _excluded_training_fields(config.stage).items():
+    for group, names in _excluded_training_fields(config.stage, config.training.online_gain).items():
         for name in names:
             del training[group][name]
     return payload

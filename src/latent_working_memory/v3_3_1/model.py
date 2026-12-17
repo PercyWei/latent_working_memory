@@ -50,6 +50,7 @@ from .modules import (
     SimilarityRouter,
     TokenWrapping,
 )
+from .training.online_gain import online_qa_loss
 from .training.samples import ntp_span_indices
 
 
@@ -590,10 +591,15 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def _decision(self, memory, expanded, prefix, previous, use_latent=True, halt_only=False):
         if not self._has_latent_controller:
             raise RuntimeError("_decision requires a latent controller")
-        expansion = self.config.model.expansion
-        k = expansion.num_latent_tokens
         if use_latent:
             prefix = self._latent_prefix(prefix, previous)
+        z, scores, _ = self._decision_states(memory, expanded, prefix, len(prefix), use_latent, halt_only)
+        return prefix, z, scores, self.m9(z)[0]
+
+    def _decision_states(self, memory, expanded, suffix, end, use_latent, halt_only):
+        """end 是决策前缀长度。在线训练后接答案时，路由行和跨轮状态仍在此前缀内。"""
+        expansion = self.config.model.expansion
+        k = expansion.num_latent_tokens
         view = self._view(memory, expanded)
         if not torch.is_grad_enabled() and view.rotated_kv is None:
             view.rotated_kv = prepare_context_kv(self.decoder, view.units)
@@ -601,24 +607,24 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         hidden, slices = suffix_forward(
             self.decoder,
             view.units,
-            prefix[None],
+            suffix[None],
             () if halt_only else self.router_layers,
-            None if halt_only else torch.arange(len(prefix) - rows, len(prefix), device=self.device),
+            None if halt_only else torch.arange(end - rows, end, device=self.device),
             None if halt_only else self._ids(view.columns),
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=lambda index=None: self._adapter_scope("decoder", index),
         )
-        z = hidden[:, -k:] if use_latent else hidden[:, -1:]
+        z = hidden[:, end - (k if use_latent else 1):end]
         if halt_only:
-            return prefix, z, None, self.m9(z)[0]
+            return z, None, hidden
         if isinstance(self.m8, InnerAttentionRouter):
             scores = self.m8(slices, len(view.remaining))[0]
         else:
             scores = self.m8(z, memory.coarse[view.remaining])[0]
         full = scores.new_full((len(memory.token_ids),), -torch.inf)
         full = full.scatter(0, self._ids(view.remaining), scores)
-        return prefix, z, full, self.m9(z)[0]
+        return z, full, hidden
 
     def _ecr(self, memory, expanded):
         overhead = sum(u[0][0].size(2) for u in memory.system_kv) + int(self.m4.wrap_memory)
@@ -1408,13 +1414,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
 
     def forward_stage_b(self, sample, metrics=None, coarse=None, memory=None):
         if sample["kind"] == "general_instruct":
-            return self._native(sample)
+            loss = self._native(sample)
+            if self.config.training.online_gain and metrics is not None:
+                metrics["instruct_loss"] = loss.detach()
+            return loss
         if sample["kind"] == "zero_expand_reg":
             # 强制仅读粗表示只约束阅读能力，停机标签由主 QA 的展开收益确定。
             loss = self.forward_stage_a(sample, coarse, memory)
             if metrics is not None:
                 metrics["reg_loss"] = loss.detach()
             return loss
+        if self.config.training.online_gain:
+            return online_qa_loss(self, sample, coarse, memory, metrics)
         return self._collaborate(sample, coarse, metrics=metrics, memory=memory)
 
     def forward_stage_c(self, sample, coarse=None, metrics=None, memory=None):
@@ -1432,6 +1443,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
                 coarse = coarse.detach()
             if kind == "qa_collab":
+                if self.config.training.online_gain:
+                    return online_qa_loss(self, sample, coarse, memory, metrics)
                 return self._collaborate(sample, coarse, True, metrics, memory)
             if kind != "zero_expand_reg":
                 raise ValueError(f"unexpected Stage C microbatch {kind!r}")
@@ -1444,10 +1457,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             )
         answer = answer / len(sample["answer_ids"])
         if metrics is not None:
-            metrics["reg_loss"] = answer.detach()
+            if not self.config.training.online_gain or kind == "zero_expand_reg":
+                metrics["reg_loss"] = answer.detach()
             if kind == "general_instruct":
                 metrics["instruct_loss"] = answer.detach()
-            else:
+            elif not self.config.training.online_gain:
                 metrics["zero_expand_loss"] = answer.detach()
                 key = "zero_expand_lm_loss" if sample.get("is_continuation") else "zero_expand_qa_loss"
                 metrics[key] = answer.detach()

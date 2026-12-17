@@ -108,7 +108,9 @@ def _evaluate(args, checkpoint, stage_b, output, output_id, device, full, config
     full_m3 = deepcopy(model.m3)
     full_m3.load_state_dict({k.removeprefix("m3."): v for k, v in full["model"].items() if k.startswith("m3.")})
     data = replace(base.training.data, dev_instruct_path=None)
-    pools = load_pools(replace(base, training=replace(base.training, data=data)), dev=True)
+    pools = load_pools(
+        replace(base, training=replace(base.training, data=data)), dev=True, tokenizer=model.tokenizer,
+    )
     if "qa" not in pools:
         raise ValueError("Stage B dev QA data is required for writer swap")
     paths = [p.path for p in pools.values()]

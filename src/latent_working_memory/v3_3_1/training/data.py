@@ -14,7 +14,8 @@ from ..config import QA_LENGTHS
 from ..model import MemoryCoupledLatentLoopModel
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
-    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, pack_qa, reconstruction_sample,
+    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, pack_qa, qa_length_orders,
+    reconstruction_sample,
 )
 
 
@@ -57,12 +58,12 @@ class _Pool:
 
     def __init__(
         self, path, name, limit, dev, *,
-        gain_path=None, no_expand_min_prob=None, no_expand_max_gain=None, multi_length=False,
+        gain_path=None, no_expand_min_prob=None, no_expand_max_gain=None, multi_length=False, online_config=None, tokenizer=None,
     ):
         self.path = Path(path).expanduser().resolve()
         self.offsets = []
         self.ids = set()
-        self.groups = {"no_expand": [], "need_expand": []}
+        self.groups = {} if online_config else {"no_expand": [], "need_expand": []}
         self.contextual = []
         self.views = []
         if multi_length and not gain_path:
@@ -81,7 +82,16 @@ class _Pool:
                 if capped and gain_stream is None:
                     break
                 row = json.loads(line)
-                views = [("need_expand", None)]
+                if online_config and dev:
+                    # 验证集按来源和长度分层。训练仅索引原始行，在负责该样本的 rank 上构造输入。
+                    views = [
+                        ("qa", (length, None, array("I", order)))
+                        for length, order in qa_length_orders(
+                            row, tokenizer, online_config, raw_index
+                        ).items()
+                    ]
+                else:
+                    views = [("qa" if online_config else "need_expand", None)]
                 if gain_stream is not None:
                     gain_line = gain_stream.readline()
                     if not gain_line:
@@ -146,7 +156,7 @@ class _Pool:
                 offset, line, _, group, contextual, view = records[original]
                 self._add(offset, group, contextual, view)
                 digest.update(line)
-        self.no_expand_indices: set[int] = set(self.groups["no_expand"])
+        self.no_expand_indices: set[int] = set(self.groups.get("no_expand", ()))
         if gain_digest is not None:
             digest.update(gain_digest.digest())
             digest.update(repr((no_expand_min_prob, no_expand_max_gain)).encode())
@@ -161,7 +171,7 @@ class _Pool:
             self.contextual.append(index)
         if view is not None:
             self.views.append(view)
-        self.groups[group].append(index)
+        self.groups.setdefault(group, []).append(index)
         self.offsets.append(offset)
 
     def __getitem__(self, index):
@@ -179,7 +189,7 @@ class _Pool:
             self._stream = None
 
 
-def load_pools(config, dev=False):
+def load_pools(config, dev=False, tokenizer=None):
     data = config.training.data
     limit = data.max_dev_samples if dev else data.max_train_samples
     prefix = "dev_" if dev else ""
@@ -188,7 +198,9 @@ def load_pools(config, dev=False):
         path = getattr(data, f"{prefix}{name}_path")
         if not path:
             continue
-        if name == "qa" and config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
+        if name == "qa" and config.training.online_gain:
+            pools[name] = _Pool(path, name, limit, dev, online_config=config, tokenizer=tokenizer)
+        elif name == "qa" and config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
             objective = config.training.objective
             pools[name] = _Pool(
                 path, name, limit, dev, gain_path=getattr(data, f"{prefix}qa_gain_path"),
@@ -221,8 +233,8 @@ class MixedSampleCursor:
     def __init__(self, config, tokenizer):
         self.config, self.tokenizer = config, tokenizer
         self.rng = random.Random(config.seed)
-        self.train_pools = load_pools(config)
-        self.dev_pools = load_pools(config, dev=True)
+        self.train_pools = load_pools(config, tokenizer=tokenizer)
+        self.dev_pools = load_pools(config, dev=True, tokenizer=tokenizer)
         for train in self.train_pools.values():
             for dev in self.dev_pools.values():
                 if train.path == dev.path or train.ids & dev.ids:
@@ -231,7 +243,10 @@ class MixedSampleCursor:
         self.identity.update({f"dev_{k}": p.identity for k, p in self.dev_pools.items()})
         self.order = {}
         for name, pool in self.train_pools.items():
-            if pool.views:
+            if config.training.online_gain and name == "qa":
+                for length in QA_LENGTHS:
+                    self.order[f"qa/{length}"] = list(range(len(pool.offsets)))
+            elif pool.views:
                 # 正则只从短上下文取样，独立洗牌，不推进主 QA 的配额和游标。
                 short = [i for i in pool.groups["no_expand"] if pool.views[i][1] <= 8192]
                 if short:
@@ -247,7 +262,10 @@ class MixedSampleCursor:
                 self.order.update({k: v.copy() for k, v in pool.groups.items() if v})
             else:
                 self.order[name] = list(range(len(pool.offsets)))
-            if config.stage != "stage0" and name == "instruct" and pool.contextual:
+            if (
+                config.stage != "stage0" and not config.training.online_gain
+                and name == "instruct" and pool.contextual
+            ):
                 self.order["instruct_ctx"] = pool.contextual.copy()
         for order in self.order.values():
             self.rng.shuffle(order)
@@ -260,6 +278,8 @@ class MixedSampleCursor:
                 raise ValueError("QA training requires at least 90% multihop dispersion")
             if objective.qa_ratio and "qa" not in self.train_pools:
                 raise ValueError("QA sampling requires qa_path")
+            if config.training.online_gain and objective.zero_expand_ratio and "lm" not in self.order:
+                raise ValueError("online_gain requires lm_path for zero-expand continuation")
             if (
                 objective.zero_expand_ratio
                 and "lm" not in self.order
@@ -326,6 +346,40 @@ class MixedSampleCursor:
             key: self.epoch[key] * len(order) + self.offsets[key]
             for key, order in self.order.items() if "/" in key
         }
+
+    def _sample_online_qa(self, materialize):
+        cfg = self.config
+        data = cfg.training.data
+        counts = self.qa_counts()
+        n = sum(counts.values()) + 1
+        length = max(QA_LENGTHS, key=lambda k: n * data.qa_length_ratios[k] - counts[f"qa/{k}"])
+        key = f"qa/{length}"
+        index = self._take_index(key)
+        self_expand = cfg.stage == "stage_c" and self.rng.random() < cfg.training.objective.self_expand_prob
+        if not materialize:
+            return None
+
+        pool = self.train_pools["qa"]
+        row = pool[index]
+        orders = qa_length_orders(row, self.tokenizer, cfg, index, length)
+        if length not in orders:
+            # 短档容不下原题或无法补足时，从同档洗牌序列的随机位置开始查找。
+            # 只使用局部随机流，避免其他 rank 重复分词或改变全局进度。
+            order = self.order[key]
+            start = random.Random(f"{cfg.seed}:{length}:{n}").randrange(len(order))
+            for offset in range(len(order)):
+                other = order[(start + offset) % len(order)]
+                row = pool[other]
+                orders = qa_length_orders(row, self.tokenizer, cfg, other, length)
+                if length in orders:
+                    break
+            else:
+                raise ValueError(f"no question fits {length} in {pool.path}")
+        row["qa_view"] = (length, None, orders[length])
+        sample = pack_qa(row, self.tokenizer, cfg, data.max_context_tokens)
+        if cfg.stage == "stage_c":
+            sample["self_expand"] = self_expand
+        return sample
 
     def _sample_qa_view(self, zero, materialize):
         data = self.config.training.data
@@ -394,6 +448,14 @@ class MixedSampleCursor:
             row = self._take("instruct")
             return {"kind": kind, **instruct_ids(row, tok)} if materialize else None
         zero = kind == "zero_expand_reg"
+        if cfg.training.online_gain:
+            if not zero:
+                return self._sample_online_qa(materialize)
+            index = self._take_index("lm")
+            if not materialize:
+                return None
+            row = self.train_pools["lm"][index]
+            return continuation_sample(lm_chunks(row, tok, cfg, min(cap, 8192)), tok)
         if zero:
             cap = min(cap, 8192)
             has_instruct_ctx = "instruct_ctx" in self.order

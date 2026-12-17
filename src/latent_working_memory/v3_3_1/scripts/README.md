@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261218 01:08:56 Asia/Shanghai
+最后修订时间：20261218 02:11:06 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -80,7 +80,7 @@ data/
     │   ├── dev.jsonl                         # 正式评测用 MuSiQue-dev-ext（16K–32K）
     │   └── preparation.json
     └── <variant>/
-        ├── expand-gain-multilength/{train,dev}.jsonl  # Stage B / C 五档增益旁表
+        ├── expand-gain-multilength/{train,dev}.jsonl  # Stage B / C 覆盖停机的五档增益旁表
         ├── expand-gain/{train,dev}.jsonl      # 单预算增益旁表
         └── ecot/{train,dev}.jsonl             # 可选，带已校验 E-CoT 轨迹的 QA
 ```
@@ -313,7 +313,21 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 
-#### 多长度打分与 Stage B 训练
+#### 在线收益 Stage B
+
+直接使用第 3 节的 `multihop-gold-qa`、`lm` 和 `instruct`，跳过 `prepare_expand_gain.sh`。配置指定从 Stage A 的 `global_step_1500` 初始化。按四卡、每卡微批 1、累积 16 次设计，全局 batch 为 64。示例沿用已分配的四张卡。
+
+```bash
+online_b="mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
+CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_GPUS=1,3,5,7 \
+  bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_online-gain.json \
+  --run-id "$online_b"
+```
+
+`train/summary.json` 的 `qa_sample_counts` 按五档记录实际抽样次数。损失及验证指标见[在线展开收益](../README.md#stage-b--c-在线展开收益)。
+
+#### 覆盖停机 Stage B 的多长度打分与训练
 
 CR8 配置复用 `multihop-gold-qa/{train,dev}.jsonl`，无需重新构建原始 QA 池。用同一个 Stage A 的 `global_step_1500` 为训练集和在线验证集分别打分。多卡自动分片，合并后逐档报告各来源的两类样本数和跨档标签发生变化的题数。
 
@@ -364,6 +378,19 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 ```
 
 ### 4.4 Stage C：端到端协同训练
+
+#### 在线收益 Stage C Dense Hard
+
+`online_b` 使用第 4.3 节在线收益 Stage B 的实际运行名。C 继承该运行第 1,600 步，使用双卡、每卡微批 1、累积 32 次，全局 batch 为 64。两阶段均可用 `--stop-at-step` 暂停并按第 4.5 节恢复。分项梯度探针 `--writer-grad-every` 仅适用于覆盖停机对照。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_online-gain.json \
+  --init-checkpoint "artifacts/v3-3-1/$online_b/train/checkpoints/global_step_1600/state.pt" \
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_online-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
+```
+
+#### 覆盖停机 Stage C
 
 各 CR8 组共用第 4.3 节的五档旁表，显式传入本轮 Stage B 的第 1,600 步。下方 `stage_b` 沿用训练 B 时的运行名，在新终端中需填入实际名称。
 

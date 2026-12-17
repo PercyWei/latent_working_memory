@@ -63,8 +63,10 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     else:
         direct = model._generate(view, prefix, max_new_tokens)
         coarse_text = tok.decode(direct, skip_special_tokens=True)
-    coarse_em = score_answer(coarse_text, references)[1] if coarse_text is not None else 0
+    coarse_f1, coarse_em = score_answer(coarse_text, references) if coarse_text is not None else (0.0, 0)
     add("read/zero_expand_coarse_acc", coarse_em)
+    if model.config.training.online_gain:
+        add("read/zero_expand_f1", coarse_f1)
 
     if stage in {"stage_b", "stage_c"}:
         _route_metrics(model, memory, sample, bool(row.get("hop_order")), add)
@@ -83,14 +85,23 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     if "expansions" in result:
         rounds = len(result["expansions"])
         r0 = rounds == 0 and prediction is not None
-        if "qa_length" in sample:
-            group = "no_expand" if is_no_expand else "need_expand"
-            add(f"halt/{group}_r0_rate_{sample['qa_length']}", r0)
-        if is_no_expand:
-            add("halt/no_expand_r0_rate", r0)
-        else:
-            add("halt/need_expand_r0_rate", r0)
+        if model.config.training.online_gain:
+            expanded = {j for step in result["expansions"] for j in step}
+            evidence = set(sample["evidence"])
+            add("route/evidence_recall", len(evidence & expanded) / len(evidence))
+            add("route/all_evidence_recall", evidence <= expanded)
+            add(f"halt/r0_rate_{sample['qa_length']}", r0)
+            add("halt/r0_rate", r0)
             add("halt/avg_rounds", rounds)
+        else:
+            if "qa_length" in sample:
+                group = "no_expand" if is_no_expand else "need_expand"
+                add(f"halt/{group}_r0_rate_{sample['qa_length']}", r0)
+            if is_no_expand:
+                add("halt/no_expand_r0_rate", r0)
+            else:
+                add("halt/need_expand_r0_rate", r0)
+                add("halt/avg_rounds", rounds)
     add("read/ecr", result["ecr"])
     f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
     add("dev/em", em)
@@ -103,7 +114,7 @@ def validate(model, completed_steps, pools=None):
     cfg, tok = model.config, model.tokenizer
     owns_pools = pools is None
     if owns_pools:
-        pools = load_pools(cfg, dev=True)
+        pools = load_pools(cfg, dev=True, tokenizer=tok)
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
     totals = defaultdict(lambda: [0.0, 0])
@@ -113,7 +124,7 @@ def validate(model, completed_steps, pools=None):
     if stage == "stage0":
         lm_cap = context_cap(cfg, max(0, completed_steps - 1))
     else:
-        # 多长度 QA 按增益旁表复现各档输入，其余 QA 固定使用最终档预算。
+        # 多长度 QA 使用固定的段号顺序，其余 QA 固定使用最终档预算。
         data = cfg.training.data
         qa_cap = data.length_curriculum[-1] if stage == "stage_a" else data.max_context_tokens
         lm_cap = min(qa_cap, 8192)
@@ -133,6 +144,22 @@ def validate(model, completed_steps, pools=None):
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
                     is_no_expand = i in pool.no_expand_indices
                     _, memory = _qa_metrics(model, row, sample, add, is_no_expand=is_no_expand)
+                    if cfg.training.online_gain:
+                        # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
+                        sample["self_expand"] = True
+                        details = {}
+                        add("dev/loss", model(sample, details, memory=memory))
+                        if "gains" in details:
+                            gains = details["gains"].tolist()
+                            stops = details["stops"].tolist()
+                            for t, (gain, stop) in enumerate(zip(gains, stops, strict=True)):
+                                add(f"halt/r{t}_gain", gain)
+                                add(f"halt/r{t}_positive_gain", gain > 0)
+                                if stop:
+                                    add("halt/premature_stop_rate", gain > 0)
+                                else:
+                                    add("halt/unprofitable_expand_rate", gain <= 0)
+                        continue
                     b2 = (
                         stage in {"stage_b", "stage_b_explicit"}
                         and completed_steps / cfg.training.loop.total_steps

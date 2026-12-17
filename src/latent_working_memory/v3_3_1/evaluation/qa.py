@@ -339,6 +339,8 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         summary["inputs"]["ignore_halt_rounds"] = halt_policies
     if config.stage in _ADAPTIVE_STAGES:
         summary["config"]["expansion"] = asdict(config.model.expansion)
+    if config.training.online_gain:
+        summary["config"]["halt_supervision"] = config.training.objective.halt_supervision
     if config.stage == "stage_c":
         summary["config"]["attribution_control"] = config.training.objective.attribution_control
     summary.update(summarize_qa_groups(results, partial(_summarize_qa, config=config, views=views)))

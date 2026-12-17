@@ -284,7 +284,9 @@ class TrainingEngine(BaseEngine):
         stage = self.config.stage
         training = self.config.training
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss", "ntp_loss", "ae_loss")
-        if stage == "stage_c":
+        if training.online_gain:
+            keys += ("r0_answer_loss", "r0_gain", "r0_positive_gain", "instruct_loss")
+        elif stage == "stage_c":
             keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         for sample in self._local_samples(batches):
@@ -315,9 +317,10 @@ class TrainingEngine(BaseEngine):
             dist.all_reduce(totals)
         values = totals.tolist()
         self._normalizer = values[0][1]
-        # Stage C 的分项只在实际产生该损失的样本上取均值，反传仍以全局样本数归一化。
+        # 在线收益与 Stage C 的分项只在产生该项的样本上取均值，反传仍按全局样本数归一化。
+        per_component = stage in {"stage0", "stage_c"} or training.online_gain
         metrics = {
-            key: total / (count if stage in {"stage0", "stage_c"} else self._normalizer)
+            key: total / (count if per_component else self._normalizer)
             for key, (total, count) in zip(keys, values, strict=True)
             if count
         }
@@ -470,6 +473,9 @@ class TrainingEngine(BaseEngine):
             }
             if self.completed_steps or source not in predecessors[target]:
                 raise ValueError(f"cannot initialize {target} from {source}")
+
+            if target == "stage_c" and self.config.training.online_gain and not saved.training.online_gain:
+                raise ValueError("online_gain Stage C requires an online_gain Stage B checkpoint")
 
             saved_model, target_model = saved.model, self.config.model
             saved_lora, target_lora = saved_model.lora, target_model.lora

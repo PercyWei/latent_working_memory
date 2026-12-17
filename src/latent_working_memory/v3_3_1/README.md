@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261218 01:06:32 Asia/Shanghai
+最后修订时间：20261218 02:12:21 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -55,11 +55,25 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | --- | --- |
 | `stage0` | 变长交错 LM 和 ChatML AE 的全局累积监督 token 默认目标占比为 82% 和 18%。LM 把文档分成 `P=1..4` 对变长的压缩段与原文段，约 50%–70% 的块压缩，每对从压缩段起始、以原文段结束，仅监督原文段且不使用 ChatML。AE 将连续 1–2 块压入记忆槽，从八条逐字复述指令中选取一条，监督原文及 tokenizer 提供的 `eos_token_id`。前 `N₀₁` 步训练 M2–M4（4K），随后解冻 M1，并为余下步数新建 AdamW 和余弦调度器（8K）。`training.objective.proj_warmup_steps` 优先，设为 0 直接解冻，设为 `null` 时取 `round(training.loop.total_steps × training.objective.proj_warmup_ratio)`。 |
 | `stage_a` | 固定写入端，按 `training.data.length_curriculum` 的 4K → 16K → 32K 适配含证据展开的阅读视图，同时训练零展开与原生阅读。 |
-| `stage_b` | 学习证据路由与覆盖停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8）。两个子阶段均按五档长度混合训练，从第一步起监督 `no_expand` 首轮停机。 |
+| `stage_b` | 训练 M5–M9，学习证据路由与停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8）。五档长度混合训练，停机目标由配置选择。 |
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
-| `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
+| `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，支持覆盖停机和在线收益停机。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
 
-`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，默认分别为 0.60、0.25、0.15。Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+`training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，覆盖停机配置分别为 0.60、0.25、0.15，在线收益配置分别为 0.75、0.10、0.15。覆盖停机 Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+
+### Stage B / C 在线展开收益
+
+[Stage B 配置](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_online-gain.json)和 [Stage C Dense Hard 配置](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_online-gain.json)显式设置 `training.objective.halt_supervision="online_gain"`。两阶段从基础 QA 池构造五档输入，保留全部证据。主 QA 占 75%，零展开 LM 续写占 10%，原文通用指令占 15%。只有主 QA 进入[在线收益训练循环](training/online_gain.py)。
+
+- **训练轨迹**从仅有粗表示与初始 latent 的 R0 开始。Stage B 按上述日程逐轮选块，Stage C 每题以 0.5 的概率选择自主硬路由，其余走教师轨迹。训练忽略 M9 的预测，到证据收齐、无合法选择或用尽预算时作答。默认最多 5 个状态、4 次展开。推理时 M9 仍按阈值决定是否停止。
+- **回答质量**在每轮决策前缀后追加移位的真值答案，共用一次因果前向。M8、M9 及传给下一轮的状态只读答案之前的位置。所有目标 token（含 EOS）的 argmax 均命中时 `r_t=1`，否则为 0。该信号不回传梯度，也不做别名归一化或 Judge 评分。
+- **M8** 在每次实际展开前，对未覆盖的真值证据计算路由 KL，与 M9 的标签独立。
+- **M9** 对每个有后继的状态计算 `G_t = max_{j>t}(r_j - r_t - halt_expand_cost × (j-t))`，每次展开的默认成本为 0.05。停机目标为 `G_t <= 0`，BCE 乘以 `abs(G_t)` 后按有效决策数取均值。终止轮仅提供回答质量。
+- **主 QA 损失**为 `NLL_final + r0_answer_weight × NLL_R0 + route_weight × KL + halt_weight × BCE`，路由与停机系数分别为 1.0、0.5。B 的答案 NLL 按 token 求和，R0 系数为 0.1。C 按 token 平均，R0 系数为 0.025，全部粗块直接反传。R0 即终轮时只计算一次 NLL。LM 与通用指令在 B 中沿用原始序列损失，在 C 中分别乘以 0.25。
+
+训练记录 `train/ans_loss`、`train/r0_answer_loss`、`train/r0_gain` 和 `train/r0_positive_gain` 等分项。验证保留正常推理的 EM/F1、ECR、证据块召回率、完整证据覆盖率、`halt/r0_rate_<长度档>` 与平均展开次数。另用自主选块的完整训练轨迹统计各轮净收益及正收益比例。对所有可比较的决策，`halt/premature_stop_rate` 是预测停止中仍有正收益的比例，`halt/unprofitable_expand_rate` 是预测继续中净收益非正的比例。零展开 EM/F1 沿用独立评估的直接粗读方式，与带 latent 的 R0 区分。
+
+### Stage B / C 证据覆盖停机
 
 **Stage C 的训练目标**适用于 [CR8 联合训练与冻结压缩器对照](scripts/README.md#44-stage-c端到端协同训练)。三类任务的负对数似然（NLL）先在每条样本的目标 token 上取均值，按下表加权后再对全局批次的样本取均值。路由 KL 和停机 BCE 分别在各自有监督的轮次上取均值。
 

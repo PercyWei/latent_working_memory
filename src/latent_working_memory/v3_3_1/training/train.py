@@ -61,6 +61,8 @@ def execution_end_step(config, stop_at_step, writer_grad_every):
     if writer_grad_every is not None:
         if writer_grad_every <= 0:
             raise ValueError("--writer-grad-every must be positive")
+        if config.training.online_gain:
+            raise ValueError("--writer-grad-every uses the offline Stage C attribution probe")
         model = config.model
         if (
             config.stage != "stage_c"
@@ -173,7 +175,9 @@ def train(
     elif inherited is not None:
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
     if is_primary:
-        if counts := cursor.qa_counts():
+        if config.training.online_gain:
+            print("[train] online_gain: QA views sampled by length at training time", flush=True)
+        elif counts := cursor.qa_counts():
             print(
                 "[train] QA pools " + " ".join(
                     f"{key}={len(cursor.order[key]):,}" for key in sorted(counts)
