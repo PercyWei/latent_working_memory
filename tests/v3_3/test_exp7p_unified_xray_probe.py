@@ -54,10 +54,12 @@ def _native(lm, x):
 @pytest.mark.parametrize("kind,window", [("qwen3", None), ("mistral", 7)])
 @torch.inference_mode()
 @torch.random.fork_rng(devices=[])
-def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
+def test_four_regions_match_native_and_ques_h_deltas(kind, window):
     lm = make_decoder(kind, layers=3, window=window)
     # 缺省单位增益会让归一化前后的余弦相同。
     lm.model.norm.weight.copy_(torch.linspace(0.2, 1.7, lm.config.hidden_size))
+    for block in lm.model.layers:
+        block.input_layernorm.weight.copy_(lm.model.norm.weight.flip(0))
     x = torch.randn(12, lm.config.hidden_size)
     d0 = x[[0, 1, 2, 3, 6, 9, 10, 11]]
     d0_regions = {"sink_or_system": [(0, 2)], "evidence_soft": [(2, 5)],
@@ -68,7 +70,9 @@ def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
     assert_close(base["baseline_mid"], ref_mid[:, -3:])
     for layer in base["layers"]:
         assert all(layer[k] is None for k in (
-            "q_cosine_vs_d0", "q_norm_ratio_vs_d0", "q_mid_norm_ratio_vs_d0", "q_out_norm_ratio_vs_d0",
+            "ques_h_cosine_vs_d0", "ques_h_norm_ratio_vs_d0",
+            "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
+            "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
         ))
         empty = layer["regions"][DI]
         assert empty["tokens"] == empty["post_o_norm"] == 0
@@ -83,28 +87,24 @@ def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
     geometry = acc.summary(vocab)
     native, inputs, mid = _native(lm, x)
     rotary = lm.model.rotary_emb(x, torch.arange(len(x))[None])
-    rows = summarize._step_ratios([
-        summarize._layer_metrics(layer, set(), len(x) - 1) for layer in result["layers"]
-    ])
-
-    def ratio(a, b):
-        return a[-3:].norm(dim=-1).mean() / b[-3:].norm(dim=-1).mean()
-
-    layers = zip(lm.model.layers, result["layers"], rows, strict=True)
-    for i, (block, layer, metrics) in enumerate(layers):
+    layers = zip(lm.model.layers, result["layers"], strict=True)
+    for i, (block, layer) in enumerate(layers):
+        metrics = summarize._layer_metrics(layer, set(), len(x) - 1)
         h, attn = inputs[i], block.self_attn
-        assert_close(metrics["q_norm"], h[-3:].norm(dim=-1).mean())
-        assert_close(metrics["q_cosine_vs_d0"], F.cosine_similarity(h[-3:], ref_in[i, -3:]).mean())
-        start, middle = ratio(h, ref_in[i]), ratio(mid[i], ref_mid[i])
-        end = ratio(inputs[i + 1], ref_in[i + 1])
-        assert_close(metrics["q_norm_ratio_vs_d0"], start)
-        assert_close(layer["q_mid_norm_ratio_vs_d0"], middle)
-        assert_close(layer["q_out_norm_ratio_vs_d0"], end)
-        assert_close(metrics["q_attn_rel_step_ratio"], middle / start)
-        assert_close(metrics["q_mlp_rel_step_ratio"], end / middle)
-        if i + 1 < len(rows):
-            product = metrics["q_attn_rel_step_ratio"] * metrics["q_mlp_rel_step_ratio"]
-            assert product == pytest.approx(rows[i + 1]["q_norm_rel_step_ratio"], rel=1e-12)
+        norm = h[-3:].norm(dim=-1).mean()
+        assert_close(metrics["ques_h_norm"], norm)
+        assert_close(metrics["ques_h_cosine_vs_d0"],
+                     F.cosine_similarity(h[-3:], ref_in[i, -3:]).mean())
+        assert_close(metrics["ques_h_norm_ratio_vs_d0"], norm / ref_in[i, -3:].norm(dim=-1).mean())
+        for name, delta, ref in (
+            ("attn", mid[i] - h, ref_mid[i] - ref_in[i]),
+            ("mlp", inputs[i + 1] - mid[i], ref_in[i + 1] - ref_mid[i]),
+        ):
+            delta, ref = delta[-3:], ref[-3:]
+            cosine = F.cosine_similarity(delta, ref, dim=-1).clamp(-1, 1).mean()
+            ratio = delta.norm(dim=-1).mean() / ref.norm(dim=-1).mean()
+            assert_close(metrics[f"ques_h_{name}_delta_cos_vs_d0"], cosine)
+            assert_close(metrics[f"ques_h_{name}_delta_norm_ratio_vs_d0"], ratio)
 
         y = block.input_layernorm(h)
         q = attn.q_proj(y).view(len(x), -1, attn.head_dim)
@@ -159,10 +159,20 @@ def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
         assert_close(metrics["post_o_norm_all"], torch.stack(contributions).sum(0).norm())
 
     assert geometry["final_hidden_pairs"] == 0 and geometry["final_hidden_pair_cosine"] is None
+    assert geometry["ques_h_last_pair_cosine"] == {
+        str(i): None for i in range(len(lm.model.layers))
+    }
     other = torch.randn_like(x)
-    probe.analyze_single_step(lm, other[:9], other[9:], REGION_SPANS, {}, accumulator=acc)
-    second = lm.model(inputs_embeds=other[None]).last_hidden_state[0, -1]
+    shard = probe.GeometryAccumulator(None, None)
+    probe.analyze_single_step(lm, other[:9], other[9:], REGION_SPANS, {}, accumulator=shard)
+    acc.merge_state_(shard.state_dict())
+    other_native, other_inputs, _ = _native(lm, other)
+    second = other_native.last_hidden_state[0, -1]
     geometry = acc.summary(vocab)
+    for i, block in enumerate(lm.model.layers):
+        a = block.input_layernorm(inputs[i, -1])
+        b = block.input_layernorm(other_inputs[i, -1])
+        assert_close(geometry["ques_h_last_pair_cosine"][str(i)], F.cosine_similarity(a, b, dim=0))
     assert geometry["final_hidden_pairs"] == 1 and geometry["zero_final_hidden_states"] == 0
     assert_close(geometry["final_hidden_pair_cosine"],
                  F.cosine_similarity(native.last_hidden_state[0, -1], second, dim=0))
@@ -308,7 +318,7 @@ def test_oos_and_paired_summary(artifacts):
         path = artifacts / key
         assert strict_json((path / "condition.json").read_text()) == item["condition"]
         rows = list(map(strict_json, (path / "records.jsonl").read_text().splitlines()))
-        records[key] = {r["question_id"]: r["layers"] for r in rows}
+        records[key] = {r["question_id"]: r for r in rows}
         stats = item["cohorts"]["all"]
         assert stats["final_hidden_pairs"] == 3 and stats["final_hidden_pair_cosine"] is not None
         assert item["cohorts"]["guard"]["final_hidden_pair_cosine"] is None
@@ -320,18 +330,29 @@ def test_oos_and_paired_summary(artifacts):
                       "head_mean_logit_bias_only", "top10_bias_logit")
             assert all(layer["regions"][DI][k] is not None
                        for r in rows for layer in r["layers"] for k in fields)
-            assert stats["max_q_norm_rel_step"] is not None
+            assert stats["max_ques_h_norm_ratio"] is not None
             assert all(stats["layers"][0][name] is not None for name in summarize.CONCENTRATION)
+        else:
+            assert stats["max_ques_h_norm_ratio"] is None
 
     serialized = json.dumps([records, summary], allow_nan=False)
-    for key in ("c1", "c5", "delta_lse_drop10", "n_eff", "q_norm_step_ratio"):
+    for key in (
+        "c1", "c5", "delta_lse_drop10", "n_eff", "q_norm_step_ratio",
+        "q_mid_norm_ratio_vs_d0", "q_out_norm_ratio_vs_d0",
+        "q_attn_rel_step_ratio", "q_mlp_rel_step_ratio", "q_norm_rel_step_ratio",
+        "max_q_norm_rel_step", "_attn_delta_norm", "_mlp_delta_norm",
+        "q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0",
+        "q_attn_delta_cos_vs_d0", "q_mlp_delta_cos_vs_d0",
+        "q_attn_delta_norm_ratio_vs_d0", "q_mlp_delta_norm_ratio_vs_d0",
+        "q_last_pair_cosine", "max_q_norm_ratio",
+    ):
         assert f'"{key}":' not in serialized
     assert {p["contrast"] for p in summary["paired"]} == {"full_minus_text", "dall_minus_d0"}
     for pair in summary["paired"]:
         target, ref = records[pair["target"]], records[pair["baseline"]]
         for i, layer in enumerate(pair["cohorts"]["all"]["layers"]):
-            for k in ("q_norm", "post_o_norm_all"):
-                delta = fmean(target[q][i][k] - ref[q][i][k] for q in target)
+            for k in ("ques_h_norm", "post_o_norm_all"):
+                delta = fmean(target[q]["layers"][i][k] - ref[q]["layers"][i][k] for q in target)
                 assert layer[k] == pytest.approx(delta)
 
 

@@ -37,10 +37,10 @@ from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize i
 
 
 VIEWS = (
-    "总览、H 四区几何与 Q 动力学",
-    "K 宏观四区分配与同题配对",
-    "K 微观集中度、Top-10 归因与相位",
-    "V/O 四区偏置与投影输出",
+    "总览与 H 残差流",
+    "K 几何与注意力宏观分配",
+    "注意力微观集中度与相位",
+    "V / O 四区偏置与投影输出",
 )
 MACRO_METRICS = {
     "注意力质量": "mass",
@@ -185,9 +185,11 @@ def _series_color(c, metric=0):
     return _hex(_series_hue(*key), lightness + 0.055 * metric, 0.68 - 0.18 * metric)
 
 
-def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层号", bars=None):
+def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层号", bars=None, caption=None):
     """默认绘制逐层曲线。柱状图由 bars 提供横轴各组对应的指标行。"""
     st.markdown(f"**{title}**")
+    if caption:
+        st.caption(caption)
     if log:
         observed = [row[key] for e in entries for row in e["layers"] for key in fields
                     if row[key] is not None]
@@ -305,14 +307,12 @@ def _overview(entries):
     with dashboard_section("实验摘要", caption="L0 的四项依次为系统区、证据区、干扰区和问题区。破折号表示无有效观测。"):
         table = []
         for entry in entries:
-            peak = entry["max_q_norm_rel_step"]
+            peak = entry["max_ques_h_norm_ratio"]
             regions = _l0_regions(entry).values()
             table.append({
                 "运行": entry["run"], "条件": _condition_label(entry["option"]), "题数": entry["samples"],
-                "末层异题余弦": entry["final_hidden_pair_cosine"], "有效题对": entry["final_hidden_pairs"],
-                "最大相邻层 Q 相对模长比": (
-                    f"L{peak['layer'] - 1}→L{peak['layer']} · {peak['value']:.4g}" if peak else "—"
-                ),
+                "末层 H 异题余弦": entry["final_hidden_pair_cosine"], "有效题对": entry["final_hidden_pairs"],
+                "峰值问题区 H 模长比": f"L{peak['layer']} · {peak['value']:.4g}" if peak else "—",
                 "词表平均模长": entry["vocab_norm"],
                 "L0 四区模长比": " / ".join(_fmt(r["norm_ratio_vs_vocab"]) if r else "—" for r in regions),
                 "L0 四区主夹角 (°)": " / ".join(
@@ -320,7 +320,7 @@ def _overview(entries):
                 ),
             })
         st.dataframe(table, hide_index=True, width="stretch")
-    with dashboard_section("H 四区输入几何"):
+    with dashboard_section("四区 H 输入几何"):
         left, right = st.columns(2)
         with left:
             _chart("L0 相对词表的模长比", entries, {"norm_ratio_vs_vocab": ""},
@@ -330,21 +330,44 @@ def _overview(entries):
                    x="区域", bars=_l0_regions)
         st.markdown("**各层输入与 L0 同位置的平均余弦**")
         _linked_region_grid("各层输入与 L0 的平均余弦", entries, "cos_to_l0", reference=0)
-    with dashboard_section("Q 问题区动力学", caption="以同题 D=0 full 为基准。相邻层比标在到达层，"
-                           "Attn 和 MLP 放大比标在执行层。各比值先逐题计算，再跨题平均。"):
+    with dashboard_section(
+        "问题区 H 动力学",
+        caption="H 指问题区（question_suffix）各层残差流，非注意力 Query（Q）。"
+                "相对指标均以同题 D=0 full 为基准，先逐题计算再跨题平均。",
+    ):
         left, right = st.columns(2)
         with left:
-            _chart("Q 余弦（相对 D=0）", entries, {"q_cosine_vs_d0": ""}, reference=1.0)
+            _chart("问题区 H 方向余弦（相对 D=0）", entries, {"ques_h_cosine_vs_d0": ""},
+                   reference=1.0, caption="cos(H_in, H_in,0)")
         with right:
-            _chart("Q 模长比（相对 D=0）", entries, {"q_norm_ratio_vs_d0": ""}, reference=1.0)
+            _chart("问题区 H 模长比（相对 D=0）", entries, {"ques_h_norm_ratio_vs_d0": ""},
+                   reference=1.0, caption="‖H_in‖ / ‖H_in,0‖")
         left, right = st.columns(2)
         with left:
-            _chart("相邻层 Q 相对模长比", entries, {"q_norm_rel_step_ratio": ""}, reference=1.0)
+            _chart("问题区 Attn / MLP 写入方向余弦（相对 D=0）", entries,
+                   {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
+                   reference=1.0, caption="cos(ΔH, ΔH₀)，不受前面累积模长稀释")
         with right:
-            _chart("层内 Q 相对放大比", entries,
-                   {"q_attn_rel_step_ratio": "Attn", "q_mlp_rel_step_ratio": "MLP"}, reference=1.0)
-        log = st.checkbox("Q 模长使用对数纵轴")
-        _chart("Q 平均模长", entries, {"q_norm": ""}, log=log)
+            _chart("问题区 Attn / MLP 写入模长比（相对 D=0）", entries,
+                   {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn",
+                    "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
+                   reference=1.0, caption="‖ΔH‖ / ‖ΔH₀‖（=1 表示输出大小与 D=0 相同）")
+        pair_entries = []
+        max_layer = 0
+        for entry in entries:
+            depth = len(entry["geometry"]["ques_h_last_pair_cosine"])
+            max_layer = max(max_layer, depth - 1)
+            layers = entry["layers"].copy()
+            final = entry["final_hidden_pair_cosine"]
+            if layers and layers[-1]["layer"] == depth - 1 and final is not None:
+                layers.append({"layer": depth, "ques_h_last_pair_cosine": final})
+            pair_entries.append({**entry, "layers": layers})
+        _chart("逐层末位 H 异题余弦", pair_entries, {"ques_h_last_pair_cosine": ""},
+               caption=f"L0–L{max_layer} 为各层 input_layernorm 后的末位 H；"
+                       "末点为最终 norm 后输出（即汇总表末层 H 异题余弦）。")
+        with st.expander("问题区 H 平均模长（绝对尺度参考）", expanded=False):
+            log = st.checkbox("问题区 H 模长使用对数纵轴")
+            _chart("问题区 H 平均模长", entries, {"ques_h_norm": ""}, log=log)
 
 
 def _paired(data, runs, cohort, layer_range):
@@ -375,11 +398,11 @@ def _paired(data, runs, cohort, layer_range):
     left, right = st.columns(2)
     with left:
         _chart("有效打分差值 Δeff", entries,
-               {"eff_evidence_soft": "Δ证据", "eff_distractor_soft": "Δ干扰",
-                "core_minus_di_eff": "Δ(证据−干扰)"}, reference=0)
+               {"eff_evidence_soft": "Δ证据区", "eff_distractor_soft": "Δ干扰区",
+                "core_minus_di_eff": "Δ(证据区−干扰区)"}, reference=0)
     with right:
         _chart("注意力质量差值 Δmass", entries,
-               {"mass_evidence_soft": "Δ证据", "mass_distractor_soft": "Δ干扰"}, reference=0)
+               {"mass_evidence_soft": "Δ证据区", "mass_distractor_soft": "Δ干扰区"}, reference=0)
     left, right = st.columns(2)
     with left:
         _chart("全序列投影模长差值 Δpost_o_norm_all", entries, {"post_o_norm_all": ""}, reference=0)
@@ -389,7 +412,7 @@ def _paired(data, runs, cohort, layer_range):
         {"运行": e["run"], "配对数": e["samples"], "层切片": name,
          **{f"{label} Δeff": row[f"eff_{r}"] for r, label in REGION_LABELS.items()},
          **{f"{label} Δmass": row[f"mass_{r}"] for r, label in REGION_LABELS.items()},
-         "Δ(证据−干扰) eff": row["core_minus_di_eff"], "Δ全序列投影模长": row["post_o_norm_all"],
+         "Δ(证据区−干扰区) eff": row["core_minus_di_eff"], "Δ全序列投影模长": row["post_o_norm_all"],
          "ΔTop-10 占比": row["c10"]}
         for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
     ]
@@ -485,7 +508,7 @@ def _phase(entries, layer_range):
 
 
 def _micro(entries, layer_range):
-    with dashboard_section("干扰区注意力集中度（按干扰质量加权）"):
+    with dashboard_section("干扰区注意力集中度（按干扰区质量加权）"):
         left, right = st.columns(2)
         with left:
             _chart("Top-10 质量占比 C10", entries, {"c10": ""}, pct=True)
@@ -508,15 +531,15 @@ def _micro(entries, layer_range):
 
 
 def _residual(entries):
-    with dashboard_section("V 四区原始偏置比"):
+    with dashboard_section("四区 V 原始偏置比"):
         _linked_region_grid("原始 V 偏置比", entries, "v_r_bias_raw", pct=True)
         _chart("干扰区 V 偏置比与双折样本外去均值对照", entries,
                {"v_r_bias_raw_distractor_soft": "原始", "v_r_bias_debias_mean": "去均值"}, pct=True)
-    with dashboard_section("O 四区投影输出", caption="四区共用全序列归一化权重。全序列模长由四区向量相加后投影得到。"):
+    with dashboard_section("四区 O 投影输出", caption="四区共用全序列归一化权重。全序列模长由四区向量相加后投影得到。"):
         _linked_region_grid("输出投影模长", entries, "post_o_norm")
         log = st.checkbox("全序列投影模长使用对数纵轴")
         _chart("全序列投影模长", entries, {"post_o_norm_all": ""}, log=log)
-    with dashboard_section("V/O 层切片汇总"):
+    with dashboard_section("V / O 层切片汇总"):
         table = [
             {"运行": e["run"], "条件": _condition_label(e["option"]), "层切片": name,
              **{f"{label} V 偏置": row[f"v_r_bias_raw_{r}"] for r, label in REGION_LABELS.items()},

@@ -26,9 +26,10 @@ REGION_LABELS = {
     "question_suffix": "问题区",
 }
 SLICE_NAMES = ("L0", "L1", "L2", "L4–L6", "L7", "L8+")
-Q_METRICS = (
-    "q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0",
-    "q_norm_rel_step_ratio", "q_attn_rel_step_ratio", "q_mlp_rel_step_ratio",
+QUES_H_METRICS = (
+    "ques_h_norm", "ques_h_cosine_vs_d0", "ques_h_norm_ratio_vs_d0",
+    "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
+    "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
 )
 CONCENTRATION = (
     "c10", "r_eff", "top10_head_jaccard",
@@ -44,10 +45,6 @@ def _mean(values):
 
 def _difference(x, y):
     return x - y if x is not None and y is not None else None
-
-
-def _ratio(x, y):
-    return x / y if x is not None and y else None
 
 
 def _concentration(di, weights, boundaries, last):
@@ -89,15 +86,7 @@ def _layer_metrics(layer, boundaries, last):
     # 同一头内先合并四区分母。缺席或全遮蔽区域的质量为零，有效 logit 无定义。
     lse_all = np.logaddexp.reduce(list(visible.values()))
     mass = {name: np.exp(lse - lse_all) for name, lse in visible.items()}
-    mid = layer["q_mid_norm_ratio_vs_d0"]
-    row = {
-        "q_norm": layer["q_norm"],
-        "q_cosine_vs_d0": layer["q_cosine_vs_d0"],
-        "q_norm_ratio_vs_d0": layer["q_norm_ratio_vs_d0"],
-        "q_attn_rel_step_ratio": _ratio(mid, layer["q_norm_ratio_vs_d0"]),
-        "q_mlp_rel_step_ratio": _ratio(layer["q_out_norm_ratio_vs_d0"], mid),
-        "post_o_norm_all": layer["post_o_norm_all"],
-    }
+    row = {key: layer[key] for key in (*QUES_H_METRICS, "post_o_norm_all")}
     for name in REGIONS:
         region = regions[name]
         for key in ("cos_to_l0", "v_r_bias_raw", "post_o_norm"):
@@ -126,14 +115,6 @@ def _layer_metrics(layer, boundaries, last):
     return row
 
 
-def _step_ratios(rows):
-    previous = None
-    for row in rows:
-        row["q_norm_rel_step_ratio"] = _ratio(row["q_norm_ratio_vs_d0"], previous)
-        previous = row["q_norm_ratio_vs_d0"]
-    return rows
-
-
 def _read_records(path, expected):
     records = {name: {} for name in RECORD_COHORTS}
     seen = set()
@@ -152,9 +133,7 @@ def _read_records(path, expected):
                 for p in (spans[0][0], spans[-1][1] - 1)
             }
             last = row["regions"]["question_suffix"][0][1] - 1
-            records[cohort][qid] = _step_ratios([
-                _layer_metrics(layer, boundaries, last) for layer in layers
-            ])
+            records[cohort][qid] = [_layer_metrics(layer, boundaries, last) for layer in layers]
     if seen != expected.keys():
         raise ValueError(f"{path}: question IDs disagree with plan.json")
     present = {name: group for name, group in records.items() if group}
@@ -166,12 +145,10 @@ def _means(rows):
     return {key: _mean(row[key] for row in rows) for key in rows[0] if key != "layer"}
 
 
-def _max_rel_step(means):
-    candidates = [
-        {"layer": row["layer"], "value": row["q_norm_rel_step_ratio"]}
-        for row in means[1:] if row["q_norm_rel_step_ratio"] is not None
-    ]
-    return max(candidates, key=lambda item: item["value"]) if candidates else None
+def _max_ques_h_norm_ratio(means):
+    candidates = (row for row in means if row["ques_h_norm_ratio_vs_d0"] is not None)
+    peak = max(candidates, key=lambda row: row["ques_h_norm_ratio_vs_d0"], default=None)
+    return {"layer": peak["layer"], "value": peak["ques_h_norm_ratio_vs_d0"]} if peak else None
 
 
 def _cohort(records, geometry=None, baseline=None):
@@ -190,6 +167,7 @@ def _cohort(records, geometry=None, baseline=None):
     for i, group in enumerate(zip(*observations, strict=True)):
         row = {"layer": i, **_means(group)}
         if geometry is not None:
+            row["ques_h_last_pair_cosine"] = geometry["ques_h_last_pair_cosine"][str(i)]
             for key in ("k_pre_rope_p_global", "k_pre_rope_erank_centered"):
                 for region in REGIONS:
                     row[f"{key}_{region}"] = geometry[key][str(i)][region]
@@ -199,7 +177,7 @@ def _cohort(records, geometry=None, baseline=None):
               means[7:8], means[8:])
     stats = {
         "samples": len(records),
-        "max_q_norm_rel_step": _max_rel_step(means) if baseline is None else None,
+        "max_ques_h_norm_ratio": _max_ques_h_norm_ratio(means) if baseline is None else None,
         "layers": means,
         "slices": {label: _means(rows) if rows else None
                    for label, rows in zip(SLICE_NAMES, groups, strict=True)},
@@ -280,15 +258,18 @@ def _geometry_report(lines, geometry):
     peak = _phase_peak(phase["layers"])
     if peak:
         lift, layer, slot = peak
-        lines.extend(("", f"干扰相位 {phase['phase_kind']} 的周期为 {phase['phase_period']}。"
+        lines.extend(("", f"干扰区相位 {phase['phase_kind']} 的周期为 {phase['phase_period']}。"
                           f"最大质量与可见曝光之比为 {_fmt(lift)}，位于 L{layer} 的相位 {slot}。"))
 
 
 def _report(summary):
     lines = [
-        "逐层指标按有效题等权平均，切片内各层等权。破折号表示缺少有效观测。"
-        "问题区（Q）的余弦与模长比以同题 D=0 full 为基准。层内放大比分别比较注意力前后、"
-        "前馈网络前后的相对模长。末层异题余弦比较各题末位经最终归一化的隐态，排除零向量。",
+        "逐题指标按有效题等权平均，切片内各层等权。破折号表示缺少有效观测。"
+        "问题区 H 模长取该区各位置层输入 H_in 的 L2 模长均值。"
+        "Attn 和 MLP 的写入量分别为问题区的残差流增量 ΔH_attn 和 ΔH_mlp。"
+        "层输入与两项写入量均以同题 D=0 full 为基准，余弦按位置取平均，模长比取两侧平均模长之比。"
+        "末位 H 异题余弦比较各层输入归一化后的末位 H，末层 H 异题余弦使用最终归一化后的末位输出。"
+        "两者均排除零向量，按异题对等权平均。",
         "",
         "质量取各头平均。eff 为头均 log-sum-exp 减区域总位置数的自然对数，"
         "Jensen 差距则按可见位置数计算并扣除平均 logit。"
@@ -297,7 +278,7 @@ def _report(summary):
         "",
         "干扰区仅偏置打分与 V 去偏使用排除跨折重复会话后的对侧折均值。"
         "集中度与 Top-10 归因按各头的干扰区质量加权，Jaccard 按两头的质量乘积加权。"
-        "距离以 token 计，从问题末位向前计算。",
+        "距离以 token 计，从问题区末位 T 向前计算。",
     ]
     if not summary["conditions"]:
         lines.extend(("", "尚无已完成的运行。"))
@@ -311,17 +292,19 @@ def _report(summary):
                       f"词表平均模长为 {_fmt(geometry['vocab_baseline']['mean_norm'])}。"))
         for name, stats in item["cohorts"].items():
             lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题", "",
-                          f"末层异题余弦为 {_fmt(stats['final_hidden_pair_cosine'])}，"
+                          f"末层 H 异题余弦为 {_fmt(stats['final_hidden_pair_cosine'])}，"
                           f"共 {stats['final_hidden_pairs']} 对。"))
-            peak = stats["max_q_norm_rel_step"]
+            peak = stats["max_ques_h_norm_ratio"]
             if peak is not None:
-                lines.append(f"相对 D=0 的最大相邻层 Q 相对模长比为 {_fmt(peak['value'])}，"
-                             f"位于 L{peak['layer'] - 1}→L{peak['layer']}。")
+                lines.append(f"相对 D=0 的峰值问题区 H 模长比为 {_fmt(peak['value'])}，"
+                             f"位于 L{peak['layer']}。")
             _geometry_report(lines, geometry["conditions"][path.name][name])
             slices = [(label, row) for label, row in stats["slices"].items() if row is not None]
-            _table(lines, ["层", "Q 模长", "Q 余弦", "Q 模长比", "相邻层相对比",
-                           "Attn 放大比", "MLP 放大比", "全序列投影模长"],
-                   ([label, *[_fmt(row[k]) for k in Q_METRICS], _fmt(row["post_o_norm_all"])]
+            _table(lines, ["层", "问题区 H 模长", "问题区 H 余弦", "问题区 H 模长比",
+                           "Attn 写入余弦", "MLP 写入余弦", "Attn 写入模长比", "MLP 写入模长比",
+                           "末位 H 异题余弦", "全序列投影模长"],
+                   ([label, *[_fmt(row[k]) for k in QUES_H_METRICS],
+                     _fmt(row["ques_h_last_pair_cosine"]), _fmt(row["post_o_norm_all"])]
                     for label, row in slices))
             _table(lines, ["层", "区域", "与 L0 余弦", "K 均值能量占比", "K 中心有效秩",
                            "质量", "eff", "平均 logit", "Jensen 差距", "V 偏置比", "投影模长"],
@@ -330,8 +313,8 @@ def _report(summary):
                        "mass", "eff", "mean_logit", "jensen_gap", "v_r_bias_raw", "post_o_norm",
                    )]] for label, row in slices for r, region in REGION_LABELS.items()))
             if any(row["v_r_bias_raw_distractor_soft"] is not None for _, row in slices):
-                _table(lines, ["层", "证据减干扰 eff", "干扰 K 均值与 text 余弦",
-                               "仅偏置 eff", "仅偏置平均 logit", "干扰 V 去偏比"],
+                _table(lines, ["层", "证据区减干扰区 eff", "干扰区 K 均值与 text 余弦",
+                               "仅偏置 eff", "仅偏置平均 logit", "干扰区 V 去偏比"],
                        ([label, *[_fmt(row[k]) for k in (
                            "core_minus_di_eff", "k_pre_rope_mean_cos_vs_text", "di_eff_bias_only",
                            "mean_logit_bias_only", "v_r_bias_debias_mean",
@@ -347,10 +330,11 @@ def _report(summary):
         target = _label(summary["conditions"][pair["target"]]["condition"])
         base = summary["conditions"][pair["baseline"]]["condition"]
         lines.extend(("", f"### {target} − D={base['distractors']} {base['variant']}"))
-        _table(lines, ["题群", "配对数", "层", "ΔQ 模长", "ΔQ 余弦", "Δ证据质量", "Δ干扰质量",
-                       "Δ证据 eff", "Δ干扰 eff", "Δ全序列投影模长", "ΔC10"],
+        _table(lines, ["题群", "配对数", "层", "Δ问题区 H 模长", "Δ问题区 H 余弦",
+                       "Δ证据区质量", "Δ干扰区质量", "Δ证据区 eff", "Δ干扰区 eff",
+                       "Δ全序列投影模长", "ΔC10"],
                ([COHORTS[name], stats["samples"], label,
-                 *[_fmt(row[k]) for k in ("q_norm", "q_cosine_vs_d0", "mass_evidence_soft",
+                 *[_fmt(row[k]) for k in ("ques_h_norm", "ques_h_cosine_vs_d0", "mass_evidence_soft",
                                           "mass_distractor_soft", "eff_evidence_soft",
                                           "eff_distractor_soft", "post_o_norm_all", "c10")]]
                 for name, stats in pair["cohorts"].items()

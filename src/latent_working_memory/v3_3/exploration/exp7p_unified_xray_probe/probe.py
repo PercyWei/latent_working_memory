@@ -235,6 +235,44 @@ class _KeyEnergy:
         return float(entropy.exp().mean())
 
 
+class _UnitSumAccumulator:
+    """在 CPU 上累计非零隐态的 FP64 单位向量和。"""
+
+    def __init__(self):
+        self.sum = None
+        self.count = 0
+        self.zero_count = 0
+
+    def _add(self, unit_sum, count):
+        if self.sum is None:
+            self.sum = unit_sum.clone()
+        else:
+            self.sum.add_(unit_sum)
+        self.count += count
+
+    def update(self, vector):
+        norm = vector.norm()
+        if norm:
+            self._add(vector / norm, 1)
+        else:
+            self.zero_count += 1
+
+    def state_dict(self):
+        return {"sum": self.sum, "count": self.count, "zero_count": self.zero_count}
+
+    def merge_state_(self, state):
+        if state["count"]:
+            self._add(state["sum"], state["count"])
+        self.zero_count += state["zero_count"]
+
+    def cosine(self):
+        # 单位向量和的平方模扣除自配对，即所有有序异题对的余弦之和。
+        n = self.count
+        if n < 2:
+            return None
+        return float(((self.sum.square().sum() - n) / (n * (n - 1))).clamp(-1, 1))
+
+
 class GeometryAccumulator:
     """一个条件、一个 cohort 的跨题统计。相位按题累计可见曝光与注意力质量。"""
 
@@ -244,16 +282,16 @@ class GeometryAccumulator:
         self.phase_kind = phase_kind
         self.phase_period = phase_period
         self.phase = {}
-        self.final_hidden_sum = None
-        self.final_hidden_count = 0
-        self.final_hidden_zero_count = 0
+        self.ques_h_last_hidden = defaultdict(_UnitSumAccumulator)
+        self.final_hidden = _UnitSumAccumulator()
 
     def state_dict(self):
         return {
             "phase_kind": self.phase_kind, "phase_period": self.phase_period,
-            "final_hidden_sum": self.final_hidden_sum,
-            "final_hidden_count": self.final_hidden_count,
-            "final_hidden_zero_count": self.final_hidden_zero_count,
+            "ques_h_last_hidden": {
+                i: acc.state_dict() for i, acc in self.ques_h_last_hidden.items()
+            },
+            "final_hidden": self.final_hidden.state_dict(),
             "l0_hidden": {name: acc.state_dict() for name, acc in self.l0_hidden.items()},
             "keys": {
                 layer: {name: acc.state_dict() for name, acc in regions.items()}
@@ -268,9 +306,9 @@ class GeometryAccumulator:
             self.phase_kind, self.phase_period = phase
         elif (self.phase_kind, self.phase_period) != phase:
             raise ValueError("phase_kind and phase_period must match across shards")
-        if state["final_hidden_count"]:
-            self._add_final_hidden(state["final_hidden_sum"], state["final_hidden_count"])
-        self.final_hidden_zero_count += state["final_hidden_zero_count"]
+        for i, hidden in state["ques_h_last_hidden"].items():
+            self.ques_h_last_hidden[i].merge_state_(hidden)
+        self.final_hidden.merge_state_(state["final_hidden"])
         for name, hidden in state["l0_hidden"].items():
             if name in self.l0_hidden:
                 self.l0_hidden[name].merge_state_(hidden)
@@ -285,20 +323,12 @@ class GeometryAccumulator:
             else:
                 self.phase[layer] = data.clone()
 
-    def _add_final_hidden(self, unit_sum, count):
-        if self.final_hidden_sum is None:
-            self.final_hidden_sum = unit_sum.clone()
-        else:
-            self.final_hidden_sum.add_(unit_sum)
-        self.final_hidden_count += count
+    def update_ques_h_last_hidden(self, hidden):
+        for i, vector in enumerate(hidden):
+            self.ques_h_last_hidden[i].update(vector)
 
     def update_final_hidden(self, hidden):
-        vector = hidden.to("cpu", torch.float64)
-        norm = vector.norm()
-        if norm:
-            self._add_final_hidden(vector / norm, 1)
-        else:
-            self.final_hidden_zero_count += 1
+        self.final_hidden.update(hidden.to("cpu", torch.float64))
 
     def update_hidden(self, region, vectors):
         if region not in self.l0_hidden:
@@ -328,17 +358,14 @@ class GeometryAccumulator:
                 "phase_mass": mass, "phase_exposure": exposure,
                 "phase_lift": [m / n if n else None for m, n in zip(mass, exposure, strict=True)],
             }
-        # 单位向量和的平方模扣除自配对，即所有有序异题对的余弦之和。
-        n = self.final_hidden_count
-        pairs = n * (n - 1) // 2
-        cosine = None
-        if pairs:
-            total = self.final_hidden_sum.square().sum() - n
-            cosine = float((total / (2 * pairs)).clamp(-1, 1))
+        n = self.final_hidden.count
         return {
-            "final_hidden_pair_cosine": cosine,
-            "final_hidden_pairs": pairs,
-            "zero_final_hidden_states": self.final_hidden_zero_count,
+            "ques_h_last_pair_cosine": {
+                str(i): acc.cosine() for i, acc in sorted(self.ques_h_last_hidden.items())
+            },
+            "final_hidden_pair_cosine": self.final_hidden.cosine(),
+            "final_hidden_pairs": n * (n - 1) // 2,
+            "zero_final_hidden_states": self.final_hidden.zero_count,
             "l0_hidden": {
                 name: (
                     self.l0_hidden[name].summary(vocab, device) if name in self.l0_hidden else None
@@ -630,9 +657,12 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
                 or baseline_in.shape != (len(layers) + 1, *suffix.shape)
                 or baseline_mid.shape != (len(layers), *suffix.shape)):
             raise ValueError("D=0 baseline must match the layer and question suffix dimensions")
-        ref_in = baseline_in.cpu().norm(dim=-1).mean(dim=-1).tolist()
-        ref_mid = baseline_mid.cpu().norm(dim=-1).mean(dim=-1).tolist()
+        baseline_in, baseline_mid = baseline_in.cpu(), baseline_mid.cpu()
+        ref_in = baseline_in[:-1].norm(dim=-1).mean(dim=-1).tolist()
+        ref_attn_delta_norm = (baseline_mid - baseline_in[:-1]).norm(dim=-1).mean(dim=-1).tolist()
+        ref_mlp_delta_norm = (baseline_in[1:] - baseline_mid).norm(dim=-1).mean(dim=-1).tolist()
         baseline_in_dev = baseline_in.to(device)
+        baseline_mid_dev = baseline_mid.to(device)
 
     ids = _region_map(regions, offset, len(suffix))
     indices = {name: torch.where(ids == i)[0].to(device) for i, name in enumerate(REGIONS)}
@@ -647,15 +677,14 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
     rotary_prefix = (lm.model.rotary_emb(prefix, positions[None, :offset])
                      if accumulator is not None or oos_accumulator is not None else None)
 
-    hidden, suffix_h0 = suffix, suffix.float()
-    q_norm = suffix_h0.norm(dim=-1).mean()
-    inputs, mids = [], []
+    hidden = suffix
+    h = suffix_h0 = suffix.float()
+    inputs, mids, ques_h_last_hidden = [], [], []
     rows, oos_cache = [], []
     for index, (layer, (prefix_keys, prefix_values)) in enumerate(zip(layers, cache, strict=True)):
         if rotary_prefix is not None:
             _accumulate_kv(index, prefix_keys, prefix_values, rotary_prefix, chunks,
                            accumulator, oos_accumulator)
-        h = hidden.float()
         cosines = {name: values[index] for name, values in prefix_cosines.items()}
         cosines["question_suffix"] = F.cosine_similarity(h, suffix_h0, dim=-1).mean()
         attn = layer.self_attn
@@ -665,6 +694,7 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
         if lm.config.model_type == "qwen3":
             q, k = attn.q_norm(q), attn.k_norm(k)
         if accumulator is not None:
+            ques_h_last_hidden.append(x[-1].clone())
             accumulator.keys[index]["question_suffix"].update(k.transpose(0, 1))
         q, k = apply_rotary_pos_emb(q[None], k[None], *rotary_query, unsqueeze_dim=2)
         prefix_k, prefix_v = prefix_keys[0], prefix_values[0]
@@ -684,33 +714,53 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
             positions, window, chunk_size,
         )
 
+        h_mid_f, h_out_f = h_mid.float(), hidden.float()
         row = {
             "layer": index, "regions": regions_row, "post_o_norm_all": post_all,
-            "q_norm": q_norm, "q_cosine_vs_d0": None, "q_norm_ratio_vs_d0": None,
-            "q_mid_norm_ratio_vs_d0": None, "q_out_norm_ratio_vs_d0": None,
+            "ques_h_norm": h.norm(dim=-1).mean(),
+            "ques_h_cosine_vs_d0": None, "ques_h_norm_ratio_vs_d0": None,
+            "ques_h_attn_delta_cos_vs_d0": None, "ques_h_mlp_delta_cos_vs_d0": None,
+            "ques_h_attn_delta_norm_ratio_vs_d0": None, "ques_h_mlp_delta_norm_ratio_vs_d0": None,
         }
-        q_norm = hidden.float().norm(dim=-1).mean()
         if baseline_in is None:
             inputs.append(h)
-            mids.append(h_mid.float())
+            mids.append(h_mid_f)
         else:
-            cosine = F.cosine_similarity(h, baseline_in_dev[index], dim=-1)
-            row["q_cosine_vs_d0"] = cosine.clamp(-1, 1).mean()
-            row["mid_norm"] = h_mid.float().norm(dim=-1).mean()
-            row["out_norm"] = q_norm
+            delta_attn = h_mid_f - h
+            delta_mlp = h_out_f - h_mid_f
+            ref_delta_attn = baseline_mid_dev[index] - baseline_in_dev[index]
+            ref_delta_mlp = baseline_in_dev[index + 1] - baseline_mid_dev[index]
+            row["ques_h_cosine_vs_d0"] = F.cosine_similarity(
+                h, baseline_in_dev[index], dim=-1,
+            ).clamp(-1, 1).mean()
+            row["ques_h_attn_delta_cos_vs_d0"] = F.cosine_similarity(
+                delta_attn, ref_delta_attn, dim=-1,
+            ).clamp(-1, 1).mean()
+            row["ques_h_mlp_delta_cos_vs_d0"] = F.cosine_similarity(
+                delta_mlp, ref_delta_mlp, dim=-1,
+            ).clamp(-1, 1).mean()
+            row["_attn_delta_norm"] = delta_attn.norm(dim=-1).mean()
+            row["_mlp_delta_norm"] = delta_mlp.norm(dim=-1).mean()
         rows.append(row)
+        h = h_out_f
 
     if accumulator is not None:
-        accumulator.update_final_hidden(lm.model.norm(hidden[-1:])[0].float())
+        accumulator.update_ques_h_last_hidden(
+            torch.stack(ques_h_last_hidden).to("cpu", torch.float64)
+        )
+        accumulator.update_final_hidden(lm.model.norm(hidden[-1:])[0])
     _materialize_rows(rows)
     if baseline_in is None:
-        inputs.append(hidden.float())
+        inputs.append(h)
     else:
         for i, row in enumerate(rows):
-            mid_norm, out_norm = row.pop("mid_norm"), row.pop("out_norm")
-            row["q_norm_ratio_vs_d0"] = row["q_norm"] / ref_in[i] if ref_in[i] else None
-            row["q_mid_norm_ratio_vs_d0"] = mid_norm / ref_mid[i] if ref_mid[i] else None
-            row["q_out_norm_ratio_vs_d0"] = out_norm / ref_in[i + 1] if ref_in[i + 1] else None
+            attn_norm = row.pop("_attn_delta_norm")
+            mlp_norm = row.pop("_mlp_delta_norm")
+            row["ques_h_norm_ratio_vs_d0"] = row["ques_h_norm"] / ref_in[i] if ref_in[i] else None
+            if ref_attn_delta_norm[i]:
+                row["ques_h_attn_delta_norm_ratio_vs_d0"] = attn_norm / ref_attn_delta_norm[i]
+            if ref_mlp_delta_norm[i]:
+                row["ques_h_mlp_delta_norm_ratio_vs_d0"] = mlp_norm / ref_mlp_delta_norm[i]
     return {
         "layers": rows, "oos_cache": _oos_cache_to_cpu(oos_cache) if oos_cache else [],
         "baseline_in": torch.stack(inputs).cpu() if inputs else None,
