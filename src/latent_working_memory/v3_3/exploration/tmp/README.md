@@ -2,7 +2,7 @@
 
 创建时间：20261216 17:29:59 Asia/Shanghai
 
-最后修订时间：20261217 12:12:22 Asia/Shanghai
+最后修订时间：20261217 19:55:54 Asia/Shanghai
 
 每个主题使用独立的 `tmp/<主题>/` 目录。`spec.py` 定义设置和统计口径，`prepare.py`
 离线准备数据，`dashboard.py` 仅读取预计算结果，`scripts/dashboard.sh` 从仓库根目录启动。
@@ -96,6 +96,9 @@ src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashb
 
 `collect_l0_hist.py` 在 GPU 服务器上复用各 `exp7` 运行目录下的 `plan.json`，仅计算 `D=all full` 第 0 层的末位查询与可见 Key 打分（跳过 `L1–L35`、V/O/MLP、`D=0` 与 `D=all text`），默认输出至 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/l0_attn_hist.jsonl`。服务器路径与 `plan.json` 不同时，可用 `--model-path`、`--checkpoint`、`--benchmark-data`、`--alignment` 覆盖。
 
+下例使用双卡，单卡运行时改用 `CUDA_VISIBLE_DEVICES=0`。运行 SDCC 示例前，将
+`sdcc_dynamic_dir` 和 `sdcc_fixed_dir` 分别设为动态和固定比例的 exp7 设置目录，均需包含 `plan.json`。
+
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1 TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -113,12 +116,19 @@ done
 # 3. ICAE 4×
 ~/envs/icae-v2/bin/python -u -m "$mod" --run-dir "$exp7/icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4/cr4_s"
 
-# 4. SDCC 16× / 8× / 4× / dynamic
-sdcc_ckpt="ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
-for tag in ratio0.0625_s ratio0.125_s ratio0.25_s dynamic_s; do
-  ~/envs/sdcc/bin/python -u -m "$mod" --run-dir "$exp7/sdcc/$sdcc_ckpt/$tag"
-done
+# 4. SDCC 共享编码，可在同一个 --run-dir 后继续追加目录
+~/envs/sdcc/bin/python -u -m "$mod" --run-dir "$sdcc_dynamic_dir" "$sdcc_fixed_dir"
 ```
+
+也可重复传入 `--run-dir`。多个目录仅支持 SDCC，比例取自各计划的 `ratio`，可混用动态比例
+（`null`）与任意固定比例（`0 < ratio <= 1`），也可只传固定比例。各计划的 benchmark、
+checkpoint 名称、来源、模型与权重路径、对齐文件、评测数据、`chunk_size`、`lclm_mode` 和
+`enc_window` 须一致。若多个 `plan.json` 中的模型路径不同，可用 `--model-path` 统一指定
+本机路径，权重路径可用 `--checkpoint` 覆盖。
+
+采集按题集并集分卡。每道题的历史只分词一次，共用一次编码器前向，再按各目标的比例分别池化、投影和统计。
+题集可部分重叠，同一题的题群须一致。每个目录的结果按其 `question_ids` 原顺序单独写出。
+若任一输出已存在，需加 `--overwrite` 才能覆盖。
 
 将服务器生成的 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/` 同步回本地同一相对路径后，在本地重新运行 `prepare` 即可合入看板：
 

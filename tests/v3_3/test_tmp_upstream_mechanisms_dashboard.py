@@ -2,6 +2,7 @@
 
 import ast
 from bisect import bisect_right
+from contextlib import nullcontext
 from importlib.resources import files
 import json
 from math import log
@@ -11,6 +12,7 @@ import shlex
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import jsonschema
@@ -21,7 +23,9 @@ from streamlit.testing.v1 import AppTest
 import torch
 
 from benchmarks.io import write_json, write_jsonl
+from benchmarks.longmemeval.data import LongMemEvalInput, Session, Turn
 from latent_working_memory.dashboard_charts import PIN_ICON_PATH
+from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory
 from latent_working_memory.v3_3.exploration.tmp.downstream_dynamics import spec as downstream
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms import (
     DEFAULT_DASHBOARD_DATA_PATH,
@@ -29,6 +33,7 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms import (
     DEFAULT_L0_HIST_ROOT,
     DEFAULT_SUMMARY_PATH,
     TOPIC_ARTIFACT_ROOT,
+    collect_l0_hist,
     dashboard,
     figures,
     prepare,
@@ -38,6 +43,7 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.collect_l0_h
     compute_l0_attention_hist,
 )
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import DEFAULT_SETTINGS
+from test_experiment import TinyBackend
 from test_probe import REGION_SPANS, tiny_model
 
 
@@ -838,6 +844,135 @@ def test_collect_l0_attention_hist_tiny_model():
     assert uniform["prob_masses"][12] == pytest.approx(1)
     with pytest.raises(ValueError):
         compute_l0_attention_hist(model.train(), x[:16], x[16:], regions)
+
+
+@pytest.fixture
+def l0_run(tmp_path):
+    alignment = tmp_path / "alignment.json"
+    write_json(alignment, {"questions": {qid: {"core": [0]} for qid in "1234"}})
+
+    def create(name, ratio, ids, **defaults):
+        directory = tmp_path / name
+        directory.mkdir()
+        write_json(directory / "plan.json", {
+            "benchmark": "longmemeval", "method": "sdcc", "checkpoint": "tiny", "source": "s",
+            "compression": name, "ratio": ratio, "question_ids": list(ids),
+            "cohorts": {qid: "guard" if qid == "2" else "answerable" for qid in ids},
+            "args": {
+                "model_path": "model", "checkpoint": "weights", "alignment": str(alignment),
+                "benchmark_data": str(tmp_path), "chunk_size": 2, **defaults,
+            },
+        })
+        return str(directory)
+
+    return create
+
+
+@pytest.mark.parametrize("devices,second_ids", [("0", "312"), ("0", "243"), ("0,1", "243")])
+def test_collect_l0_hist_sdcc_runs(tmp_path, monkeypatch, l0_run, devices, second_ids):
+    first = l0_run("auto", None, "312")
+    second = l0_run("custom", 0.2, second_ids, model_path="other", checkpoint="elsewhere")
+    model, checkpoint = tmp_path / "model", tmp_path / "weights"
+    shards, shared, single, launched = [], [], [], []
+
+    def assembler(data, questions, source):
+        shards.append(list(questions))
+
+        def assemble(qid, distractors):
+            assert distractors == "all" and qid in questions
+            sessions = tuple(Session("today", (Turn("user", text),)) for text in ("core", qid))
+            return LongMemEvalInput(sessions, qid, "today"), [0, int(qid)]
+
+        return assemble
+
+    class Backend(TinyBackend):
+        def history(self, ratio):
+            # 用干扰槽数区分目标，保留真实的读端拼接和 L0 直方图计算。
+            size = 4 if ratio is None else 2
+            slots = torch.zeros(size, self.decoder.config.hidden_size, dtype=torch.float64)
+            return SoftHistory(slots, {0: (0, 1)}, [], {})
+
+        def encode_ratios(self, texts, order, core, ratios):
+            shared.append((order[1], tuple(ratios)))
+            return [self.history(ratio) for ratio in ratios]
+
+        def encode(self, texts, order, core, cache, ratio):
+            single.append((order[1], ratio))
+            return self.history(ratio)
+
+    def load(method, model_path, checkpoint_path, *_):
+        assert (method, Path(model_path), Path(checkpoint_path)) == ("sdcc", model, checkpoint)
+        return Backend()
+
+    def launch(command, env):
+        # 仅替换进程启动，按实际 worker 命令读写分片。
+        launched.append(env["CUDA_VISIBLE_DEVICES"])
+        assert command[3] == collect_l0_hist.__name__
+        shard = collect_l0_hist.main(command[4:])
+        for line in shard.read_text().splitlines():
+            assert json.loads(line).keys() == {"target", "record"}
+        return nullcontext(SimpleNamespace(poll=lambda: 0))
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", devices)
+    monkeypatch.setattr(collect_l0_hist, "_session_assembler", assembler)
+    monkeypatch.setattr(collect_l0_hist, "load_backend", load)
+    monkeypatch.setattr(collect_l0_hist, "subprocess", SimpleNamespace(Popen=launch))
+    runs = [first, second] if devices == "0" else [first, "--run-dir", second]
+    paths = collect_l0_hist.main([
+        "--run-dir", *runs, "--output-root", str(tmp_path), "--model-path", str(model),
+        "--checkpoint", str(checkpoint),
+    ])
+    assert launched == ([] if devices == "0" else ["0", "1"])
+    union = "312" if second_ids == "312" else "3124"
+    assert shards == ([list(union)] if devices == "0" else [["3", "2"], ["1", "4"]])
+    assert shared == [(int(q), (None, 0.2)) for q in "312" if q in second_ids]
+    assert single == ([] if second_ids == "312" else [(1, None), (4, 0.2)])
+    root = tmp_path / "longmemeval/sdcc/tiny"
+    assert paths == [root / name / "l0_attn_hist.jsonl" for name in ("auto_s", "custom_s")]
+    for path, ids, count in zip(paths, ("312", second_ids), (3, 1), strict=True):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [row["question_id"] for row in rows] == list(ids)
+        cohorts = ["guard" if q == "2" else "answerable" for q in ids]
+        assert [row["cohort"] for row in rows] == cohorts
+        assert all(row["distractor_tokens"] == count for row in rows)
+
+
+def test_collect_l0_hist_validates_all_runs_before_loading(tmp_path, monkeypatch, l0_run):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(collect_l0_hist, "load_backend", lambda *_: pytest.fail("loaded model"))
+    first, second = l0_run("one", None, "1"), l0_run("two", 0.2, "1")
+    args = ["--output-root", str(tmp_path), "--run-dir", first]
+    with pytest.raises(SystemExit):
+        collect_l0_hist.main([*args, str(tmp_path / "missing")])
+    plan_path = Path(second) / "plan.json"
+    plan = json.loads(plan_path.read_text())
+    for change, message in (
+        ({"method": "icae"}, "(?i)sdcc"),
+        ({"benchmark": "other"}, "benchmark"),
+        ({"checkpoint": "other"}, "checkpoint"),
+        ({"source": "oracle"}, "source"),
+        ({"args": {**plan["args"], "model_path": "other"}}, "--model-path"),
+        ({"args": {**plan["args"], "checkpoint": "other"}}, "--checkpoint"),
+        ({"args": {**plan["args"], "alignment": "other"}}, "alignment"),
+        ({"args": {**plan["args"], "benchmark_data": "other"}}, "benchmark_data"),
+        ({"args": {**plan["args"], "chunk_size": 4}}, "chunk_size"),
+        ({"lclm_mode": "full_context"}, "lclm_mode"),
+        ({"enc_window": 512}, "enc_window"),
+        ({"cohorts": {"1": "guard"}}, "cohort"),
+        ({"compression": "one"}, "duplicate output"),
+    ):
+        write_json(plan_path, {**plan, **change})
+        with pytest.raises(ValueError, match=message):
+            collect_l0_hist.main([*args, second, "--overwrite"])
+
+    write_json(plan_path, plan)
+    root = tmp_path / "longmemeval/sdcc/tiny"
+    existing = root / "two_s/l0_attn_hist.jsonl"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("keep")
+    with pytest.raises(FileExistsError, match="--overwrite"):
+        collect_l0_hist.main([*args, second])
+    assert existing.read_text() == "keep" and not (root / "one_s/l0_attn_hist.jsonl").exists()
 
 
 def test_geometry_windows_region_and_layer_range(report):

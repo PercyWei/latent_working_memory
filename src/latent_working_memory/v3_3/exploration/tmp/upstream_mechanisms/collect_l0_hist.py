@@ -120,8 +120,9 @@ def _records(job, question_ids, started):
     questions = {qid: job["questions"][qid] for qid in question_ids}
     assemble = _session_assembler(job["benchmark_data"], questions, job["source"])
     backend = load_backend(
-        job["method"], job["model_path"], job["checkpoint"], job["lclm_mode"], job["enc_window"],
+        job["method"], job["model_path"], job["checkpoint_path"], job["lclm_mode"], job["enc_window"],
     )
+    targets = job["targets"]
     decoder = backend.decoder
     embed = decoder.get_input_embeddings()
     device = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
@@ -131,26 +132,34 @@ def _records(job, question_ids, started):
             idx: format_history(replace(item, sessions=(session,)))
             for idx, session in zip(order, item.sessions, strict=True)
         }
-        history = backend.encode(texts, order, set(questions[qid]["core"]), {}, job["ratio"])
-        history = replace(history, slots=history.slots.to(embed.weight))
-        prefix, suffix, regions = backend.prepare(history, format_question(item), 0)
-        with backend.read_mode():
-            hist = compute_l0_attention_hist(decoder, prefix, suffix, regions, job["chunk_size"])
-        yield {
-            "question_id": qid, "cohort": job["cohorts"][qid],
-            "distractor_tokens": hist.pop("eligible_tokens"), **hist,
-        }
-        del history, prefix, suffix
-        print(f"[GPU {device} | {n}/{len(question_ids)}] {qid} | {perf_counter() - started:.1f}s",
-              flush=True)
+        core = set(questions[qid]["core"])
+        active = job["active_by_qid"][qid]
+        if len(active) > 1 and job["method"] == "sdcc":
+            histories = backend.encode_ratios(texts, order, core, [targets[i]["ratio"] for i in active])
+        else:
+            histories = [backend.encode(texts, order, core, {}, targets[active[0]]["ratio"])]
+        prompt = format_question(item)
+        for i, history in zip(active, histories, strict=True):
+            history = replace(history, slots=history.slots.to(embed.weight))
+            prefix, suffix, regions = backend.prepare(history, prompt, 0)
+            with backend.read_mode():
+                hist = compute_l0_attention_hist(decoder, prefix, suffix, regions, job["chunk_size"])
+            del history, prefix, suffix
+            yield i, {
+                "question_id": qid, "cohort": job["cohorts"][qid],
+                "distractor_tokens": hist.pop("eligible_tokens"), **hist,
+            }
+        del histories
+        print(f"[GPU {device} | {n}/{len(question_ids)}] {qid} | {len(active)} 个目标 | "
+              f"{perf_counter() - started:.1f}s", flush=True)
 
 
-def _run_parallel(output_path, job, question_ids, devices):
-    directory = output_path.parent / ".shards"
+def _run_parallel(output_dir, job, all_qids, devices):
+    directory = output_dir / ".shards"
     with ExitStack() as stack:
         directory.mkdir()
         stack.callback(shutil.rmtree, directory)
-        shards = shard_questions(question_ids, len(devices))
+        shards = shard_questions(all_qids, len(devices))
         write_json(directory / "job.json", {**job, "shards": shards})
         workers = []
         try:
@@ -167,15 +176,78 @@ def _run_parallel(output_path, job, question_ids, devices):
                 if worker.poll() is None:
                     worker.terminate()
 
-        rows = {}
         for rank, shard in enumerate(shards):
             path = directory / f"records_{rank}.jsonl"
+            expected = ((i, qid) for qid in shard for i in job["active_by_qid"][qid])
             with path.open(encoding="utf-8") as stream:
-                for qid, row in zip(shard, map(json.loads, stream), strict=True):
-                    if row["question_id"] != qid:
-                        raise ValueError(f"{path}: expected question {qid}")
-                    rows[qid] = row
-        write_jsonl(output_path, (rows[qid] for qid in question_ids))
+                for (i, qid), entry in zip(expected, map(json.loads, stream), strict=True):
+                    row = entry["record"]
+                    if entry["target"] != i or row["question_id"] != qid:
+                        raise ValueError(f"{path}: expected target {i}, question {qid}")
+                    yield i, row
+
+
+def _settings(plan, args):
+    defaults = plan["args"]
+    chunk_size = defaults["chunk_size"] if args.chunk_size is None else args.chunk_size
+    if chunk_size < 1:
+        raise ValueError("--chunk-size must be positive")
+
+    def resolved(path):
+        return str(Path(path).expanduser().resolve()) if path is not None else None
+
+    return {
+        "benchmark": plan["benchmark"], "method": plan["method"],
+        "checkpoint": plan["checkpoint"], "source": plan["source"],
+        "model_path": resolved(args.model_path or defaults.get("model_path")),
+        "checkpoint_path": resolved(args.checkpoint or defaults.get("checkpoint")),
+        "alignment": resolved(args.alignment or defaults["alignment"]),
+        "benchmark_data": resolved(args.benchmark_data or defaults["benchmark_data"]),
+        "chunk_size": chunk_size, "lclm_mode": plan.get("lclm_mode") or "compressed",
+        "enc_window": plan.get("enc_window"),
+    }
+
+
+def _prepare_job(args):
+    targets, output_paths = [], []
+    cohorts, active_by_qid = {}, {}
+    for i, run_dir in enumerate(args.run_dir):
+        plan = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
+        if len(args.run_dir) > 1 and plan["method"] != "sdcc":
+            raise ValueError(f"multiple --run-dir targets require method=sdcc, got {plan['method']} in {run_dir}")
+        run_relpath = (
+            Path(plan["benchmark"]) / plan["method"] / plan["checkpoint"]
+            / f"{plan['compression']}_{plan['source']}"
+        )
+        output_paths.append(args.output_root / run_relpath / "l0_attn_hist.jsonl")
+        settings = _settings(plan, args)
+        if i == 0:
+            job = settings
+        elif settings != job:
+            different = [key for key in settings if settings[key] != job[key]]
+            hint = ""
+            if "checkpoint" in different:
+                hint = "; checkpoint names must match even with a --checkpoint path override"
+            elif "model_path" in different or "checkpoint_path" in different:
+                hint = "; use --model-path / --checkpoint to override the paths"
+            raise ValueError(f"{run_dir}: SDCC targets differ in {', '.join(different)}{hint}")
+        targets.append({"ratio": plan.get("ratio"), "question_ids": plan["question_ids"]})
+        for qid in dict.fromkeys(plan["question_ids"]):
+            cohort = plan["cohorts"][qid]
+            if cohorts.setdefault(qid, cohort) != cohort:
+                raise ValueError(f"{run_dir}: conflicting cohort for question {qid}")
+            active_by_qid.setdefault(qid, []).append(i)
+
+    if len({path.resolve() for path in output_paths}) != len(output_paths):
+        raise ValueError("duplicate output path for --run-dir targets")
+    if not args.overwrite:
+        for path in output_paths:
+            if path.exists():
+                raise FileExistsError(f"{path} already exists, use --overwrite to replace it")
+    questions = json.loads(Path(job["alignment"]).read_text(encoding="utf-8"))["questions"]
+    job.update(targets=targets, cohorts=cohorts, active_by_qid=active_by_qid,
+               questions={qid: questions[qid] for qid in active_by_qid})
+    return job, output_paths
 
 
 @torch.inference_mode()
@@ -186,49 +258,35 @@ def run(args):
         job = json.loads((args.worker_dir / "job.json").read_text(encoding="utf-8"))
         rank = args.worker_rank
         path = args.worker_dir / f"records_{rank}.jsonl"
-        write_jsonl(path, _records(job, job["shards"][rank], started))
+        records = _records(job, job["shards"][rank], started)
+        write_jsonl(path, ({"target": i, "record": row} for i, row in records))
         return path
 
-    plan = json.loads((args.run_dir / "plan.json").read_text(encoding="utf-8"))
-    run_relpath = (
-        Path(plan["benchmark"]) / plan["method"] / plan["checkpoint"]
-        / f"{plan['compression']}_{plan['source']}"
-    )
-    output_path = args.output_root / run_relpath / "l0_attn_hist.jsonl"
-    if output_path.exists() and not args.overwrite:
-        raise FileExistsError(f"{output_path} already exists, use --overwrite to replace it")
-    defaults = plan["args"]
-    chunk_size = defaults["chunk_size"] if args.chunk_size is None else args.chunk_size
-    if chunk_size < 1:
-        raise ValueError("--chunk-size must be positive")
-    question_ids = plan["question_ids"]
-    alignment = Path(args.alignment or defaults["alignment"]).expanduser()
-    questions = json.loads(alignment.read_text(encoding="utf-8"))["questions"]
-    job = {
-        "method": plan["method"], "source": plan["source"],
-        "model_path": str(args.model_path) if args.model_path else defaults.get("model_path"),
-        "checkpoint": str(args.checkpoint) if args.checkpoint else defaults.get("checkpoint"),
-        "lclm_mode": plan.get("lclm_mode") or "compressed",
-        "ratio": plan.get("ratio"), "enc_window": plan.get("enc_window"),
-        "benchmark_data": str(args.benchmark_data or defaults["benchmark_data"]),
-        "chunk_size": chunk_size, "cohorts": plan["cohorts"],
-        "questions": {qid: questions[qid] for qid in question_ids},
-    }
-    print(f"L0 | {run_relpath} | {len(question_ids)} 题 | 输出 {output_path}", flush=True)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    devices = resolve_devices()[:min(2, len(question_ids))]
+    job, output_paths = _prepare_job(args)
+    all_qids = list(job["active_by_qid"])
+    summary = f"{len(output_paths)} 个目标 | {len(all_qids)} 题"
+    outputs = "\n".join(f"  {path}" for path in output_paths)
+    print(f"L0 开始 | {summary} | 输出\n{outputs}", flush=True)
+    for path in output_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    devices = resolve_devices()[:min(2, len(all_qids))]
     if len(devices) > 1:
-        _run_parallel(output_path, job, question_ids, devices)
+        records = _run_parallel(output_paths[0].parent, job, all_qids, devices)
     else:
-        write_jsonl(output_path, _records(job, question_ids, started))
-    print(f"完成 | {len(question_ids)} 题 | {perf_counter() - started:.1f}s | {output_path}",
-          flush=True)
-    return output_path
+        records = _records(job, all_qids, started)
+    rows = [{} for _ in output_paths]
+    for i, row in records:
+        rows[i][row["question_id"]] = row
+    for path, target, by_qid in zip(output_paths, job["targets"], rows, strict=True):
+        write_jsonl(path, (by_qid[qid] for qid in target["question_ids"]))
+    print(f"完成 | {summary} | {perf_counter() - started:.1f}s | 输出\n{outputs}", flush=True)
+    return output_paths[0] if len(output_paths) == 1 else output_paths
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--run-dir", type=Path, help="包含 plan.json 的 exp7 设置目录")
+    parser.add_argument("--run-dir", type=Path, action="extend", nargs="+",
+                        help="包含 plan.json 的 exp7 设置目录，多个 SDCC 设置可共用编码")
     parser.add_argument("--output-root", type=Path, default=DEFAULT_L0_HIST_ROOT)
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--checkpoint", type=Path)
@@ -244,8 +302,9 @@ def main(argv=None):
     if args.worker_dir is None:
         if args.run_dir is None:
             parser.error("--run-dir is required")
-        if not (args.run_dir / "plan.json").is_file():
-            parser.error(f"--run-dir must contain plan.json: {args.run_dir}")
+        for run_dir in args.run_dir:
+            if not (run_dir / "plan.json").is_file():
+                parser.error(f"--run-dir must contain plan.json: {run_dir}")
     return run(args)
 
 

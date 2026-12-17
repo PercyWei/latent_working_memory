@@ -88,45 +88,77 @@ class SDCCBackend:
     def read_mode(self):
         return nullcontext()
 
-    @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
-        if ratio is not None and not 0 < ratio <= 1:
+        return self.encode_ratios(sessions, order, core, (ratio,))[0]
+
+    @torch.inference_mode()
+    def encode_ratios(self, sessions, order, core, ratios):
+        ratios = tuple(ratios)
+        if not ratios:
+            raise ValueError("SDCC requires at least one ratio")
+        if any(ratio is not None and not 0 < ratio <= 1 for ratio in ratios):
             raise ValueError("fixed SDCC retention ratio must be in (0, 1]")
         bridge = self.adapter.bridge
+        if None in ratios and not isinstance(bridge.comp_ratio_or_len[0], float):
+            raise ValueError("dynamic SDCC requires floating-point comp_ratio_or_len options")
         ids, bodies = session_tokenization(
             self.tokenizer, [sessions[i] for i in order], self.adapter.writer_eos_id,
         )
         length = len(ids)
         if length > bridge.encoder.config.max_position_embeddings:
             raise ValueError(f"SDCC encoder input exceeds its position window: {length}")
-        inputs = torch.tensor([ids], device=self.decoder.device)
-        features, mask, prediction = bridge.get_context_features(
-            context_input_ids=inputs, context_attention_mask=torch.ones_like(inputs),
-            comp_ratio_or_len_override=ratio, compress_ratio_scale=0.0,
-        )
-        slots = bridge.projector(features)[0, mask[0]]
-        # 官方动态模式从第一个有效 token 开始分桶（末池可短），固定倍率才从右端对齐。
-        retention = ratio if ratio is not None else bridge._discretize_ratio_log(
-            prediction, list(bridge.comp_ratio_or_len), bridge.discretize_ratio_mode,
-            bridge.discretize_compare_in_log, values_in_log_space=True,
-        ).item()
-        pool = max(1, round(1 / retention))
-        if len(slots) != (length + pool - 1) // pool:
-            raise ValueError("SDCC projected slot count disagrees with its pooling geometry")
-        ranges = session_slot_spans(bodies, length, pool, ratio is not None)
-        spans = dict(zip(order, ranges, strict=True))
         body_spans = dict(zip(order, bodies, strict=True))
         distractor_ids = [token for key, (a, b) in body_spans.items() if key not in core
                           for token in ids[a:b] if token not in self.special_ids]
-        metadata = {
-            "memory_tokens": len(slots), "encoder_tokens": length,
-            "retention": retention, "pool_size": pool,
-            "left_pad": (-length) % pool if ratio is not None else 0,
-            "session_token_spans": body_spans,
-            "session_slot_spans": spans,
-        }
-        return SoftHistory(slots, {k: spans[k] for k in order if k in core},
-                           distractor_ids, metadata)
+        inputs = torch.tensor([ids], device=self.decoder.device)
+        attn_mask = torch.ones_like(inputs)
+        l_per_sample = attn_mask.sum(dim=1)
+        last_hidden = bridge._get_context_encoder_last_hidden(inputs, attn_mask)
+        ratio_discrete = None
+        histories = []
+        for ratio in ratios:
+            # 官方动态模式从第一个有效 token 开始分桶（末池可短），固定倍率才从右端对齐。
+            if ratio is None:
+                if ratio_discrete is None:
+                    prediction = bridge.compress_ratio_head(last_hidden[:, length - 1, :])
+                    ratio_discrete = bridge._discretize_ratio_log(
+                        prediction.squeeze(1), list(bridge.comp_ratio_or_len),
+                        mode=bridge.discretize_ratio_mode,
+                        compare_in_log=bridge.discretize_compare_in_log,
+                        values_in_log_space=True,
+                    )
+                retention = ratio_discrete.item()
+                pool_t = torch.round(1.0 / ratio_discrete).long().clamp(min=1)
+                m_t = torch.minimum(
+                    torch.ceil(l_per_sample.float() / pool_t.float()).long(), l_per_sample,
+                ).clamp(min=1)
+                features, mask = bridge._extract_context_features_from_last_hidden_mean_pooling(
+                    last_hidden, length, l_per_sample, m_t, pool_t, max(m_t.item(), 1), 1, inputs.device,
+                )
+                pool = int(pool_t.item())
+            else:
+                retention = float(ratio)
+                pool = max(1, round(1 / retention))
+                features, mask = bridge._extract_context_features_from_last_hidden_mean_pooling_fixed_pool_size(
+                    last_hidden, length, l_per_sample, pool, 1, inputs.device,
+                )
+            slots = bridge.projector(features)[0, mask[0]]
+            del features, mask
+            if len(slots) != (length + pool - 1) // pool:
+                raise ValueError("SDCC projected slot count disagrees with its pooling geometry")
+            ranges = session_slot_spans(bodies, length, pool, ratio is not None)
+            spans = dict(zip(order, ranges, strict=True))
+            metadata = {
+                "memory_tokens": len(slots), "encoder_tokens": length,
+                "retention": retention, "pool_size": pool,
+                "left_pad": (-length) % pool if ratio is not None else 0,
+                "session_token_spans": body_spans,
+                "session_slot_spans": spans,
+            }
+            histories.append(SoftHistory(
+                slots, {k: spans[k] for k in order if k in core}, distractor_ids, metadata,
+            ))
+        return histories
 
     @torch.inference_mode()
     def prepare(self, history, question_prompt, max_new_tokens, control=False):

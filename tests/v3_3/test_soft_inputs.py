@@ -142,6 +142,36 @@ def test_sdcc_whole_document_once_native_pool_and_single_placeholder(fixed):
     adapter.question_ids.assert_called_once_with((None, 5), "question", 2)
 
 
+@pytest.mark.parametrize("ratios", [(None, 0.5, 0.25, 0.125), (0.25, 0.125), (None, 0.3, None)])
+def test_sdcc_encode_ratios_shares_single_encoder_pass(ratios):
+    config = Qwen3Config(vocab_size=128, hidden_size=8, head_dim=4, num_attention_heads=2,
+                         num_key_value_heads=1, intermediate_size=12, num_hidden_layers=1,
+                         attn_implementation="eager")
+    encoder, decoder = Qwen3Model(config).eval(), Qwen3ForCausalLM(config).eval()
+    with pytest.warns(UserWarning, match="is_causal to False"):
+        bridge = SDCCForEvaluation(
+            encoder, decoder, placeholder_token_id=4, comp_ratio_or_len=[0.5, 0.25, 0.125, 0.0625],
+            mlp_converter_hidden_dim=8, feature_extract_method="mean_pooling",
+        ).eval()
+    backend = SDCCBackend(SimpleNamespace(
+        bridge=bridge, decoder=decoder, tokenizer=Tokenizer(), writer_eos_id=1,
+    ))
+    texts, order, core = {7: "AB", 5: "CDE"}, [7, 5], {5}
+    calls = []
+    with (
+        encoder.register_forward_hook(lambda *_: calls.append("encoder")),
+        bridge.compress_ratio_head.register_forward_hook(lambda *_: calls.append("head")),
+    ):
+        histories = backend.encode_ratios(texts, order, core, ratios)
+    assert calls == (["encoder", "head"] if None in ratios else ["encoder"])
+    for history, ratio in zip(histories, ratios, strict=True):
+        expected = backend.encode(texts, order, core, {}, ratio)
+        torch.testing.assert_close(history.slots, expected.slots, rtol=0, atol=0)
+        assert history.evidence_spans == expected.evidence_spans
+        assert history.distractor_ids == expected.distractor_ids
+        assert history.metadata == expected.metadata
+
+
 def test_icae_independently_segments_and_reuses_bit_identical_evidence():
     writer = Mock(side_effect=lambda inputs_embeds, **kwargs: SimpleNamespace(
         last_hidden_state=inputs_embeds.cumsum(1)))
