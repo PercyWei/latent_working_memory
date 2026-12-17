@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261217 23:20:19 Asia/Shanghai
+最后修订时间：20261218 00:27:49 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -117,6 +117,8 @@ QA 分项共用同一次前向，固定使用完整梯度选出的证据块和�
 Stage B 和 C 还评估自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。Stage C 的 Dense Soft 和 Dense Hard 均使用各自 checkpoint 的路由器和停机头做硬决策，Soft Gate 仅用于训练。两种 MuSiQue 输入及评分方式见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
 
 Stage B 和 C 可用 `--compare-halting` 单独[对比停机策略](scripts/README.md#48-停机策略对比)。同一题分别按原阈值停机、只忽略首轮停机信号、全程忽略停机信号。三组沿用相同的 M8 选块规则和展开预算，记录逐轮 M9 概率、实际停机原因及作答结果。
+
+[首轮停机长度对照](scripts/README.md#49-首轮停机长度对照)将 Stage C Dense Hard 与其初始化所用的 Stage B 配对。固定 MuSiQue 官方候选和分块，只在末尾追加干扰文本，测量原长、4K、8K、16K 和 32K 下的 M9 概率与停机率。每个阶段独立编码最长输入，五档共享粗块 KV，按实际前缀长度计算首轮判断。
 
 ```python
 import torch

@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261217 23:21:07 Asia/Shanghai
+最后修订时间：20261218 00:28:29 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -23,6 +23,7 @@
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
+| `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
 
@@ -509,3 +510,24 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_G
 - `details.jsonl` 和 `qualitative.md` 按题并列答案、展开轨迹和实际决策轮的 M9 停机概率。结束原因包括 M9 主动停机（`m9`）、读完全部块（`all_expanded`）、没有可选块（`no_selection`）和达到轮数上限（`round_limit`）。
 - `summary.json` 沿用自主展开指标，另统计各策略的停机原因。`first_halt_rate` 只统计因采纳 M9 信号而首轮停机的题目占比，`zero_round_rate` 包含所有未展开即作答的题目。
 - `judge_summary.json` 按总体、来源和跳数报告 Judge 准确率。两种干预均以本次 `adaptive_expand` 为基准，`judge_gains` 和 `judge_losses` 分别统计同题由错转对和由对转错的题数。
+
+### 4.9 首轮停机长度对照
+
+指定 Stage C Dense Hard 的 checkpoint 后，脚本从其 `training.run.init_checkpoint` 读取对应的 Stage B 权重。以下命令对比 Dense Hard 第 1,000 步与 Stage B 第 1,600 步。两者使用相同的基座、分块、控制器配置和停机阈值。每题每档只计算首轮 M9，跳过路由选块、答案生成和 Judge。
+
+```bash
+run=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_sft_20261214
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_halting_length.sh \
+  --checkpoint "$run/train/checkpoints/global_step_1000" \
+  --samples 400 --seed 42 --batch-size 8
+```
+
+默认从 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 中保留正文短于 4,096 token 的题，按 2、3、4 跳所占比例抽取 400 题。两阶段及五档共用题目和输入，抽样与显卡数量无关。原版保留官方全部候选段落及其顺序，沿用常规评估的分块和问题提示。
+
+脚本从 `data/v3-3-1/musique-dev-ext/dev.jsonl` 的新增干扰段中按标题去重建池。每题用种子和题目 ID 无放回抽取，排除与原候选同名的段落，以及标题或正文中匹配规范化答案或别名的段落。追加文本从新块开始，保留原版末块。
+
+各档使用同一条追加序列的前缀，正文总长分别为 4,096、8,192、16,384 和 32,768 token，不计系统提示与问题。追加部分按 512 token 切块，档位边界单独结束一块，末尾可能截断干扰段。
+
+上例结果写入 `$run/eval/global_step_1000/musique_dev_halting_length/`。`details.jsonl` 每题一行，保留官方行号、ID，各档正文长度、块数以及两阶段的 `halt_prob` 和 `halt`。`summary.json` 按总体和跳数汇总概率均值、中位数及首轮停机率。`halt_to_continue` 和 `continue_to_halt` 以各自阶段的原版为基准，统计同题判断发生变化的两个方向。
+
+这个对照测量在官方输入末尾追加干扰文本后的变化。正文长度、干扰内容和原始证据到问题的距离都会随之改变，解释结果时需保留这一区别。

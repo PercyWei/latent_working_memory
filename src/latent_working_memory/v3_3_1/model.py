@@ -921,6 +921,21 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         prompts = [self._question(sample["question_ids"]) for sample in samples]
         return self._decode_views(views, prompts, max_new_tokens)
 
+    @torch.inference_mode()
+    def first_halt_probs_batch(self, memories, samples, chunk_counts):
+        """在预填好的粗块前缀上只计算首轮 M9，各长度按实际可见块数施加 RoPE。"""
+        self._activate("decoder")
+        views = [
+            _View([*memory.system_kv, *memory.coarse_kv[:count]], [], [], None)
+            for memory, count in zip(memories, chunk_counts, strict=True)
+        ]
+        kv, ctx_lens = self._pad_contexts(views)
+        prefixes = [self._latent_prefix(self._question(sample["question_ids"]), None) for sample in samples]
+        prompts, mask = self._pad_prompts(prefixes, ctx_lens)
+        hidden, _ = suffix_forward(self.decoder, (), prompts, rotated_kv=kv, attention_mask=mask)
+        k = self.config.model.expansion.num_latent_tokens
+        return self.m9(hidden[:, -k:]).sigmoid().cpu()
+
     def _decision_batch(self, memories, expanded_sets, prefixes):
         views = self._prefill_views(memories, expanded_sets)
         padded_kv, ctx_lens = self._pad_contexts(views)
