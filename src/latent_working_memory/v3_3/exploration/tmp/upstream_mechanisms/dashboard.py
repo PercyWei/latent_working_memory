@@ -19,6 +19,7 @@ from latent_working_memory.dashboard_charts import (
     grouped_bar_x_offset_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
+    measure_container_width,
     reference_rule_layer,
     render_vega_chart,
     zero_bar_indicator_layers,
@@ -404,7 +405,7 @@ def _attn_hist_datasets(hists, settings, focus, mode, y_mode, coarse):
     return labels, {"summary": summary, "focus_points": points, "focus_mean": focus_mean}
 
 
-def _attn_hist_spec(hists, settings, focus, mode, y_mode, coarse):
+def _attn_hist_spec(hists, settings, focus, mode, y_mode, coarse, plot_width=900):
     labels, datasets = _attn_hist_datasets(hists, settings, focus, mode, y_mode, coarse)
     colors, _ = _palette(settings, datasets["summary"])
     setting_labels = list(colors)
@@ -480,20 +481,18 @@ def _attn_hist_spec(hists, settings, focus, mode, y_mode, coarse):
     }
     upper = [bar]
     for zero in zero_bar_indicator_layers(x, offset, "mean", color, tooltip=bar_tooltip):
-        zero["encoding"].update(x=x, y=bar["encoding"]["y"], color=color)
+        zero["encoding"].update(x=x, y=bar["encoding"]["y"], color={**color, "legend": None})
         upper.append(zero)
     if len(hists) > 1:
         # 图例只改变上图各系列的可见性，不改变下图的聚焦设置。
         color["legend"] = {
             "orient": "top", "title": None, "direction": "horizontal", "gridAlign": "all",
-            "columns": {"expr": "clamp(floor(containerSize()[0] / 125), 1, 4)"},
+            "columns": max(1, min(len(setting_labels), plot_width // 125)),
         }
         params.extend([
             {
                 "name": "setting_hover", "views": ["hist_bars"], "bind": {"legend": "pointerover"},
-                "select": {
-                    "type": "point", "fields": ["设置"], "toggle": False, "clear": "pointerout",
-                },
+                "select": {"type": "point", "fields": ["设置"], "toggle": False},
             },
             {
                 "name": "setting_hidden", "views": ["hist_bars"], "bind": "legend",
@@ -501,9 +500,10 @@ def _attn_hist_spec(hists, settings, focus, mode, y_mode, coarse):
             },
         ])
         for layer in upper:
-            layer.setdefault("transform", []).append({
-                "filter": {"not": {"param": "setting_hidden", "empty": False}},
-            })
+            layer["transform"] = [
+                *layer.get("transform", ()),
+                {"filter": {"not": {"param": "setting_hidden", "empty": False}}},
+            ]
             layer["encoding"]["opacity"] = {
                 "condition": {"param": "setting_hover", "value": 1}, "value": 0.18,
             }
@@ -572,16 +572,16 @@ def _attn_hist_spec(hists, settings, focus, mode, y_mode, coarse):
             f"横轴为{x_title}，纵轴为{y_mode}。上图为各设置均值，"
             f"下图为{settings[focus]['short_label']} 的逐题分布。"
         ),
-        "datasets": datasets, "params": params,
+        "datasets": datasets, "params": params, "background": "transparent",
         "vconcat": [
             {
-                "height": 240, "data": {"name": "summary"}, "layer": upper,
+                "width": plot_width, "height": 240, "data": {"name": "summary"}, "layer": upper,
                 "transform": [{
                     "calculate": f"format(datum.p10, '{fmt}') + ' – ' + format(datum.p90, '{fmt}')",
                     "as": "p10–p90",
                 }],
             },
-            {"height": 240, "layer": lower},
+            {"width": plot_width, "height": 240, "layer": lower},
         ],
         "resolve": {"scale": {"x": "independent", "y": "independent"}},
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
@@ -622,8 +622,11 @@ def _attn_hist_section(group, settings):
             focus = next(iter(hists))
             guide = "上图细竖线表示 p10–p90，短横线表示中位数。"
         mode = "prob" if x_mode == "绝对占比 p" else "ratio"
-        spec = _attn_hist_spec(hists, settings, focus, mode, y_mode, granularity == "粗桶")
-        st.vega_lite_chart(spec, width="stretch")
+        plot_width = max(480, measure_container_width("l0-attn-hist") - 80)
+        spec = _attn_hist_spec(
+            hists, settings, focus, mode, y_mode, granularity == "粗桶", plot_width=plot_width,
+        )
+        st.vega_lite_chart(spec, width="content")
         st.caption(
             f"{guide}下图淡虚线表示 {settings[focus]['short_label']} 的跨题均值。"
             "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"

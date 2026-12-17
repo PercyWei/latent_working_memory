@@ -707,6 +707,15 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
         assert "横轴" in config["description"] and "纵轴" in config["description"]
         top, bottom = config["vconcat"]
         params = {p["name"]: p for p in config["params"]}
+        for param in config["params"]:
+            bind = param.get("bind")
+            if bind == "legend" or (isinstance(bind, dict) and "legend" in bind):
+                select = param["select"]
+                if select.get("clear"):
+                    assert select.get("on")
+        for layer in top["layer"]:
+            transforms = [json.dumps(t, sort_keys=True) for t in layer.get("transform", [])]
+            assert len(transforms) == len(set(transforms))
         events = (("hover", "pointerover", "pointerout"), ("pin", "click", "dblclick"))
         for prefix, field, panel, mark in (
             ("bin", "bin_idx", top, "bar"), ("q", "question_id", bottom, "circle"),
