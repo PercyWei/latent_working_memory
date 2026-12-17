@@ -696,98 +696,85 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
 
     app = _app(path)
 
-    def hist_chart():
+    def hist_chart(x_title, scale, unit_bins=None):
         assert not app.exception
-        proto = next(
-            c.proto for c in app.get("vega_lite_chart") if "vconcat" in json.loads(c.proto.spec)
-        )
-        config = json.loads(proto.spec)
-        data = {d.name: open_stream(d.data.data).read_all().to_pylist() for d in proto.datasets}
-        VEGA_LITE.validate({**config, "datasets": data})
-        assert "横轴" in config["description"] and "纵轴" in config["description"]
-        top, bottom = config["vconcat"]
-        params = {p["name"]: p for p in config["params"]}
-        for param in config["params"]:
-            bind = param.get("bind")
-            if bind == "legend" or (isinstance(bind, dict) and "legend" in bind):
-                select = param["select"]
-                if select.get("clear"):
-                    assert select.get("on")
-        for layer in top["layer"]:
+        assert not any(s.key == "l0_hist_focus" for s in app.main.selectbox)
+        captions = _chart_captions(app, extra_captions=4)
+        assert any("无端帽" in text and "p10–p90" in text for text in captions)
+        assert all("悬停图例" not in text for text in captions)
+        charts = [(c, json.loads(c.proto.spec)) for c in app.get("vega_lite_chart")]
+        assert all("vconcat" not in cfg for _, cfg in charts)
+        (chart, config), = [(c, cfg) for c, cfg in charts if "p10–p90" in cfg["description"]]
+        layers, rows = _chart(chart, {"x": x_title})
+        assert len(chart.proto.datasets) == 1
+        VEGA_LITE.validate({**config, "datasets": {config["data"]["name"]: rows}})
+        assert config["height"] == 320
+        plot = config["layer"][0]
+        for layer in [plot, *layers]:
             transforms = [json.dumps(t, sort_keys=True) for t in layer.get("transform", [])]
             assert len(transforms) == len(set(transforms))
-        events = (("hover", "pointerover", "pointerout"), ("pin", "click", "dblclick"))
-        for prefix, field, panel, mark in (
-            ("bin", "bin_idx", top, "bar"), ("q", "question_id", bottom, "circle"),
-        ):
-            view = next(layer["name"] for layer in panel["layer"] if layer["mark"]["type"] == mark)
-            for event, on, clear in events:
-                param = params[f"{prefix}_{event}"]
-                assert param["views"] == [view]
-                select = param["select"]
-                assert select["type"] == "point" and select["fields"] == [field]
-                assert (select["on"], select["clear"]) == (on, clear)
-        assert top["height"] == bottom["height"] == 240
-        return top["layer"], bottom["layer"], data
-
-    def check_unit_boundary(layers, bin_idx):
-        rule = next(
-            layer for layer in layers
-            if layer["mark"]["type"] == "rule" and layer["mark"].get("strokeDash")
-        )
-        assert rule["transform"] == [{"filter": {"field": "bin_idx", "equal": bin_idx}}]
-        assert rule["encoding"]["x"]["bandPosition"] == 0
+        assert {"p10–p90", "min–max"} <= {t["as"] for t in plot["transform"] if "calculate" in t}
+        bar = layers[0]
+        assert bar["mark"]["type"] == "bar" and bar["mark"]["fillOpacity"] < 1
+        enc = bar["encoding"]
+        assert enc["xOffset"]["field"] == "设置"
+        assert enc["y"]["field"] == "mean" and enc["y"]["scale"] == scale
+        assert {t["field"] for t in enc["tooltip"]} == {
+            "设置", "区间", "mean", "p50", "p10–p90", "min–max", "非零题数", "mean_mass",
+        }
+        assert not any(layer["mark"]["type"] == "tick" for layer in layers)
+        rules = [layer for layer in layers if layer["mark"]["type"] == "rule"]
+        error, = [rule for rule in rules if "y2" in rule["encoding"]]
+        assert error["transform"] == [
+            {"filter": {"not": {"param": "legend_hidden", "empty": False}}},
+            {"filter": "datum.p90 > datum.p10"},
+        ]
+        interval = error["encoding"]
+        assert interval["y"]["field"] == "p10" and interval["y2"]["field"] == "p90"
+        for field in ("xOffset", "opacity", "tooltip"):
+            assert interval[field] == enc[field]
+        if unit_bins is None:
+            assert rules == [error]
+        else:
+            boundary, = [rule for rule in rules if rule["mark"].get("strokeDash")]
+            left, right = unit_bins
+            labels = enc["x"]["sort"]
+            assert labels[labels.index(left) + 1] == right
+            assert boundary["data"] == {"values": [{"区间": right}]}
+            x = boundary["encoding"]["x"]
+            assert x["field"] == "区间" and x["bandPosition"] == enc["x"]["axis"]["bandPosition"]
+        return rows
 
     assert app.main.subheader[3].value == "L0 干扰区全量 token 注意力分布"
-    focus = app.main.selectbox(key="l0_hist_focus")
-    assert focus.options == [native.short_label, lclm.short_label]
-    top, bottom, data = hist_chart()
-    assert len(data["summary"]) == 22 and len(data["focus_points"]) == 22
-    tail = next(
-        r for r in data["summary"] if r["设置"] == native.short_label and r["区间"] == "≥20%"
+    rows = hist_chart(
+        "干扰区注意力占比区间 p", {"type": "symlog", "constant": 0.1, "zero": True},
     )
+    assert len(rows) == 22
+    tail = next(r for r in rows if r["设置"] == native.short_label and r["区间"] == "≥20%")
     keys = ("mean", "p10", "p50", "p90", "min", "max", "nonzero", "mean_mass")
     assert [tail[k] for k in keys] == pytest.approx([1.5, 0.3, 1.5, 2.7, 0, 3, 1, 0.5])
-    assert next(r for r in data["focus_mean"] if r["bin_idx"] == 10)["mean"] == 1.5
-    points = {r["question_id"]: r for r in data["focus_points"] if r["bin_idx"] == 10}
-    assert (points["a"]["value"], points["b"]["value"]) == (3, 0)
-    assert points["a"]["x"] == pytest.approx(10 - 0.32)
-    bar = next(layer["encoding"] for layer in top if layer["mark"]["type"] == "bar")
-    assert bar["xOffset"]["field"] == "设置"
-    assert bar["y"]["scale"] == {"type": "symlog", "constant": 0.1, "zero": True}
-    scatter = next(layer["encoding"] for layer in bottom if layer["mark"]["type"] == "circle")
-    assert scatter["x"]["scale"] == {"domain": [-0.5, 10.5], "nice": False}
-    assert scatter["x"]["axis"]["values"] == list(range(11))
-    assert scatter["x"]["title"] == "干扰区注意力占比区间 p"
-    for layers, mark, prefix in ((top, "line", "q"), (bottom, "line", "q"), (bottom, "rect", "bin")):
-        selected = [{"param": f"{prefix}_{action}", "empty": False} for action in ("pin", "hover")]
-        assert any(
-            {"filter": {"or": selected}} in layer.get("transform", [])
-            for layer in layers if layer["mark"]["type"] == mark
-        )
+    assert tail["非零题数"] == "1 / 2"
 
+    ratio_title = "相对均匀倍率区间 N_di · p"
     app.main.radio(key="l0_hist_x_mode").set_value("相对均匀倍率 N·p")
-    app.main.radio(key="l0_hist_y_mode").set_value("注意力贡献占比")
-    focus.select(lclm.key).run()
-    top, _, data = hist_chart()
-    check_unit_boundary(top, 5)
-    assert len(data["focus_points"]) == 10
-    assert {r["question_id"] for r in data["focus_points"]} == {"a"}
-    assert {r["区间"]: r["value"] for r in data["focus_points"] if r["value"]} == {
+    app.main.radio(key="l0_hist_y_mode").set_value("注意力贡献占比").run()
+    rows = hist_chart(ratio_title, {"zero": True}, ("0.1–1×", "1–10×"))
+    assert len(rows) == 20
+    lclm_rows = [r for r in rows if r["设置"] == lclm.short_label]
+    assert len(lclm_rows) == 10
+    assert {r["区间"]: r["mean"] for r in lclm_rows if r["mean"]} == {
         "0.1–1×": 0.45, "1–10×": 0.55,
     }
 
     app.main.radio(key="l0_hist_y_mode").set_value("token 占比")
     app.main.radio(key="l0_hist_granularity").set_value("细桶")
     app.sidebar.radio[1].set_value("guard").run()
-    top, _, data = hist_chart()
-    assert not any(s.key == "l0_hist_focus" for s in app.main.selectbox)
-    check_unit_boundary(top, 6)
-    assert any(layer["mark"]["type"] == "tick" for layer in top)
-    assert any(layer["encoding"].get("y2") == {"field": "p90"} for layer in top)
-    assert len(data["focus_points"]) == 14
-    point = next(r for r in data["focus_points"] if r["bin_idx"] == 5)
-    assert (point["value"], point["mass"]) == pytest.approx((2 / 3, 0.45))
+    rows = hist_chart(
+        ratio_title, {"type": "symlog", "constant": 1e-4, "zero": True}, ("0.5–1×", "1–2×"),
+    )
+    assert len(rows) == 14 and {r["设置"] for r in rows} == {native.short_label}
+    point = next(r for r in rows if r["区间"] == "0.5–1×")
+    assert (point["mean"], point["mean_mass"]) == pytest.approx((2 / 3, 0.45))
 
     hist_path = hist_root / native.run_relpath / "l0_attn_hist.jsonl"
     plan_path = tmp_path / native.run_relpath / "plan.json"
