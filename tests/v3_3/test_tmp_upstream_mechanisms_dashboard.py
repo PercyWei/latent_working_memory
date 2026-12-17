@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import shlex
 import struct
+import subprocess
+import sys
 from xml.etree import ElementTree
 
 import jsonschema
@@ -1022,6 +1024,16 @@ def test_dashboard_script():
     script = Path(dashboard.__file__).parent / "scripts/dashboard.sh"
     assert script.is_file() and os.access(script, os.X_OK)
     assert "tmp/upstream_mechanisms/dashboard.py" in script.read_text()
+
+
+def test_collect_l0_hist_imports_without_dashboard_deps():
+    blocked = ("dotenv", "streamlit", spec.__name__)
+    code = (
+        f"import sys; sys.modules.update({{k: None for k in {blocked!r}}}); "
+        "import latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.collect_l0_hist"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 @pytest.mark.parametrize("module", [dashboard, spec, figures, prepare])

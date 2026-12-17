@@ -29,7 +29,7 @@ from ...exp7_unified_xray_probe.run import (
 )
 from ...probe import _lm, _region_map
 from . import DEFAULT_L0_HIST_ROOT
-from .spec import ATTN_HIST_SCHEMES
+from .hist_spec import ATTN_HIST_SCHEMES
 
 
 @torch.inference_mode()
