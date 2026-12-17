@@ -474,6 +474,7 @@ def _interactive_legend_group(
     for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
         fallback = f"({tier_expr})" if index > 1 else tier_expr
         tier_expr = f"datum._legend_cw >= {threshold} ? {index} : {fallback}"
+    rule_enc = {k: v for k, v in series_enc.items() if k != "shape"}
     rule_layers = []
     if rule_mark is not None:
         rule_layers.append(
@@ -483,7 +484,7 @@ def _interactive_legend_group(
                     "x": x_legend,
                     "x2": {"field": "_legend_x0"},
                     "y": y_swatch,
-                    **series_enc,
+                    **rule_enc,
                     "opacity": _hidden_opacity(0.25),
                 },
             }
@@ -526,6 +527,7 @@ def _interactive_legend_group(
                     "x": x_legend,
                     "y": y_swatch,
                     "color": series_enc["color"],
+                    **({"shape": series_enc["shape"]} if "shape" in series_enc else {}),
                     "opacity": _hidden_opacity(0.25),
                 },
             },
@@ -562,6 +564,7 @@ def interactive_line_chart_spec(
     colors: dict[str, str],
     series_field: str = "序列",
     dashes: dict[str, Sequence[int]] | None = None,
+    shapes: dict[str, str] | None = None,
     tooltip: list[dict] | None = None,
     height: int = 245,
     stroke_width: float = 2.4,
@@ -594,13 +597,21 @@ def interactive_line_chart_spec(
             "legend": None,
         }
         scale_resolve["strokeDash"] = "shared"
+    if shapes is not None:
+        series_enc["shape"] = {
+            "field": series_field,
+            "type": "nominal",
+            "scale": {"domain": domain, "range": [shapes[label] for label in domain]},
+            "legend": None,
+        }
+        scale_resolve["shape"] = "shared"
 
     legend_group = _interactive_legend_group(
         domain,
         legend_max_cols,
         series_field,
         series_enc,
-        {"size": 30},
+        {"size": 38 if shapes is not None else 30},
         {
             "type": "rule",
             "xOffset": 4,
@@ -614,14 +625,14 @@ def interactive_line_chart_spec(
     line_encoding = {
         "x": x,
         "y": y,
-        **series_enc,
+        **{k: v for k, v in series_enc.items() if k != "shape"},
         "opacity": _series_opacity_expr(series_field, dim_opacity),
     }
     if tooltip is not None:
         line_encoding["tooltip"] = tooltip
     line_layer = {
         "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
-        "mark": {"type": "line", "point": True},
+        "mark": {"type": "line", "point": shapes is None},
         "encoding": {
             **line_encoding,
             "strokeWidth": {
@@ -638,6 +649,12 @@ def interactive_line_chart_spec(
         + [reference_rule_layer("x", value) for value in x_references]
         + [line_layer]
     )
+    if shapes is not None:
+        plot_layers.append({
+            "transform": list(line_layer["transform"]),
+            "mark": {"type": "point", "filled": True, "size": 42},
+            "encoding": {**line_encoding, "shape": series_enc["shape"]},
+        })
     if y_reference_rows:
         # 无横坐标的基线与折线共用颜色、悬停和图例显隐。
         rule_encoding = {k: v for k, v in line_encoding.items() if k != "x"}

@@ -140,16 +140,16 @@ class L0HiddenAccumulator:
     def summary(self, vocab, device=None):
         _, vocab_basis, vocab_norm = vocab
         _, basis = self.centered_basis(device)
-        angle = None
+        cos = None
         if basis is not None and vocab_basis is not None:
             singular = torch.linalg.svdvals(basis.T @ vocab_basis.to(basis)).clamp(0, 1)
-            angle = float(singular.acos().rad2deg().mean())
+            cos = float(singular.mean())
         norm = float(self.sum_norm / self.count) if self.count else None
         return {
             "tokens": self.count,
             "mean_norm": norm,
             "norm_ratio_vs_vocab": norm / vocab_norm if norm is not None and vocab_norm else None,
-            "subspace_angle_mean_vs_vocab": angle,
+            "subspace_cos_mean_vs_vocab": cos,
         }
 
 

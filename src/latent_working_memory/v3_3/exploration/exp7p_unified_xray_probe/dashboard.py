@@ -30,6 +30,7 @@ from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import EXPE
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize import (
     COHORTS,
     REGION_LABELS,
+    REGION_PREFIX,
     SLICE_NAMES,
     _fmt,
     _phase_peak,
@@ -43,16 +44,65 @@ VIEWS = (
     "V / O 四区偏置与投影输出",
 )
 MACRO_METRICS = {
-    "注意力质量": "mass",
-    "有效打分": "eff",
-    "平均 logit": "mean_logit",
-    "Jensen 差距": "jensen_gap",
-    "RoPE 前 K 全局能量占比": "k_pre_rope_p_global",
-    "RoPE 前 K 中心有效秩": "k_pre_rope_erank_centered",
+    "mass": ("mass", "注意力质量"),
+    "eff": ("eff", "有效打分"),
+    "mean_logit": ("mean_logit", "平均 logit"),
+    "jensen_gap": ("jensen_gap", "Jensen 差距"),
+    "k_pre_rope_p_global": ("k_p_global", "RoPE 前 K 均值能量占比"),
+    "k_pre_rope_erank_centered": ("k_erank", "RoPE 前 K 中心有效秩"),
+}
+REGION_METRICS = {
+    **MACRO_METRICS,
+    "cos_to_l0": ("cos_to_l0", "各层 H 输入与 L0 余弦"),
+    "v_r_bias_raw": ("v_bias_raw", "原始 V 偏置比"),
+    "post_o_norm": ("o_norm", "O 投影模长"),
+}
+# 以汇总字段索引展示短名和中文含义，四区共用同一套指标。
+METRIC_SPECS = {
+    **{
+        f"{REGION_PREFIX[r]}_{metric}": (f"{REGION_PREFIX[r]}_{short}", f"{REGION_LABELS[r]}{name}")
+        for r in REGIONS for metric, (short, name) in REGION_METRICS.items()
+    },
+    "norm_ratio_vs_vocab": ("l0_norm_ratio_vs_vocab", "L0 相对词表模长比"),
+    "subspace_cos_mean_vs_vocab": ("l0_subspace_cos_mean_vs_vocab", "L0 与词表子空间平均主夹角余弦"),
+    "final_hidden_pair_cosine": ("final_h_last_pair_cos", "最终归一化后末位 H 的异题平均余弦"),
+    "final_hidden_pairs": ("final_h_pairs", "排除零向量后的有效异题对数"),
+    "max_ques_h_norm_ratio": ("max_ques_h_norm_ratio_vs_d0", "相对同题 D=0 的问题区 H 模长比峰值及层号"),
+    "vocab_baseline.mean_norm": ("vocab_mean_norm", "词表嵌入向量的平均模长"),
+    "ques_h_cosine_vs_d0": ("ques_h_cos_vs_d0", "问题区 H 方向余弦（相对 D=0）"),
+    "ques_h_norm_ratio_vs_d0": ("ques_h_norm_ratio_vs_d0", "问题区 H 模长比（相对 D=0）"),
+    "ques_h_attn_delta_cos_vs_d0": ("ques_h_attn_delta_cos_vs_d0", "问题区 Attn 写入方向余弦（相对 D=0）"),
+    "ques_h_mlp_delta_cos_vs_d0": ("ques_h_mlp_delta_cos_vs_d0", "问题区 MLP 写入方向余弦（相对 D=0）"),
+    "ques_h_attn_delta_norm_ratio_vs_d0": ("ques_h_attn_delta_norm_ratio_vs_d0", "问题区 Attn 写入模长比（相对 D=0）"),
+    "ques_h_mlp_delta_norm_ratio_vs_d0": ("ques_h_mlp_delta_norm_ratio_vs_d0", "问题区 MLP 写入模长比（相对 D=0）"),
+    "ques_h_last_pair_cosine": ("ques_h_last_pair_cos", "问题区末位 H 异题余弦"),
+    "ques_h_norm": ("ques_h_norm", "问题区 H 平均模长"),
+    "ev_minus_di_eff": ("ev_minus_di_eff", "证据区 − 干扰区有效打分"),
+    "di_eff_bias_only": ("di_eff_bias", "干扰区仅偏置有效打分"),
+    "di_mean_logit_bias_only": ("di_mean_logit_bias", "干扰区仅偏置平均 logit"),
+    "di_k_pre_rope_mean_cos_vs_text": ("di_k_mean_cos_vs_text", "RoPE 前干扰区 K 均值与 text 余弦"),
+    "di_c10": ("di_c10", "干扰区 Top-10 质量占比"),
+    "di_r_eff": ("di_r_eff", "干扰区有效位置比例"),
+    "di_top10_bias_lift": ("di_top10_bias_lift", "Top-10 偏置增量"),
+    "di_top10_residual_lift": ("di_top10_res_lift", "Top-10 残差增量"),
+    "di_top10_head_jaccard": ("di_top10_jaccard", "跨头 Top-10 Jaccard 重合度"),
+    "di_top10_session_boundary_rate": ("di_top10_boundary_rate", "Top-10 会话边界命中率"),
+    "di_top10_mean_rel_distance": ("di_top10_rel_dist", "Top-10 距末位距离"),
+    "di_v_r_bias_debias_mean": ("di_v_bias_debias", "干扰区 V 经双折样本外去均值后的偏置比"),
+    "post_o_norm_all": ("o_norm_all", "全序列 O 投影模长"),
+    "phase_lift": ("phase_lift", "相位比值"),
+    "phase_mass": ("phase_mass", "槽位累计注意力质量"),
+    "phase_exposure": ("phase_exposure", "槽位累计可见曝光"),
 }
 CONDITIONS = ((0, "full"), (8, "full"), (8, "text"), ("all", "full"), ("all", "text"))
 CONTRASTS = {"full_minus_text": "D=all · full − text", "dall_minus_d0": "full · D=all − D=0"}
 DASHES = {"full": [1, 0], "text": [6, 4], "d0": [8, 3, 2, 3]}
+METRIC_DASHES = {
+    "full": ([1, 0], [5, 4], [2, 2]),
+    "d0": ([8, 3, 2, 3], [5, 4], [2, 2]),
+    "text": ([10, 4], [2, 2], [6, 2, 2, 2]),
+}
+METRIC_SHAPES = ("circle", "square", "triangle-up")
 NO_POINTS = "当前筛选下暂无有效数据点。"
 
 
@@ -125,14 +175,17 @@ def _condition_label(option):
     return f"D={option[0]} · {option[1]}"
 
 
+def _compression_factor(compression):
+    if compression.startswith("cr"):
+        return int(compression.partition("_w")[0][2:])
+    if compression.startswith("ratio"):
+        return 1.0 / float(compression[5:])
+    return None
+
+
 def _run_order_key(run, condition):
     compression = condition["compression"]
-    if compression.startswith("cr"):
-        factor = int(compression.partition("_w")[0][2:])
-    elif compression.startswith("ratio"):
-        factor = 1.0 / float(compression[5:])
-    else:
-        factor = float("inf")
+    factor = _compression_factor(compression) or float("inf")
     return (condition["method"], factor, compression, condition["source"], run)
 
 
@@ -162,7 +215,10 @@ def _run_labels(entries):
         if c["method"] == "full_context":
             labels[entry["run"]] = f"{c['model']} full_context · {c['source']}"
         else:
-            labels[entry["run"]] = f"{c['method'].upper()} {c['compression']} · {c['source']}"
+            comp = c["compression"]
+            factor = _compression_factor(comp)
+            suffix = f" ({factor:g}×)" if factor is not None else ""
+            labels[entry["run"]] = f"{_method_label(c['method'])} {comp}{suffix} · {c['source']}"
     counts = Counter(labels.values())
     return {run: label if counts[label] == 1 else run for run, label in labels.items()}
 
@@ -172,21 +228,57 @@ def _method_label(method):
 
 
 def _run_child_label(run, label, method):
-    return label if label == run else label.removeprefix(f"{method.upper()} ")
+    return label if label == run else label.removeprefix(f"{_method_label(method)} ")
 
 
-def _series_color(c, metric=0):
-    key = c["method"], c["checkpoint"], c["compression"]
-    lightness = {0: 0.24, 8: 0.32, "all": 0.40}[c["distractors"]]
-    if c["variant"] == "text":
-        lightness += 0.26
+def _series_color(c):
+    method, comp, d = c["method"], c["compression"], c["distractors"]
+    if method in ("lclm", "latentpress", "sdcc"):
+        if method == "sdcc":
+            hue = 0.08
+            lightness = {
+                "dynamic": 0.28, "ratio0.25": 0.38, "ratio0.125": 0.49, "ratio0.0625": 0.60,
+            }.get(comp, 0.45)
+        else:
+            hue = (0.50 if method == "latentpress"
+                   else _series_hue("lclm", "0.6b-4b-LCLM-16x", "cr16"))
+            lightness = {"cr4": 0.33, "cr8": 0.47, "cr16": 0.60}.get(comp.partition("_w")[0], 0.45)
+        lightness += {0: -0.10, 8: -0.04, "all": 0.0}[d]
+        if c["variant"] == "text":
+            lightness += 0.20
+    else:
+        hue = _series_hue(method, c["checkpoint"], comp)
+        lightness = {0: 0.24, 8: 0.32, "all": 0.40}[d]
+        if c["variant"] == "text":
+            lightness += 0.26
     if c["source"] == "oracle":
         lightness += 0.04
-    return _hex(_series_hue(*key), lightness + 0.055 * metric, 0.68 - 0.18 * metric)
+    return _hex(hue, min(0.82, max(0.20, lightness)))
 
 
-def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层号", bars=None, caption=None):
+def _metric_spec(field, delta=False):
+    short, name = METRIC_SPECS[field]
+    return (f"Δ{short}", f"{name}差值") if delta else (short, name)
+
+
+def _metric_columns(fields, delta=False, pct_fields=(), int_fields=(), text_fields=()):
+    columns = {}
+    for field in fields:
+        short, name = _metric_spec(field, delta)
+        help_text = f"{name} · {field}"
+        if field in text_fields:
+            columns[field] = st.column_config.TextColumn(short, help=help_text)
+        else:
+            fmt = "%d" if field in int_fields else "percent" if field in pct_fields else "%.4g"
+            columns[field] = st.column_config.NumberColumn(short, format=fmt, help=help_text)
+    return columns
+
+
+def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x="层号",
+           bars=None, caption=None, delta=False, legend_labels=None):
     """默认绘制逐层曲线。柱状图由 bars 提供横轴各组对应的指标行。"""
+    labels = {field: _metric_spec(field, delta)[0] for field in fields}
+    title = f"{title or _metric_spec(fields[0], delta)[1]} {' / '.join(labels.values())}"
     st.markdown(f"**{title}**")
     if caption:
         st.caption(caption)
@@ -198,38 +290,51 @@ def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层�
             st.caption("当前范围没有正值，使用线性纵轴。")
         elif any(value <= 0 for value in observed):
             st.caption("对数纵轴仅显示正值。")
-    points, colors, dashes, groups = [], {}, {}, {}
+    points, colors, dashes, shapes, groups = [], {}, {}, {}, {}
     order = {}
     group_conditions = len(fields) > 1 and len({e["run"] for e in entries}) == 1
+    multi_metric = bars is None and len(fields) > 1
     for entry in entries:
         c = entry["condition"]
+        kind = "d0" if c["distractors"] == 0 else c["variant"]
         if bars is None:
             rows = {row["layer"]: row for row in entry["layers"]}
         else:
             rows = bars(entry)
             order.update(dict.fromkeys(rows))
-        for index, (field, label) in enumerate(fields.items()):
-            series = " · ".join(part for part in (entry["label"], label) if part)
+        for index, (field, label) in enumerate(labels.items()):
+            if multi_metric:
+                suffix = legend_labels[index] if legend_labels is not None else label
+                series = f"{entry['label']} · {suffix}"
+            else:
+                series = entry["label"]
             values = [{x: pos, "序列": series, "值": row[field]} for pos, row in rows.items()
                       if row is not None and row[field] is not None and (not log or row[field] > 0)]
             if not values:
                 continue
             points.extend(values)
-            colors[series] = _series_color(c, index)
-            dashes[series] = DASHES["d0" if c["distractors"] == 0 else c["variant"]]
+            colors[series] = _series_color(c)
+            dashes[series] = (
+                METRIC_DASHES[kind][index % len(METRIC_DASHES[kind])]
+                if multi_metric else DASHES[kind]
+            )
+            if multi_metric:
+                shapes[series] = METRIC_SHAPES[index % len(METRIC_SHAPES)]
             group = entry["label"] if group_conditions else entry["run"]
             groups.setdefault(group, []).append(series)
     if not points:
         st.info(NO_POINTS)
         return
     y = {"field": "值", "type": "quantitative", "title": None}
+    fmt = ".4g"
     if pct:
-        y.update(scale={"domain": [0, 1]}, axis={"format": ".0%"})
+        fmt = "+.1~%" if delta else ".1~%"
+        y.update(scale={"zero": not delta}, axis={"format": fmt})
     elif bars is None:
         y["scale"] = {"type": "log"} if log else {"zero": False}
     tooltip = [
         {"field": "序列"}, {"field": x},
-        {"field": "值", "type": "quantitative", "format": ".1%" if pct else ".4g"},
+        {"field": "值", "type": "quantitative", "format": fmt},
     ]
     description = f"横轴为{x}，纵轴为{title}（{'、'.join(fields)}）"
     if log:
@@ -242,7 +347,7 @@ def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层�
         spec = interactive_line_chart_spec(
             x={"field": x, "type": "quantitative", "title": None, "scale": {"zero": False},
                "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"}},
-            dashes=dashes, **options,
+            dashes=dashes, shapes=shapes if multi_metric else None, **options,
         )
         spec["description"] = description
     else:
@@ -254,11 +359,13 @@ def _chart(title, entries, fields, pct=False, reference=None, log=False, x="层�
     render_vega_chart(points, spec)
 
 
-def _linked_region_grid(title, entries, prefix, pct=False, reference=None):
+def _linked_region_grid(entries, metric, pct=False, reference=None):
+    short, title = REGION_METRICS[metric]
+    panels = {r: f"{REGION_LABELS[r]} {REGION_PREFIX[r]}_{short}" for r in REGIONS}
     points = [
-        {"区域": REGION_LABELS[r], "层号": row["layer"], "序列": entry["label"], "值": value}
+        {"区域": panels[r], "层号": row["layer"], "序列": entry["label"], "值": value}
         for r in REGIONS for entry in entries for row in entry["layers"]
-        if (value := row[f"{prefix}_{r}"]) is not None
+        if (value := row[f"{REGION_PREFIX[r]}_{metric}"]) is not None
     ]
     if not points:
         st.info(NO_POINTS)
@@ -277,7 +384,7 @@ def _linked_region_grid(title, entries, prefix, pct=False, reference=None):
     y = {"field": "值", "type": "quantitative", "title": None, "scale": {"zero": pct}}
     if pct:
         y["axis"] = {"format": ".1~%"}
-    container_width = measure_container_width(f"exp7p-grid-{prefix}")
+    container_width = measure_container_width(f"exp7p-grid-{metric}")
     panel_width, panel_height = linked_grid_panel_size(container_width, columns=2)
     spec = interactive_linked_line_grid_spec(
         x={"field": "层号", "type": "quantitative", "title": None,
@@ -285,14 +392,14 @@ def _linked_region_grid(title, entries, prefix, pct=False, reference=None):
            "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"}},
         y=y, colors=colors, dashes=dashes,
         legend_groups=list(groups.values()),
-        panel_order=[REGION_LABELS[r] for r in REGIONS],
+        panel_order=list(panels.values()),
         panel_width=panel_width, panel_height=panel_height,
         y_references=() if reference is None else (reference,),
         tooltip=[
             {"field": "区域"}, {"field": "序列"}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".1~%" if pct else ".4g"},
         ],
-        description=f"横轴为层号，纵轴为{title}（{prefix}），四区共用图例与层号高亮",
+        description=f"横轴为层号，纵轴为{title}（{metric}），四区共用图例与层号高亮",
     )
     # 较宽的纵轴标签会扩展 SVG 的留白，避免背景遮住卡片右边框。
     spec["background"] = "transparent"
@@ -304,54 +411,59 @@ def _l0_regions(entry):
 
 
 def _overview(entries):
-    with dashboard_section("实验摘要", caption="L0 的四项依次为系统区、证据区、干扰区和问题区。破折号表示无有效观测。"):
+    with dashboard_section("实验摘要", caption="L0 四区顺序：sys / ev / di / ques；“—” 表示无有效观测。"):
+        l0_fields = ("norm_ratio_vs_vocab", "subspace_cos_mean_vs_vocab")
         table = []
         for entry in entries:
             peak = entry["max_ques_h_norm_ratio"]
             regions = _l0_regions(entry).values()
             table.append({
-                "运行": entry["run"], "条件": _condition_label(entry["option"]), "题数": entry["samples"],
-                "末层 H 异题余弦": entry["final_hidden_pair_cosine"], "有效题对": entry["final_hidden_pairs"],
-                "峰值问题区 H 模长比": f"L{peak['layer']} · {peak['value']:.4g}" if peak else "—",
-                "词表平均模长": entry["vocab_norm"],
-                "L0 四区模长比": " / ".join(_fmt(r["norm_ratio_vs_vocab"]) if r else "—" for r in regions),
-                "L0 四区主夹角 (°)": " / ".join(
-                    _fmt(r["subspace_angle_mean_vs_vocab"]) if r else "—" for r in regions
-                ),
+                "运行": entry["run_label"], "条件": _condition_label(entry["option"]),
+                "题数": entry["samples"],
+                "final_hidden_pair_cosine": entry["final_hidden_pair_cosine"],
+                "final_hidden_pairs": entry["final_hidden_pairs"],
+                "max_ques_h_norm_ratio": f"L{peak['layer']} · {peak['value']:.4g}" if peak else "—",
+                "vocab_baseline.mean_norm": entry["vocab_norm"],
+                **{field: " / ".join(_fmt(r[field]) if r else "—" for r in regions)
+                   for field in l0_fields},
             })
-        st.dataframe(table, hide_index=True, width="stretch")
+        st.dataframe(table, hide_index=True, width="stretch", column_config={
+            "运行": st.column_config.TextColumn(pinned=True),
+            "条件": st.column_config.TextColumn(help="干扰会话数与输入变体 · condition"),
+            "题数": st.column_config.NumberColumn(help="当前题群的题数 · samples"),
+            **_metric_columns((
+                "final_hidden_pair_cosine", "final_hidden_pairs", "max_ques_h_norm_ratio",
+                "vocab_baseline.mean_norm", *l0_fields,
+            ), text_fields=("max_ques_h_norm_ratio", *l0_fields), int_fields=("final_hidden_pairs",)),
+        })
     with dashboard_section("四区 H 输入几何"):
         left, right = st.columns(2)
         with left:
-            _chart("L0 相对词表的模长比", entries, {"norm_ratio_vs_vocab": ""},
-                   x="区域", bars=_l0_regions, reference=1.0)
+            _chart(entries, "norm_ratio_vs_vocab", x="区域", bars=_l0_regions, reference=1.0)
         with right:
-            _chart("L0 与词表的平均主夹角 (°)", entries, {"subspace_angle_mean_vs_vocab": ""},
-                   x="区域", bars=_l0_regions)
-        st.markdown("**各层输入与 L0 同位置的平均余弦**")
-        _linked_region_grid("各层输入与 L0 的平均余弦", entries, "cos_to_l0", reference=0)
+            _chart(entries, "subspace_cos_mean_vs_vocab", x="区域", bars=_l0_regions,
+                   caption="前 16 维中心化主子空间平均主夹角余弦；0 = 正交，1 = 重合。")
+        short, name = REGION_METRICS["cos_to_l0"]
+        st.markdown(f"**{name} {short}**")
+        _linked_region_grid(entries, "cos_to_l0", reference=0)
     with dashboard_section(
-        "问题区 H 动力学",
-        caption="H 指问题区（question_suffix）各层残差流，非注意力 Query（Q）。"
-                "相对指标均以同题 D=0 full 为基准，先逐题计算再跨题平均。",
+        "问题区 H 残差流动力学",
+        caption="相对指标以同题 D=0 full 为基准，逐题计算后跨题平均。",
     ):
         left, right = st.columns(2)
         with left:
-            _chart("问题区 H 方向余弦（相对 D=0）", entries, {"ques_h_cosine_vs_d0": ""},
-                   reference=1.0, caption="cos(H_in, H_in,0)")
+            _chart(entries, "ques_h_cosine_vs_d0", reference=1.0, caption="cos(H_in, H_in,0)")
         with right:
-            _chart("问题区 H 模长比（相对 D=0）", entries, {"ques_h_norm_ratio_vs_d0": ""},
-                   reference=1.0, caption="‖H_in‖ / ‖H_in,0‖")
+            _chart(entries, "ques_h_norm_ratio_vs_d0", reference=1.0, caption="‖H_in‖ / ‖H_in,0‖")
         left, right = st.columns(2)
         with left:
-            _chart("问题区 Attn / MLP 写入方向余弦（相对 D=0）", entries,
-                   {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
-                   reference=1.0, caption="cos(ΔH, ΔH₀)，不受前面累积模长稀释")
+            _chart(entries, "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
+                   title="问题区 Attn / MLP 写入方向余弦（相对 D=0）",
+                   reference=1.0, caption="cos(ΔH, ΔH_0)", legend_labels=("Attn", "MLP"))
         with right:
-            _chart("问题区 Attn / MLP 写入模长比（相对 D=0）", entries,
-                   {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn",
-                    "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
-                   reference=1.0, caption="‖ΔH‖ / ‖ΔH₀‖（=1 表示输出大小与 D=0 相同）")
+            _chart(entries, "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
+                   title="问题区 Attn / MLP 写入模长比（相对 D=0）",
+                   reference=1.0, caption="‖ΔH‖ / ‖ΔH_0‖", legend_labels=("Attn", "MLP"))
         pair_entries = []
         max_layer = 0
         for entry in entries:
@@ -362,12 +474,12 @@ def _overview(entries):
             if layers and layers[-1]["layer"] == depth - 1 and final is not None:
                 layers.append({"layer": depth, "ques_h_last_pair_cosine": final})
             pair_entries.append({**entry, "layers": layers})
-        _chart("逐层末位 H 异题余弦", pair_entries, {"ques_h_last_pair_cosine": ""},
-               caption=f"L0–L{max_layer} 为各层 input_layernorm 后的末位 H；"
-                       "末点为最终 norm 后输出（即汇总表末层 H 异题余弦）。")
+        _chart(pair_entries, "ques_h_last_pair_cosine", reference=0,
+               caption=f"L0–L{max_layer} 为各层 input_layernorm 后的末位 H。"
+                       "末点为最终 norm 后输出（即汇总表 final_h_last_pair_cos）。")
         with st.expander("问题区 H 平均模长（绝对尺度参考）", expanded=False):
             log = st.checkbox("问题区 H 模长使用对数纵轴")
-            _chart("问题区 H 平均模长", entries, {"ques_h_norm": ""}, log=log)
+            _chart(entries, "ques_h_norm", log=log)
 
 
 def _paired(data, runs, cohort, layer_range):
@@ -397,48 +509,53 @@ def _paired(data, runs, cohort, layer_range):
 
     left, right = st.columns(2)
     with left:
-        _chart("有效打分差值 Δeff", entries,
-               {"eff_evidence_soft": "Δ证据区", "eff_distractor_soft": "Δ干扰区",
-                "core_minus_di_eff": "Δ(证据区−干扰区)"}, reference=0)
+        _chart(entries, "ev_eff", "di_eff", "ev_minus_di_eff",
+               title="有效打分差值", delta=True, reference=0,
+               legend_labels=("Δev_eff", "Δdi_eff", "Δ(ev−di)"))
     with right:
-        _chart("注意力质量差值 Δmass", entries,
-               {"mass_evidence_soft": "Δ证据区", "mass_distractor_soft": "Δ干扰区"}, reference=0)
+        _chart(entries, "ev_mass", "di_mass", title="注意力质量差值", delta=True, pct=True,
+               reference=0, legend_labels=("Δev_mass", "Δdi_mass"))
     left, right = st.columns(2)
     with left:
-        _chart("全序列投影模长差值 Δpost_o_norm_all", entries, {"post_o_norm_all": ""}, reference=0)
+        _chart(entries, "post_o_norm_all", delta=True, reference=0)
     with right:
-        _chart("干扰区 Top-10 质量占比差值 Δc10", entries, {"c10": ""}, reference=0)
+        _chart(entries, "di_c10", delta=True, pct=True, reference=0)
+    fields = [
+        *(f"{REGION_PREFIX[r]}_{metric}" for metric in ("eff", "mass") for r in REGIONS),
+        "ev_minus_di_eff", "post_o_norm_all", "di_c10",
+    ]
     table = [
-        {"运行": e["run"], "配对数": e["samples"], "层切片": name,
-         **{f"{label} Δeff": row[f"eff_{r}"] for r, label in REGION_LABELS.items()},
-         **{f"{label} Δmass": row[f"mass_{r}"] for r, label in REGION_LABELS.items()},
-         "Δ(证据区−干扰区) eff": row["core_minus_di_eff"], "Δ全序列投影模长": row["post_o_norm_all"],
-         "ΔTop-10 占比": row["c10"]}
+        {"运行": e["label"], "配对数": e["samples"], "层切片": name,
+         **{field: row[field] for field in fields}}
         for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
     ]
-    st.dataframe(table, hide_index=True, width="stretch")
+    st.dataframe(table, hide_index=True, width="stretch", column_config={
+        "运行": st.column_config.TextColumn(pinned=True),
+        "配对数": st.column_config.NumberColumn(help="两条件下的同题配对数 · samples"),
+        "层切片": st.column_config.TextColumn(help="切片内各层等权平均 · slices"),
+        **_metric_columns(fields, delta=True,
+                          pct_fields=(*(f"{REGION_PREFIX[r]}_mass" for r in REGIONS), "di_c10")),
+    })
 
 
 def _macro(entries, data, runs, cohort, layer_range):
     with dashboard_section("四区注意力分配与 RoPE 前 K 几何"):
-        title = st.radio("四区指标", list(MACRO_METRICS), horizontal=True, label_visibility="collapsed")
-        metric = MACRO_METRICS[title]
+        metric = st.radio("四区指标", list(MACRO_METRICS), format_func=lambda k: MACRO_METRICS[k][1],
+                          horizontal=True, label_visibility="collapsed")
         if metric in ("eff", "jensen_gap"):
             st.caption("有效打分以区域总位置数归一化，Jensen 差距仅计入可见位置。")
         _linked_region_grid(
-            title, entries, metric, pct=metric in ("mass", "k_pre_rope_p_global"),
+            entries, metric, pct=metric in ("mass", "k_pre_rope_p_global"),
             reference=0 if metric in ("eff", "mean_logit", "jensen_gap") else None,
         )
-    with dashboard_section("干扰区样本外偏置对照与 K 均值方向"):
+    with dashboard_section("干扰区样本外偏置对照与 K 均值方向",
+                           caption="两组打分均对比原始值与仅保留对侧折 K 均值的偏置估计。"):
         left, right = st.columns(2)
         with left:
-            _chart("干扰区有效打分", entries,
-                   {"eff_distractor_soft": "原始", "di_eff_bias_only": "仅偏置"})
+            _chart(entries, "di_eff", "di_eff_bias_only", legend_labels=("raw", "bias"))
         with right:
-            _chart("干扰区平均 logit", entries,
-                   {"mean_logit_distractor_soft": "原始", "mean_logit_bias_only": "仅偏置"})
-        _chart("RoPE 前干扰区 K 均值与 text 的余弦", entries,
-               {"k_pre_rope_mean_cos_vs_text": ""}, reference=1.0)
+            _chart(entries, "di_mean_logit", "di_mean_logit_bias_only", legend_labels=("raw", "bias"))
+        _chart(entries, "di_k_pre_rope_mean_cos_vs_text", reference=1.0)
     with dashboard_section("同题配对差值"):
         _paired(data, runs, cohort, layer_range)
 
@@ -480,7 +597,9 @@ def _phase(entries, layer_range):
          "phase_exposure": row["phase_exposure"][slot]}
         for slot, value in enumerate(row["phase_lift"]) if value is not None
     ]
-    st.markdown(f"**L{layer} 各槽位相位比值（质量 / 可见曝光）**")
+    short, name = METRIC_SPECS["phase_lift"]
+    st.markdown(f"**L{layer} 各槽位{name} {short}**")
+    st.caption("累计注意力质量 / 可见曝光，均匀分布基准为 1。")
     render_vega_chart(slots, {
         "description": f"L{layer} 横轴为周期内槽位 phase_slot，纵轴为 phase_lift，均匀分布基准为 1",
         "height": 260,
@@ -499,56 +618,72 @@ def _phase(entries, layer_range):
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     })
     st.markdown(f"**L{layer} 相位比值最高的 10 个槽位**")
-    table = [
-        {"槽位": s["phase_slot"], "相位比值": s["phase_lift"],
-         "质量": s["phase_mass"], "可见曝光": s["phase_exposure"]}
-        for s in sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10]
-    ]
-    st.dataframe(table, hide_index=True, width="stretch")
+    table = sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10]
+    st.dataframe(table, hide_index=True, width="stretch", column_config={
+        "phase_slot": st.column_config.NumberColumn(
+            "槽位", pinned=True, help="周期内槽位编号 · phase_lift 数组下标",
+        ),
+        "phase_lift": st.column_config.NumberColumn(
+            short, format="%.4g", help="相位比值（累计注意力质量 / 可见曝光） · phase_lift",
+        ),
+        **_metric_columns(("phase_mass", "phase_exposure")),
+    })
 
 
 def _micro(entries, layer_range):
     with dashboard_section("干扰区注意力集中度（按干扰区质量加权）"):
         left, right = st.columns(2)
         with left:
-            _chart("Top-10 质量占比 C10", entries, {"c10": ""}, pct=True)
+            _chart(entries, "di_c10", pct=True)
         with right:
-            _chart("有效位置比例 r_eff", entries, {"r_eff": ""}, pct=True)
-    with dashboard_section("Top-10 位置归因"):
+            _chart(entries, "di_r_eff", pct=True, caption="exp(熵) / 可见位置数。")
+    with dashboard_section("干扰区 Top-10 位置归因"):
         left, right = st.columns(2)
         with left:
-            _chart("Top-10 偏置与残差增量（相对均值）", entries,
-                   {"top10_bias_lift": "偏置", "top10_residual_lift": "残差"}, reference=0)
+            _chart(entries, "di_top10_bias_lift", "di_top10_residual_lift",
+                   title="Top-10 偏置与残差增量", reference=0,
+                   caption="Top-10 均值 − 干扰区可见位置均值。", legend_labels=("bias", "res"))
         with right:
-            _chart("跨头 Top-10 Jaccard 重合度", entries, {"top10_head_jaccard": ""}, pct=True)
+            _chart(entries, "di_top10_head_jaccard", pct=True)
         left, right = st.columns(2)
         with left:
-            _chart("Top-10 会话边界命中率", entries, {"top10_session_boundary_rate": ""}, pct=True)
+            _chart(entries, "di_top10_session_boundary_rate", pct=True)
         with right:
-            _chart("Top-10 相对问题区末位距离 (T − j) · token", entries, {"top10_mean_rel_distance": ""})
+            _chart(entries, "di_top10_mean_rel_distance", caption="从问题区末位向前计算 T − j，单位为 token。")
     with dashboard_section("周期槽位相位分布"):
         _phase(entries, layer_range)
 
 
 def _residual(entries):
     with dashboard_section("四区 V 原始偏置比"):
-        _linked_region_grid("原始 V 偏置比", entries, "v_r_bias_raw", pct=True)
-        _chart("干扰区 V 偏置比与双折样本外去均值对照", entries,
-               {"v_r_bias_raw_distractor_soft": "原始", "v_r_bias_debias_mean": "去均值"}, pct=True)
+        _linked_region_grid(entries, "v_r_bias_raw", pct=True)
+        _chart(entries, "di_v_r_bias_raw", "di_v_r_bias_debias_mean", title="干扰区 V 偏置比",
+               pct=True, caption="对比原始值与双折样本外去均值后的偏置比。", legend_labels=("raw", "debias"))
     with dashboard_section("四区 O 投影输出", caption="四区共用全序列归一化权重。全序列模长由四区向量相加后投影得到。"):
-        _linked_region_grid("输出投影模长", entries, "post_o_norm")
+        _linked_region_grid(entries, "post_o_norm")
         log = st.checkbox("全序列投影模长使用对数纵轴")
-        _chart("全序列投影模长", entries, {"post_o_norm_all": ""}, log=log)
+        _chart(entries, "post_o_norm_all", log=log)
     with dashboard_section("V / O 层切片汇总"):
+        pct_fields = (
+            *(f"{REGION_PREFIX[r]}_v_r_bias_raw" for r in REGIONS),
+            "di_v_r_bias_debias_mean",
+        )
+        fields = [
+            *pct_fields,
+            *(f"{REGION_PREFIX[r]}_post_o_norm" for r in REGIONS),
+            "post_o_norm_all",
+        ]
         table = [
-            {"运行": e["run"], "条件": _condition_label(e["option"]), "层切片": name,
-             **{f"{label} V 偏置": row[f"v_r_bias_raw_{r}"] for r, label in REGION_LABELS.items()},
-             "干扰区 V 去均值": row["v_r_bias_debias_mean"],
-             **{f"{label}投影模长": row[f"post_o_norm_{r}"] for r, label in REGION_LABELS.items()},
-             "全序列投影模长": row["post_o_norm_all"]}
+            {"运行": e["run_label"], "条件": _condition_label(e["option"]), "层切片": name,
+             **{field: row[field] for field in fields}}
             for e in entries for name in SLICE_NAMES if (row := e["slices"][name]) is not None
         ]
-        st.dataframe(table, hide_index=True, width="stretch")
+        st.dataframe(table, hide_index=True, width="stretch", column_config={
+            "运行": st.column_config.TextColumn(pinned=True),
+            "条件": st.column_config.TextColumn(help="干扰会话数与输入变体 · condition"),
+            "层切片": st.column_config.TextColumn(help="切片内各层等权平均 · slices"),
+            **_metric_columns(fields, pct_fields=pct_fields),
+        })
 
 
 def main(argv=None):
@@ -623,10 +758,12 @@ def main(argv=None):
             st.caption("仅 L0")
     for entry in entries:
         label = _condition_label(entry["option"])
-        entry["label"] = f"{labels[entry['run']]} · {label}" if len(runs) > 1 else label
+        entry["run_label"] = labels[entry["run"]]
+        entry["label"] = f"{entry['run_label']} · {label}" if len(runs) > 1 else label
         entry["layers"] = entry["layers"][layer_range[0]:layer_range[1] + 1]
 
-    st.caption("图例支持悬停高亮和单击显隐，四区图联动高亮同一层。full 用深色实线，text 用浅色虚线，D=0 用点划线。"
+    st.caption("图例支持悬停高亮和单击显隐，四区图联动高亮同一层。同一条件下各指标同色，以线型和点型区分。"
+               "同一设置中 full 较深，text 较浅。"
                "层号范围控制逐层曲线和相位分析，固定切片和摘要表沿用完整汇总。")
     if view == VIEWS[0]:
         _overview(entries)

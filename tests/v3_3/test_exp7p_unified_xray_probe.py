@@ -3,6 +3,7 @@
 import ast
 from contextlib import ExitStack
 from copy import deepcopy
+from itertools import pairwise
 import json
 from math import log
 from pathlib import Path
@@ -21,7 +22,7 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import probe
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import (
     dashboard, probe, run, summarize,
 )
-from test_exp2_shallow_norm_decomp import make_decoder
+from test_exp2_shallow_norm_decomp import _hls, make_decoder
 from test_exp3_soft_token_geometry import TinyGeometryBackend, assert_close, strict_json
 from test_probe import REGION_SPANS
 from test_subset import row, write_question_pool, write_rows
@@ -119,12 +120,13 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
         weights = native.attentions[i][0, :, -1]
         contributions = []
         for region, spans in REGION_SPANS.items():
+            prefix = summarize.REGION_PREFIX[region]
             pos = torch.cat([torch.arange(a, b) for a, b in spans])
             l0 = geometry["l0_hidden"][region]
             assert l0["tokens"] == len(pos)
             assert_close(l0["mean_norm"], x[pos].norm(dim=-1).mean())
-            assert_close(metrics[f"cos_to_l0_{region}"], F.cosine_similarity(h[pos], x[pos]).mean())
-            assert_close(metrics[f"mass_{region}"], weights[:, pos].sum(-1).mean())
+            assert_close(metrics[f"{prefix}_cos_to_l0"], F.cosine_similarity(h[pos], x[pos]).mean())
+            assert_close(metrics[f"{prefix}_mass"], weights[:, pos].sum(-1).mean())
             visible = pos[pos >= len(x) - window] if window else pos
             raw = layer["regions"][region]
             assert (raw["tokens"], raw["eligible_tokens"]) == (len(pos), len(visible))
@@ -133,15 +135,15 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
                 lse = logits.logsumexp(-1)
                 assert_close(raw["head_mean_logit"], logits.mean(-1))
                 assert_close(raw["head_lse"], lse)
-                assert_close(metrics[f"eff_{region}"], lse.mean() - log(len(pos)))
-                assert_close(metrics[f"mean_logit_{region}"], logits.mean())
+                assert_close(metrics[f"{prefix}_eff"], lse.mean() - log(len(pos)))
+                assert_close(metrics[f"{prefix}_mean_logit"], logits.mean())
                 gap = lse.mean() - log(len(visible)) - logits.mean()
-                assert_close(metrics[f"jensen_gap_{region}"], gap)
+                assert_close(metrics[f"{prefix}_jensen_gap"], gap)
             else:
                 assert raw["head_mean_logit"] is raw["head_lse"] is None
                 for key in ("eff", "mean_logit", "jensen_gap"):
-                    assert metrics[f"{key}_{region}"] is None
-                assert metrics[f"post_o_norm_{region}"] == 0.0
+                    assert metrics[f"{prefix}_{key}"] is None
+                assert metrics[f"{prefix}_post_o_norm"] == 0.0
 
             z = k[pos].double().transpose(0, 1)
             energy = len(pos) * z.mean(1).square().sum() / z.square().sum()
@@ -151,11 +153,11 @@ def test_four_regions_match_native_and_ques_h_deltas(kind, window):
             assert_close(geometry["k_pre_rope_erank_centered"][str(i)][region], rank)
             v = values[0, :, pos]
             bias = v.mean(1).norm(dim=-1) / v.norm(dim=-1).mean(1)
-            assert_close(metrics[f"v_r_bias_raw_{region}"], bias.mean())
+            assert_close(metrics[f"{prefix}_v_r_bias_raw"], bias.mean())
             pre = torch.einsum("ht,htd->hd", weights[:, pos], v.repeat_interleave(groups, 0))
             post = F.linear(pre.flatten(), attn.o_proj.weight)
             contributions.append(post)
-            assert_close(metrics[f"post_o_norm_{region}"], post.norm())
+            assert_close(metrics[f"{prefix}_post_o_norm"], post.norm())
         assert_close(metrics["post_o_norm_all"], torch.stack(contributions).sum(0).norm())
 
     assert geometry["final_hidden_pairs"] == 0 and geometry["final_hidden_pair_cosine"] is None
@@ -243,14 +245,14 @@ def test_zero_phase_omitted_and_chunked_advance_matches_eager():
     assert_close(result["baseline_mid"], mids[:, 9:])
 
 
-def test_degenerate_l0_has_no_principal_angle():
+def test_degenerate_l0_has_no_subspace_cos():
     _, vocab = probe.vocab_baseline(torch.eye(5))
     acc = probe.L0HiddenAccumulator(5, "cpu")
     for _ in range(2):
         acc.update(torch.ones(1, 5))
-        assert acc.summary(vocab)["subspace_angle_mean_vs_vocab"] is None
+        assert acc.summary(vocab)["subspace_cos_mean_vs_vocab"] is None
     acc.update(torch.eye(5))
-    assert_close(acc.summary(vocab)["subspace_angle_mean_vs_vocab"], 0.0)
+    assert_close(acc.summary(vocab)["subspace_cos_mean_vs_vocab"], 1.0)
 
 
 class TinyBackend(TinyGeometryBackend):
@@ -323,7 +325,8 @@ def test_oos_and_paired_summary(artifacts):
         assert stats["final_hidden_pairs"] == 3 and stats["final_hidden_pair_cosine"] is not None
         assert item["cohorts"]["guard"]["final_hidden_pair_cosine"] is None
         for layer in stats["layers"]:
-            assert all(f"{k}_{r}" in layer for k in REGIONAL for r in REGIONS)
+            assert all(f"{summarize.REGION_PREFIX[r]}_{k}" in layer
+                       for k in REGIONAL for r in REGIONS)
         if item["condition"]["distractors"] == "all":
             assert all(r["oos_excluded_sessions"] == [1] for r in rows)
             fields = ("v_r_bias_debias_mean", "head_lse_bias_only",
@@ -344,9 +347,17 @@ def test_oos_and_paired_summary(artifacts):
         "q_norm", "q_cosine_vs_d0", "q_norm_ratio_vs_d0",
         "q_attn_delta_cos_vs_d0", "q_mlp_delta_cos_vs_d0",
         "q_attn_delta_norm_ratio_vs_d0", "q_mlp_delta_norm_ratio_vs_d0",
-        "q_last_pair_cosine", "max_q_norm_ratio",
+        "q_last_pair_cosine", "max_q_norm_ratio", "subspace_angle_mean_vs_vocab",
     ):
         assert f'"{key}":' not in serialized
+    flat = json.dumps([summary["conditions"], summary["paired"]], allow_nan=False)
+    for key in (
+        "core_minus_di_eff", "mean_logit_bias_only", "v_r_bias_debias_mean",
+        "k_pre_rope_mean_cos_vs_text", "c10", "r_eff", "top10_head_jaccard", "top10_bias_lift",
+        "top10_residual_lift", "top10_session_boundary_rate", "top10_mean_rel_distance",
+        *(f"{k}_{r}" for k in REGIONAL for r in REGIONS),
+    ):
+        assert f'"{key}":' not in flat
     assert {p["contrast"] for p in summary["paired"]} == {"full_minus_text", "dall_minus_d0"}
     for pair in summary["paired"]:
         target, ref = records[pair["target"]], records[pair["baseline"]]
@@ -365,6 +376,27 @@ def test_dashboard_has_no_magic_expressions():
                 and not isinstance(n.value, (ast.Call, ast.Yield, ast.YieldFrom))]
 
 
+def test_dashboard_colors_and_labels():
+    base = {"source": "s", "distractors": "all", "variant": "full"}
+    full = dict(base, method="full_context", checkpoint="Qwen3-4B-Instruct-2507",
+                compression="full_context")
+    assert dashboard._series_color(full) == "#86ab21"
+    sdcc = dict(base, method="sdcc", checkpoint="sdcc", compression="ratio0.25")
+    assert "(4×)" in dashboard._run_labels([{"run": "run", "condition": sdcc}])["run"]
+    for method, compressions in (
+        ("lclm", ("cr4", "cr8", "cr16")),
+        ("sdcc", ("dynamic", "ratio0.25", "ratio0.125", "ratio0.0625")),
+    ):
+        colors = []
+        for comp in compressions:
+            checkpoint = f"0.6b-4b-LCLM-{comp[2:]}x" if method == "lclm" else "sdcc"
+            c = dict(base, method=method, checkpoint=checkpoint, compression=comp)
+            colors.append(_hls(dashboard._series_color(c)))
+        hues, lightness, _ = zip(*colors, strict=True)
+        assert max(hues) - min(hues) < 0.005
+        assert all(a < b for a, b in pairwise(lightness))
+
+
 def test_dashboard_views(artifacts):
     app = AppTest.from_string(
         f"from {dashboard.__name__} import main\nmain(['--input-root', {str(artifacts)!r}])"
@@ -380,3 +412,17 @@ def test_dashboard_views(artifacts):
         assert specs
         for spec in specs:
             assert spec["description"] and spec["config"]["view"]["stroke"] is None
+            assert " vs " not in spec["description"]
+            if "di_r_eff" in spec["description"] or "di_v_r_bias_raw" in spec["description"]:
+                scale = spec["layer"][0]["layer"][0]["encoding"]["y"]["scale"]
+                assert scale["zero"] is True and "domain" not in scale
+            if "Attn / MLP" in spec["description"]:
+                plot_layers = spec["layer"][0]["layer"]
+                line_enc = plot_layers[-2]["encoding"]
+                point_enc = plot_layers[-1]["encoding"]
+                color_range = line_enc["color"]["scale"]["range"]
+                dash_range = [tuple(item) for item in line_enc["strokeDash"]["scale"]["range"]]
+                shape_range = point_enc["shape"]["scale"]["range"]
+                assert len(color_range) == 4 and len(set(color_range)) == 2
+                assert len(dash_range) == 4 and len(set(dash_range)) == 4
+                assert shape_range == ["circle", "square", "circle", "square"]

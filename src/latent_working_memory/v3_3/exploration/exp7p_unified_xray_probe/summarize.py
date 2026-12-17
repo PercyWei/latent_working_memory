@@ -19,6 +19,12 @@ from . import EXPERIMENT_ARTIFACT_ROOT
 
 RECORD_COHORTS = ("answerable", "guard")
 COHORTS = {"all": "全部", "answerable": "可答题", "guard": "不可答题"}
+REGION_PREFIX = {
+    "sink_or_system": "sys",
+    "evidence_soft": "ev",
+    "distractor_soft": "di",
+    "question_suffix": "ques",
+}
 REGION_LABELS = {
     "sink_or_system": "系统区",
     "evidence_soft": "证据区",
@@ -32,9 +38,9 @@ QUES_H_METRICS = (
     "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
 )
 CONCENTRATION = (
-    "c10", "r_eff", "top10_head_jaccard",
-    "top10_bias_lift", "top10_residual_lift", "top10_session_boundary_rate",
-    "top10_mean_rel_distance",
+    "di_c10", "di_r_eff", "di_top10_head_jaccard",
+    "di_top10_bias_lift", "di_top10_residual_lift", "di_top10_session_boundary_rate",
+    "di_top10_mean_rel_distance",
 )
 
 
@@ -65,15 +71,15 @@ def _concentration(di, weights, boundaries, last):
         bias_lift = float(weights @ bias)
         residual_lift = float(weights @ (total - bias))
     return {
-        "c10": float(weights @ di["head_c10"]),
-        "r_eff": float(weights @ di["head_r_eff"]),
-        "top10_head_jaccard": numerator / denominator if denominator else None,
-        "top10_bias_lift": bias_lift,
-        "top10_residual_lift": residual_lift,
-        "top10_session_boundary_rate": float(weights @ [
+        "di_c10": float(weights @ di["head_c10"]),
+        "di_r_eff": float(weights @ di["head_r_eff"]),
+        "di_top10_head_jaccard": numerator / denominator if denominator else None,
+        "di_top10_bias_lift": bias_lift,
+        "di_top10_residual_lift": residual_lift,
+        "di_top10_session_boundary_rate": float(weights @ [
             sum(p in boundaries for p in head) / len(head) for head in positions
         ]),
-        "top10_mean_rel_distance": float(weights @ (last - np.asarray(positions)).mean(axis=1)),
+        "di_top10_mean_rel_distance": float(weights @ (last - np.asarray(positions)).mean(axis=1)),
     }
 
 
@@ -88,27 +94,28 @@ def _layer_metrics(layer, boundaries, last):
     mass = {name: np.exp(lse - lse_all) for name, lse in visible.items()}
     row = {key: layer[key] for key in (*QUES_H_METRICS, "post_o_norm_all")}
     for name in REGIONS:
+        prefix = REGION_PREFIX[name]
         region = regions[name]
         for key in ("cos_to_l0", "v_r_bias_raw", "post_o_norm"):
-            row[f"{key}_{name}"] = region[key]
-        row[f"mass_{name}"] = float(mass[name].mean()) if name in visible else 0.0
+            row[f"{prefix}_{key}"] = region[key]
+        row[f"{prefix}_mass"] = float(mass[name].mean()) if name in visible else 0.0
         eff = mean = gap = None
         if name in visible:
             lse = float(visible[name].mean())
             eff = lse - math.log(region["tokens"])
             mean = fmean(region["head_mean_logit"])
             gap = lse - math.log(region["eligible_tokens"]) - mean
-        row[f"eff_{name}"] = eff
-        row[f"mean_logit_{name}"] = mean
-        row[f"jensen_gap_{name}"] = gap
-    row["core_minus_di_eff"] = _difference(row["eff_evidence_soft"], row["eff_distractor_soft"])
+        row[f"{prefix}_eff"] = eff
+        row[f"{prefix}_mean_logit"] = mean
+        row[f"{prefix}_jensen_gap"] = gap
+    row["ev_minus_di_eff"] = _difference(row["ev_eff"], row["di_eff"])
     di = regions["distractor_soft"]
-    row["v_r_bias_debias_mean"] = di["v_r_bias_debias_mean"]
-    row.update(dict.fromkeys(("di_eff_bias_only", "mean_logit_bias_only", *CONCENTRATION)))
+    row["di_v_r_bias_debias_mean"] = di["v_r_bias_debias_mean"]
+    row.update(dict.fromkeys(("di_eff_bias_only", "di_mean_logit_bias_only", *CONCENTRATION)))
     if "distractor_soft" in visible:
         if di["head_lse_bias_only"] is not None:
             row["di_eff_bias_only"] = fmean(di["head_lse_bias_only"]) - math.log(di["tokens"])
-            row["mean_logit_bias_only"] = fmean(di["head_mean_logit_bias_only"])
+            row["di_mean_logit_bias_only"] = fmean(di["head_mean_logit_bias_only"])
         a = mass["distractor_soft"]
         if a.sum() > 0:
             row.update(_concentration(di, a / a.sum(), boundaries, last))
@@ -170,8 +177,8 @@ def _cohort(records, geometry=None, baseline=None):
             row["ques_h_last_pair_cosine"] = geometry["ques_h_last_pair_cosine"][str(i)]
             for key in ("k_pre_rope_p_global", "k_pre_rope_erank_centered"):
                 for region in REGIONS:
-                    row[f"{key}_{region}"] = geometry[key][str(i)][region]
-            row["k_pre_rope_mean_cos_vs_text"] = geometry["k_pre_rope_mean_cos_vs_text"][str(i)]
+                    row[f"{REGION_PREFIX[region]}_{key}"] = geometry[key][str(i)][region]
+            row["di_k_pre_rope_mean_cos_vs_text"] = geometry["k_pre_rope_mean_cos_vs_text"][str(i)]
         means.append(row)
     groups = (means[:1], means[1:2], means[2:3], means[4:7] if len(means) >= 7 else [],
               means[7:8], means[8:])
@@ -250,9 +257,9 @@ def _phase_peak(layers):
 
 
 def _geometry_report(lines, geometry):
-    _table(lines, ["L0 区域", "token 数", "平均模长", "相对词表模长比", "平均主夹角（°）"],
+    _table(lines, ["L0 区域", "token 数", "平均模长", "相对词表模长比", "子空间平均主夹角余弦"],
            ([label, row["tokens"], _fmt(row["mean_norm"]), _fmt(row["norm_ratio_vs_vocab"]),
-             _fmt(row["subspace_angle_mean_vs_vocab"])]
+             _fmt(row["subspace_cos_mean_vs_vocab"])]
             for name, label in REGION_LABELS.items() if (row := geometry["l0_hidden"][name])))
     phase = geometry["distractor_phase_lift"]
     peak = _phase_peak(phase["layers"])
@@ -308,18 +315,18 @@ def _report(summary):
                     for label, row in slices))
             _table(lines, ["层", "区域", "与 L0 余弦", "K 均值能量占比", "K 中心有效秩",
                            "质量", "eff", "平均 logit", "Jensen 差距", "V 偏置比", "投影模长"],
-                   ([label, region, *[_fmt(row[f"{k}_{r}"]) for k in (
+                   ([label, region, *[_fmt(row[f"{REGION_PREFIX[r]}_{k}"]) for k in (
                        "cos_to_l0", "k_pre_rope_p_global", "k_pre_rope_erank_centered",
                        "mass", "eff", "mean_logit", "jensen_gap", "v_r_bias_raw", "post_o_norm",
                    )]] for label, row in slices for r, region in REGION_LABELS.items()))
-            if any(row["v_r_bias_raw_distractor_soft"] is not None for _, row in slices):
+            if any(row["di_v_r_bias_raw"] is not None for _, row in slices):
                 _table(lines, ["层", "证据区减干扰区 eff", "干扰区 K 均值与 text 余弦",
                                "仅偏置 eff", "仅偏置平均 logit", "干扰区 V 去偏比"],
                        ([label, *[_fmt(row[k]) for k in (
-                           "core_minus_di_eff", "k_pre_rope_mean_cos_vs_text", "di_eff_bias_only",
-                           "mean_logit_bias_only", "v_r_bias_debias_mean",
+                           "ev_minus_di_eff", "di_k_pre_rope_mean_cos_vs_text", "di_eff_bias_only",
+                           "di_mean_logit_bias_only", "di_v_r_bias_debias_mean",
                        )]] for label, row in slices))
-            if any(row["c10"] is not None for _, row in slices):
+            if any(row["di_c10"] is not None for _, row in slices):
                 _table(lines, ["层", "C10", "有效比例", "Jaccard", "偏置增量", "残差增量",
                                "边界率", "距离"],
                        ([label, *[_fmt(row[k]) for k in CONCENTRATION]] for label, row in slices))
@@ -334,9 +341,8 @@ def _report(summary):
                        "Δ证据区质量", "Δ干扰区质量", "Δ证据区 eff", "Δ干扰区 eff",
                        "Δ全序列投影模长", "ΔC10"],
                ([COHORTS[name], stats["samples"], label,
-                 *[_fmt(row[k]) for k in ("ques_h_norm", "ques_h_cosine_vs_d0", "mass_evidence_soft",
-                                          "mass_distractor_soft", "eff_evidence_soft",
-                                          "eff_distractor_soft", "post_o_norm_all", "c10")]]
+                 *[_fmt(row[k]) for k in ("ques_h_norm", "ques_h_cosine_vs_d0", "ev_mass",
+                                          "di_mass", "ev_eff", "di_eff", "post_o_norm_all", "di_c10")]]
                 for name, stats in pair["cohorts"].items()
                 for label, row in stats["slices"].items() if row is not None))
 

@@ -2,7 +2,7 @@
 
 创建时间：20261216 16:38:51 Asia/Shanghai
 
-最后修订时间：20261217 12:16:40 Asia/Shanghai
+最后修订时间：20261217 18:34:29 Asia/Shanghai
 
 exp7p 在 LongMemEval 的同一批题上做单步前向，观察干扰会话如何改变问题表征和末位注意力。采集、汇总、看板都使用本实验的产物，无需生成回答或运行行为评测。
 
@@ -51,21 +51,23 @@ src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dash
 
 ## 指标口径
 
-四区的共享标识依次为 `sink_or_system`、`evidence_soft`、`distractor_soft`、`question_suffix`。下表中的区域指标在逐层汇总中带区域后缀。以问题区末位的 `Q_T` 为查询，滑窗仅限制可见位置。空区或完全遮蔽区的注意力质量和投影模长为 0，未定义的打分和几何量记为 `null`。
+四区的共享标识 `sink_or_system`、`evidence_soft`、`distractor_soft`、`question_suffix` 分别对应 `sys`、`ev`、`di`、`ques`。下表省略四区通用指标的区域前缀，汇总时写作 `di_mass`、`ev_k_pre_rope_erank_centered` 等。
+
+以问题区末位的 `Q_T` 为查询，滑窗仅限制可见位置。空区或完全遮蔽区的注意力质量和投影模长为 0，未定义的打分和几何量记为 `null`。
 
 | 对象 | 指标与计算方式 |
 |---|---|
-| H | L0 统计各区 token 数、平均模长、相对词表模长比与中心化主子空间平均夹角（度）。子空间维数取 16 与隐层宽度的较小值。样本不足两个或中心能量不超过原能量的 1e-12 时夹角留空。`cos_to_l0` 逐位置比较当前层输入与 L0 后取均值。 |
-| K 几何 | 在旋转位置编码（RoPE）之前统计各区均值能量占比 `k_pre_rope_p_global` 和中心协方差谱熵的指数 `k_pre_rope_erank_centered`。Qwen3 在 K 归一化后取值。`k_pre_rope_mean_cos_vs_text` 比较同 D 的 full 与 text 干扰区 K 均值方向。 |
-| A | `mass` 为各头分给该区的注意力质量均值。`eff` 为头均 log-sum-exp（LSE）减区域总长度的自然对数。`mean_logit` 只计可见位置。`jensen_gap` 为头均 LSE 减可见长度的自然对数，再减可见平均 logit。`core_minus_di_eff` 为证据区减干扰区的 eff。 |
+| H | L0 统计各区 token 数、平均模长、相对词表模长比与中心化主子空间平均主夹角余弦（前 16 个主夹角余弦均值，0 表示正交，1 表示重合）。子空间维数取 16 与隐层宽度的较小值。样本不足两个或中心能量不超过原能量的 1e-12 时余弦留空。`cos_to_l0` 逐位置比较当前层输入与 L0 后取均值。 |
+| K 几何 | 在旋转位置编码（RoPE）之前统计各区均值能量占比 `k_pre_rope_p_global` 和中心协方差谱熵的指数 `k_pre_rope_erank_centered`。Qwen3 在 K 归一化后取值。`di_k_pre_rope_mean_cos_vs_text` 比较同 D 的 full 与 text 干扰区 K 均值方向。 |
+| A | `mass` 为各头分给该区的注意力质量均值。`eff` 为头均 log-sum-exp（LSE）减区域总长度的自然对数。`mean_logit` 只计可见位置。`jensen_gap` 为头均 LSE 减可见长度的自然对数，再减可见平均 logit。`ev_minus_di_eff` 为证据区减干扰区的 eff。 |
 | V/O | `v_r_bias_raw` 在区域全部位置上逐 KV 头计算均值向量模长与平均模长之比，再对头平均。`post_o_norm` 使用全序列归一化的权重对该区 V 加权，拼接各头后经去偏置的 `o_proj` 取 L2 模长。`post_o_norm_all` 先求四区向量和，再与四区向量一同批量投影。 |
 
 ### 干扰区归因
 
 D=all 使用双折样本外估计（OOS）。同源题及其 `_abs` 题进入同一折，分题群平衡其余题。拟合时排除与对侧折任一会话内容相同的干扰会话，读出时保留全部位置。full 与 text 分别拟合。对侧折无有效样本时 OOS 项留空。
 
-- 用对侧折的 RoPE 前 K 均值在各可见位置重新旋转打分，得到 `di_eff_bias_only`、`mean_logit_bias_only` 和原 Top-10 位置的偏置分数。`v_r_bias_debias_mean` 从本题 V 均值中扣除沿对侧折均值方向的投影，分母沿用原始平均模长。
-- 七项微观指标为 Top-10 质量占比 `c10`、有效位置占比 `r_eff`、头间集合交并比 `top10_head_jaccard`、相对可见均值的偏置和残差增量 `top10_bias_lift`、`top10_residual_lift`、会话首末位置命中率 `top10_session_boundary_rate` 和平均距离 T−j（token）`top10_mean_rel_distance`。各头按干扰区质量加权，头对按质量乘积加权。
+- 用对侧折的 RoPE 前 K 均值在各可见位置重新旋转打分，得到 `di_eff_bias_only`、`di_mean_logit_bias_only` 和原 Top-10 位置的偏置分数。`di_v_r_bias_debias_mean` 从本题 V 均值中扣除沿对侧折均值方向的投影，分母沿用原始平均模长。
+- 七项微观指标为 Top-10 质量占比 `di_c10`、有效位置占比 `di_r_eff`、头间集合交并比 `di_top10_head_jaccard`、相对可见均值的偏置和残差增量 `di_top10_bias_lift`、`di_top10_residual_lift`、会话首末位置命中率 `di_top10_session_boundary_rate` 和平均距离 T−j（token）`di_top10_mean_rel_distance`。各头按干扰区质量加权，头对按质量乘积加权。
 - 对有固定周期的槽位，`distractor_phase_lift` 记录各相位的累计注意力质量与可见曝光之比，均匀分布基准为 1。
 
 ### 问题区 H 动力学与末层坍缩
@@ -90,9 +92,11 @@ D=all 使用双折样本外估计（OOS）。同源题及其 `_abs` 题进入同
 | 路径 | 内容 |
 |---|---|
 | `plan.json`、`done.json` | 配置、题号、题群、折分配与重合会话，完成后的题数、条件数、记录数和耗时 |
-| `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置与逐题记录。区域、会话使用绝对位置的左闭右开区间。各层保存四区头统计、问题区 H 平均模长、层输入与 Attn/MLP 写入的方向余弦和模长比、全序列投影模长。基准隐态和末位向量不写入逐题记录 |
+| `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置与逐题记录。区域、会话使用绝对位置的左闭右开区间。四区统计按共享标识嵌套在 `layers[i].regions[name]` 下。各层另存问题区 H 平均模长、层输入与 Attn/MLP 写入的方向余弦和模长比、全序列投影模长。基准隐态和末位向量不写入逐题记录 |
 | `geometry.json` | 词表基线、分条件与题群的 L0 和 K 几何、相位、按层号索引的末位 H 异题余弦 `ques_h_last_pair_cosine`，以及最终归一化输出的异题余弦 `final_hidden_pair_cosine`、有效题对数 `final_hidden_pairs` 与零向量数 `zero_final_hidden_states` |
 | `<output-root>/report/summary.json`、`report/report.md` | 已完成运行的逐层汇总、层切片和同题差值，另列未完成运行 |
+
+`report/summary.json` 在 `geometry[run]` 下原样保留 `geometry.json` 的嵌套结构。`conditions` 和 `paired` 中各题群的逐层结果 `layers` 与层切片 `slices` 使用扁平字段，区域指标统一为 `<区域缩写>_<精确指标>`。例如几何统计中的 `k_pre_rope_mean_cos_vs_text` 在条件汇总中写作 `di_k_pre_rope_mean_cos_vs_text`。看板使用的英文短名仅用于展示。
 
 汇总分全部题、可答题、不可答题。逐题指标按有效题等权，L0 和 K 几何合并 token 统计后计算。配对按同一运行和题号计算 D=all 的 `full_minus_text` 与 full 的 `dall_minus_d0`，只有双方均有定义的值参与差分。
 
