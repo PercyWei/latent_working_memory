@@ -2,7 +2,7 @@
 
 创建时间：20261216 17:29:59 Asia/Shanghai
 
-最后修订时间：20261216 20:29:24 Asia/Shanghai
+最后修订时间：20261217 12:12:22 Asia/Shanghai
 
 每个主题使用独立的 `tmp/<主题>/` 目录。`spec.py` 定义设置和统计口径，`prepare.py`
 离线准备数据，`dashboard.py` 仅读取预计算结果，`scripts/dashboard.sh` 从仓库根目录启动。
@@ -55,6 +55,78 @@ src/latent_working_memory/v3_3/exploration/tmp/downstream_dynamics/scripts/dashb
 
 可用 `--input-path` 和 `--output-dir` 指定输入文件和输出目录，`--cohort` 选择
 `answerable`、`guard` 或 `all`，`--dpi` 调整清晰度，`--no-supplement` 仅导出主图。
+
+## upstream_mechanisms · 上游表示机理与成因分析
+
+在仓库根目录执行以下命令，直接读取本地
+`artifacts/v3-3/exploration/exp7_unified_xray_probe/report/summary.json`，
+并在存在同目录各设置逐题 `s_dall_full/records.jsonl`（可用 `--exp7-root` 指定）时自动提取
+`L0` 干扰区 Top-10 排名占比与位置/距离分布，在存在
+`artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/l0_attn_hist.jsonl`
+（可用 `--l0-hist-root` 指定）时自动合入 `L0` 全量 token 注意力分布，将各设置实际有记录的题群写入
+`artifacts/v3-3/exploration/tmp/upstream_mechanisms/dashboard_data.json`。
+可用 `--summary-path`、`--output-path`、`--exp7-root` 和 `--l0-hist-root` 指定输入与输出。
+
+```bash
+.venv/bin/python -m latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.prepare
+```
+
+看板仅读取预计算文件，默认展示可答题。启动命令末尾可追加 `--input-path <文件路径>`。
+
+```bash
+src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashboard.sh
+```
+
+前三个视图依次对照浅层触发路径、全层 RoPE 前 Key 分布和同题反事实；其中视图 1 的「L0 干扰区尖峰分布与归因」联合展示 Top-10 排名注意力占比（可切单秩/累计）、偏置与残差贡献拆解（可切柱状拆解/二维象限）以及 Top-10 命中位置分布（可切相对位置/距末位距离），并在合入补采数据时展示「L0 干扰区全量 token 注意力分布」双图联动板块（上方跨设置汇总柱状图、下方聚焦设置逐题散点，支持绝对占比 `p` / 相对均匀倍率 `N·p`、三种纵轴与粗/细桶切换，无数据时自动隐藏）。看板与预计算数据统一遵循 `<区域>_<指标>` 命名规范（区域简写：`di` 为干扰区、`ev` 为证据区、`q` 为问题区），层区间保留两侧 `L`（如 `L0–L6`、`L1–L6`、`L22–L29`）。层窗口仅对窗口内有效层取均值，缺失值留空。有效秩（`di_k_erank` / `ev_k_erank`）与均值能量比（`di_k_p_global` / `ev_k_p_global`）可切换干扰区和证据区，Key 均值与 text 的余弦（`di_k_cos`）只在干扰区定义。反事实保留证据区，将干扰区替换为等长纯文本，图中差值按 `text − full` 计算，无配对的设置仅在表中保留已有数值。
+
+第 4 个视图按当前题群和设置在内存中预览两张复合图，可选 180 或 300 DPI。
+点击「导出 PNG + SVG 到 artifacts」后写入
+`artifacts/v3-3/exploration/tmp/upstream_mechanisms/figures/`，同名文件会被覆盖。
+也可直接运行以下命令导出可答题的全部设置。
+
+```bash
+.venv/bin/python -m latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.figures \
+  --cohort answerable --dpi 300
+```
+
+可用 `--input-path` 和 `--output-dir` 指定输入文件和输出目录，
+`--cohort` 可选 `answerable`、`guard` 或 `all`。
+
+### 可选：补采 L0 干扰区全量 token 注意力分布
+
+`collect_l0_hist.py` 在 GPU 服务器上复用各 `exp7` 运行目录下的 `plan.json`，仅计算 `D=all full` 第 0 层的末位查询与可见 Key 打分（跳过 `L1–L35`、V/O/MLP、`D=0` 与 `D=all text`），默认输出至 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/<run_relpath>/l0_attn_hist.jsonl`。服务器路径与 `plan.json` 不同时，可用 `--model-path`、`--checkpoint`、`--benchmark-data`、`--alignment` 覆盖。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1 TOKENIZERS_PARALLELISM=false
+export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+mod=latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.collect_l0_hist
+exp7=artifacts/v3-3/exploration/exp7_unified_xray_probe/longmemeval
+
+# 1. 原生纯文本基线
+.venv/bin/python -u -m "$mod" --run-dir "$exp7/full_context/Qwen3-4B-Instruct-2507/full_context_s"
+
+# 2. LCLM 4× / 8× / 16×
+for cr in 4 8 16; do
+  ~/envs/lclm/bin/python -u -m "$mod" --run-dir "$exp7/lclm/0.6b-4b-LCLM-${cr}x/cr${cr}_s"
+done
+
+# 3. ICAE 4×
+~/envs/icae-v2/bin/python -u -m "$mod" --run-dir "$exp7/icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4/cr4_s"
+
+# 4. SDCC 16× / 8× / 4× / dynamic
+sdcc_ckpt="ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
+for tag in ratio0.0625_s ratio0.125_s ratio0.25_s dynamic_s; do
+  ~/envs/sdcc/bin/python -u -m "$mod" --run-dir "$exp7/sdcc/$sdcc_ckpt/$tag"
+done
+```
+
+将服务器生成的 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/l0_hist/` 同步回本地同一相对路径后，在本地重新运行 `prepare` 即可合入看板：
+
+```bash
+.venv/bin/python -m latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.prepare
+```
+
+## 主题转为正式实验
 
 主题转为正式实验时，将目录移至 `exploration/exp<编号>_<主题>/`，同步调整包导入、
 启动路径、产物根目录和测试，在正式实验目录补齐说明并登记到探索实验索引。
