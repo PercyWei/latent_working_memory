@@ -953,51 +953,58 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             full = score.new_full((len(memory.token_ids),), -torch.inf)
             full[self._ids(view.remaining)] = score[:len(view.remaining)]
             full_scores.append(full)
-        return z, full_scores, (self.m9(z).sigmoid() >= expansion.halt_threshold).tolist()
+        return z, full_scores, self.m9(z).sigmoid().cpu()
 
     @torch.inference_mode()
-    def read_loop_batch(self, memories, samples, max_new_tokens=32):
-        """随停机缩小决策批次，所有样本保留最后的 latent 前缀并合批作答。"""
+    def read_loop_batch(self, memories, samples, max_new_tokens=32, ignore_halt_rounds=0):
+        """前 ignore_halt_rounds 轮只记录 M9 概率，选块与作答预算始终生效。"""
         if not self._has_latent_controller:
             raise RuntimeError("read_loop_batch requires a latent controller")
         prefixes = [self._question(sample["question_ids"]) for sample in samples]
         previous = [None] * len(samples)
         expanded = [set() for _ in samples]
         traces = [[] for _ in samples]
+        halt_probs = [[] for _ in samples]
+        stop_reasons = ["round_limit"] * len(samples)
         active = list(range(len(samples)))
-        max_rounds = self.config.model.expansion.max_rounds
-        for r in range(max_rounds):
+        expansion = self.config.model.expansion
+        for r in range(expansion.max_rounds):
             for i in active:
                 prefixes[i] = self._latent_prefix(prefixes[i], previous[i])
             # 终轮和已展开全部块的样本不再选块，作答前向会重读最后的前缀。
             active = [i for i in active if len(expanded[i]) < len(memories[i].token_ids)]
-            if not active or r + 1 == max_rounds:
+            if not active or r + 1 == expansion.max_rounds:
                 break
-            z, scores, stopped = self._decision_batch(
+            z, scores, probs = self._decision_batch(
                 [memories[i] for i in active], [expanded[i] for i in active],
                 [prefixes[i] for i in active],
             )
+            stopped = (probs >= expansion.halt_threshold).tolist()
             continuing = []
-            for row, i in enumerate(active):
-                if stopped[row]:
+            for row, (i, prob) in enumerate(zip(active, probs.tolist(), strict=True)):
+                halt_probs[i].append(prob)
+                if r >= ignore_halt_rounds and stopped[row]:
+                    stop_reasons[i] = "m9"
                     continue
                 added = self._select(memories[i], expanded[i], scores[row])
-                if added:
-                    expanded[i].update(added)
-                    traces[i].append(added)
-                    previous[i] = z[row:row + 1]
-                    continuing.append(i)
+                if not added:
+                    stop_reasons[i] = "no_selection"
+                    continue
+                expanded[i].update(added)
+                traces[i].append(added)
+                previous[i] = z[row:row + 1]
+                continuing.append(i)
             active = continuing
         views = self._prefill_views(memories, expanded)
         decoded = self._decode_views(views, prefixes, max_new_tokens)
         return [
             {
                 "token_ids": ids, "logps": logps, "margins": margins,
-                "expansions": tuple(trace), "ecr": self._ecr(memory, selected),
+                "expansions": tuple(traces[i]), "ecr": self._ecr(memory, expanded[i]),
+                "halt_probs": halt_probs[i],
+                "stop_reason": "all_expanded" if len(expanded[i]) == len(memory.token_ids) else stop_reasons[i],
             }
-            for (ids, logps, margins), trace, memory, selected in zip(
-                decoded, traces, memories, expanded, strict=True,
-            )
+            for i, ((ids, logps, margins), memory) in enumerate(zip(decoded, memories, strict=True))
         ]
 
     @torch.no_grad()

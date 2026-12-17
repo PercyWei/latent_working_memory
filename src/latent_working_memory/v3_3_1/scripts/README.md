@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261216 14:43:03 Asia/Shanghai
+最后修订时间：20261217 23:21:07 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -448,7 +448,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.7 独立 QA 评估
 
-`eval_qa.sh` 对 Stage 0、A、B、C 均执行零展开和真值展开，同题共享分块、粗表示和问题提示。Stage B 和 C 额外运行自主循环。Stage C 使用自身 checkpoint 的写入端、读取端与控制器，Dense Soft 和 Dense Hard 均按实际硬选择展开，真值展开最后执行。
+`eval_qa.sh` 默认对 Stage 0、A、B、C 均执行零展开和真值展开，同题共享分块、粗表示和问题提示。Stage B 和 C 额外运行自主循环。Stage C 使用自身 checkpoint 的写入端、读取端与控制器，Dense Soft 和 Dense Hard 均按实际硬选择展开，真值展开最后执行。
 
 Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时用原文 token 原位替换证据块，沿用预训练的交错格式，每段连续粗块按 `wrap_memory` 配置添加一对记忆边界。Stage A、B、C 使用 `block_prefill` 与 decoder LoRA。跨阶段的分数差异同时包含读取方式与训练的影响。
 
@@ -480,3 +480,32 @@ done
 - 各模式报告 EM、F1、Confidence、Margin、Judge Accuracy 和有效压缩率 ECR。ECR 按最终混合视图计算，计入系统提示与实际使用的边界。零轮自主作答保留 latent 前缀，与直接零展开的输入不同。
 - 自主展开按逐题所选块并集与标注证据块的交集计算召回率、精确率和全部覆盖率，再对题目取平均。无证据标注时跳过两项召回统计，未展开时跳过精确率统计。平均展开轮数、平均展开块数、零轮率与达上限率均以全部题目为分母。最后一次决策必须作答，实际展开上限为 `max_rounds - 1`。
 - Judge 默认开启，同题相同预测只评分一次。若需将 GPU 推理和评分分开调度，推理加 `--no-llm-as-judge`，完成后执行 `bash src/latent_working_memory/v3_3_1/scripts/eval_qa_judge.sh --run-dir <结果目录>`。中断续评时加 `--resume`。同步到本地看板时一并复制 `judge_summary.json` 和 `judge_details.jsonl`。
+
+### 4.8 停机策略对比
+
+Stage B 和 C 的 `--compare-halting` 只运行三组自主展开，用来判断首轮停机是否过早，以及继续展开能否进一步改善作答。每题共享一次粗编码和 KV 预填，三组依次从空展开集合和初始问题前缀开始。真值证据只用于评分。
+
+| 策略 | 何时采纳 M9 的停机信号 |
+| --- | --- |
+| `adaptive_expand` | 每轮按 checkpoint 的阈值判定，首轮即可作答 |
+| `force_first` | 首轮强制尝试展开，从第二轮起按原阈值判定 |
+| `ignore_halt` | 全程忽略 M9，由选块约束和轮数上限决定何时作答 |
+
+三组均按 M8 选块，保留每轮上限、累计概率阈值和总预算。读完全部块或没有可选块时提前作答。Dense Hard 的 `max_rounds=5` 包含最终作答，最多实际展开 4 轮。
+
+以下命令在 MuSiQue 原版 2,417 题上诊断 Dense Hard 的第 1,000 步 checkpoint，沿用官方候选顺序和默认 Judge。
+
+```bash
+run=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_sft_20261214
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_GPUS=1,3,5,7 \
+  bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
+  --checkpoint "$run/train/checkpoints/global_step_1000" \
+  --data data/benchmarks/musique/musique_ans_v1.0_dev.jsonl \
+  --compare-halting --max-tokens 32768 --max-new-tokens 32 --batch-size 16
+```
+
+诊断目录在默认数据集名或 `--output-id` 后追加 `_halting`。上例写入 `$run/eval/global_step_1000/musique_dev_halting/`，与常规看板结果分开。Judge 分开调度和续评方式同上节，`--run-dir` 指向诊断目录。
+
+- `details.jsonl` 和 `qualitative.md` 按题并列答案、展开轨迹和实际决策轮的 M9 停机概率。结束原因包括 M9 主动停机（`m9`）、读完全部块（`all_expanded`）、没有可选块（`no_selection`）和达到轮数上限（`round_limit`）。
+- `summary.json` 沿用自主展开指标，另统计各策略的停机原因。`first_halt_rate` 只统计因采纳 M9 信号而首轮停机的题目占比，`zero_round_rate` 包含所有未展开即作答的题目。
+- `judge_summary.json` 按总体、来源和跳数报告 Judge 准确率。两种干预均以本次 `adaptive_expand` 为基准，`judge_gains` 和 `judge_losses` 分别统计同题由错转对和由对转错的题数。

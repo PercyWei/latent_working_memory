@@ -40,11 +40,36 @@ def _load_judgments(path, details, views):
     return rows
 
 
-def _summarize(rows, views):
-    return {
+def _summarize(rows, views, compare_halting):
+    summary = {
         "samples": len(rows),
         **{f"{view}_judge_acc": sum(row[f"{view}_judge_correct"] for row in rows) / len(rows) for view in views},
     }
+    if compare_halting:
+        for view in views:
+            if view == "adaptive_expand":
+                continue
+            key = f"{view}_judge_correct"
+            changes = [row[key] - row["adaptive_expand_judge_correct"] for row in rows]
+            summary[f"{view}_judge_gains"] = changes.count(1)
+            summary[f"{view}_judge_losses"] = changes.count(-1)
+    return summary
+
+
+def _print_halting_comparison(qa, judge, views):
+    print(f"[qa-halting] {judge['samples']} questions, gains/losses vs adaptive_expand")
+    for view in views:
+        changes = ""
+        if view != "adaptive_expand":
+            changes = f" (+{judge[f'{view}_judge_gains']}/-{judge[f'{view}_judge_losses']})"
+        coverage = qa[f"{view}_all_evidence_recall"]
+        print(
+            f"{view:16} Judge={judge[f'{view}_judge_acc']:.2%}{changes} "
+            f"EM={qa[f'{view}_em']:.2%} F1={qa[f'{view}_f1']:.2%} "
+            f"rounds={qa[f'{view}_avg_rounds']:.2f} ECR={qa[f'{view}_ecr']:.2f}"
+            + (f" all_evidence={coverage:.2%}" if coverage is not None else ""),
+            flush=True,
+        )
 
 
 def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_CONCURRENCY) -> dict:
@@ -57,7 +82,7 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
     directory = Path(run_dir).expanduser().resolve()
     with evaluation_lock(directory.parent, directory.name, "judge"):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-        if summary.get("task") != "qa":
+        if summary.get("task") not in ("qa", "qa_halting"):
             raise ValueError(f"{directory}: expected a QA evaluation summary")
         content = (directory / "details.jsonl").read_bytes()
         details_sha256 = hashlib.sha256(content).hexdigest()
@@ -70,7 +95,10 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
         if len({(row["source"], row["id"]) for row in details}) != total:
             raise ValueError(f"{directory}: details contain duplicate (source, id) pairs")
 
-        if any("adaptive_expand_prediction" in row for row in details):
+        compare_halting = summary["task"] == "qa_halting"
+        if compare_halting:
+            views = tuple(summary["inputs"]["ignore_halt_rounds"])
+        elif any("adaptive_expand_prediction" in row for row in details):
             views = VIEW_ORDER
         elif any("gold_expand_prediction" in row for row in details):
             views = VIEW_ORDER[:2]
@@ -81,7 +109,7 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
                 raise ValueError(f"{directory}: details lack {view}_prediction for one or more questions")
         system_prompt = judge_system_prompt(JUDGE_BENCHMARK)
         config = {
-            "task": "qa", "benchmark": JUDGE_BENCHMARK, "views": list(views),
+            "task": summary["task"], "benchmark": JUDGE_BENCHMARK, "views": list(views),
             "model": JUDGE_MODEL, **JUDGE_OPTIONS, "system_prompt": system_prompt,
             "details_sha256": details_sha256,
         }
@@ -120,8 +148,11 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
             return row
 
         score_pending(total, rows, details_path, f"v3_3_1:{directory.name}", concurrency, judge_row)
-        result = {**config, **summarize_qa_groups(rows.values(), partial(_summarize, views=views))}
+        summarize = partial(_summarize, views=views, compare_halting=compare_halting)
+        result = {**config, **summarize_qa_groups(rows.values(), summarize)}
         write_json(summary_path, result)
+        if compare_halting:
+            _print_halting_comparison(summary["overall"], result["overall"], views)
         return result
 
 
@@ -138,9 +169,10 @@ def main(argv=None) -> Path:
 
     directory = args.run_dir.expanduser().resolve()
     summary = score_qa_run(directory, resume=args.resume, overwrite=args.overwrite, concurrency=args.concurrency)
-    overall = summary["overall"]
-    for view in summary["views"]:
-        print(f"{view} Judge Accuracy {overall[f'{view}_judge_acc']:.2%} ({overall['samples']} questions)", flush=True)
+    if summary["task"] == "qa":
+        overall = summary["overall"]
+        for view in summary["views"]:
+            print(f"{view} Judge Accuracy {overall[f'{view}_judge_acc']:.2%} ({overall['samples']} questions)", flush=True)
     return directory / "judge_summary.json"
 
 
