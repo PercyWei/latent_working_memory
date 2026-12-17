@@ -426,6 +426,7 @@ def _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse):
             "calculate": f"format(datum.min, '{fmt}') + ' – ' + format(datum.max, '{fmt}')",
             "as": "min–max",
         },
+        {"calculate": "max(datum.mean, datum.p90)", "as": "label_y"},
     ]
     bar_layer = plot_group["layer"][0]
     bar_layer["mark"] = {"type": "bar", "fillOpacity": 0.72}
@@ -440,6 +441,25 @@ def _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse):
             "x": x_enc, "xOffset": bar_layer["encoding"]["xOffset"],
             "y": {"field": "p10", "type": "quantitative"}, "y2": {"field": "p90"},
             "opacity": _series_opacity_expr("设置", 0.12), "tooltip": tooltip,
+        },
+    })
+    plot_group["layer"].append({
+        "transform": [
+            {"filter": {"not": {"param": "legend_hidden", "empty": False}}},
+            {"filter": "datum.mean > 0"},
+            {"filter": {"or": [
+                {"param": "legend_hover", "empty": False},
+                {"param": "legend_pin_hover", "empty": False},
+            ]}},
+        ],
+        "mark": {
+            "type": "text", "dy": -4, "fontSize": 9.5, "fontWeight": 500,
+            "baseline": "bottom", "align": "center", "color": "#1f2937", "tooltip": None,
+        },
+        "encoding": {
+            "x": x_enc, "xOffset": bar_layer["encoding"]["xOffset"],
+            "y": {"field": "label_y", "type": "quantitative"},
+            "text": {"field": "mean", "type": "quantitative", "format": fmt},
         },
     })
     boundary = ATTN_HIST_SCHEMES[mode]["unit_boundary"]

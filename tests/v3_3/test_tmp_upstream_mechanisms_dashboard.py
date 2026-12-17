@@ -713,7 +713,8 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
         for layer in [plot, *layers]:
             transforms = [json.dumps(t, sort_keys=True) for t in layer.get("transform", [])]
             assert len(transforms) == len(set(transforms))
-        assert {"p10–p90", "min–max"} <= {t["as"] for t in plot["transform"] if "calculate" in t}
+        calcs = {t["as"] for t in plot["transform"] if "calculate" in t}
+        assert {"p10–p90", "min–max", "label_y"} <= calcs
         bar = layers[0]
         assert bar["mark"]["type"] == "bar" and bar["mark"]["fillOpacity"] < 1
         enc = bar["encoding"]
@@ -733,6 +734,24 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
         assert interval["y"]["field"] == "p10" and interval["y2"]["field"] == "p90"
         for field in ("xOffset", "opacity", "tooltip"):
             assert interval[field] == enc[field]
+        label, = [
+            layer for layer in layers
+            if layer["mark"]["type"] == "text" and "text" in layer["encoding"]
+        ]
+        assert label["transform"] == [
+            {"filter": {"not": {"param": "legend_hidden", "empty": False}}},
+            {"filter": "datum.mean > 0"},
+            {"filter": {"or": [
+                {"param": "legend_hover", "empty": False},
+                {"param": "legend_pin_hover", "empty": False},
+            ]}},
+        ]
+        mean_fmt = next(t["format"] for t in enc["tooltip"] if t["field"] == "mean")
+        assert label["encoding"]["xOffset"] == enc["xOffset"]
+        assert label["encoding"]["y"]["field"] == "label_y"
+        assert label["encoding"]["text"] == {
+            "field": "mean", "type": "quantitative", "format": mean_fmt,
+        }
         if unit_bins is None:
             assert rules == [error]
         else:
