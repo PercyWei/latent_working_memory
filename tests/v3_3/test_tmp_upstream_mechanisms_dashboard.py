@@ -51,7 +51,14 @@ SCHEMA = json.loads(
     files("altair.vegalite.v6.schema").joinpath("vega-lite-schema.json").read_text(encoding="utf-8")
 )
 VEGA_LITE = jsonschema.validators.validator_for(SCHEMA)(SCHEMA)
-FIGURE_KEYS = ["fig1_shallow_trigger_and_counterfactual", "fig2_key_geometry_across_layers"]
+FIGURE_KEYS = [
+    "fig1_entry_geometry", "fig2a_shallow_k_scoring", "fig2b_shallow_vo_injection",
+    "fig3_key_geometry_across_layers", "fig4_counterfactual_closure",
+]
+FIGURE_SECTIONS = [
+    "1. H 端入口几何", "2. 浅层触发机制", "2. 浅层触发机制",
+    "3. 全层 Key 分布几何", "4. 同题反事实对照",
+]
 SAMPLES = {"answerable": 8, "guard": 2, "all": 10}
 PERIODS = {"icae_cr4": 128, "lclm_cr4": 256, "lclm_cr8": 128, "lclm_cr16": 64}
 
@@ -1079,6 +1086,7 @@ def test_counterfactual_dumbbells_and_table(report):
 
 def _check_bundle(bundle):
     assert [item["key"] for item in bundle] == FIGURE_KEYS
+    assert [item["section"] for item in bundle] == FIGURE_SECTIONS
     for item in bundle:
         assert item["title"] and item["caption"]
         png = item["png_bytes"]
@@ -1099,15 +1107,26 @@ def test_figure_bundle_filtered_content_and_style(report):
         svg = item["svg_text"]
         assert "不可答题" in svg and "ICAE 4×" in svg and "SDCC 8×" in svg
         assert "原生基线" not in svg and "LCLM 4×" not in svg
-    shallow, geometry = (item["svg_text"] for item in bundle)
-    assert "L0 di_phase_lift 峰值 2.00×" in shallow
-    for name in ("di_eff", "di_beff", "di_norm_ratio", "di_top10_bias_lift",
-                 "di_top10_res_lift", "di_c10", "di_o_norm", "di_v_debias"):
-        assert name in shallow
-    for metric in spec.COUNTERFACTUAL_SPECS:
-        assert metric["short_title"] in shallow
+    entry, scoring, injection, geometry, pairs = (item["svg_text"] for item in bundle)
+    for name in ("di_norm_ratio", "5.00×", "di_vocab_angle", "84.0°", "di_cos_to_l0", "0.970"):
+        assert name in entry
+    for name in (
+        "di_eff", "di_beff", "di_top10_bias_lift", "di_top10_res_lift", "di_c10",
+        "di_mass", "di_jensen_gap", "P=128", "L0 di_phase_lift 峰值 2.00×", "槽位 1: 2.00×",
+    ):
+        assert name in scoring
+    for name in ("di_v_raw", "0.580", "di_v_debias", "0.053", "di_o_norm"):
+        assert name in injection
     for name in ("di_k_erank", "ev_k_erank", "L22–L29 di_k_cos", "L22–L29 di_k_p_global"):
         assert name in geometry
+    assert "Δ" in pairs
+    for letter, metric in zip("abcd", spec.COUNTERFACTUAL_SPECS, strict=True):
+        assert f"({letter})  {metric['group_role']} · {metric['short_title']}" in pairs
+    for delta in ("-5.00", "-0.050", "+0.050", "-0.50"):
+        assert delta in pairs
+
+    _, lclm = figures.render_shallow_k_scoring(data, setting_keys=["lclm_cr4"], dpi=72)
+    assert "P=256" in lclm and "P=128" not in lclm and "槽位 1: 2.00×" in lclm
 
 
 def test_single_layer_without_text_or_phase(tmp_path):
@@ -1122,7 +1141,10 @@ def test_single_layer_without_text_or_phase(tmp_path):
     for key in ("l6_di_o_norm", "l16_di_k_erank", "l2229_ev_k_erank", "l1_q_cos",
                 "l7_q_norm_ratio"):
         assert row[key] is None
-    _check_bundle(figures.render_figure_bundle(data, "guard", dpi=72))
+    bundle = figures.render_figure_bundle(data, "guard", dpi=72)
+    _check_bundle(bundle)
+    assert "所选设置无固定周期相位记录" in bundle[1]["svg_text"]
+    assert bundle[4]["svg_text"].count("没有同题 text 对照") == 1
     app = _app(path)
     assert app.sidebar.radio[1].options == ["不可答题"]
     assert not app.main.selectbox and len(app.get("vega_lite_chart")) == 5
@@ -1151,16 +1173,19 @@ def test_preview_writes_only_on_export(report, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     app = _app(report)
     app.sidebar.checkbox(key="setting-group:lclm").uncheck()
-    app.sidebar.radio[0].set_value(dashboard.VIEWS[3]).run(timeout=30)
-    assert not app.exception and len(app.get("image")) == 2
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[3]).run(timeout=60)
+    assert not app.exception and len(app.get("image")) == len(FIGURE_KEYS)
+    assert [item.value for item in app.main.markdown] == [
+        f"### {section}" for section in dict.fromkeys(FIGURE_SECTIONS)
+    ]
     assert _chart_captions(app) == [item["caption"] for item in figures.FIGURE_SPECS]
     assert app.main.radio[0].value == "180 DPI（快速预览）"
-    app.main.radio[0].set_value("300 DPI（高清校验）").run(timeout=30)
-    assert not app.exception and len(app.get("image")) == 2
+    app.main.radio[0].set_value("300 DPI（高清校验）").run(timeout=60)
+    assert not app.exception and len(app.get("image")) == len(FIGURE_KEYS)
     assert _chart_captions(app) == [item["caption"] for item in figures.FIGURE_SPECS]
-    assert sum("300 DPI" in item.value for item in app.caption) == 2
+    assert sum("300 DPI" in item.value for item in app.caption) == len(FIGURE_KEYS)
     assert not DEFAULT_FIGURES_DIR.exists()
-    app.main.button[0].click().run(timeout=30)
+    app.main.button[0].click().run(timeout=60)
     assert not app.exception and str(DEFAULT_FIGURES_DIR) in app.success[0].value
     assert {p.name for p in DEFAULT_FIGURES_DIR.iterdir()} == {
         f"{key}.{ext}" for key in FIGURE_KEYS for ext in ("png", "svg")

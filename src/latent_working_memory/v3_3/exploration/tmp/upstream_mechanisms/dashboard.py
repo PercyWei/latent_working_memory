@@ -850,7 +850,10 @@ def _render_preview_cached(data, cohort, setting_keys, dpi):
 def _static_preview(data, cohort, settings):
     with dashboard_section(
         "静态展示图预览设置",
-        caption="预览沿用侧边栏的题群与设置，仅在内存中渲染。导出会覆盖同名文件。",
+        caption=(
+            "按第三章的 4 个小节展示 5 张复合图，其中浅层触发机制分为 K 端打分和 V/O 端注入两张。"
+            "预览沿用侧边栏的题群与设置，仅在内存中渲染。导出会覆盖同名文件。"
+        ),
     ):
         quality, export = st.columns([3, 2], vertical_alignment="center")
         resolutions = {"180 DPI（快速预览）": 180, "300 DPI（高清校验）": 300}
@@ -859,7 +862,11 @@ def _static_preview(data, cohort, settings):
         if export.button("导出 PNG + SVG 到 artifacts"):
             paths = write_figure_bundle(bundle, DEFAULT_FIGURES_DIR)
             st.success(f"已导出 {len(paths)} 个文件到 `{DEFAULT_FIGURES_DIR}`。")
+    section = None
     for item in bundle:
+        if item["section"] != section:
+            section = item["section"]
+            st.markdown(f"### {section}")
         with dashboard_section(item["title"]):
             st.image(item["png_bytes"], width="stretch")
             st.caption(item["caption"])
