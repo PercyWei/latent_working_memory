@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import ExitStack
+from copy import deepcopy
 import json
 from math import log
 from pathlib import Path
@@ -11,10 +12,12 @@ import pytest
 from streamlit.testing.v1 import AppTest
 import torch
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import DynamicCache
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
 from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import probe as exp7
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import (
     dashboard, probe, run, summarize,
 )
@@ -167,6 +170,67 @@ def test_four_regions_match_native_and_layer_ratios_telescope(kind, window):
     extra = acc.summary(vocab)
     assert extra["zero_final_hidden_states"] == extra["final_hidden_pairs"] == 1
     assert extra["final_hidden_pair_cosine"] == geometry["final_hidden_pair_cosine"]
+
+
+@pytest.mark.parametrize("kind,window", [("qwen3", None), ("mistral", 7)])
+@torch.inference_mode()
+@torch.random.fork_rng(devices=[])
+def test_backfill_and_key_energy_match_exp7(kind, window):
+    lm = make_decoder(kind, layers=3, window=window)
+    keys = torch.randn(2, 11, 8)
+    ref, energy, shard = exp7._KeyEnergy(), probe._KeyEnergy(), probe._KeyEnergy()
+    ref.update(keys)
+    for block in keys[:, :9].split(3, dim=1):
+        energy.update(block)
+    shard.update(keys[:, 9:])
+    energy.merge_state_(shard.state_dict())
+    torch.testing.assert_close(energy.state_dict(), ref.state_dict())
+    assert_close(energy.p_global(), ref.p_global())
+    assert_close(energy.erank_centered(device="cpu"), ref.erank_centered())
+
+    # Mistral 中间层的滑窗只覆盖问题，另外两层共用分块回填。
+    if window:
+        lm.model.layers[1].self_attn.sliding_window = 3
+    regions = {**REGION_SPANS, DI: [(4, 6), (7, 18)], "question_suffix": [(18, 21)]}
+    train, x = torch.randn(2, 21, lm.config.hidden_size)
+    fit = probe.OOSAccumulator()
+    exp7.analyze_single_step(lm, train[:18], train[18:], regions, {}, oos_accumulator=fit,
+                             chunk_size=3)
+    result = probe.analyze_single_step(lm, x[:18], x[18:], regions, {},
+                                       oos_accumulator=probe.OOSAccumulator(), chunk_size=3)
+    cache, means = result["oos_cache"], fit.means()
+    assert [s.q_last is None for s in cache] == [False, window is not None, False]
+    record = {"regions": regions, "layers": result["layers"]}
+    expected = deepcopy(record)
+    exp7.backfill_oos(lm, expected, cache, means, chunk_size=3)
+    probe.backfill_oos(lm, record, cache, means, chunk_size=3)
+    torch.testing.assert_close(record, expected, rtol=0, atol=1e-5)
+
+
+@torch.inference_mode()
+@torch.random.fork_rng(devices=[])
+def test_zero_phase_omitted_and_chunked_advance_matches_eager():
+    acc = probe.GeometryAccumulator("icae_segment", 2)
+    probs = torch.full((2, 2), 0.5, dtype=torch.float64)
+    acc.update_phase(0, torch.arange(2), probs, torch.zeros(2))
+    assert acc.summary(None)["distractor_phase_lift"]["layers"] == {}
+
+    lm = make_decoder("mistral", window=7)
+    x = torch.randn(9 + 67, lm.config.hidden_size)
+    regions = {**REGION_SPANS, "question_suffix": [(9, len(x))]}
+    _, inputs, mids = _native(lm, x)
+
+    class NoFullKV(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.cat.default:
+                assert out.shape[-3:] != (lm.config.num_key_value_heads, len(x), lm.config.head_dim)
+            return out
+
+    with NoFullKV():
+        result = probe.analyze_single_step(lm, x[:9], x[9:], regions, {}, chunk_size=3)
+    assert_close(result["baseline_in"], inputs[:, 9:])
+    assert_close(result["baseline_mid"], mids[:, 9:])
 
 
 def test_degenerate_l0_has_no_principal_angle():

@@ -2,7 +2,7 @@
 
 创建时间：20261216 16:38:51 Asia/Shanghai
 
-最后修订时间：20261216 16:38:51 Asia/Shanghai
+最后修订时间：20261217 11:13:40 Asia/Shanghai
 
 exp7p 在 LongMemEval 的同一批题上做单步前向，观察干扰会话如何改变问题表征和末位注意力。采集、汇总、看板都使用本实验的产物，无需生成回答或运行行为评测。
 
@@ -15,6 +15,7 @@ exp7p 在 LongMemEval 的同一批题上做单步前向，观察干扰会话如�
 ```bash
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES=0,1 TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 pkg=latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe
 out=artifacts/v3-3/exploration/exp7p_unified_xray_probe
 
@@ -27,8 +28,9 @@ src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dash
 ```
 
 - 单卡设 `CUDA_VISIBLE_DEVICES=0`。双卡直接运行同一命令，进程按题轮转分片，主进程合并各卡的几何统计和分折 K/V 均值所需的和与计数。各卡使用全局对侧折均值离线回填，最终按题池顺序写出。
+- 未显式设置 `PYTORCH_CUDA_ALLOC_CONF` 时，`run.py` 默认启用 `expandable_segments:True`，以减少不同长度输入造成的显存碎片。
 - `--source` 可选 `s` 或 `oracle`，分别使用 S 或 Oracle 的核心会话与提问日期，干扰均来自 S。默认从 `data/benchmarks/longmemeval` 读数据。可用 `--pool-checkpoint` 指定共用题池，`--max-questions` 和 `--max-guards` 分别限制可答题和不可答题数。
-- `--levels` 可选干扰会话数 D 为 `0`、`8`、`all` 的任意不重复组合，默认 `0 all`。每题先计算 D=0 基准，只有选中 0 才写出该条件。每条件预填一次前缀，逐层处理问题后缀，`--chunk-size` 控制预填、逆旋转和离线偏置打分的块长。
+- `--levels` 可选干扰会话数 D 为 `0`、`8`、`all` 的任意不重复组合，默认 `0 all`。每题先计算 D=0 基准，只有选中 0 才写出该条件。每条件预填一次前缀，逐层处理问题后缀。`--chunk-size` 控制预填、逆旋转、分区统计、问题后缀注意力的 KV 扫描和离线偏置打分的块长。
 - `full` 沿用方法原始输入。非零 D 的压缩条件另测 `text`，将各干扰会话的槽位等长替换为对应正文的普通词嵌入，共用边界优先归证据。原生 `--method full_context` 与 LCLM 的 `--lclm-mode full_context` 只测 `full`。ICAE、SDCC、LatentPress 的模型参数见[共用说明](../README.md)。
 
 ## 指标口径

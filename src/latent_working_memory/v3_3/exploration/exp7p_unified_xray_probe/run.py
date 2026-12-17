@@ -11,6 +11,8 @@ import subprocess
 import sys
 from time import perf_counter, sleep
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 
 from benchmarks.io import write_json, write_jsonl
@@ -139,13 +141,17 @@ def run(args):
 
     if parallel:
         geometry, baseline, vocab = _run_parallel(directory, plan, job)
+        summary_device = torch.device("cuda:0" if torch.cuda.is_available() and devices else "cpu")
     else:
         records, oos, geometry = _scan_shard(backend, question_ids, assemble, job, started)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         means = {name: [acc.means() for acc in pair] for name, pair in oos.items()}
         _write_records(directory, backend.decoder, records, means, args.chunk_size)
         print("汇总词表基线与分题群几何", flush=True)
         weight = backend.decoder.get_input_embeddings().weight
         baseline, vocab = vocab_baseline(weight, backend.vocab_size)
+        summary_device = backend.decoder.device
     text_by_name = {
         conditions[(d, "full")]: conditions[(d, "text")]
         for d, variant in conditions
@@ -157,7 +163,11 @@ def run(args):
         "conditions": {
             name: {
                 cohort: acc.summary(
-                    vocab, text_reference=enriched[ref][cohort] if (ref := text_by_name.get(name)) else None,
+                    vocab,
+                    text_reference=(
+                        enriched[ref][cohort] if (ref := text_by_name.get(name)) else None
+                    ),
+                    device=summary_device,
                 )
                 for cohort, acc in groups.items()
             }
@@ -290,6 +300,8 @@ def _run_worker(directory, rank):
         partial["vocab_baseline"], partial["vocab"] = vocab_baseline(weight, backend.vocab_size)
     save_state(shards_dir / f"partial_{rank}.pt", partial)
     del partial
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     means_path = shards_dir / "oos_means.pt"
     while True:

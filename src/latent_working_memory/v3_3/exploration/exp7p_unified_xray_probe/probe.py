@@ -1,4 +1,4 @@
-"""单次预填和问题前向，按四区采集几何统计并复用双折样本外回填。"""
+"""单次预填和问题前向，按四区采集几何统计并进行双折样本外回填。"""
 
 from collections import defaultdict
 import math
@@ -6,23 +6,88 @@ import math
 import torch
 import torch.nn.functional as F
 from torch.func import functional_call
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb, eager_attention_forward
+from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb, rotate_half
 
 from .. import REGIONS
 from ..exp3_soft_token_geometry.probe import mean_cosine
 from ..exp7_unified_xray_probe.probe import (
-    _KeyEnergy,
     _OOSCache,
-    _accumulate_kv,
     OOSAccumulator as OOSAccumulator,
-    backfill_oos as backfill_oos,
     distractor_phase_indices as distractor_phase_indices,
 )
 from ..probe import _lm, _region_map, prefill
 
 
 PREFIX_REGIONS = REGIONS[:-1]
+
+
+@torch.inference_mode()
+def backfill_oos(decoder, record, oos_cache, means, chunk_size=8192):
+    """在 CPU 上跨层去除 V 偏置，同一滑窗和 Top-K 长度的层共享分块 RoPE。"""
+    if not means or not oos_cache:
+        return
+    lm = _lm(decoder)
+    layers = record["layers"]
+    tiny = torch.finfo(torch.float64).tiny
+    mu_v = torch.stack([means[row["layer"]][1] for row in layers]).to("cpu", torch.float64)
+    axis = F.normalize(mu_v, dim=-1, eps=tiny)
+    v = torch.stack([saved.v_mean for saved in oos_cache]).double()
+    residual = v - (v * axis).sum(-1, keepdim=True) * axis
+    scale = torch.stack([saved.v_raw_norm for saved in oos_cache]).double().clamp_min(tiny)
+    debiased = (residual.norm(dim=-1) / scale).mean(-1).tolist()
+
+    groups = defaultdict(list)
+    for row, saved, bias in zip(layers, oos_cache, debiased, strict=True):
+        di = row["regions"]["distractor_soft"]
+        di["v_r_bias_debias_mean"] = bias
+        if saved.q_last is not None:
+            index = row["layer"]
+            attn = lm.model.layers[index].self_attn
+            window = getattr(attn, "sliding_window", lm.config.sliding_window)
+            k = len(di["top10_position"][0])
+            groups[window, k].append((di, saved.q_last, means[index][0], attn.scaling))
+
+    regions = record["regions"]
+    end = regions["question_suffix"][0][1]
+    device = lm.device
+    for (window, k), group in groups.items():
+        rows, queries, keys, scales = zip(*group, strict=True)
+        left = 0 if window is None else end - window
+        visible = torch.cat([torch.arange(max(a, left), b, device=device)
+                             for a, b in regions["distractor_soft"] if b > left])
+        top_positions = torch.tensor([di["top10_position"] for di in rows], device=device)
+        ranks = torch.searchsorted(visible, top_positions).view(-1, k)
+
+        # 按 KV 头分组，将 μ 和 rotate_half(μ) 乘到查询上，避免逐位置展开 K。
+        mu_k = torch.stack(keys).to(device, torch.float32)
+        q = torch.stack(queries).to(device, torch.float32)
+        depth, heads, dim = q.shape
+        q.mul_(q.new_tensor(scales)[:, None, None])
+        q = q.view(depth, mu_k.size(1), -1, dim)
+        mu = mu_k[:, :, None]
+        coeff = torch.cat((q * mu, q * rotate_half(mu)), dim=-1).view(-1, 2 * dim)
+        lse = coeff.new_full((depth * heads,), -math.inf, dtype=torch.float64)
+        total = torch.zeros_like(lse)
+        top = coeff.new_zeros(ranks.shape)
+        for start in range(0, len(visible), chunk_size):
+            block = visible[start:start + chunk_size]
+            cos, sin = lm.model.rotary_emb(mu_k[0], block[None])
+            basis = torch.cat((cos[0], sin[0]), dim=-1)
+            scores = coeff @ basis.T
+            lse = torch.logaddexp(lse, scores.double().logsumexp(-1))
+            total.add_(scores.sum(-1, dtype=torch.float64))
+            local = ranks - start
+            selected = scores.gather(1, local.clamp(0, len(block) - 1))
+            top = torch.where((local >= 0) & (local < len(block)), selected, top)
+
+        packed = torch.cat((lse[:, None], (total / len(visible))[:, None], top), dim=1)
+        results = packed.view(depth, heads, k + 2).cpu().tolist()
+        for di, values in zip(rows, results, strict=True):
+            di.update(
+                head_lse_bias_only=[h[0] for h in values],
+                head_mean_logit_bias_only=[h[1] for h in values],
+                top10_bias_logit=[h[2:] for h in values],
+            )
 
 
 class L0HiddenAccumulator:
@@ -59,7 +124,7 @@ class L0HiddenAccumulator:
         self.sum_norm.add_(state["sum_norm"].to(self.sum_norm))
         self.gram.add_(state["gram"].to(self.gram))
 
-    def centered_basis(self):
+    def centered_basis(self, device=None):
         mean = self.sum / max(1, self.count)
         if self.count < 2:
             return mean, None
@@ -68,12 +133,13 @@ class L0HiddenAccumulator:
         if cov.trace() <= scale * 1e-12:
             return mean, None
         k = min(16, len(mean))
-        _, basis = torch.linalg.eigh(cov)
-        return mean, basis[:, -k:].clone()
+        target = self.gram.device if device is None else torch.device(device)
+        _, basis = torch.linalg.eigh(cov.to(target))
+        return mean, basis[:, -k:].to(self.gram.device, copy=True)
 
-    def summary(self, vocab):
+    def summary(self, vocab, device=None):
         _, vocab_basis, vocab_norm = vocab
-        _, basis = self.centered_basis()
+        _, basis = self.centered_basis(device)
         angle = None
         if basis is not None and vocab_basis is not None:
             singular = torch.linalg.svdvals(basis.T @ vocab_basis.to(basis)).clamp(0, 1)
@@ -97,6 +163,76 @@ def vocab_baseline(weight, vocab_size=None):
     return {
         "tokens": stats.count, "mean_norm": mean_norm, "mean_vector_norm": float(mean.norm()),
     }, (mean.cpu(), basis.cpu() if basis is not None else None, mean_norm)
+
+
+class _KeyEnergy:
+    """逐 KV 头在输入设备上累计 FP64 一阶矩与 Gram，仅导出分片时转到 CPU。"""
+
+    def __init__(self):
+        self.count = 0
+        self.sum = None
+        self.gram = None
+
+    def update(self, keys):
+        if not keys.size(1):
+            return
+        x = keys.detach().double()
+        if self.count:
+            if self.sum.device != x.device:
+                self.sum = self.sum.to(x.device)
+                self.gram = self.gram.to(x.device)
+            self.sum.add_(x.sum(dim=1))
+            self.gram.baddbmm_(x.transpose(1, 2), x)
+        else:
+            self.sum = x.sum(dim=1)
+            self.gram = torch.bmm(x.transpose(1, 2), x)
+        self.count += x.size(1)
+
+    def state_dict(self):
+        return {
+            "count": self.count,
+            "sum": self.sum.cpu() if self.sum is not None else None,
+            "gram": self.gram.cpu() if self.gram is not None else None,
+        }
+
+    def merge_state_(self, state):
+        if not state["count"]:
+            return
+        if self.count:
+            self.sum.add_(state["sum"].to(self.sum))
+            self.gram.add_(state["gram"].to(self.gram))
+        else:
+            self.sum = state["sum"].clone()
+            self.gram = state["gram"].clone()
+        self.count += state["count"]
+
+    def mean(self):
+        return self.sum / self.count if self.count else None
+
+    def p_global(self):
+        if not self.count:
+            return None
+        total = float(self.gram.diagonal(dim1=-2, dim2=-1).sum())
+        if not total:
+            return None
+        return min(total, float(self.mean().square().sum()) * self.count) / total
+
+    def erank_centered(self, device=None):
+        if self.count < 2:
+            return None
+        mean = self.sum / self.count
+        cov = self.gram / self.count - mean.unsqueeze(-1) * mean.unsqueeze(-2)
+        cov = 0.5 * (cov + cov.transpose(-1, -2))
+        target = self.gram.device if device is None else torch.device(device)
+        eigenvalues = torch.linalg.eigvalsh(cov.to(target)).clamp_min(0)
+        scale = (self.gram.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / self.count).clamp_min(0)
+        totals = eigenvalues.sum(dim=-1)
+        valid = totals > scale.to(target) * 1e-12
+        if not valid.any():
+            return None
+        probs = eigenvalues[valid] / totals[valid, None]
+        entropy = -torch.special.xlogy(probs, probs).sum(dim=-1)
+        return float(entropy.exp().mean())
 
 
 class GeometryAccumulator:
@@ -170,21 +306,24 @@ class GeometryAccumulator:
         self.l0_hidden[region].update(vectors)
 
     def update_phase(self, layer, phases, probs, head_mass):
-        total = head_mass.double().sum()
-        if not total:
-            return
+        head_mass = head_mass.double()
+        total = head_mass.sum()
+        active = (total > 0).to(torch.float64)
+        safe_total = total.clamp_min(torch.finfo(torch.float64).tiny)
         if layer not in self.phase:
             self.phase[layer] = torch.zeros(2, self.phase_period, device=probs.device,
                                             dtype=torch.float64)
         mass, exposure = self.phase[layer]
-        weights = head_mass.double() / total
+        weights = head_mass / safe_total
         mass.index_add_(0, phases, weights @ probs)
-        exposure.index_add_(0, phases, weights.new_full((len(phases),), 1 / len(phases)))
+        exposure.index_add_(0, phases, (active / len(phases)).expand_as(phases))
 
-    def summary(self, vocab, text_reference=None):
+    def summary(self, vocab, text_reference=None, device=None):
         phases = {}
         for layer, data in self.phase.items():
             mass, exposure = data.tolist()
+            if not any(exposure):
+                continue
             phases[str(layer)] = {
                 "phase_mass": mass, "phase_exposure": exposure,
                 "phase_lift": [m / n if n else None for m, n in zip(mass, exposure, strict=True)],
@@ -201,7 +340,9 @@ class GeometryAccumulator:
             "final_hidden_pairs": pairs,
             "zero_final_hidden_states": self.final_hidden_zero_count,
             "l0_hidden": {
-                name: self.l0_hidden[name].summary(vocab) if name in self.l0_hidden else None
+                name: (
+                    self.l0_hidden[name].summary(vocab, device) if name in self.l0_hidden else None
+                )
                 for name in REGIONS
             },
             "k_pre_rope_p_global": {
@@ -209,7 +350,7 @@ class GeometryAccumulator:
                 for i, regions in self.keys.items()
             },
             "k_pre_rope_erank_centered": {
-                str(i): {name: acc.erank_centered() for name, acc in regions.items()}
+                str(i): {name: acc.erank_centered(device) for name, acc in regions.items()}
                 for i, regions in self.keys.items()
             },
             "k_pre_rope_mean_cos_vs_text": {
@@ -273,9 +414,24 @@ def _prefill(lm, prefix, chunks, indices, accumulator, chunk_size):
         for handle in handles:
             handle.remove()
     return cache, {
-        name: (total / len(indices[name])).tolist() if len(indices[name]) else [None] * depth
+        name: total / len(indices[name]) if len(indices[name]) else [None] * depth
         for name, total in sums.items()
     }
+
+
+def _accumulate_kv(index, keys, values, rotary, chunks, accumulator, oos):
+    """每块只逆旋转一次 K，跨折排除只作用于拟合。"""
+    for sl, positions, fit in chunks.values():
+        cos, sin = (angle[:, sl] for angle in rotary)
+        k = keys[:, :, sl].float()
+        k_pre = k * cos[:, None].float() - rotate_half(k) * sin[:, None].float()
+        if accumulator is not None:
+            for name, pos in positions.items():
+                if len(pos):
+                    accumulator.keys[index][name].update(k_pre[0].index_select(1, pos))
+        if oos is not None and len(fit):
+            oos.update(index, k_pre[0].index_select(1, fit), values[0, :, sl].index_select(1, fit))
+        del k, k_pre
 
 
 def _post_o_norms(projection, pre):
@@ -285,26 +441,37 @@ def _post_o_norms(projection, pre):
         for name, p in projection.named_parameters()
     }
     batch = torch.cat((pre, pre.sum(dim=0, keepdim=True)))
-    return functional_call(projection, params, (batch,)).norm(dim=-1).tolist()
+    return functional_call(projection, params, (batch,)).norm(dim=-1)
 
 
-def _score_regions(index, attn, q_last, keys, values, indices, left, cosines, accumulator,
-                   phase_by_pos, cache_oos):
+def _score_regions(index, attn, q_last, prefix_k, prefix_v, suffix_k, suffix_v, regions,
+                   indices, left, cosines, accumulator, phase_by_pos, cache_oos, chunk_size):
     """末位打分只看滑窗内的位置，V 偏置统计覆盖物理区域的全部位置。"""
     heads, dim = q_last.shape
-    kv_heads, end, _ = keys.shape
+    kv_heads, offset, _ = prefix_k.shape
+    end = offset + suffix_k.size(1)
     query = q_last.float().reshape(kv_heads, -1, dim)
-    scores = torch.bmm(query, keys.float().transpose(1, 2)).view(heads, end)
-    scores.mul_(attn.scaling)
+    scores = query.new_empty(kv_heads, query.size(1), end)
+    for start in range(0, offset, chunk_size):
+        stop = min(start + chunk_size, offset)
+        if stop <= left:
+            continue
+        torch.bmm(query, prefix_k[:, start:stop].float().transpose(1, 2),
+                  out=scores[:, :, start:stop])
+    torch.bmm(query, suffix_k.float().transpose(1, 2), out=scores[:, :, offset:])
+    scores = scores.view(heads, end)
+    scores[:, left:].mul_(attn.scaling)
     scores[:, :left] = -math.inf
     lse_all = scores.logsumexp(-1)
     pre = scores.new_zeros(len(REGIONS), heads * dim)
-    regions = {}
+    result = {}
     cache = None
     for i, name in enumerate(REGIONS):
         pos = indices[name]
-        visible = pos[pos >= left] if left else pos
-        region = regions[name] = {
+        # pos 按全局位置升序排列。用区间算出左侧遮蔽数，避免在 GPU 上做布尔筛选。
+        masked = sum(max(0, min(b, left) - a) for a, b in regions[name]) if left else 0
+        visible = pos[masked:]
+        region = result[name] = {
             "tokens": len(pos), "eligible_tokens": len(visible),
             "head_lse": None, "head_mean_logit": None,
             "cos_to_l0": cosines[name], "v_r_bias_raw": None,
@@ -317,24 +484,35 @@ def _score_regions(index, attn, q_last, keys, values, indices, left, cosines, ac
             )
         if not len(pos):
             continue
-        raw = values.index_select(1, pos).float()
-        v_mean = raw.mean(dim=1)
-        v_raw_norm = raw.norm(dim=-1).mean(dim=1)
-        ratio = v_mean.norm(dim=-1) / v_raw_norm.clamp_min(torch.finfo(raw.dtype).tiny)
-        region["v_r_bias_raw"] = float(ratio.mean())
+        values, base = (suffix_v, offset) if name == "question_suffix" else (prefix_v, 0)
+        v_sum = scores.new_zeros(kv_heads, dim)
+        v_norm_sum = scores.new_zeros(kv_heads)
+        pre_acc = pre[i].view(kv_heads, -1, dim)
+        for a, b in regions[name]:
+            for s in range(a, b, chunk_size):
+                e = min(s + chunk_size, b)
+                raw = values[:, s - base:e - base].float()
+                v_sum.add_(raw.sum(dim=1))
+                v_norm_sum.add_(raw.norm(dim=-1).sum(dim=1))
+                if e > left:
+                    start = max(s, left)
+                    weights = (scores[:, start:e] - lse_all[:, None]).exp_()
+                    pre_acc.baddbmm_(weights.view(kv_heads, -1, e - start), raw[:, start - s:])
+                del raw
+        v_mean = v_sum / len(pos)
+        v_raw_norm = v_norm_sum / len(pos)
+        ratio = v_mean.norm(dim=-1) / v_raw_norm.clamp_min(torch.finfo(v_mean.dtype).tiny)
+        region["v_r_bias_raw"] = ratio.mean()
         if cache_oos and name == "distractor_soft":
-            cache = _OOSCache(v_mean.cpu(), v_raw_norm.cpu(),
-                              q_last.to("cpu", torch.bfloat16, copy=True) if len(visible) else None)
+            query_last = q_last.to(torch.bfloat16, copy=True) if len(visible) else None
+            cache = _OOSCache(v_mean, v_raw_norm, query_last)
         if not len(visible):
             continue
 
-        # 可见位置是原区域有序位置的后缀。用全序列分母保留每个头分到该区的质量。
         logits = scores.index_select(1, visible)
         lse = logits.logsumexp(-1)
-        region["head_lse"] = lse.tolist()
-        region["head_mean_logit"] = logits.mean(dim=-1).tolist()
-        weights = (logits - lse_all[:, None]).exp().view(kv_heads, -1, len(visible))
-        pre[i] = torch.bmm(weights, raw[:, -len(visible):]).flatten()
+        region["head_lse"] = lse
+        region["head_mean_logit"] = logits.mean(dim=-1)
         if name != "distractor_soft":
             continue
 
@@ -345,36 +523,94 @@ def _score_regions(index, attn, q_last, keys, values, indices, left, cosines, ac
         if len(visible) <= 10:
             c10.fill_(1)
         region.update(
-            top10_position=visible[ranks].tolist(), top10_logit=top.tolist(),
-            head_c10=c10.tolist(),
-            head_r_eff=(entropy.exp() / len(visible)).clamp(0, 1).tolist(),
+            top10_position=visible[ranks], top10_logit=top, head_c10=c10,
+            head_r_eff=(entropy.exp() / len(visible)).clamp(0, 1),
         )
         if accumulator is not None and phase_by_pos is not None:
             accumulator.update_phase(index, phase_by_pos[visible], probs, (lse - lse_all).exp())
+        del probs
 
     norms = _post_o_norms(attn.o_proj, pre)
     for name, norm in zip(REGIONS, norms[:-1], strict=True):
-        regions[name]["post_o_norm"] = norm
-    return regions, norms[-1], cache
+        result[name]["post_o_norm"] = norm
+    return result, norms[-1], cache
 
 
-def _advance(layer, hidden, q, keys, values, positions, window):
-    """沿用模型的 attention 实现。FlashAttention 2 原生处理右对齐因果掩码和滑窗。"""
+def _advance(layer, hidden, q, prefix_k, prefix_v, suffix_k, suffix_v, positions, window,
+             chunk_size):
+    """分块在线归一化。前后缀共用每个查询头的最大值、分母和加权和。"""
     attn = layer.self_attn
-    implementation = attn.config._attn_implementation
-    attention = (eager_attention_forward if implementation == "eager"
-                 else ALL_ATTENTION_FUNCTIONS[implementation])
-    mask = None
-    if implementation != "flash_attention_2":
-        query_pos = positions[-len(hidden):, None]
-        blocked = positions > query_pos
-        if window is not None:
-            blocked |= positions <= query_pos - window
-        mask = hidden.new_zeros(blocked.shape).masked_fill_(blocked, -math.inf)[None, None]
-    out, _ = attention(attn, q[None], keys[None], values[None], mask,
-                       scaling=attn.scaling, sliding_window=window)
-    h_mid = hidden + attn.o_proj(out.reshape(len(hidden), -1))
+    heads, q_len, dim = q.shape
+    kv_heads, offset, _ = prefix_k.shape
+    out = q.new_empty(q_len, heads, dim)
+    q_block = 64
+    for q_start in range(0, q_len, q_block):
+        q_end = min(q_start + q_block, q_len)
+        q_pos = positions[offset + q_start:offset + q_end, None]
+        query = q[:, q_start:q_end].reshape(kv_heads, -1, dim)
+        acc = torch.zeros_like(query, dtype=torch.float32)
+        m = acc.new_full((*query.shape[:2], 1), -math.inf)
+        denom = torch.zeros_like(m)
+        for base, keys, values in ((0, prefix_k, prefix_v), (offset, suffix_k, suffix_v)):
+            end = min(base + keys.size(1), offset + q_end)
+            for s in range(base, end, chunk_size):
+                e = min(s + chunk_size, end)
+                if window is not None and e <= offset + q_start - window + 1:
+                    continue
+                block = slice(s - base, e - base)
+                scores = torch.bmm(query, keys[:, block].transpose(1, 2)).float()
+                scores.mul_(attn.scaling)
+                if base == offset or window is not None:
+                    k_pos = positions[s:e]
+                    blocked = k_pos > q_pos
+                    if window is not None:
+                        blocked |= k_pos <= q_pos - window
+                    scores.view(heads, q_end - q_start, -1).masked_fill_(blocked, -math.inf)
+
+                # 尚无可见键时保留 m=-inf，只在做减法时用 0 避免 -inf - (-inf)。
+                new_m = torch.maximum(m, scores.amax(dim=-1, keepdim=True))
+                shift = new_m.masked_fill(new_m.isneginf(), 0)
+                scale = (m - shift).exp_()
+                weights = scores.sub_(shift).exp_()
+                denom.mul_(scale).add_(weights.sum(dim=-1, keepdim=True))
+                acc.mul_(scale).add_(torch.bmm(weights.to(q.dtype), values[:, block]))
+                del scores, weights
+                m = new_m
+        result = (acc / denom).view(heads, q_end - q_start, dim)
+        out[q_start:q_end] = result.transpose(0, 1).to(q.dtype)
+    h_mid = hidden + attn.o_proj(out.reshape(q_len, -1))
     return h_mid, h_mid + layer.mlp(layer.post_attention_layernorm(h_mid))
+
+
+def _materialize_rows(rows):
+    """按原 dtype 各传输一次，保留标量、逐头列表和 Top-10 整数位置的类型。"""
+    groups = defaultdict(list)
+    for row in rows:
+        for fields in (row, *row["regions"].values()):
+            for name, value in fields.items():
+                if isinstance(value, torch.Tensor):
+                    groups[value.dtype].append((fields, name, value))
+    for entries in groups.values():
+        packed = torch.cat([value.reshape(-1) for _, _, value in entries]).cpu()
+        start = 0
+        for fields, name, value in entries:
+            end = start + value.numel()
+            data = packed[start:end].view(value.shape)
+            fields[name] = data.item() if data.ndim == 0 else data.tolist()
+            start = end
+
+
+def _oos_cache_to_cpu(cache):
+    """按层批量传输 V 统计和可见干扰区的末位查询。"""
+    means = torch.stack([item.v_mean for item in cache])
+    norms = torch.stack([item.v_raw_norm for item in cache])
+    values = torch.cat((means, norms[..., None]), dim=-1).cpu()
+    queries = [item.q_last for item in cache if item.q_last is not None]
+    visible = iter(torch.stack(queries).cpu()) if queries else iter(())
+    return [
+        _OOSCache(v[:, :-1], v[:, -1], next(visible) if item.q_last is not None else None)
+        for v, item in zip(values, cache, strict=True)
+    ]
 
 
 @torch.inference_mode()
@@ -388,15 +624,16 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
     if not len(prefix) or not len(suffix) or chunk_size < 1:
         raise ValueError("prefix, suffix and chunk size must be nonempty")
     layers = lm.model.layers
+    offset, device = len(prefix), prefix.device
     if baseline_in is not None or baseline_mid is not None:
         if (baseline_in is None or baseline_mid is None
                 or baseline_in.shape != (len(layers) + 1, *suffix.shape)
                 or baseline_mid.shape != (len(layers), *suffix.shape)):
             raise ValueError("D=0 baseline must match the layer and question suffix dimensions")
-        ref_in = baseline_in.norm(dim=-1).mean(dim=-1).tolist()
-        ref_mid = baseline_mid.norm(dim=-1).mean(dim=-1).tolist()
+        ref_in = baseline_in.cpu().norm(dim=-1).mean(dim=-1).tolist()
+        ref_mid = baseline_mid.cpu().norm(dim=-1).mean(dim=-1).tolist()
+        baseline_in_dev = baseline_in.to(device)
 
-    offset, device = len(prefix), prefix.device
     ids = _region_map(regions, offset, len(suffix))
     indices = {name: torch.where(ids == i)[0].to(device) for i, name in enumerate(REGIONS)}
     if phase_by_pos is not None:
@@ -411,7 +648,7 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
                      if accumulator is not None or oos_accumulator is not None else None)
 
     hidden, suffix_h0 = suffix, suffix.float()
-    q_norm = float(suffix_h0.norm(dim=-1).mean())
+    q_norm = suffix_h0.norm(dim=-1).mean()
     inputs, mids = [], []
     rows, oos_cache = [], []
     for index, (layer, (prefix_keys, prefix_values)) in enumerate(zip(layers, cache, strict=True)):
@@ -420,7 +657,7 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
                            accumulator, oos_accumulator)
         h = hidden.float()
         cosines = {name: values[index] for name, values in prefix_cosines.items()}
-        cosines["question_suffix"] = float(F.cosine_similarity(h, suffix_h0, dim=-1).mean())
+        cosines["question_suffix"] = F.cosine_similarity(h, suffix_h0, dim=-1).mean()
         attn = layer.self_attn
         x = layer.input_layernorm(hidden)
         shape = (len(x), -1, attn.head_dim)
@@ -430,44 +667,52 @@ def analyze_single_step(decoder, prefix, suffix, regions, session_spans, baselin
         if accumulator is not None:
             accumulator.keys[index]["question_suffix"].update(k.transpose(0, 1))
         q, k = apply_rotary_pos_emb(q[None], k[None], *rotary_query, unsqueeze_dim=2)
-        keys = torch.cat((prefix_keys[0], k[0].transpose(0, 1)), dim=1)
-        values = torch.cat((prefix_values[0], attn.v_proj(x).view(shape).transpose(0, 1)), dim=1)
+        prefix_k, prefix_v = prefix_keys[0], prefix_values[0]
+        suffix_k = k[0].transpose(0, 1)
+        suffix_v = attn.v_proj(x).view(shape).transpose(0, 1)
         window = getattr(attn, "sliding_window", lm.config.sliding_window)
         left = max(0, len(ids) - window) if window is not None else 0
         regions_row, post_all, saved = _score_regions(
-            index, attn, q[0, -1], keys, values, indices, left, cosines,
-            accumulator, phase_by_pos, oos_accumulator is not None,
+            index, attn, q[0, -1], prefix_k, prefix_v, suffix_k, suffix_v, regions,
+            indices, left, cosines, accumulator, phase_by_pos, oos_accumulator is not None,
+            chunk_size,
         )
         if saved is not None:
             oos_cache.append(saved)
-        h_mid, hidden = _advance(layer, hidden, q[0].transpose(0, 1), keys, values, positions, window)
-        del keys, values
+        h_mid, hidden = _advance(
+            layer, hidden, q[0].transpose(0, 1), prefix_k, prefix_v, suffix_k, suffix_v,
+            positions, window, chunk_size,
+        )
 
-        out_norm = float(hidden.float().norm(dim=-1).mean())
-        cosine = ratio = mid_ratio = out_ratio = None
-        if baseline_in is None:
-            inputs.append(h.cpu())
-            mids.append(h_mid.to("cpu", torch.float32))
-        else:
-            ref = baseline_in[index].to(device)
-            cosine = float(F.cosine_similarity(h, ref, dim=-1).clamp(-1, 1).mean())
-            ratio = q_norm / ref_in[index] if ref_in[index] else None
-            mid_norm = float(h_mid.float().norm(dim=-1).mean())
-            mid_ratio = mid_norm / ref_mid[index] if ref_mid[index] else None
-            out_ratio = out_norm / ref_in[index + 1] if ref_in[index + 1] else None
-        rows.append({
+        row = {
             "layer": index, "regions": regions_row, "post_o_norm_all": post_all,
-            "q_norm": q_norm, "q_cosine_vs_d0": cosine, "q_norm_ratio_vs_d0": ratio,
-            "q_mid_norm_ratio_vs_d0": mid_ratio, "q_out_norm_ratio_vs_d0": out_ratio,
-        })
-        q_norm = out_norm
+            "q_norm": q_norm, "q_cosine_vs_d0": None, "q_norm_ratio_vs_d0": None,
+            "q_mid_norm_ratio_vs_d0": None, "q_out_norm_ratio_vs_d0": None,
+        }
+        q_norm = hidden.float().norm(dim=-1).mean()
+        if baseline_in is None:
+            inputs.append(h)
+            mids.append(h_mid.float())
+        else:
+            cosine = F.cosine_similarity(h, baseline_in_dev[index], dim=-1)
+            row["q_cosine_vs_d0"] = cosine.clamp(-1, 1).mean()
+            row["mid_norm"] = h_mid.float().norm(dim=-1).mean()
+            row["out_norm"] = q_norm
+        rows.append(row)
 
     if accumulator is not None:
         accumulator.update_final_hidden(lm.model.norm(hidden[-1:])[0].float())
+    _materialize_rows(rows)
     if baseline_in is None:
-        inputs.append(hidden.to("cpu", torch.float32))
+        inputs.append(hidden.float())
+    else:
+        for i, row in enumerate(rows):
+            mid_norm, out_norm = row.pop("mid_norm"), row.pop("out_norm")
+            row["q_norm_ratio_vs_d0"] = row["q_norm"] / ref_in[i] if ref_in[i] else None
+            row["q_mid_norm_ratio_vs_d0"] = mid_norm / ref_mid[i] if ref_mid[i] else None
+            row["q_out_norm_ratio_vs_d0"] = out_norm / ref_in[i + 1] if ref_in[i + 1] else None
     return {
-        "layers": rows, "oos_cache": oos_cache,
-        "baseline_in": torch.stack(inputs) if inputs else None,
-        "baseline_mid": torch.stack(mids) if mids else None,
+        "layers": rows, "oos_cache": _oos_cache_to_cpu(oos_cache) if oos_cache else [],
+        "baseline_in": torch.stack(inputs).cpu() if inputs else None,
+        "baseline_mid": torch.stack(mids).cpu() if mids else None,
     }
