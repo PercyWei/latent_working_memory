@@ -9,6 +9,7 @@ from ..v3_1_1.io import write_json
 
 DEFAULT_MODEL_PATH = "~/models/Qwen3-4B-Instruct-2507"
 STAGES = ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
+QA_LENGTHS = ("original", "4k", "8k", "8k-16k", "16k-32k")
 
 
 def _integer(name, value, minimum=1, maximum=math.inf):
@@ -342,6 +343,8 @@ _DATA_DEFAULTS = {
         stage: {
             **_QA_DATA_DEFAULTS, "qa_gain_path": None, "dev_qa_gain_path": None,
             "max_context_tokens": 32768,
+            **({"qa_length_ratios": None, "qa_no_expand_ratio": None}
+               if stage in {"stage_b", "stage_c"} else {}),
         }
         for stage in ("stage_b", "stage_b_explicit", "stage_c")
     },
@@ -373,6 +376,8 @@ class TrainingDataConfig:
     max_dev_samples: int | None = None
     qa_gain_path: str | None = None
     dev_qa_gain_path: str | None = None
+    qa_length_ratios: dict[str, float] | None = None
+    qa_no_expand_ratio: float | None = None
 
     def __post_init__(self):
         for name in (
@@ -382,6 +387,19 @@ class TrainingDataConfig:
             _text(name, getattr(self, name), optional=True)
         if self.dispersion_ratio is not None:
             _number("dispersion_ratio", self.dispersion_ratio, maximum=1)
+        if self.qa_length_ratios is not None:
+            ratios = self.qa_length_ratios
+            if not isinstance(ratios, dict) or ratios.keys() != set(QA_LENGTHS):
+                raise ValueError(f"qa_length_ratios requires {QA_LENGTHS}")
+            for name, ratio in ratios.items():
+                _number(f"qa_length_ratios.{name}", ratio, maximum=1, positive=True)
+            if not math.isclose(sum(ratios.values()), 1):
+                raise ValueError("qa_length_ratios must sum to one")
+            if self.max_context_tokens != 32768:
+                raise ValueError("multi-length QA requires max_context_tokens=32768")
+            _number("qa_no_expand_ratio", self.qa_no_expand_ratio, maximum=1, positive=True, exclusive_max=True)
+        elif self.qa_no_expand_ratio is not None:
+            raise ValueError("qa_no_expand_ratio requires qa_length_ratios")
         if self.length_curriculum is not None:
             if not isinstance(self.length_curriculum, (tuple, list)) or not self.length_curriculum:
                 raise ValueError("length_curriculum must contain token budgets")

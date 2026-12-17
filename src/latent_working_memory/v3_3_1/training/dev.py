@@ -83,6 +83,9 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     if "expansions" in result:
         rounds = len(result["expansions"])
         r0 = rounds == 0 and prediction is not None
+        if "qa_length" in sample:
+            group = "no_expand" if is_no_expand else "need_expand"
+            add(f"halt/{group}_r0_rate_{sample['qa_length']}", r0)
         if is_no_expand:
             add("halt/no_expand_r0_rate", r0)
         else:
@@ -110,7 +113,7 @@ def validate(model, completed_steps, pools=None):
     if stage == "stage0":
         lm_cap = context_cap(cfg, max(0, completed_steps - 1))
     else:
-        # QA 始终使用最终档长度，以便跨训练步比较同一组题与同一组干扰段。
+        # 多长度 QA 按增益旁表复现各档输入，其余 QA 固定使用最终档预算。
         data = cfg.training.data
         qa_cap = data.length_curriculum[-1] if stage == "stage_a" else data.max_context_tokens
         lm_cap = min(qa_cap, 8192)
@@ -135,7 +138,7 @@ def validate(model, completed_steps, pools=None):
                         and completed_steps / cfg.training.loop.total_steps
                         > cfg.training.objective.b1_ratio
                     )
-                    if is_no_expand and (b2 or stage == "stage_c"):
+                    if is_no_expand and ("qa_length" in sample or b2 or stage == "stage_c"):
                         sample["evidence"] = []
                         if "actions" in sample:
                             sample["actions"] = sample["actions"][-1:]

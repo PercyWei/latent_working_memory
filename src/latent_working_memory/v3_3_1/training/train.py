@@ -173,6 +173,12 @@ def train(
     elif inherited is not None:
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
     if is_primary:
+        if counts := cursor.qa_counts():
+            print(
+                "[train] QA pools " + " ".join(
+                    f"{key}={len(cursor.order[key]):,}" for key in sorted(counts)
+                ), flush=True,
+            )
         extra = (
             f" resumed={checkpoint.parent.name}"
             if resume
@@ -332,6 +338,8 @@ def train(
             "checkpoint": str(checkpoint),
             "output_dir": str(output_dir),
         }
+        if counts := cursor.qa_counts():
+            summary["qa_sample_counts"] = counts
         with _primary_io(engine) as primary:
             if primary:
                 stack.close()

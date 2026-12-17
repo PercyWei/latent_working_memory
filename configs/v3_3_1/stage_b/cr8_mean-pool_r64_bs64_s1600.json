@@ -63,7 +63,7 @@
     "run": {
       "output_root": "artifacts/v3-3-1",
       "run_id": null,
-      "init_checkpoint": null
+      "init_checkpoint": "artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208/train/checkpoints/global_step_1500/state.pt"
     },
     "data": {
       "lm_path": "data/v3-3-1/lm/train.jsonl",
@@ -72,8 +72,16 @@
       "dev_lm_path": "data/v3-3-1/lm/dev.jsonl",
       "dev_qa_path": "data/v3-3-1/multihop-gold-qa/dev.jsonl",
       "dev_instruct_path": "data/v3-3-1/instruct/dev.jsonl",
-      "qa_gain_path": "data/v3-3-1/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208/expand-gain/train.jsonl",
-      "dev_qa_gain_path": "data/v3-3-1/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208/expand-gain/dev.jsonl",
+      "qa_gain_path": "data/v3-3-1/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208/expand-gain-multilength/train.jsonl",
+      "dev_qa_gain_path": "data/v3-3-1/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208/expand-gain-multilength/dev.jsonl",
+      "qa_length_ratios": {
+        "original": 0.2,
+        "4k": 0.15,
+        "8k": 0.15,
+        "8k-16k": 0.2,
+        "16k-32k": 0.3
+      },
+      "qa_no_expand_ratio": 0.15,
       "dispersion_ratio": 0.9,
       "max_context_tokens": 32768,
       "max_train_samples": null,

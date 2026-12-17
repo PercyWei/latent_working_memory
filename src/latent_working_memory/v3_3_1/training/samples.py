@@ -227,6 +227,10 @@ def qa_context_chunks(
         selected, set(row["supporting_indices"]), multihop_index, max_chunk_tokens,
         dispersion_ratio, seed,
     )
+    return _chunks_in_order(row, tokenizer, paragraph_order, max_chunk_tokens, min_chunk_tokens)
+
+
+def _chunks_in_order(row, tokenizer, paragraph_order, max_chunk_tokens, min_chunk_tokens):
     parts, spans = [], {}
     cursor = 0
     for j in paragraph_order:
@@ -240,8 +244,22 @@ def qa_context_chunks(
     return chunks, spans
 
 
+def pack_qa_order(row, tokenizer, config, order):
+    """展开增益打分与 B/C 训练共用同一份段号序列。"""
+    enc = config.model.encoding
+    chunks, spans = _chunks_in_order(row, tokenizer, order, enc.max_chunk_tokens, enc.min_chunk_tokens)
+    return qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+
+
 def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
     """按当前阶段的分块设置构造问答样本，映射段级监督至块。"""
+    if "qa_view" in row:
+        length, tokens, order = row["qa_view"]
+        sample = pack_qa_order(row, tokenizer, config, order)
+        if tokens > max_tokens or tokens != sum(len(c.token_ids) for c in sample["chunks"]):
+            raise ValueError(f"{row['id']}: {length} differs from its scored context or exceeds budget")
+        sample["qa_length"] = length
+        return sample
     enc = config.model.encoding
     if dispersion_ratio is None:
         dispersion_ratio = config.training.data.dispersion_ratio

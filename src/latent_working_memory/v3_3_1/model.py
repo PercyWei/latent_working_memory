@@ -1410,7 +1410,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if sample["kind"] == "general_instruct":
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
-            sample = {**sample, "evidence": ()}
+            # 强制仅读粗表示只约束阅读能力，停机标签由主 QA 的展开收益确定。
+            loss = self.forward_stage_a(sample, coarse, memory)
+            if metrics is not None:
+                metrics["reg_loss"] = loss.detach()
+            return loss
         return self._collaborate(sample, coarse, metrics=metrics, memory=memory)
 
     def forward_stage_c(self, sample, coarse=None, metrics=None, memory=None):

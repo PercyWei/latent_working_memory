@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261218 00:28:29 Asia/Shanghai
+最后修订时间：20261218 01:08:56 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -80,7 +80,8 @@ data/
     │   ├── dev.jsonl                         # 正式评测用 MuSiQue-dev-ext（16K–32K）
     │   └── preparation.json
     └── <variant>/
-        ├── expand-gain/{train,dev}.jsonl      # 可选，Stage A 展开增益旁表
+        ├── expand-gain-multilength/{train,dev}.jsonl  # Stage B / C 五档增益旁表
+        ├── expand-gain/{train,dev}.jsonl      # 单预算增益旁表
         └── ecot/{train,dev}.jsonl             # 可选，带已校验 E-CoT 轨迹的 QA
 ```
 
@@ -96,7 +97,7 @@ data/
 | Stage 0（独立 LM 评估） | `data/v3-3-1/lm/test.jsonl` | `3.4（独立 LM 测试集）` |
 | Stage 0（独立 QA 评估） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue 原版与扩长版）` |
 | Stage A（训练与在线验证） | 复用 `lm/{train,dev}.jsonl`，新增 `instruct/{train,dev}.jsonl` 与 `multihop-gold-qa/{train,dev}.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
-| Stage B / B-Explicit / Stage C | 复用 Stage A 数据，按需附加展开增益旁表。E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | `4.3（展开增益与动作轨迹）` |
+| Stage B / B-Explicit / Stage C | 复用 Stage A 数据。B / C 需准备五档增益旁表。E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | `4.3（展开增益与动作轨迹）` |
 | 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为展开增益打分输入） | `3.3（可选：Pure-LOO）` |
 | Stage A–C 独立正式评估 | `data/v3-3-1/lm/test.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl`、`data/benchmarks/{musique,longmemeval,locomo}/` | `3.4（独立 LM 测试集、公共 Benchmark 与 MuSiQue-dev-ext）` |
 
@@ -312,18 +313,37 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 
-训练和在线验证默认读取 `multihop-gold-qa/{train,dev}.jsonl`。启用 QA 分组时，用同一 Stage A checkpoint 分别打分，在 `training.data.qa_gain_path` 和 `training.data.dev_qa_gain_path` 中填入对应旁表路径。两个准备脚本在多卡上自动通过 `torchrun` 分片并按输入顺序合并。
+#### 多长度打分与 Stage B 训练
+
+CR8 配置复用 `multihop-gold-qa/{train,dev}.jsonl`，无需重新构建原始 QA 池。用同一个 Stage A 的 `global_step_1500` 为训练集和在线验证集分别打分。多卡自动分片，合并后逐档报告各来源的两类样本数和跨档标签发生变化的题数。
 
 ```bash
-stage_a_checkpoint='artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt'
-variant_dir='data/v3-3-1/<variant>'
+stage_a=mean-pool_cr8-r64-bs64-s1500_stage-a_20261208
+stage_a_checkpoint="artifacts/v3-3-1/$stage_a/train/checkpoints/global_step_1500/state.pt"
+variant_dir="data/v3-3-1/$stage_a"
 for split in train dev; do
   CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_expand_gain.sh \
-    --input "data/v3-3-1/multihop-gold-qa/${split}.jsonl" \
-    --checkpoint "$stage_a_checkpoint" \
-    --output "$variant_dir/expand-gain/${split}.jsonl"
+    --input "data/v3-3-1/multihop-gold-qa/$split.jsonl" \
+    --checkpoint "$stage_a_checkpoint" --multi-length \
+    --output "$variant_dir/expand-gain-multilength/$split.jsonl" || break
 done
 ```
+
+`training.data.qa_length_ratios` 指定五档主 QA 配额，各档 `qa_no_expand_ratio` 均为 0.15。`qa_gain_path` 与 `dev_qa_gain_path` 分别指向上述文件。若修改 Stage A checkpoint、原始 QA 文件或分块设置，需为相应的输入重新生成旁表。通用模板须先填写对应旁表路径。
+
+以下 CR8 训练示例使用四张已获分配的卡，每卡微批 1、累积 16 次，全局 batch 为 64。正式训练 1,600 步。启动日志列出各分层可用样本数，完成后的 `train/summary.json` 记录实际采样数。
+
+```bash
+stage_b="mean-pool_cr8-r64-bs64-s1600_stage-b_multilength_$(TZ=Asia/Shanghai date +%Y%m%d)"
+CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_GPUS=1,3,5,7 \
+  bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600.json \
+  --run-id "$stage_b" --init-checkpoint "$stage_a_checkpoint"
+```
+
+#### Stage B-Explicit
+
+显式分支使用单预算打分。按需在上述打分命令中省略 `--multi-length`，将输出目录改为 `expand-gain`，并把对应路径写入显式配置。
 
 训练 E-CoT 分支时，对每个划分运行 `prepare_ecot.sh`，再将 `qa_path` 和 `dev_qa_path` 指向生成的文件。启用 QA 分组时，以这些文件为输入生成对应旁表。
 
@@ -337,11 +357,6 @@ done
 ```
 
 ```bash
-# 隐式循环分支
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
-  --config <stage_b.json> --run-id <run_stageb> \
-  --init-checkpoint artifacts/v3-3-1/<run_stagea>/train/checkpoints/global_step_1000/state.pt
-
 # 显式文本循环对照分支
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
   --config <stage_b_explicit.json> --run-id <run_stageb_exp> \
@@ -350,25 +365,31 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.4 Stage C：端到端协同训练
 
+各 CR8 组共用第 4.3 节的五档旁表，显式传入本轮 Stage B 的第 1,600 步。下方 `stage_b` 沿用训练 B 时的运行名，在新终端中需填入实际名称。
+
+```bash
+stage_b_checkpoint="artifacts/v3-3-1/$stage_b/train/checkpoints/global_step_1600/state.pt"
+```
+
 #### Dense 硬展开与软门控对照
 
 [硬展开](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard.json)（`dense_hard`）与[软门控](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense.json)（`dense`）都从 Stage B 的 `global_step_1600` 开始，所有块直接反传。两组均使用双卡、每卡微批 1、梯度累积 32 次、全局 batch 64。正式比较从同一代码版本分别新建运行，保持教师证据顺序、采样和调度一致。
 
-以下示例每次启动一组。将 `control` 设为 `dense-hard` 或 `dense`，按 1,000 步调度在第 200 步暂停。
+以下示例训练 Dense Hard 至 1,000 步。软门控对照将 `control` 设为 `dense`。
 
 ```bash
 control=dense-hard
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --init-checkpoint "$stage_b_checkpoint" \
   --config "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_${control}.json" \
-  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_sft_$(TZ=Asia/Shanghai date +%Y%m%d)" \
-  --stop-at-step 200
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_multilength_$(TZ=Asia/Shanghai date +%Y%m%d)"
 ```
 
 每 100 步验证，每 200 步保存。先核对零展开 EM、粗表示有效秩和两端梯度，再比较相近 ECR 下的自主问答 EM/F1、桥接召回及停机行为。两组的监督作答视图不同，应以相同推理协议的结果比较问答质量。
 
 #### Full 与冻结压缩器对照
 
-[联合训练](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_full.json)（`full`）与[冻结压缩器对照](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c1-frozen-comp.json)（`c1_frozen_comp`）均从 `mean-pool_cr8-r64-bs64-s1600_stage-b_20261211` 的 `global_step_1600` 初始化。两份配置已指定 checkpoint、Stage B 使用的训练与验证增益旁表、相同的随机种子和 SwanLab 分组。通用模板 `stage_c.json` 需要另配模型规格和路径。
+[联合训练](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_full.json)（`full`）与[冻结压缩器对照](../../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c1-frozen-comp.json)（`c1_frozen_comp`）均从本轮 Stage B 的 `global_step_1600` 初始化。两份配置共用训练与验证增益旁表、随机种子和 SwanLab 分组。通用模板 `stage_c.json` 需要另配模型规格和路径。
 
 两组均使用 8× 压缩、LoRA r64 / α128、每卡微批 1、累积 16 次。四卡全局 batch 为 64，训练 1,000 步，每 100 步验证、每 200 步保存。双卡运行时将两份配置的 `gradient_accumulation_steps` 同步设为 32 可保持全局 batch。学习率按 M1、M3/M4、M5、M6–M9 分别设为 `1e-5`、`2e-5`、`5e-6`、`5e-5`。对照组冻结 M1–M3。
 
@@ -379,6 +400,7 @@ export CUDA_VISIBLE_DEVICES=1,3,5,7
 export LWM_ALLOWED_PHYSICAL_GPUS="$CUDA_VISIBLE_DEVICES"
 for control in full c1-frozen-comp; do
   bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+    --init-checkpoint "$stage_b_checkpoint" \
     --config "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_${control}.json" \
     --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_$(TZ=Asia/Shanghai date +%Y%m%d)" || break
 done
@@ -390,6 +412,7 @@ done
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --init-checkpoint "$stage_b_checkpoint" \
   --config configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_c2-no-route-grad.json \
   --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-c2-no-route-grad_$(TZ=Asia/Shanghai date +%Y%m%d)" \
   --stop-at-step 50 --writer-grad-every 5
@@ -406,6 +429,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 ```bash
 control=no-route-kl
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --init-checkpoint "$stage_b_checkpoint" \
   --config "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_${control}.json" \
   --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_$(TZ=Asia/Shanghai date +%Y%m%d)" \
   --stop-at-step 50 --writer-grad-every 5
@@ -440,7 +464,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 - `prepare_qa_pool.sh`：`--max-per-source` 在扩长前为每个 `--qa` 训练输入设置抽样上限，省略时使用全量输入；`--filter-parametric` 对训练集开启冻结基座无上下文裸答过滤（`--dev-ext` 禁用，多卡自动 `torchrun` 分片，配合 `--filter-batch-size 64`、`--filter-max-new-tokens 32` 与 `--device cuda`）；`--relevant-ratio 0.5` 控制 BM25 高相关干扰段占比；`--max-paragraph-tokens 2048` 设定干扰段词元上限；`--no-qa-distractors` 关闭同划分其他 QA 段落混入。
 - `prepare_loo.sh`：`--top-m 16`（最大扫描段数）、`--pair-top-k 6`（成对屏蔽候选数，设为 `0` 关闭）、`--delta-ev 0.1`（证据阈值）、`--no-normalize-by-length`（由答案长度均值改为求和）。
-- `prepare_expand_gain.sh` 接受 Stage A 的 `--checkpoint`（`state.pt` 或所在目录），默认 `--max-tokens 32768`、`--batch-size 8`（每进程）。
+- `prepare_expand_gain.sh` 接受 Stage A 的 `--checkpoint`（`state.pt` 或所在目录），`--multi-length` 启用五档打分，与单预算 `--max-tokens`（默认 32768）互斥。每进程默认 `--batch-size 8`。
 - `prepare_ecot.sh` 的 `--checkpoint` 接受基座模型目录或用于定位基座的 checkpoint。默认 `--min-tokens 4096`、`--max-tokens 16384`、`--max-rounds 5`（含最终作答）。
 - `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/lm/test.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
 - `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每题生成的答案长度。

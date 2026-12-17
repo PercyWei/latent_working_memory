@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261218 00:27:49 Asia/Shanghai
+最后修订时间：20261218 01:06:32 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -55,7 +55,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | --- | --- |
 | `stage0` | 变长交错 LM 和 ChatML AE 的全局累积监督 token 默认目标占比为 82% 和 18%。LM 把文档分成 `P=1..4` 对变长的压缩段与原文段，约 50%–70% 的块压缩，每对从压缩段起始、以原文段结束，仅监督原文段且不使用 ChatML。AE 将连续 1–2 块压入记忆槽，从八条逐字复述指令中选取一条，监督原文及 tokenizer 提供的 `eos_token_id`。前 `N₀₁` 步训练 M2–M4（4K），随后解冻 M1，并为余下步数新建 AdamW 和余弦调度器（8K）。`training.objective.proj_warmup_steps` 优先，设为 0 直接解冻，设为 `null` 时取 `round(training.loop.total_steps × training.objective.proj_warmup_ratio)`。 |
 | `stage_a` | 固定写入端，按 `training.data.length_curriculum` 的 4K → 16K → 32K 适配含证据展开的阅读视图，同时训练零展开与原生阅读。 |
-| `stage_b` | 学习证据路由与覆盖停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8），并混入证据置空的 `no_expand` 样本。 |
+| `stage_b` | 学习证据路由与覆盖停机。前 `training.objective.b1_ratio` 比例的步数（默认 40%）按原始支撑段编号升序进行教师展开，自选概率随后线性增至 `max_self_prob`（默认 0.8）。两个子阶段均按五档长度混合训练，从第一步起监督 `no_expand` 首轮停机。 |
 | `stage_b_explicit` | 从 A 分支训练 M5 输出文本动作。E-Direct 由证据生成动作，E-CoT 读取校验过的教师轨迹。动作中的段号从 1 开始，打包时重映射为块号。 |
 | `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，停机监督依据实际硬展开的证据覆盖情况。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
 
@@ -71,11 +71,13 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 
 Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的样本上统计未加权均值，零展开另按 `zero_expand_lm_loss` 和 `zero_expand_qa_loss` 拆分续写与问答。`train/writer_grad_norm`、`train/reader_grad_norm` 分别记录全局归约后、裁剪前的写入端（M1–M3）和读取端（M4–M9）梯度范数。冻结端无梯度时省略对应指标。两端共用一次全局裁剪，阈值为 1.0，实际缩放系数见 `train/grad_clip_coef`。
 
-`prepare_expand_gain.sh` 用 Stage A checkpoint 计算真值答案在零展开与证据展开时的平均对数概率，输出逐行对齐的分数旁表。Stage B、B-Explicit 和 C 根据旁表在内存划分 `no_expand` 和 `need_expand`。零展开阅读可采样 LM 续写、含 `context` 的压缩指令问答（`instruct_ctx`）和 `no_expand` QA。`prepare_ecot.sh` 独立生成并校验显式动作轨迹。阈值与用法见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)和[运行指南](scripts/README.md#4-分阶段训练与恢复)。
+**Stage B / C 的长度与停机监督**
 
-每个运行根据 `training.run` 保存 `<output_root>/<run_id>/plan/config.json`。训练目录 `train/` 下有 `train.log`、`status.json`、`metrics.jsonl` 与 `checkpoints/global_step_<step>/state.pt`。新阶段通过 `--init-checkpoint` 加载前一阶段已有的方法权重，新增参数使用当前阶段的初始化值。Stage B 到 Stage C 继承 latent 控制器的结构配置，展开与停机策略可单独设置。中断后对本运行最新完整 checkpoint 使用 `--resume --checkpoint`，要求实验配置和进程数一致，并恢复优化器、调度器、每个 rank 的 RNG、混合游标和原 SwanLab run。保留最近 `training.loop.save_total_limit` 个 checkpoint。
+用 Stage A 的 `global_step_1500` 运行 `prepare_expand_gain.sh --multi-length`，为每道题的各档输入分别打分。`training.data.qa_length_ratios` 按原版、4K、8K、8K–16K、16K–32K 分配主 QA 的 20%、15%、15%、20%、30%。每档用 `qa_no_expand_ratio=0.15` 单独控制首轮停机标签的比例。训练按旁表中的段号复现输入，`train/summary.json` 的 `qa_sample_counts` 汇总各档主 QA 实际采样数。
 
-`training.data.max_train_samples` 和 `training.data.max_dev_samples` 分别限制各训练和验证数据池的样本数。验证数据超过上限时，按 `(source, group)` 确定性分层抽样。Stage 0 模板的验证上限为 `200`。QA 验证使用 Stage A 课程的最终预算，或 Stage B、B-Explicit、C 的 `training.data.max_context_tokens`。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机（`halt/no_expand_r0_rate`、`halt/need_expand_r0_rate` 和 `halt/avg_rounds`）、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
+只有主 QA 监督 M9。两阶段的独立零展开正则都跳过循环，直接凭粗表示完成 LM 续写、含上下文的指令问答或短档 `no_expand` QA。Stage B 沿用答案序列 NLL，Stage C 沿用按目标词元平均、权重 0.25 的 NLL。Stage B-Explicit 使用单预算展开增益与显式动作。阈值和用法见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)和[运行指南](scripts/README.md#4-分阶段训练与恢复)。
+
+`training.data.max_train_samples` 限制各训练池的基础记录数，`training.data.max_dev_samples` 限制各验证池的输入数。多长度 QA 的一个输入对应一题一档，超限时按来源、长度档和标签的自然占比分层抽样，按 `halt/{need_expand,no_expand}_r0_rate_<长度档>` 记录各档首轮停机率。其余验证池按来源和分组抽样，Stage A 的 QA 验证使用最终课程窗口。QA 与通用指令数据生成共用 `training.dev.max_new_tokens`。验证在 `training.loop.dev_every` 指定的步间隔及最后一步分片执行，按实际样本汇总损失、EM/F1、写入秩与块间余弦、逐跳 Recall@1/4、停机（`halt/no_expand_r0_rate`、`halt/need_expand_r0_rate` 和 `halt/avg_rounds`）、ECR、强制零展开与原生阅读准确率。SwanLab 项目默认为 `latent-working-memory-v3.3`，横轴使用真实 optimizer step。设置 `training.swanlab.tracking=false` 仍会逐步保存本地指标。单进程入口为 `training.train.train(plan_dir, device="cpu")`。
 
 ### Stage C 写入端诊断
 

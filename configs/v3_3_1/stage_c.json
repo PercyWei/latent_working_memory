@@ -74,6 +74,14 @@
       "dev_instruct_path": "data/v3-3-1/instruct/dev.jsonl",
       "qa_gain_path": null,
       "dev_qa_gain_path": null,
+      "qa_length_ratios": {
+        "original": 0.2,
+        "4k": 0.15,
+        "8k": 0.15,
+        "8k-16k": 0.2,
+        "16k-32k": 0.3
+      },
+      "qa_no_expand_ratio": 0.15,
       "dispersion_ratio": 0.9,
       "max_context_tokens": 32768,
       "max_train_samples": null,

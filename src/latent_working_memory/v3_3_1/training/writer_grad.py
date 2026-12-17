@@ -17,10 +17,10 @@ def writer_probe_samples(cursor, engine):
     cfg, tok = cursor.config, cursor.tokenizer
     rng = random.Random(cfg.seed)
     qa, lm = cursor.train_pools["qa"], cursor.train_pools["lm"]
-    if len(qa.groups["need_expand"]) < 2 or not qa.groups["no_expand"]:
+    if len(qa.groups["need_expand"]) < 2 or "no_expand" not in cursor.order:
         raise ValueError("writer diagnostics need two need_expand and one no_expand training questions")
     indices = rng.sample(qa.groups["need_expand"], 2)
-    indices.extend([rng.choice(qa.groups["no_expand"]), rng.randrange(len(lm.offsets))])
+    indices.extend([rng.choice(sorted(cursor.order["no_expand"])), rng.randrange(len(lm.offsets))])
     cap = cfg.training.data.max_context_tokens
     samples = []
     for i in range(engine.rank, len(indices), engine.world_size):

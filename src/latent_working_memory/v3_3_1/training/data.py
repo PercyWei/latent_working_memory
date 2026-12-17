@@ -1,5 +1,6 @@
 """按 JSONL 字节偏移读取样本，在运行时分块并调度各阶段的监督任务。"""
 
+from array import array
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
@@ -9,6 +10,7 @@ import math
 from pathlib import Path
 import random
 
+from ..config import QA_LENGTHS
 from ..model import MemoryCoupledLatentLoopModel
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
@@ -16,21 +18,29 @@ from .samples import (
 )
 
 
+def qa_group(score, min_prob, max_gain):
+    if math.exp(score["zero_expand_ll"]) >= min_prob and score["expand_gain"] <= max_gain:
+        return "no_expand"
+    return "need_expand"
+
+
 def _select_stratified(records, limit):
     by_group = {}
-    for index, (_, _, source, group, _) in enumerate(records):
-        by_group.setdefault((source, group), []).append(index)
+    for index, (_, _, source, group, _, view) in enumerate(records):
+        by_group.setdefault((source, group, view[0] if view else None), []).append(index)
     groups = sorted(by_group)
-    if limit < len(groups):
+    # 多长度验证保留各层自然占比，不为每个稀有层强制分配一个名额。
+    minimum = int(records[0][-1] is None)
+    if limit < minimum * len(groups):
         largest = sorted(groups, key=lambda key: (-len(by_group[key]), key))
         quotas = dict.fromkeys(largest[:limit], 1)
     else:
-        extra = limit - len(groups)
-        capacity = len(records) - len(groups)
+        extra = limit - minimum * len(groups)
+        capacity = len(records) - minimum * len(groups)
         shares = {
-            key: divmod(extra * (len(by_group[key]) - 1), capacity) for key in groups
+            key: divmod(extra * (len(by_group[key]) - minimum), capacity) for key in groups
         }
-        quotas = {key: 1 + shares[key][0] for key in groups}
+        quotas = {key: minimum + shares[key][0] for key in groups}
         order = sorted(groups, key=lambda key: (-shares[key][1], key))
         for key in order[:limit - sum(quotas.values())]:
             quotas[key] += 1
@@ -43,17 +53,20 @@ def _select_stratified(records, limit):
 
 
 class _Pool:
-    """仅常驻行偏移与分组索引，恢复时校验已选行与展开评分。"""
+    """常驻行偏移、分组与段号索引，恢复时校验已选行与展开评分。"""
 
     def __init__(
         self, path, name, limit, dev, *,
-        gain_path=None, no_expand_min_prob=None, no_expand_max_gain=None,
+        gain_path=None, no_expand_min_prob=None, no_expand_max_gain=None, multi_length=False,
     ):
         self.path = Path(path).expanduser().resolve()
         self.offsets = []
         self.ids = set()
         self.groups = {"no_expand": [], "need_expand": []}
         self.contextual = []
+        self.views = []
+        if multi_length and not gain_path:
+            raise ValueError(f"multi-length QA requires a gain sidecar for {self.path}")
         digest = blake2b(digest_size=16)
         stratify = dev and limit is not None
         records = []
@@ -64,11 +77,11 @@ class _Pool:
             (Path(gain_path).expanduser().open("rb") if use_gain else nullcontext()) as gain_stream,
         ):
             for raw_index, line in enumerate(iter(stream.readline, b"")):
-                capped = not stratify and limit is not None and len(self.offsets) >= limit
+                capped = not stratify and limit is not None and raw_index >= limit
                 if capped and gain_stream is None:
                     break
                 row = json.loads(line)
-                group = "need_expand"
+                views = [("need_expand", None)]
                 if gain_stream is not None:
                     gain_line = gain_stream.readline()
                     if not gain_line:
@@ -80,11 +93,22 @@ class _Pool:
                         raise ValueError(
                             f"QA gain sidecar {gain_path} index or id mismatch at row {raw_index}"
                         )
-                    if (
-                        math.exp(float(gain_row["zero_expand_ll"])) >= no_expand_min_prob
-                        and float(gain_row["expand_gain"]) <= no_expand_max_gain
-                    ):
-                        group = "no_expand"
+                    if multi_length:
+                        if "lengths" not in gain_row:
+                            raise ValueError(f"{gain_path} requires scoring with --multi-length")
+                        scores = gain_row["lengths"]
+                        if (
+                            gain_row["source"] != row["source"] or scores.keys() - set(QA_LENGTHS)
+                            or not {"original", "16k-32k"} <= scores.keys()
+                        ):
+                            raise ValueError(f"invalid multi-length gains at {gain_path}:{raw_index}")
+                        views = [
+                            (qa_group(score, no_expand_min_prob, no_expand_max_gain),
+                             (length, score["tokens"], array("I", score["order"])))
+                            for length, score in scores.items()
+                        ]
+                    else:
+                        views = [(qa_group(gain_row, no_expand_min_prob, no_expand_max_gain), None)]
                     gain_digest.update(gain_line)
                 if capped:
                     continue
@@ -105,13 +129,12 @@ class _Pool:
                 elif name == "instruct":
                     self.ids.add(("instruct", (row.get("context", ""), row["question"], row["answer"])))
                 contextual = name == "instruct" and bool((row.get("context") or "").strip())
-                if stratify:
-                    records.append((offset, line, source, group, contextual))
-                else:
-                    if contextual:
-                        self.contextual.append(len(self.offsets))
-                    self.groups[group].append(len(self.offsets))
-                    self.offsets.append(offset)
+                for group, view in views:
+                    if stratify:
+                        records.append((offset, line, source, group, contextual, view))
+                    else:
+                        self._add(offset, group, contextual, view)
+                if not stratify:
                     digest.update(line)
             if gain_stream is not None and gain_stream.readline():
                 raise ValueError(f"QA gain sidecar {gain_path} has different line count from {self.path}")
@@ -119,12 +142,9 @@ class _Pool:
             selected = (
                 _select_stratified(records, limit) if len(records) > limit else range(len(records))
             )
-            for index, original in enumerate(selected):
-                offset, line, _, group, contextual = records[original]
-                if contextual:
-                    self.contextual.append(index)
-                self.groups[group].append(index)
-                self.offsets.append(offset)
+            for original in selected:
+                offset, line, _, group, contextual, view = records[original]
+                self._add(offset, group, contextual, view)
                 digest.update(line)
         self.no_expand_indices: set[int] = set(self.groups["no_expand"])
         if gain_digest is not None:
@@ -135,11 +155,23 @@ class _Pool:
             raise ValueError(f"empty sample pool: {self.path}")
         self._stream = None
 
+    def _add(self, offset, group, contextual, view):
+        index = len(self.offsets)
+        if contextual:
+            self.contextual.append(index)
+        if view is not None:
+            self.views.append(view)
+        self.groups[group].append(index)
+        self.offsets.append(offset)
+
     def __getitem__(self, index):
         if self._stream is None:
             self._stream = self.path.open("rb")
         self._stream.seek(self.offsets[index])
-        return json.loads(self._stream.readline())
+        row = json.loads(self._stream.readline())
+        if self.views:
+            row["qa_view"] = self.views[index]
+        return row
 
     def close(self):
         if self._stream is not None:
@@ -162,6 +194,7 @@ def load_pools(config, dev=False):
                 path, name, limit, dev, gain_path=getattr(data, f"{prefix}qa_gain_path"),
                 no_expand_min_prob=objective.no_expand_min_prob,
                 no_expand_max_gain=objective.no_expand_max_gain,
+                multi_length=data.qa_length_ratios is not None,
             )
         else:
             pools[name] = _Pool(path, name, limit, dev)
@@ -198,7 +231,19 @@ class MixedSampleCursor:
         self.identity.update({f"dev_{k}": p.identity for k, p in self.dev_pools.items()})
         self.order = {}
         for name, pool in self.train_pools.items():
-            if name == "qa":
+            if pool.views:
+                # 正则只从短上下文取样，独立洗牌，不推进主 QA 的配额和游标。
+                short = [i for i in pool.groups["no_expand"] if pool.views[i][1] <= 8192]
+                if short:
+                    self.order["no_expand"] = short
+                for group, indices in pool.groups.items():
+                    for i in indices:
+                        length = pool.views[i][0]
+                        self.order.setdefault(f"{length}/{group}", []).append(i)
+                    for length in QA_LENGTHS:
+                        if config.training.objective.qa_ratio and f"{length}/{group}" not in self.order:
+                            raise ValueError(f"empty QA stratum: {length}/{group} in {pool.path}")
+            elif name == "qa":
                 self.order.update({k: v.copy() for k, v in pool.groups.items() if v})
             else:
                 self.order[name] = list(range(len(pool.offsets)))
@@ -259,7 +304,7 @@ class MixedSampleCursor:
         self.task_counts = Counter(state["task_counts"])
         self.tokens = Counter(state["tokens"])
 
-    def _take(self, name):
+    def _take_index(self, name):
         order = self.order[name]
         if self.offsets[name] == len(order):
             self.rng.shuffle(order)
@@ -267,10 +312,53 @@ class MixedSampleCursor:
             self.offsets[name] = 0
         index = order[self.offsets[name]]
         self.offsets[name] += 1
+        return index
+
+    def _take(self, name):
         pool = self.train_pools[
             "qa" if name in {"no_expand", "need_expand"} else ("instruct" if name == "instruct_ctx" else name)
         ]
-        return pool[index]
+        return pool[self._take_index(name)]
+
+    def qa_counts(self):
+        """已取主 QA 的全局样本数。直接从可恢复的分组游标读取，不计正则。"""
+        return {
+            key: self.epoch[key] * len(order) + self.offsets[key]
+            for key, order in self.order.items() if "/" in key
+        }
+
+    def _sample_qa_view(self, zero, materialize):
+        data = self.config.training.data
+        if zero:
+            key = group = "no_expand"
+        else:
+            counts = self.qa_counts()
+            totals = {
+                name: counts[f"{name}/need_expand"] + counts[f"{name}/no_expand"]
+                for name in QA_LENGTHS
+            }
+            # 先补累计长度配额，再将该档的累计停机数取到最近整数。
+            n = sum(totals.values()) + 1
+            length = max(QA_LENGTHS, key=lambda k: n * data.qa_length_ratios[k] - totals[k])
+            quota = math.floor((totals[length] + 1) * data.qa_no_expand_ratio + 0.5)
+            group = "no_expand" if counts[f"{length}/no_expand"] < quota else "need_expand"
+            key = f"{length}/{group}"
+        index = self._take_index(key)
+        self_expand = (
+            self.config.stage == "stage_c" and group == "need_expand"
+            and self.rng.random() < self.config.training.objective.self_expand_prob
+        )
+        if not materialize:
+            return None
+        row = self.train_pools["qa"][index]
+        sample = pack_qa(row, self.tokenizer, self.config, 8192 if zero else data.max_context_tokens)
+        if zero:
+            sample.update(kind="zero_expand_reg", evidence=[])
+        elif group == "no_expand":
+            sample["evidence"] = []
+        elif self.config.stage == "stage_c":
+            sample["self_expand"] = self_expand
+        return sample
 
     def _kind(self):
         objective = self.config.training.objective
@@ -324,6 +412,8 @@ class MixedSampleCursor:
                 if materialize:
                     return compressed_instruct_sample(row, tok, cfg, cap)
                 return None
+        if cfg.training.data.qa_length_ratios is not None:
+            return self._sample_qa_view(zero, materialize)
         b_stage = stage in {"stage_b", "stage_b_explicit"}
         b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio
         if zero:
@@ -392,11 +482,13 @@ class MixedSampleCursor:
         batches = []
         for _ in range(loop.gradient_accumulation_steps):
             kind = None if self.config.stage == "stage0" else self._kind()
-            batches.append(
-                [
-                    self._sample(kind, cap, materialize=rank is None or slot % world_size == rank)
-                    for slot in range(loop.micro_batch_size * world_size)
-                ]
-            )
+            slots = list(range(loop.micro_batch_size * world_size))
+            if kind == "qa_collab" and self.config.training.data.qa_length_ratios is not None:
+                # 消除固定配额周期与 rank 编号的相关性。全局和各分片使用同一个排列。
+                self.rng.shuffle(slots)
+            batch = [None] * len(slots)
+            for slot in slots:
+                batch[slot] = self._sample(kind, cap, materialize=rank is None or slot % world_size == rank)
+            batches.append(batch)
         self.step += 1
         return batches
