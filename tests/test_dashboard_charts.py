@@ -787,6 +787,56 @@ def test_interactive_chart_legend_groups_share_column_width(chart_spec, vega_lit
                     assert row[0]["y0"] - group[start - 1]["y1"] == ROW_GAP
 
 
+@pytest.mark.parametrize(
+    "chart_spec",
+    [interactive_line_chart_spec, interactive_bar_chart_spec, interactive_linked_line_grid_spec],
+)
+def test_legend_group_titles_and_short_labels(chart_spec, vega_lite_schema):
+    titles = ["ICAE 4× · checkpoint-001", "LCLM 8×"]
+    labels = ["D=0", "D=1", "D=2", "D=3"]
+    groups = [[f"{title} · sample · {label}" for label in labels] for title in titles]
+    colors = {key: "#4477AA" for group in groups for key in group}
+    spec = chart_spec(
+        x=X, y=Y, colors=colors, series_field="run",
+        legend_groups=[groups[0], [], groups[1]],
+        legend_group_titles=[titles[0], "empty", titles[1]],
+        legend_display_labels={key: key.rsplit(" · ", 1)[1] for key in colors},
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+    legend = spec["vconcat"][0] if "vconcat" in spec else spec["layer"][1]
+    rows = legend["data"]["values"]
+    assert [row["run"] for row in rows] == list(colors)
+    assert legend["layer"][-5]["encoding"]["text"]["field"] == "_legend_lines"
+    header = legend["layer"][-4]
+    assert header["mark"]["type"] == "text" and header["mark"]["fontWeight"] == "bold"
+    assert "params" not in header and header["mark"]["tooltip"] is None
+    assert header["encoding"]["text"]["field"] == "_header_lines"
+    headers = header["data"]["values"]
+    # 窄档可容纳三列，四项组应平分成两行。
+    for tier, cols in ((0, 2), (-1, 4)):
+        cells = [row["_legend_tiers"][tier] for row in rows]
+        heads = [row["_legend_tiers"][tier] for row in headers]
+        assert [cell["lines"] for cell in cells] == [[label] for label in labels * 2]
+        assert ["".join(head["lines"]) for head in heads] == titles
+        assert [head["y0"] for head in heads] == [cell["y0"] for cell in cells[::4]]
+        if tier == 0:
+            assert len(heads[0]["lines"]) == 2
+            assert heads[0]["y1"] - heads[0]["y0"] == 2 * 14 + 8
+            assert heads[0]["y1"] == cells[0]["y1"] < cells[2]["y0"]
+        assert all(cell["x0"] > 0 for cell in cells)
+        assert len({cell["x0"] for cell in cells}) == cols
+        assert len({cell["y0"] for cell in cells}) == len(cells) // cols
+        assert [cell["x0"] for cell in cells[:4]] == [cell["x0"] for cell in cells[4:]]
+
+
+@pytest.mark.parametrize("groups", [None, (("A",), ())])
+def test_legend_group_titles_require_matching_groups(groups):
+    with pytest.raises(ValueError, match="^legend_group_titles must match legend_groups$"):
+        interactive_line_chart_spec(
+            x=X, y=Y, colors={"A": "#228833"}, legend_groups=groups, legend_group_titles=["run"],
+        )
+
+
 @pytest.mark.parametrize("chart_spec", [interactive_line_chart_spec, interactive_bar_chart_spec])
 @pytest.mark.parametrize("legend_groups", [(("A",),), (("B",), ("A",))], ids=["missing", "reordered"])
 def test_interactive_chart_rejects_invalid_legend_groups(chart_spec, legend_groups):

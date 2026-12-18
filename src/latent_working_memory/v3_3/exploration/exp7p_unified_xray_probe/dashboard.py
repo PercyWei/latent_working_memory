@@ -343,6 +343,80 @@ def _method_label(method):
     return {"full_context": "Full-context", "latentpress": "LatentPress"}.get(method, method.upper())
 
 
+def _legend_run_titles(entries):
+    """只在当前图的运行之间消歧，保留完整运行名供表格和 tooltip 使用。"""
+    runs = {entry["run"]: entry for entry in entries}
+    conditions = [entry["condition"] for entry in entries]
+    models = {c["model"] for c in conditions if c.get("model")}
+    sources = {c["source"] for c in conditions if c.get("source")}
+    titles = {}
+    for run, entry in runs.items():
+        c = entry["condition"]
+        method = c["method"]
+        if method == "full_context":
+            titles[run] = "Full-context" if len(models) <= 1 else f"{c['model']} full_context"
+        else:
+            comp = c["compression"]
+            factor = compression_factor(comp)
+            compression = f"{factor:g}×" if factor is not None else comp
+            titles[run] = f"{_method_label(method)} {compression}"
+
+    counts = Counter(titles.values())
+    for run, entry in runs.items():
+        c = entry["condition"]
+        if counts[titles[run]] > 1 and c["method"] != "full_context":
+            titles[run] = f"{_method_label(c['method'])} {c['compression']}"
+        if len(sources) > 1 and c.get("source"):
+            titles[run] += f" · {c['source']}"
+    counts = Counter(titles.values())
+    return {
+        run: titles[run] if counts[titles[run]] == 1 else entry.get("run_label", entry["label"])
+        for run, entry in runs.items()
+    }
+
+
+def _build_legend_text(items, multi_metric=False):
+    """按实际绘出的 (序列键, 条目, 指标后缀) 生成行头和显示文本。"""
+    run_titles = _legend_run_titles([entry for _, entry, _ in items])
+    group_conditions = multi_metric and len(run_titles) == 1
+    groups, variants = {}, {}
+    for series, entry, _ in items:
+        group = entry["label"] if group_conditions else entry["run"]
+        groups.setdefault(group, []).append(series)
+        c = entry["condition"]
+        variants.setdefault(c["distractors"], set()).add(c["variant"])
+
+    matrix = len(groups) > 1 and any(len(group) > 1 for group in groups.values())
+    titles = {} if group_conditions else run_titles
+    labels = {}
+    for series, entry, suffix in items:
+        parts = []
+        if not matrix:
+            parts.append(run_titles[entry["run"]])
+        if "option" in entry:
+            d, variant = entry["option"]
+            if len(variants) > 1:
+                parts.append(f"D={d}")
+            if len(variants[d]) > 1:
+                parts.append(variant)
+        if matrix and group_conditions:
+            titles[entry["label"]] = " · ".join(parts)
+            labels[series] = suffix
+        else:
+            if suffix:
+                parts.append(suffix)
+            labels[series] = " · ".join(parts) or _condition_label(entry["option"])
+
+    if not matrix:
+        # 宽屏尽量排成一行，窄屏仍由公共组件按可用宽度折行。
+        return {"legend_display_labels": labels, "legend_max_cols": len(items)}
+    return {
+        "legend_groups": list(groups.values()),
+        "legend_group_titles": [titles[group] for group in groups],
+        "legend_display_labels": labels,
+    }
+
+
 def _run_child_label(run, label, method):
     return label if label == run else label.removeprefix(f"{_method_label(method)} ")
 
@@ -398,7 +472,7 @@ def _metric_columns(fields, delta=False, pct_fields=(), int_fields=(), text_fiel
 def _render_caption(spec=None, read=None):
     lines = []
     if spec:
-        lines.append(f"**口径**　{spec}")
+        lines.append(f"**定义**　{spec}")
     if read:
         lines.append(f"**解读**　{read}")
     if lines:
@@ -423,9 +497,8 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
             st.caption("当前范围没有正值，使用线性纵轴。")
         elif any(value <= 0 for value in observed):
             st.caption("对数纵轴仅显示正值。")
-    points, colors, dashes, shapes, groups = [], {}, {}, {}, {}
+    points, colors, dashes, shapes, legend_items = [], {}, {}, {}, []
     order = {}
-    group_conditions = len(fields) > 1 and len({e["run"] for e in entries}) == 1
     multi_metric = bars is None and len(fields) > 1
     for entry in entries:
         c = entry["condition"]
@@ -440,6 +513,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
                 suffix = legend_labels[index] if legend_labels is not None else label
                 series = f"{entry['label']} · {suffix}"
             else:
+                suffix = ""
                 series = entry["label"]
             values = [{x: pos, "序列": series, "值": row[field]} for pos, row in rows.items()
                       if row is not None and row[field] is not None and (not log or row[field] > 0)]
@@ -453,8 +527,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
             )
             if multi_metric:
                 shapes[series] = METRIC_SHAPES[index % len(METRIC_SHAPES)]
-            group = entry["label"] if group_conditions else entry["run"]
-            groups.setdefault(group, []).append(series)
+            legend_items.append((series, entry, suffix))
     if not points:
         st.info(NO_POINTS)
         _render_caption(caption, read)
@@ -474,7 +547,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
     if log:
         description += "，对数刻度，仅显示正值"
     options = {
-        "y": y, "colors": colors, "tooltip": tooltip, "legend_groups": list(groups.values()),
+        "y": y, "colors": colors, "tooltip": tooltip, **_build_legend_text(legend_items, multi_metric),
         "y_references": () if reference is None else (reference,),
     }
     if bars is None:
@@ -506,7 +579,7 @@ def _linked_region_grid(entries, metric, pct=False, reference=None):
         st.info(NO_POINTS)
         return
     series = {point["序列"] for point in points}
-    colors, dashes, groups = {}, {}, {}
+    colors, dashes, legend_items = {}, {}, []
     for entry in entries:
         label = entry["label"]
         if label not in series:
@@ -514,7 +587,7 @@ def _linked_region_grid(entries, metric, pct=False, reference=None):
         c = entry["condition"]
         colors[label] = _series_color(c)
         dashes[label] = DASHES["d0" if c["distractors"] == 0 else c["variant"]]
-        groups.setdefault(entry["run"], []).append(label)
+        legend_items.append((label, entry, ""))
 
     y = {"field": "值", "type": "quantitative", "title": None, "scale": {"zero": pct}}
     if pct:
@@ -526,7 +599,7 @@ def _linked_region_grid(entries, metric, pct=False, reference=None):
            "scale": {"zero": False, "nice": False},
            "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"}},
         y=y, colors=colors, dashes=dashes,
-        legend_groups=list(groups.values()),
+        **_build_legend_text(legend_items),
         panel_order=list(panels.values()),
         panel_width=panel_width, panel_height=panel_height,
         y_references=() if reference is None else (reference,),

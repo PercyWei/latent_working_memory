@@ -423,6 +423,66 @@ def test_dashboard_colors_and_labels():
         assert all(a < b for a, b in pairwise(lightness))
 
 
+def test_legend_run_titles_disambiguate_same_factor():
+    entries = [
+        {"run": comp, "label": comp, "condition": {
+            "method": "lclm", "compression": comp, "source": "s",
+        }}
+        for comp in ("cr4", "cr8_w512", "cr8_w0")
+    ]
+    assert dashboard._legend_run_titles(entries) == {
+        "cr4": "LCLM 4×", "cr8_w512": "LCLM cr8_w512", "cr8_w0": "LCLM cr8_w0",
+    }
+
+
+def test_chart_legend_uses_only_active_conditions(monkeypatch):
+    specs = []
+    monkeypatch.setattr("streamlit.vega_lite_chart", lambda spec, width: specs.append(spec))
+    fields = ("ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0")
+    entries = []
+    for method, comp in (("full_context", "full_context"), ("sdcc", "ratio0.25")):
+        for d, variant in ((0, "full"), ("all", "full"), ("all", "text")):
+            c = dict(method=method, compression=comp, model="Qwen3", checkpoint="Qwen3-4B-Instruct-2507",
+                     source="s", distractors=d, variant=variant)
+            run_label = dashboard._run_labels([{"run": method, "condition": c}])[method]
+            entries.append({
+                "run": method, "condition": c, "option": (d, variant), "run_label": run_label,
+                "label": f"{run_label} · D={d} · {variant}",
+                "layers": [{"layer": 0, "ques_h_norm": 1, **dict.fromkeys(fields, 1 if d else None)}],
+            })
+
+    def legend(selected, *metrics):
+        labels = ("Attn", "MLP") if len(metrics) > 1 else None
+        dashboard._chart(selected, *metrics, legend_labels=labels)
+        group = specs.pop()["layer"][1]
+        headers = [row["_legend_tiers"][-1] for layer in group["layer"]
+                   if layer["mark"].get("fontWeight") == "bold" for row in layer["data"]["values"]]
+        items = [row["_legend_tiers"][-1] for row in group["data"]["values"]]
+        if not headers:
+            assert len({item["y0"] for item in items}) == 1
+        return ["".join(h["lines"]) for h in headers], ["".join(i["lines"]) for i in items]
+
+    titles = ["Full-context", "SDCC 4×"]
+    assert legend(entries, *fields) == (
+        titles, ["full · Attn", "full · MLP", "text · Attn", "text · MLP"] * 2,
+    )
+    assert legend(entries, "ques_h_norm") == (titles, ["D=0", "D=all · full", "D=all · text"] * 2)
+    # 第二个运行只有 D=0 入选，两个增量均无数据。
+    assert legend(entries[:4], *fields) == (["full", "text"], ["Attn", "MLP"] * 2)
+    assert legend(entries[::3], "ques_h_norm") == ([], titles)
+    paired = [
+        dict(run=e["run"], label=e["run_label"], condition=e["condition"], layers=e["layers"])
+        for e in entries[1::3]
+    ]
+    for factor in (2, 4, 8, 16, 32):
+        comp = f"cr{factor}"
+        condition = dict(paired[0]["condition"], method="lclm", compression=comp)
+        paired.append(dict(paired[0], run=comp, label=f"LCLM {comp}", condition=condition))
+        titles.append(f"LCLM {factor}×")
+    assert legend(paired, "ques_h_norm") == ([], titles)
+    assert legend(paired, *fields) == (titles, ["Attn", "MLP"] * 7)
+
+
 def test_dashboard_run_order():
     runs = [
         ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
@@ -467,8 +527,8 @@ def test_dashboard_views(artifacts):
         assert app.expander[0].label == "实验摘要"
         if view == dashboard.VIEWS[0]:
             captions = [c.value for c in app.caption]
-            assert any("**口径**　中心化前 16" in text and "**解读**" in text for text in captions)
-            assert any("**口径**　中心化协方差谱熵" in text and "**解读**" in text for text in captions)
+            assert any("**定义**　中心化前 16" in text and "**解读**" in text for text in captions)
+            assert any("**定义**　中心化协方差谱熵" in text and "**解读**" in text for text in captions)
         assert any(e.type == "flex_container" and e.proto.flex_container.border for e in app.main)
         specs = [json.loads(e.proto.spec) for e in app.main if e.type == "vega_lite_chart"]
         assert specs

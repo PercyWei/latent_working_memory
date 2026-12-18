@@ -1,6 +1,6 @@
 """Streamlit 看板共用的 Vega-Lite 图表与交互图例。"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
@@ -14,6 +14,7 @@ LINE_HEIGHT = 14
 ROW_PAD_Y = 4
 ROW_GAP = 2
 GROUP_GAP = 6
+GROUP_TITLE_GAP_PX = 14.0
 LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
 PIN_ICON_PATH = (
@@ -180,7 +181,7 @@ def _wrap_label(label: str, max_px: float) -> list[str]:
 
 
 def _pack_rows(
-    domain: list[str], budget_px: float, max_cols: int, item_overhead_px: float
+    domain: list[str], budget_px: float, max_cols: int, item_widths: Mapping[str, float]
 ) -> list[list[str]]:
     rows: list[list[str]] = []
     index = 0
@@ -193,7 +194,7 @@ def _pack_rows(
             if k == 3 and total - index == 4:
                 continue
             chunk = domain[index : index + k]
-            if all(_est_text_px(label) + item_overhead_px <= budget_px / k for label in chunk):
+            if all(item_widths[label] <= budget_px / k for label in chunk):
                 chosen = k
                 break
         rows.append(domain[index : index + chosen])
@@ -211,66 +212,114 @@ def _legend_layout(
     positive_y: bool = False,
     tiers: Sequence[tuple[int, float]] = LEGEND_TIERS,
 ) -> tuple[int, list[dict]]:
+    extent, rows, _ = _compute_legend_layout(
+        domain, max_cols, series_field, legend_groups, min_cols, item_overhead_px, positive_y, tiers,
+    )
+    return extent, rows
+
+
+def _compute_legend_layout(
+    domain: list[str],
+    max_cols: int,
+    series_field: str,
+    legend_groups: Sequence[Sequence[str]] | None,
+    min_cols: int,
+    item_overhead_px: float,
+    positive_y: bool,
+    tiers: Sequence[tuple[int, float]],
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
+) -> tuple[int, list[dict], list[dict]]:
+    if legend_group_titles is not None and (
+        legend_groups is None or len(legend_group_titles) != len(legend_groups)
+    ):
+        raise ValueError("legend_group_titles must match legend_groups")
     max_cols = max(1, max_cols)
     groups = [domain]
+    titles = []
     if legend_groups is not None:
-        groups = [list(group) for group in legend_groups if group]
+        groups = []
+        for index, group in enumerate(legend_groups):
+            if group:
+                groups.append(list(group))
+                if legend_group_titles is not None:
+                    titles.append(legend_group_titles[index])
         if [label for group in groups for label in group] != domain:
             raise ValueError("legend_groups must partition colors in order")
     if not domain:
-        return LEGEND_GAP - ROW_GAP, []
+        return LEGEND_GAP - ROW_GAP, [], []
 
+    labels = legend_display_labels or {}
+    display = {label: labels.get(label, label) for label in domain}
+    item_widths = {label: _est_text_px(text) + item_overhead_px for label, text in display.items()}
+    max_group_size = max(map(len, groups))
+    balance_four = max_group_size == 4 and (
+        legend_group_titles is not None or legend_display_labels is not None
+    )
+    title_width = (
+        max(_est_text_px(t) * 1.08 for t in titles) + GROUP_TITLE_GAP_PX if titles else 0.0
+    )
     per_tier_infos = {label: [] for label in domain}
+    header_infos = [[] for _ in titles]
     max_y_extent = 0
     for _, budget_px in tiers:
-        if len(groups) > 1 or min_cols > 1:
-            cap = min(max_cols, max(len(group) for group in groups))
+        header_px = min(title_width, budget_px * 0.34)
+        header_frac = header_px / budget_px if titles else 0.0
+        items_budget = max(budget_px - header_px, 80.0) if titles else budget_px
+        if titles or len(groups) > 1 or min_cols > 1:
+            cap = min(max_cols, max_group_size)
             floor = min(cap, max(1, min_cols))
             uniform_cols = next(
                 (
                     cols for cols in range(cap, floor, -1)
-                    if all(
-                        _est_text_px(label) + item_overhead_px <= budget_px / cols
-                        for label in domain
-                    )
+                    if not (balance_four and cols == 3)
+                    and all(width <= items_budget / cols for width in item_widths.values())
                 ),
                 floor,
             )
             rows = [
-                (group[start : start + uniform_cols], uniform_cols, ROW_GAP if start else GROUP_GAP)
-                for group in groups
+                (group[start : start + uniform_cols], uniform_cols, index if start == 0 else None)
+                for index, group in enumerate(groups)
                 for start in range(0, len(group), uniform_cols)
             ]
         else:
-            packed = _pack_rows(domain, budget_px, max_cols, item_overhead_px)
+            packed = _pack_rows(domain, items_budget, max_cols, item_widths)
             rows = []
             for row_idx, row in enumerate(packed):
                 slot_cols = len(row)
                 if row_idx == len(packed) - 1 and len(packed) > 1:
                     prev_cols = len(packed[-2])
                     if len(row) < prev_cols and all(
-                        _est_text_px(label) + item_overhead_px <= budget_px / prev_cols
-                        for label in row
+                        item_widths[label] <= items_budget / prev_cols for label in row
                     ):
                         slot_cols = prev_cols
-                rows.append((row, slot_cols, ROW_GAP))
+                rows.append((row, slot_cols, None))
 
         cursor = 0
-        for row_idx, (row, slot_cols, gap) in enumerate(rows):
+        for row_idx, (row, slot_cols, group_start) in enumerate(rows):
             if row_idx:
-                cursor += gap
-            max_text_px = max(budget_px / slot_cols - item_overhead_px, 80.0)
-            row_lines = [_wrap_label(label, max_text_px) for label in row]
+                cursor += GROUP_GAP if group_start is not None else ROW_GAP
+            max_text_px = max(items_budget / slot_cols - item_overhead_px, 80.0)
+            row_lines = [_wrap_label(display[label], max_text_px) for label in row]
             max_lines = max(len(lines) for lines in row_lines)
+            if titles and group_start is not None:
+                header_lines = _wrap_label(
+                    titles[group_start], max(header_px - GROUP_TITLE_GAP_PX, 40.0)
+                )
+                max_lines = max(max_lines, len(header_lines))
             box_h = max(20, max_lines * LINE_HEIGHT + 2 * ROW_PAD_Y)
             y0, y1 = cursor, cursor + box_h
             ys = y0 + ROW_PAD_Y + LINE_HEIGHT / 2
+            if titles and group_start is not None:
+                header_infos[group_start].append(
+                    {"lines": header_lines, "x1": header_frac, "y0": y0, "y1": y1, "ys": ys}
+                )
             for col, (label, lines) in enumerate(zip(row, row_lines, strict=True)):
                 per_tier_infos[label].append(
                     {
                         "lines": lines,
-                        "x0": col / slot_cols,
-                        "x1": (col + 1) / slot_cols,
+                        "x0": header_frac + (1 - header_frac) * (col / slot_cols),
+                        "x1": header_frac + (1 - header_frac) * ((col + 1) / slot_cols),
                         "y0": y0,
                         "y1": y1,
                         "ys": ys,
@@ -282,7 +331,7 @@ def _legend_layout(
         max_y_extent = max(max_y_extent, shift)
         if positive_y:
             continue
-        for infos in per_tier_infos.values():
+        for infos in (*per_tier_infos.values(), *header_infos):
             item = infos[-1]
             item["y0"] -= shift
             item["y1"] -= shift
@@ -291,7 +340,7 @@ def _legend_layout(
     legend_rows = [
         {series_field: label, "_legend_tiers": infos} for label, infos in per_tier_infos.items()
     ]
-    return max_y_extent, legend_rows
+    return max_y_extent, legend_rows, [{"_legend_tiers": infos} for infos in header_infos]
 
 
 def _hidden_opacity(dim: float) -> dict:
@@ -427,6 +476,8 @@ def _interactive_legend_group(
     legend_groups: Sequence[Sequence[str]] | None = None,
     legend_min_cols: int = 1,
     linked_width: int | None = None,
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
 ) -> dict:
     linked = linked_width is not None
     overhead = ITEM_OVERHEAD_PX + 18.0
@@ -440,9 +491,10 @@ def _interactive_legend_group(
         threshold, _ = tiers[active_tier]
         if threshold >= 870:
             tiers[active_tier] = (threshold, linked_width - 16)
-    max_y_extent, legend_rows = _legend_layout(
+    max_y_extent, legend_rows, header_rows = _compute_legend_layout(
         domain, max_cols, series_field, legend_groups, legend_min_cols,
         item_overhead_px=overhead, positive_y=linked, tiers=tiers,
+        legend_group_titles=legend_group_titles, legend_display_labels=legend_display_labels,
     )
     x_legend = {
         "field": "_legend_x0",
@@ -474,6 +526,37 @@ def _interactive_legend_group(
     for index, (threshold, _) in enumerate(LEGEND_TIERS[1:], start=1):
         fallback = f"({tier_expr})" if index > 1 else tier_expr
         tier_expr = f"datum._legend_cw >= {threshold} ? {index} : {fallback}"
+    tier_transforms = [
+        {
+            "calculate": str(linked_width) if linked else (
+                "width >= 0 && isValid(containerSize()[0]) && containerSize()[0] > 0"
+                " ? containerSize()[0] : width"
+            ),
+            "as": "_legend_cw",
+        },
+        {"calculate": f"datum._legend_tiers[{tier_expr}]", "as": "_legend_active"},
+    ]
+    header_layers = []
+    if header_rows:
+        header_layers.append({
+            "data": {"values": header_rows},
+            "transform": [
+                *tier_transforms,
+                {"calculate": "datum._legend_active.lines", "as": "_header_lines"},
+                {"calculate": "datum._legend_active.y0", "as": "_header_y0"},
+            ],
+            "mark": {
+                "type": "text", "fontSize": 11, "fontWeight": "bold",
+                "align": "left", "baseline": "top", "xOffset": 2, "dy": 5,
+                "lineHeight": LINE_HEIGHT, "tooltip": None,
+                "limit": {"expr": "max(datum._legend_active.x1 * width - 8, 24)"},
+            },
+            "encoding": {
+                "x": {"value": 0},
+                "y": {**y_top, "field": "_header_y0"},
+                "text": {"field": "_header_lines", "type": "nominal"},
+            },
+        })
     rule_enc = {k: v for k, v in series_enc.items() if k != "shape"}
     rule_layers = []
     if rule_mark is not None:
@@ -494,14 +577,7 @@ def _interactive_legend_group(
         # 图例使用内联数据，保留绘图数据为 Streamlit 的首个命名数据集。
         "data": {"values": legend_rows},
         "transform": [
-            {
-                "calculate": str(linked_width) if linked else (
-                    "width >= 0 && isValid(containerSize()[0]) && containerSize()[0] > 0"
-                    " ? containerSize()[0] : width"
-                ),
-                "as": "_legend_cw",
-            },
-            {"calculate": f"datum._legend_tiers[{tier_expr}]", "as": "_legend_active"},
+            *tier_transforms,
             {"calculate": "datum._legend_active.lines", "as": "_legend_lines"},
             {"calculate": "datum._legend_active.x0", "as": "_legend_x0"},
             {"calculate": "datum._legend_active.x1", "as": "_legend_x1"},
@@ -552,6 +628,7 @@ def _interactive_legend_group(
                     "opacity": _hidden_opacity(0.35),
                 },
             },
+            *header_layers,
             *controls,
         ],
     }
@@ -575,6 +652,8 @@ def interactive_line_chart_spec(
     legend_max_cols: int = 4,
     legend_min_cols: int = 1,
     legend_groups: Sequence[Sequence[str]] | None = None,
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
 ) -> dict:
     """生成带响应式图例的折线图，支持悬停凸显、单击显隐与图钉锁定。"""
     if not colors:
@@ -621,6 +700,8 @@ def interactive_line_chart_spec(
         },
         legend_groups=legend_groups,
         legend_min_cols=legend_min_cols,
+        legend_group_titles=legend_group_titles,
+        legend_display_labels=legend_display_labels,
     )
     line_encoding = {
         "x": x,
@@ -696,6 +777,8 @@ def interactive_linked_line_grid_spec(
     legend_min_cols: int = 1,
     legend_groups: Sequence[Sequence[str]] | None = None,
     description: str | None = None,
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
 ) -> dict:
     """生成共享可锁定图例、按整数横坐标联动高亮的分面折线图。"""
     if not colors:
@@ -722,6 +805,7 @@ def interactive_linked_line_grid_spec(
     legend = _interactive_legend_group(
         domain, legend_max_cols, series_field, series_enc, {"size": 30}, rule_mark,
         legend_groups, legend_min_cols, linked_width=legend_width,
+        legend_group_titles=legend_group_titles, legend_display_labels=legend_display_labels,
     )
 
     x_field = x["field"]
@@ -904,6 +988,8 @@ def interactive_bar_chart_spec(
     legend_min_cols: int = 1,
     description: str | None = None,
     legend_groups: Sequence[Sequence[str]] | None = None,
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
 ) -> dict:
     """生成带响应式图例的分组柱状图，支持悬停凸显、单击显隐与图钉锁定。"""
     if not colors:
@@ -924,6 +1010,8 @@ def interactive_bar_chart_spec(
         {"shape": "square", "size": 70},
         legend_groups=legend_groups,
         legend_min_cols=legend_min_cols,
+        legend_group_titles=legend_group_titles,
+        legend_display_labels=legend_display_labels,
     )
     x_offset = grouped_bar_x_offset_encoding({"field": series_field, "type": "nominal", "sort": domain})
     opacity = _series_opacity_expr(series_field, dim_opacity)
