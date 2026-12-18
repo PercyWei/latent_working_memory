@@ -44,6 +44,13 @@ _LAYER_FIELD_MAP = {
     "v_r_bias_debias_mean": "di_v_debias",
     "cos_to_l0": "di_cos_to_l0",
 }
+_EXP7P_LAYER_FIELDS = (
+    "sys_h_cos_vs_l0", "ev_h_cos_vs_l0", "di_h_cos_vs_l0", "ques_h_cos_vs_l0",
+    "ques_h_norm", "di_eff", "di_eff_bias_only",
+    "di_v_r_bias_raw", "di_v_r_bias_debias_mean", "di_post_o_norm",
+    "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
+    "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
+)
 
 
 def _layers(rows, geometry):
@@ -361,9 +368,11 @@ def build_dashboard_data(
         Path(exp7_root) if exp7_root is not None else Path(summary_path).resolve().parent.parent
     )
     conditions = summary.get("conditions", {})
+    exp7p_conditions = exp7p_summary.get("conditions", {})
     groups = {
         name: {
             "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
+            "exp7p_layers": {}, "exp7p_phase_l0": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
             "counterfactual": {},
         }
@@ -389,6 +398,7 @@ def build_dashboard_data(
         run_geometry = summary.get("geometry", {}).get(run, {})
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
         vocab = run_geometry.get("vocab_baseline", {}).get("mean_norm")
+        exp7p_cohorts = exp7p_conditions.get(f"{run}/s_dall_full", {}).get("cohorts", {})
         exp7p_geometry = exp7p_summary.get("geometry", {}).get(run, {})
         exp7p_vocab = exp7p_geometry.get("vocab_baseline", {}).get("mean_norm")
         exp7p_full = exp7p_geometry.get("conditions", {}).get("s_dall_full", {})
@@ -409,7 +419,17 @@ def build_dashboard_data(
             control = _contrast_metrics({row["layer"]: row for row in text_layers})
             group["samples"][key] = cohort["samples"]
             group["overview"][key] = _overview(cohort["samples"], vocab, geo, layers, values)
-            l0_hidden = exp7p_full.get(name, {}).get("l0_hidden", {})
+            exp7p_rows = exp7p_cohorts.get(name, {}).get("layers", [])
+            if exp7p_rows:
+                group["exp7p_layers"][key] = [
+                    {"layer": int(row["layer"]), **{f: row.get(f) for f in _EXP7P_LAYER_FIELDS}}
+                    for row in sorted(exp7p_rows, key=lambda r: int(r["layer"]))
+                ]
+            exp7p_geo = exp7p_full.get(name, {})
+            exp7p_phase = exp7p_geo.get("distractor_phase_lift", {})
+            if exp7p_phase.get("phase_kind") and exp7p_phase.get("layers"):
+                group["exp7p_phase_l0"][key] = _phase_summary(exp7p_phase)
+            l0_hidden = exp7p_geo.get("l0_hidden", {})
             if isinstance(l0_hidden, dict) and any(
                 l0_hidden.get(region) is not None for region in REGIONS
             ):
@@ -480,12 +500,15 @@ def main(argv=None):
     attr_settings = {key for group in data["cohorts"].values() for key in group["attn_attr_l0"]}
     dist_settings = {key for group in data["cohorts"].values() for key in group["dist_profile_l0"]}
     entry_settings = {key for group in data["cohorts"].values() for key in group["l0_entry"]}
+    layer_settings = {key for group in data["cohorts"].values() for key in group["exp7p_layers"]}
+    phase_settings = {key for group in data["cohorts"].values() for key in group["exp7p_phase_l0"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
         f"{len(data['settings'])} 个设置 / {len(data['cohorts'])} 个题群  "
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
         f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置 / "
-        f"l0_entry {len(entry_settings)} 个设置  "
+        f"l0_entry {len(entry_settings)} 个设置 / exp7p_layers {len(layer_settings)} 个设置 / "
+        f"exp7p_phase_l0 {len(phase_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 

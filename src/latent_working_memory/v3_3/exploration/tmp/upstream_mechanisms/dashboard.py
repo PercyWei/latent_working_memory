@@ -3,6 +3,8 @@
 import argparse
 import json
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from operator import itemgetter
 from pathlib import Path
 from shlex import quote
@@ -17,11 +19,15 @@ from latent_working_memory.dashboard_charts import (
     dashboard_section,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
+    interactive_linked_line_grid_spec,
+    linked_grid_panel_size,
+    measure_container_width,
     reference_rule_layer,
     render_vega_chart,
 )
 from latent_working_memory.dashboard_sidebar import (
     sidebar_grouped_selector,
+    sidebar_nav_card,
     sidebar_overview_card,
     sidebar_view_card,
 )
@@ -42,11 +48,8 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import 
     ATTN_HIST_SCHEMES,
     COHORTS,
     COUNTERFACTUAL_SPECS,
-    DIST_BIN_LABELS,
     GEOMETRY_REGION_FULL,
     GEOMETRY_REGIONS,
-    OVERVIEW_SPECS,
-    POS_BIN_COUNT,
     RETRIEVAL_LAYERS,
     SHALLOW_LAYERS,
 )
@@ -59,14 +62,21 @@ VIEWS = (
     "同题反事实闭环（D=all full → D=all text）",
     "静态展示图预览（论文 / 报告用图）",
 )
-OVERVIEW_COLUMNS = {m["key"]: m["label"] for m in OVERVIEW_SPECS}
-OVERVIEW_HELP = {m["key"]: m["help"] for m in OVERVIEW_SPECS}
-_ATTRIBUTION_DESCRIPTION = (
-    "横轴为 L0 干扰区 Top-10 偏置增量（di_top10_bias_lift），"
-    "纵轴为 L0 干扰区 Top-10 残差增量（di_top10_res_lift）。"
-    "气泡面积表示 L0 干扰区 Top-10 注意力占比 di_c10。"
-)
 NO_POINTS = "当前筛选下没有该指标的有效数据。"
+_ACTIVE_SECTIONS: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "active_sections", default=None,
+)
+
+
+@contextmanager
+def _section(title=None, *, caption=None):
+    sections = _ACTIVE_SECTIONS.get()
+    anchor = None
+    if title and sections is not None:
+        anchor = f"section-{len(sections) + 1}"
+        sections.append((title, anchor))
+    with dashboard_section(title, caption=caption, anchor=anchor):
+        yield
 
 
 @st.cache_data(show_spinner=False)
@@ -133,7 +143,8 @@ def _render(points, spec, description, axis_titles=None):
         for layer in group["layer"]:
             for axis in ("x", "y"):
                 channel = layer["encoding"].get(axis)
-                if channel is not None:
+                # 分组图例标题用固定像素坐标，Vega-Lite 的 value 编码不接受 title。
+                if channel is not None and "value" not in channel:
                     channel["title"] = titles.get(axis) if index == 0 else None
     spec["description"] = description
     render_vega_chart(points, spec)
@@ -262,99 +273,16 @@ def _point_chart(
     }, description, axis_titles=axis_titles)
 
 
-def _spike_position_chart(settings, spikes):
-    mode = st.radio(
-        "位置分布坐标", ["相对位置（0%→100%）", "距问题末位距离（T−j）"], horizontal=True,
-        label_visibility="collapsed", key="l0_spike_pos_mode",
+def _attribution(settings, summary):
+    x, y, size = "di_all_bias_lift", "di_all_res_lift", "di_mass"
+    metrics = {
+        x: "L0 干扰区全量偏置增量", y: "L0 干扰区全量残差增量",
+        "di_all_total_lift": "L0 干扰区全量总增量", size: "L0 干扰区注意力质量",
+    }
+    description = (
+        "横轴为全量偏置增量（di_all_bias_lift），纵轴为全量残差增量（di_all_res_lift）。"
+        "气泡面积表示 L0 干扰区注意力质量 di_mass。"
     )
-    relative = mode == "相对位置（0%→100%）"
-    if relative:
-        width = 100 // POS_BIN_COUNT
-        interval = "区间"
-        points = [
-            {
-                "设置": settings[key]["short_label"], "位置中心": (i + 0.5) * width,
-                interval: f"{i * width}–{(i + 1) * width}%", "命中占比": share,
-            }
-            for key, spike in spikes.items()
-            for i, share in enumerate(spike["pos_bins"])
-        ]
-        title = "干扰区相对位置（0% 最远 → 100% 最近）"
-        x = {
-            "field": "位置中心", "type": "quantitative",
-            "scale": {"domain": [0, 100], "nice": False},
-            "axis": {"labelExpr": "datum.value + '%'"},
-        }
-        caption = (
-            "将干扰区按相对长度均分为 20 个 5% 区间（0% 为最远端，100% 为紧邻问题区的最近端），"
-            "统计 Top-10 命中权重占比（头间按干扰注意力质量加权，跨题平均）。虚线为均匀分布基准 5%。"
-        )
-    else:
-        interval = "距离区间"
-        points = [
-            {"设置": settings[key]["short_label"], interval: label, "命中占比": share}
-            for key, spike in spikes.items()
-            for label, share in zip(DIST_BIN_LABELS, spike["dist_bins"], strict=True)
-        ]
-        title = "距问题区末位距离（token）"
-        x = {
-            "field": interval, "type": "ordinal", "sort": list(DIST_BIN_LABELS),
-            "axis": {"labelAngle": -35},
-        }
-        caption = (
-            "按距问题区末位 T 的绝对距离 T−j（token）统计 Top-10 命中权重占比"
-            "（头间按干扰注意力质量加权，跨题平均；各桶宽度不等，仅比较桶内命中占比）。"
-            "可观察 SDCC 等设置是否锁定在特定 RoPE 距离带，而非聚集在 0–1k 最近端。"
-        )
-    colors, groups = _palette(settings, points)
-    spec = interactive_line_chart_spec(
-        x=x,
-        y={
-            "field": "命中占比", "type": "quantitative", "scale": {"zero": True},
-            "axis": {"format": ".0%"},
-        },
-        series_field="设置", colors=colors, legend_groups=groups, height=300,
-        tooltip=[
-            {"field": "设置"}, {"field": interval},
-            {"field": "命中占比", "type": "quantitative", "format": ".2%"},
-        ],
-        y_references=(1 / POS_BIN_COUNT,) if relative else (),
-    )
-    if relative:
-        spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
-    _render(points, spec, f"横轴为{title}，纵轴为 Top-10 命中占比", axis_titles={"x": title})
-    st.caption(caption)
-
-
-def _attribution(group, settings, summary=None):
-    if summary is None:
-        scope = "Top-10 "
-        x, y, size = "di_top10_bias_lift", "di_top10_res_lift", "di_c10"
-        metrics = {
-            x: "L0 干扰区 Top-10 偏置增量", y: "L0 干扰区 Top-10 残差增量",
-            size: "L0 干扰区 Top-10 注意力占比",
-        }
-        summary = {
-            key: {field: group["overview"][key][f"l0_{field}"] for field in metrics}
-            for key in settings
-        }
-        description = _ATTRIBUTION_DESCRIPTION
-        caption = "横轴高而纵轴接近 0 指向全局静态均值偏置驱动，纵轴高且气泡大指向少数局部或周期残差热点驱动。"
-    else:
-        scope = "全量"
-        x, y, size = "di_all_bias_lift", "di_all_res_lift", "di_mass"
-        metrics = {
-            x: "L0 干扰区全量偏置增量", y: "L0 干扰区全量残差增量",
-            "di_all_total_lift": "L0 干扰区全量总增量", size: "L0 干扰区注意力质量",
-        }
-        description = (
-            "横轴为全量偏置增量（di_all_bias_lift），纵轴为全量残差增量（di_all_res_lift）。"
-            "气泡面积表示 L0 干扰区注意力质量 di_mass。"
-        )
-        caption = (
-            "偏置由对侧折的均值 Key 在各位置旋转后打分，残差为原始打分减去偏置。"
-            "两轴之和为全部可见干扰 token 相对区内平均 logit 的增量，按注意力加权后再跨题平均。"
-        )
     points = [
         {"设置": settings[key]["short_label"], **values}
         for key, values in summary.items() if None not in values.values()
@@ -379,9 +307,12 @@ def _attribution(group, settings, summary=None):
     }
     _point_chart(
         settings, points, [bubble], description, 320, references=("x", "y"),
-        axis_titles={"x": f"{scope}偏置增量 {x}", "y": f"{scope}残差增量 {y}"},
+        axis_titles={"x": f"全量偏置增量 {x}", "y": f"全量残差增量 {y}"},
     )
-    st.caption(description + caption)
+    _render_caption(
+        description + "偏置为对侧折均值 Key 在各位置旋转后的打分，残差为原始打分减去偏置。",
+        "越向右偏置增量越大，越向上残差增量越大。两轴之和为注意力加权打分相对区内平均 logit 的增量。",
+    )
 
 
 def _selected_l0(records, settings):
@@ -409,17 +340,17 @@ def _all_attribution(group, settings):
         for key, attr in attrs.items()
     }
     if mode == "二维象限":
-        _attribution(group, settings, summary)
+        _attribution(settings, summary)
     elif _bar_chart(
         group, settings,
         {"di_all_bias_lift": "偏置增量 di_all_bias_lift", "di_all_res_lift": "残差增量 di_all_res_lift"},
         "L0 干扰区全量偏置与残差贡献拆解", reference=0, values_by_key=summary,
     ):
-        st.caption(
+        _render_caption(
             "各头对全部可见干扰 token 按注意力加权，计算相对区内平均 logit 的增量。"
-            "头间按干扰注意力质量加权，跨题取均值。"
-            "偏置增量（di_all_bias_lift）来自双折样本外估计的公共均值 Key 与 RoPE 相位对齐，"
-            "残差增量（di_all_res_lift）来自各位置剩余的 Key 分量。两者之和为总增量（di_all_total_lift）。"
+            "头间按干扰注意力质量加权，跨题取均值。偏置增量（di_all_bias_lift）使用双折样本外"
+            "估计的公共均值 Key 旋转打分，残差增量（di_all_res_lift）使用剩余的 Key 分量。",
+            "正值高于区内均值，负值低于区内均值。两者之和为总增量（di_all_total_lift）。",
         )
 
 
@@ -663,10 +594,11 @@ def _attn_attr_section(attrs, settings, labels, mode, coarse, x_title):
             rows, spec, f"偏置与残差增量拆解（{part_mode}）。横轴为{x_title}，纵轴为增量（logit）。",
             axis_titles={"x": x_title, "y": "增量（logit）"},
         )
-        st.caption(
-            "按设置配色并在各桶内并排分组。同色深色实心段为偏置增量，浅色带框段为残差增量；"
-            "同号沿同侧堆叠，异号从 0 双向展开并以深色圆点标出两者净和（总增量）。各桶按注意力质量跨题加权，"
-            "再按桶的平均注意力质量加权求和，即为上方全量注意力加权拆解的结果。"
+        _render_caption(
+            "各桶的偏置与残差增量按注意力质量跨题加权。再按各桶的平均注意力质量加权求和，"
+            "可得到全量注意力加权增量。",
+            "同色深色实心段为偏置增量，浅色带框段为残差增量。堆叠模式下同号沿同侧堆叠，"
+            "异号从 0 双向展开，深色圆点标出两者净和（总增量）。",
         )
 
 
@@ -675,7 +607,7 @@ def _attn_hist_section(group, settings):
     attrs = _selected_l0(group.get("attn_attr_l0", {}), settings)
     if not hists and not attrs:
         return
-    with dashboard_section(
+    with _section(
         "L0 干扰区全量 token 分桶分布与归因",
         caption="两张图共用上方横轴分桶与粗细粒度：先看各区间的 token 数量与注意力占比分布，"
                 "再看对应区间的偏置与残差 logit 增量拆解。",
@@ -708,21 +640,19 @@ def _attn_hist_section(group, settings):
                     f"横轴为{x_title}，纵轴为{y_mode}。柱高为各设置跨题均值，误差线为 p10–p90 区间。",
                     axis_titles={"x": x_title},
                 )
-                st.caption(
-                    "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
+                _render_caption(
                     "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"
-                    "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数，相对均匀倍率模式下虚线 1× "
-                    "表示均匀分配。跨题统计包含零值；token 数量和 token 占比采用 symlog 对称对数轴，使 0 落在基线，"
-                    "高数量级保持对数间隔。"
+                    "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数。跨题统计包含零值。",
+                    "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
+                    "相对均匀倍率模式下虚线 1× 表示均匀分配。token 数量和 token 占比采用 symlog 对称对数轴，"
+                    "0 落在基线，高数量级保持对数间隔。",
                 )
         _attn_attr_section(attrs, settings, labels, mode, coarse, x_title)
 
 
-def _dist_profile_rows(profiles, settings, merge, x_max_k, mass_mode, part, weighted):
+def _dist_profile_rows(profiles, settings, merge, x_max_k, mass_mode):
     mass_rows, score_rows = [], []
     ratio = mass_mode == "相对均匀倍率"
-    weight = "masses_sum" if weighted else "counts_sum"
-    suffix = "attn_sum" if weighted else "sum"
     for key, profile in profiles.items():
         questions = profile["questions"]
         size = profile["bin_size"]
@@ -757,19 +687,10 @@ def _dist_profile_rows(profiles, settings, merge, x_max_k, mass_mode, part, weig
                     "最远距离中位数": f"{profile['max_dist_median'] / 1000:.1f}k",
                 })
 
-            # 先合并分子、分母。残差两项只使用能估计对侧折均值的同一批题。
-            denom = mass if weighted else counts
-            bias_denom = sum(profile[f"bias_{weight}"][sl])
-            total = bias = residual = None
-            if denom > 0 and math.isfinite(denom):
-                total = sum(profile[f"total_{suffix}"][sl]) / denom
-            if bias_denom > 0 and math.isfinite(bias_denom):
-                bias_sum = sum(profile[f"bias_{suffix}"][sl])
-                bias = bias_sum / bias_denom
-                residual = (sum(profile[f"bias_total_{suffix}"][sl]) - bias_sum) / bias_denom
-            scores = {"偏置": bias, "总打分": total, "残差": residual}
-            if scores[part] is not None and math.isfinite(scores[part]):
-                score_rows.append({**base, **scores})
+            # 对侧折均值可用的题才计入偏置的分子和分母。
+            bias_counts = sum(profile["bias_counts_sum"][sl])
+            if bias_counts > 0:
+                score_rows.append({**base, "偏置": sum(profile["bias_sum"][sl]) / bias_counts})
     return mass_rows, score_rows
 
 
@@ -820,11 +741,8 @@ def _dist_profile_section(group, settings):
     profiles = _selected_l0(group.get("dist_profile_l0", {}), settings)
     if not profiles:
         return
-    with dashboard_section(
-        "L0 干扰区全量 token 相对距离剖面",
-        caption="横轴为干扰位置 j 距问题末位 T 的距离 T−j。仅展示至少半数有效题覆盖的桶，"
-                "合并时取子桶覆盖题数的最大值。同色竖虚线标出各设置最远可见干扰距离的中位数。",
-    ):
+    with st.container(border=True):
+        st.markdown("**L0 干扰区全量 token 相对距离剖面**")
         left, middle, right = st.columns([1.6, 1, 1], vertical_alignment="bottom")
         span = left.radio(
             "距离范围", ["0–60k", "0–30k", "全范围"], horizontal=True, key="l0_dist_x_range",
@@ -842,24 +760,13 @@ def _dist_profile_section(group, settings):
             for key, p in profiles.items() if show_cutoff
         ]
 
-        mass_card = st.container(border=True)
-        mass_card.markdown("**注意力占比剖面**")
-        mode = mass_card.radio(
-            "注意力口径", ["桶内注意力占比", "相对均匀倍率"], horizontal=True,
-            label_visibility="collapsed", key="l0_dist_mass_mode",
-        )
-        score_card = st.container(border=True)
-        score_card.markdown("**打分波形剖面**")
-        left, right = score_card.columns(2)
-        parts = {"偏置 b(Δ)": "偏置", "总打分 s(Δ)": "总打分", "残差 r(Δ)": "残差"}
-        part = parts[left.radio("分量", list(parts), horizontal=True, key="l0_dist_score_part")]
-        weight = right.radio(
-            "桶内口径", ["桶内均匀均值", "桶内注意力加权"], horizontal=True, key="l0_dist_score_weight",
-        )
-        mass_rows, score_rows = _dist_profile_rows(
-            profiles, settings, merge, x_max_k, mode, part, weight == "桶内注意力加权",
-        )
-        with mass_card:
+        with st.container(border=True):
+            st.markdown("**注意力占比剖面**")
+            mode = st.radio(
+                "注意力口径", ["桶内注意力占比", "相对均匀倍率"], horizontal=True,
+                label_visibility="collapsed", key="l0_dist_mass_mode",
+            )
+            mass_rows, score_rows = _dist_profile_rows(profiles, settings, merge, x_max_k, mode)
             ratio = mode == "相对均匀倍率"
             _dist_profile_chart(settings, mass_rows, mode, x_max_k, cutoffs, 1 if ratio else None, [
                 {"field": mode, "type": "quantitative", "format": ".4g" if ratio else ".3%"},
@@ -867,23 +774,25 @@ def _dist_profile_section(group, settings):
                 {"field": "覆盖题数"}, {"field": "最远距离中位数"},
             ])
             if mass_rows:
-                st.caption(
-                    "占比为桶内注意力占干扰区注意力的比例，按题取均值。相对均匀倍率为桶内单 token "
-                    "平均占比乘以题均可见干扰 token 数，水平虚线表示 1 倍。"
+                _render_caption(
+                    "横轴为干扰位置 j 距问题末位 T 的距离 T−j；仅展示至少半数有效题覆盖的桶，"
+                    "合并时取子桶覆盖题数的最大值，同色竖虚线为各设置最远可见干扰距离中位数。"
+                    "占比为桶内注意力占干扰区总注意力的比例（跨题均值）；"
+                    "相对均匀倍率为桶内单 token 平均占比乘以题均可见干扰 token 数。",
+                    "`↑` 注意力更集中在该距离区间；相对均匀倍率 `> 1` 高于均匀分配，"
+                    "`< 1` 低于均匀分配（水平虚线为 1）。",
                 )
-        with score_card:
-            tooltip = [
-                {"field": field, "type": "quantitative", "format": "+.5g"}
-                for field in dict.fromkeys((part, "偏置", "总打分", "残差"))
-                if any(row[field] is not None for row in score_rows)
-            ]
-            _dist_profile_chart(
-                settings, score_rows, part, x_max_k, cutoffs, 0, [*tooltip, {"field": "覆盖题数"}],
-            )
+        with st.container(border=True):
+            st.markdown("**打分波形剖面（偏置 b(Δ)，桶内均匀均值）**")
+            _dist_profile_chart(settings, score_rows, "偏置", x_max_k, cutoffs, 0, [
+                {"field": "偏置", "type": "quantitative", "format": "+.5g"},
+                {"field": "覆盖题数"},
+            ])
             if score_rows:
-                st.caption(
-                    "使用原始未中心化 logit，按物理距离直接对齐不同长度设置的 RoPE 波形。"
-                    "总打分使用全部有效题，偏置和残差仅使用有对侧折均值的题。"
+                _render_caption(
+                    "使用原始未中心化 logit，将双折样本外估计的公共均值 Key 在各位置旋转打分后，"
+                    "在每个距离桶内按可见 token 数均匀求平均（仅计有对侧折均值的题）。",
+                    "`↑` 该距离段相位对齐更强，`↓` 对齐更弱；水平虚线为 0。",
                 )
 
 
@@ -944,7 +853,7 @@ def _layer_curve(group, settings, metric, title, limits, windows=False):
 
 def _phase_curve(group, settings):
     phases = {
-        key: phase for key, phase in group["phase_l0"].items()
+        key: phase for key, phase in group.get("exp7p_phase_l0", {}).items()
         if key in settings and phase["l0_max_lift"] is not None
     }
     if not phases:
@@ -952,7 +861,7 @@ def _phase_curve(group, settings):
     with st.container(border=True):
         periods = sorted({p["phase_period"] for p in phases.values()})
         period = periods[0]
-        title = "L0 干扰区周期槽位相位比 di_phase_lift"
+        title = "L0 干扰区周期槽位相位比（distractor_phase_lift）"
         st.markdown(f"**{title}**")
         if len(periods) > 1:
             period = st.selectbox(
@@ -968,9 +877,9 @@ def _phase_curve(group, settings):
             settings, points, "di_phase_lift", title, (0, period - 1),
             phase=True, axis_titles={"x": "相位槽位"},
         )
-        st.caption(
-            f"按编码周期 P={period} 对齐干扰区槽位，统计各相位注意力质量相对可见曝光比例的倍率。"
-            "虚线为均匀分布基准 1；峰值越高说明注意力越集中在少数固定周期槽位。"
+        _render_caption(
+            f"按编码周期 P={period} 对齐干扰区槽位，计算各相位累计注意力质量与可见曝光比例之比（虚线为 1）。",
+            "`= 1` 与均匀曝光一致；`> 1` 该槽位获得的注意力高于其曝光比例；`< 1` 低于曝光比例。",
         )
 
 
@@ -985,7 +894,7 @@ def _render_caption(spec=None, read=None):
 
 
 def _l0_entry(group, settings):
-    with dashboard_section(
+    with _section(
         "L0 输入残差流（H）",
         caption="本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。",
     ):
@@ -1046,121 +955,226 @@ def _l0_entry(group, settings):
             st.dataframe(list(rows.values()), hide_index=True, width="stretch", column_config=column_config)
 
 
+def _layer_x():
+    return {
+        "field": "层号", "type": "quantitative", "title": None,
+        "scale": {"zero": False, "nice": False},
+        "axis": {"format": "d", "tickMinStep": 1, "labelExpr": "'L' + datum.label"},
+    }
+
+
+def _h_cos_grid(layers, settings):
+    panels = {r: f"{REGION_LABELS[r]}（{REGION_PREFIX[r]}_h_cos_vs_l0）" for r in REGIONS}
+    points = [
+        {"区域": panels[r], "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
+        for r in REGIONS for key, rows in layers.items() for row in rows
+        if (value := row[f"{REGION_PREFIX[r]}_h_cos_vs_l0"]) is not None
+    ]
+    if not points:
+        st.info(NO_POINTS)
+        return
+    colors, groups = _palette(settings, points)
+    width = measure_container_width("upstream-grid-h-cos-vs-l0")
+    panel_width, panel_height = linked_grid_panel_size(width, columns=2)
+    spec = interactive_linked_line_grid_spec(
+        x=_layer_x(),
+        y={"field": "值", "type": "quantitative", "title": None, "scale": {"zero": False}},
+        series_field="设置", colors=colors, legend_groups=groups, y_references=(0,),
+        panel_order=list(panels.values()), panel_width=panel_width, panel_height=panel_height,
+        tooltip=[
+            {"field": "区域"}, {"field": "设置"}, {"field": "层号"},
+            {"field": "值", "type": "quantitative", "format": ".4g"},
+        ],
+        description="横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度（h_cos_vs_l0）。",
+    )
+    spec["background"] = "transparent"
+    render_vega_chart(points, spec, width="content")
+    _render_caption(
+        "逐位置计算当前层输入 H 与 L0 输入 H 的余弦相似度（不去均值），再对位置和题目取平均。",
+        "`→ 1` 与 L0 输入方向一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+    )
+
+
+def _exp7p_layer_chart(
+    layers, settings, title, metrics, zero=False, pct=False, reference=None, log=False,
+) -> bool:
+    paired = len(metrics) == 2
+    series_field = "序列" if paired else "设置"
+    points = []
+    colors, dashes, shapes, labels, groups = {}, {}, {}, {}, {}
+    for key, rows in layers.items():
+        label = settings[key]["short_label"]
+        for index, (field, suffix) in enumerate(metrics.items()):
+            series = f"{label} · {suffix}" if paired else label
+            values = [
+                {series_field: series, "层号": row["layer"], "值": value}
+                for row in rows if (value := row[field]) is not None
+            ]
+            if not values:
+                continue
+            points.extend(values)
+            if paired:
+                colors[series] = settings[key]["color"]
+                dashes[series] = ([], [6, 4])[index]
+                shapes[series] = ("circle", "triangle-up")[index]
+                labels[series] = suffix
+                groups.setdefault(label, []).append(series)
+    if not points:
+        st.info(NO_POINTS)
+        return False
+    if log:
+        positive = [p for p in points if p["值"] > 0]
+        if not positive:
+            log = False
+            st.caption("当前范围没有正值，使用线性纵轴。")
+        elif len(positive) < len(points):
+            points = positive
+            st.caption("对数纵轴仅显示正值。")
+    if paired:
+        legend = {
+            "dashes": dashes, "shapes": shapes, "legend_groups": list(groups.values()),
+            "legend_group_titles": list(groups), "legend_display_labels": labels,
+        }
+    else:
+        colors, legend_groups = _palette(settings, points)
+        legend = {"legend_groups": legend_groups}
+    y = {"field": "值", "type": "quantitative", "scale": {"type": "log"} if log else {"zero": zero}}
+    if pct:
+        y["axis"] = {"format": ".1~%"}
+    spec = interactive_line_chart_spec(
+        x=_layer_x(), y=y, series_field=series_field, colors=colors, **legend, height=300,
+        tooltip=[
+            {"field": series_field}, {"field": "层号"},
+            {"field": "值", "type": "quantitative", "format": ".1~%" if pct else ".4g"},
+        ],
+        y_references=() if reference is None else (reference,),
+    )
+    if reference is not None:
+        spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
+    _render(points, spec, f"横轴为层号，纵轴为{title}")
+    return True
+
+
 def _shallow(group, settings):
-    with dashboard_section(
-        "上游核心指标总览",
-        caption="D=all full · 各设置按自身题群汇总，跨层均值仅计窗口内有记录的层。"
-                "di=干扰区、ev=证据区、q=问题区。悬停列头可查看中英文全称。"
-                "向右滚动可查看两个窗口的 Key 几何与证据区指标。",
+    exp7p_layers = _selected_l0(group.get("exp7p_layers", {}), settings)
+    missing = "当前选中设置尚未接入 exp7p 的逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。"
+    with _section(
+        "层残差流（H）演化", caption="本节展示 exp7p 在 D=all full 下的全层残差流 H 演化。",
     ):
-        rows = [
-            {
-                "设置": s["short_label"],
-                **{
-                    label: group["overview"][key][field]
-                    for field, label in OVERVIEW_COLUMNS.items()
-                },
-            }
-            for key, s in settings.items()
-        ]
-        st.dataframe(
-            rows, width="stretch", hide_index=True,
-            column_config={
-                "设置": st.column_config.TextColumn(pinned=True),
-                **{
-                    label: st.column_config.NumberColumn(help=OVERVIEW_HELP[field])
-                    for field, label in OVERVIEW_COLUMNS.items()
-                },
-            },
-        )
-    with dashboard_section(
-        "L0 干扰区有效打分",
-        caption="比较各设置在 L0 层的干扰区有效打分与仅偏置有效打分。",
-    ):
-        title = "干扰区有效打分 di_eff vs 干扰区仅偏置有效打分 di_beff"
-        st.markdown(f"**{title}**")
-        if _bar_chart(
-            group, settings, {"l0_di_eff": "di_eff", "l0_di_beff": "di_beff"}, f"L0 {title}", 0,
-        ):
-            st.caption(
-                "`di_eff` 为干扰区扣除长度项 ln(N_di) 后的单 token 等价有效 logit；"
-                "`di_beff` 仅保留双折样本外估计的干扰区公共静态均值 Key（施加 RoPE 后打分）。"
-                "虚线为 0 基准：\n"
-                "- `di_eff` 高且 `di_beff` 几乎一样高（如 SDCC）：干扰区异常高分主要由全局公共静态均值偏置驱动；\n"
-                "- `di_eff` 高但 `di_beff` 很低/为负（如 ICAE）：全局均值并不抢注意力，"
-                "高分主要来自少数局部或周期固定槽位的去偏置残差热点；\n"
-                "- 两者均为负（如原生基线与 LCLM）：单 token 竞争力低，浅层没有异常抢占注意力。"
-            )
-    with dashboard_section(
-        "L0 干扰区归因与命中位置",
-        caption="先对照全量注意力加权与 Top-10 两种口径下的偏置与残差贡献，再看 Top-10 命中位置分布。",
-    ):
-        spikes = {key: row for key, row in group.get("spike_l0", {}).items() if key in settings}
-        left, right = st.columns(2, border=True)
-        with left:
-            st.markdown("**全量偏置与残差贡献拆解（注意力加权）**")
-            _all_attribution(group, settings)
-        with right:
-            st.markdown("**Top-10 偏置与残差贡献拆解**")
-            mode = st.radio(
-                "归因展示形式", ["柱状拆解", "二维象限"], horizontal=True,
-                label_visibility="collapsed", key="l0_spike_attr_mode",
-            )
-            if mode == "二维象限":
-                _attribution(group, settings)
-            elif _bar_chart(
-                group, settings,
-                {
-                    "l0_di_top10_bias_lift": "偏置增量 di_top10_bias_lift",
-                    "l0_di_top10_res_lift": "残差增量 di_top10_res_lift",
-                },
-                "L0 干扰区 Top-10 偏置与残差贡献拆解", reference=0,
-            ):
-                st.caption(
-                    "将干扰区原始 Top-10 相对全区平均 logit 的总高出量精确拆为两项之和："
-                    "偏置增量（di_top10_bias_lift，公共均值 Key 与 RoPE 相位对齐贡献）"
-                    "与残差增量（di_top10_res_lift，个体内容残差贡献）。"
-                    "某项为负表示该项在 Top-10 位置上低于全区平均。"
-                )
-        if spikes:
+        if not exp7p_layers:
+            st.info(missing)
+        else:
             with st.container(border=True):
-                st.markdown("**Top-10 命中位置分布**")
-                _spike_position_chart(settings, spikes)
-    _attn_hist_section(group, settings)
-    _dist_profile_section(group, settings)
-    with dashboard_section(
-        "浅层干扰区 V 偏置、O 端注入与周期相位",
-        caption="联合三图可对照两类浅层注入路径：SDCC 以持续偏高的 V 端静态偏置为主，"
-                "ICAE 则表现为 L0 少数周期槽位热点并伴随 L4–L6 输出投影模长抬升。",
+                st.markdown("**各层输入 H 的余弦相似度（h_cos_vs_l0）**")
+                _h_cos_grid(exp7p_layers, settings)
+            with st.container(border=True):
+                title = "问题区输入 H 的平均模长（ques_h_norm）"
+                st.markdown(f"**{title}**")
+                log = st.checkbox("对数纵轴", key="shallow_ques_h_norm_log", help="仅显示正值。")
+                if _exp7p_layer_chart(exp7p_layers, settings, title, {"ques_h_norm": ""}, log=log):
+                    _render_caption(
+                        "各层输入残差流 H_in 在问题区各位置的平均 L2 模长，再跨题取平均。",
+                        "`↑` 问题区输入残差流整体幅值更大；`↓` 整体幅值更小。",
+                    )
+
+    with _section(
+        "L0 干扰区打分与注意力分布",
+        caption="本节展示 D=all full 下 L0 层干扰区的有效打分、全量偏置与残差拆解、相对距离剖面及周期槽位相位比。",
     ):
         left, right = st.columns(2, border=True)
         with left:
-            title = "L0–L6 干扰区 V 偏置比 di_v_raw vs di_v_debias"
-            st.markdown(f"**{title}**")
-            _bar_chart(
-                group, settings, {"l06_di_v_raw": "di_v_raw", "l06_di_v_debias": "di_v_debias"},
-                title,
-            )
-            st.caption(
-                "di_v_raw 为干扰区 Value 题内均值投影能量比，di_v_debias 为双折样本外估计全局公共方向"
-                "扣除题内均值后的静态偏置能量比；两者均高说明干扰区获注意后主要注入公共常数偏置。"
-            )
+            st.markdown("**L0 干扰区有效打分（di_eff vs di_eff_bias_only）**")
+            l0_scores = {
+                key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
+                for key, rows in exp7p_layers.items() for row in rows if row["layer"] == 0
+            }
+            if not l0_scores:
+                st.info("当前选中设置尚未接入 exp7p 的 L0 逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。")
+            elif _bar_chart(
+                group, settings, {"di_eff": "di_eff", "di_eff_bias_only": "di_eff_bias_only"},
+                "L0 干扰区有效打分", reference=0, values_by_key=l0_scores,
+            ):
+                _render_caption(
+                    "`di_eff` 为干扰区头均 LSE 减去区域总位置数的自然对数 `ln(N_di)`；"
+                    "`di_eff_bias_only` 仅保留双折样本外估计的 RoPE 前干扰区均值 Key，按各位置旋转后计算。虚线为 0。",
+                    "`↑` 扣除长度后的单 token 等效打分越高；两者越接近，打分越贴近公共均值 Key；"
+                    "差值越大，个体残差贡献越大。",
+                )
         with right:
-            title = "L0–L7 干扰区输出投影模长 di_o_norm"
-            st.markdown(f"**{title}**")
-            _layer_curve(group, settings, "di_o_norm", title, (0, 7))
-            st.caption(
-                "末位问题区注意力输出经 W_O 投影后仅来自干扰区分量的 L2 模长，"
-                "直接度量干扰区注入浅层残差流的实际幅度。"
-            )
+            st.markdown("**全量偏置与残差增量拆解（注意力加权）**")
+            _all_attribution(group, settings)
+        _dist_profile_section(group, settings)
         _phase_curve(group, settings)
+
+    _attn_hist_section(group, settings)
+
+    with _section(
+        "L0–L7 V / O 注入与问题区写入",
+        caption="本节展示 exp7p 在 D=all full 下 L0–L7 的干扰区 V 偏置比、O 投影模长，"
+                "以及问题区相对同题 D=0 full 的 Attn / MLP 写入增量。",
+    ):
+        if not exp7p_layers:
+            st.info(missing)
+            return
+        shallow = {
+            key: [row for row in rows if 0 <= row["layer"] <= 7]
+            for key, rows in exp7p_layers.items()
+        }
+        left, right = st.columns(2, border=True)
+        with left:
+            title = "干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）"
+            st.markdown(f"**{title}**")
+            if _exp7p_layer_chart(
+                shallow, settings, title, {"di_v_r_bias_raw": "raw", "di_v_r_bias_debias_mean": "debias"},
+                zero=True, pct=True,
+            ):
+                _render_caption(
+                    "逐 KV 头在干扰区全部位置计算 V 均值向量模长与 V 平均模长之比再跨头平均（raw）；"
+                    "debias 从本题 V 均值中扣除沿对侧折 V 均值方向的投影，分母沿用原始平均模长。",
+                    "`raw` `→ 1` 各位置 V 方向高度一致，`→ 0` 方向分散；"
+                    "`debias` 越低于 `raw`，跨题共享的 V 静态偏置越强。",
+                )
+        with right:
+            title = "干扰区 O 投影模长（di_post_o_norm）"
+            st.markdown(f"**{title}**")
+            if _exp7p_layer_chart(shallow, settings, title, {"di_post_o_norm": ""}, zero=True):
+                _render_caption(
+                    "使用全序列归一化注意力权重汇总干扰区 V，拼接各头并经无偏置 o_proj 投影后取 L2 模长。",
+                    "`↑` 干扰区经注意力输出投影写入问题区末位的幅值越大；`↓` 幅值越小。",
+                )
+        left, right = st.columns(2, border=True)
+        with left:
+            title = "问题区 Attn / MLP 写入方向余弦（相对 D=0）"
+            st.markdown(f"**{title}**")
+            if _exp7p_layer_chart(
+                shallow, settings, title,
+                {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
+                reference=1.0,
+            ):
+                _render_caption(
+                    "以同题同层 D=0 full 为基准，逐位置计算 ΔH_attn = H_mid − H_in 与 ΔH_mlp = H_out − H_mid "
+                    "的方向余弦（截断到 [−1, 1]）后取平均。虚线为 1。",
+                    "`→ 1` 写入方向与无干扰基准一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+                )
+        with right:
+            title = "问题区 Attn / MLP 写入模长比（相对 D=0）"
+            st.markdown(f"**{title}**")
+            if _exp7p_layer_chart(
+                shallow, settings, title,
+                {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn", "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
+                reference=1.0,
+            ):
+                _render_caption(
+                    "当前条件与同题同层 D=0 full 各自的 ΔH_attn、ΔH_mlp 逐位置平均 L2 模长之比。虚线为 1。",
+                    "`= 1` 写入幅值与无干扰基准一致；`> 1` 写入幅值放大；`< 1` 写入幅值缩小。",
+                )
 
 
 def _geometry(group, settings):
     last = max(
         (row["layer"] for key in settings for row in group["layers_full"][key]), default=0,
     )
-    with dashboard_section(
+    with _section(
         "Key 分布几何 · 区域与层号",
         caption="区域切换作用于有效秩与均值能量比两张图；层号范围作用于下方全部三张图。",
     ):
@@ -1188,7 +1202,7 @@ def _geometry(group, settings):
             "越接近 1 说明各位置 Key 越被单一公共方向主导、个体语义差异越小。",
         ),
     ):
-        with dashboard_section(title):
+        with _section(title):
             _layer_curve(group, settings, metric, title, limits, windows=True)
             st.caption(caption + "浅橙色带标示 L1–L6，浅蓝色带标示 L22–L29。")
 
@@ -1229,11 +1243,11 @@ def _counterfactual(group, settings):
     rows = {}
     column_config = {
         "设置": st.column_config.TextColumn(pinned=True),
-        "题数": st.column_config.NumberColumn(help=OVERVIEW_HELP["samples"]),
+        "题数": st.column_config.NumberColumn(help="题数 · samples"),
     }
     for key, s in settings.items():
         rows[key] = {"设置": s["short_label"], "题数": group["samples"][key]}
-    with dashboard_section(
+    with _section(
         VIEWS[3],
         caption="固定同题证据区，仅将干扰区替换为等长纯文本；实心圆为 full，空心圈为 text，"
                 "仅绘制有配对的设置。对照上排上游与下排下游的同步回落，可验证异常由软压缩干扰表示触发。",
@@ -1245,7 +1259,7 @@ def _counterfactual(group, settings):
             label = metric["short_title"]
             for suffix in ("full", "text", "Δ"):
                 column_config[f"{label} · {suffix}"] = st.column_config.NumberColumn(
-                    help=f"{OVERVIEW_HELP[field]} · {suffix}",
+                    help=f"{metric['title']} · {metric['full_name']} · {suffix}",
                 )
             points = []
             for key, row in rows.items():
@@ -1263,7 +1277,7 @@ def _counterfactual(group, settings):
                 _dumbbell(settings, metric, points)
                 if points:
                     st.caption(metric["caption"])
-    with dashboard_section(
+    with _section(
         "反事实前后数值对照表",
         caption="表中保留全部设置，Δ = text − full；缺失值留空。",
     ):
@@ -1279,7 +1293,7 @@ def _render_preview_cached(data, cohort, setting_keys, dpi):
 
 
 def _static_preview(data, cohort, settings):
-    with dashboard_section(
+    with _section(
         "静态展示图预览设置",
         caption=(
             "按第三章的 4 个小节展示 5 张复合图，其中浅层触发机制分为 K 端打分和 V/O 端注入两张。"
@@ -1298,7 +1312,7 @@ def _static_preview(data, cohort, settings):
         if item["section"] != section:
             section = item["section"]
             st.markdown(f"### {section}")
-        with dashboard_section(item["title"]):
+        with _section(item["title"]):
             st.image(item["png_bytes"], width="stretch")
             st.caption(item["caption"])
             st.caption(
@@ -1318,7 +1332,7 @@ def main(argv=None):
         overview.caption(f"数据源 · {path.name}（缺失）")
         _preparation_help(path)
         return
-    view = sidebar_view_card(VIEWS)
+    view, render_outline = sidebar_nav_card(VIEWS)
     cohorts = [name for name in COHORTS if name in data["cohorts"]]
     cohort = sidebar_view_card(cohorts, label="题群", format_func=COHORTS.__getitem__)
     group = data["cohorts"][cohort]
@@ -1333,16 +1347,22 @@ def main(argv=None):
         with dashboard_section():
             st.info("请勾选至少一个设置。")
         return
-    if view == VIEWS[0]:
-        _l0_entry(group, settings)
-    elif view == VIEWS[1]:
-        _shallow(group, settings)
-    elif view == VIEWS[2]:
-        _geometry(group, settings)
-    elif view == VIEWS[3]:
-        _counterfactual(group, settings)
-    else:
-        _static_preview(data, cohort, settings)
+    sections = []
+    token = _ACTIVE_SECTIONS.set(sections)
+    try:
+        if view == VIEWS[0]:
+            _l0_entry(group, settings)
+        elif view == VIEWS[1]:
+            _shallow(group, settings)
+        elif view == VIEWS[2]:
+            _geometry(group, settings)
+        elif view == VIEWS[3]:
+            _counterfactual(group, settings)
+        else:
+            _static_preview(data, cohort, settings)
+    finally:
+        _ACTIVE_SECTIONS.reset(token)
+    render_outline(sections)
 
 
 if __name__ == "__main__":

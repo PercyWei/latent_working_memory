@@ -1,6 +1,7 @@
 """Streamlit 看板共用的侧边栏卡片。"""
 
 from collections import defaultdict
+from collections.abc import Sequence
 
 import streamlit as st
 
@@ -23,6 +24,73 @@ def sidebar_view_card(options, *, label="看板视图", format_func=str):
     with st.sidebar.container(border=True):
         st.markdown(f"**{label}**")
         return st.radio(label, options, format_func=format_func, label_visibility="collapsed")
+
+
+def _set_value(key, value):
+    st.session_state[key] = value
+
+
+def _toggle_expand(key):
+    st.session_state[key] = not st.session_state[key]
+
+
+def sidebar_nav_card(options, *, label="看板视图", format_func=str, key_prefix="view"):
+    """返回当前视图和目录渲染函数，在选中行下方展示该视图的实际板块。"""
+    state_key = f"{key_prefix}:selected"
+    if state_key not in st.session_state or st.session_state[state_key] not in options:
+        st.session_state[state_key] = options[0]
+    selected = st.session_state[state_key]
+
+    st.sidebar.html(
+        f"<style>"
+        f".st-key-{key_prefix}-card [class*='st-key-{key_prefix}-option'] button"
+        f"{{justify-content:flex-start !important;align-items:flex-start !important;"
+        f"text-align:left !important;min-height:0;padding:0.15rem 0;}}"
+        f".st-key-{key_prefix}-card [class*='st-key-{key_prefix}-option'] button > div,"
+        f".st-key-{key_prefix}-card [class*='st-key-{key_prefix}-option'] button > div > span"
+        f"{{justify-content:flex-start !important;width:100%;}}"
+        f".st-key-{key_prefix}-card [class*='st-key-{key_prefix}-option'] button p{{text-align:left !important;}}"
+        f".st-key-{key_prefix}-card [class*='st-key-{key_prefix}-toggle'] button"
+        f"{{min-height:0;padding:0.15rem 0;}}"
+        f"</style>"
+    )
+    with st.sidebar.container(border=True, gap="xxsmall", key=f"{key_prefix}-card"):
+        st.markdown(f"**{label}**")
+        for index, option in enumerate(options):
+            text = format_func(option)
+            is_active = option == selected
+            with st.container(horizontal=True, wrap=False, vertical_alignment="top", gap="xxsmall"):
+                st.button(
+                    f"**{text}**" if is_active else text, key=f"{key_prefix}-option:{index}",
+                    icon=(
+                        ":material/radio_button_checked:" if is_active
+                        else ":material/radio_button_unchecked:"
+                    ),
+                    type="tertiary", width="stretch", wrap=True,
+                    on_click=_set_value, args=(state_key, option),
+                )
+                if is_active:
+                    with st.container(width="content"):
+                        toggle_slot = st.empty()
+            if is_active:
+                outline_slot = st.container()
+                active_index = index
+
+    def render_outline(sections: Sequence[tuple[str, str]]):
+        if len(sections) <= 1:
+            return
+        expanded_key = f"{key_prefix}-expand:{active_index}"
+        expanded = st.session_state.setdefault(expanded_key, True)
+        toggle_slot.button(
+            "▾" if expanded else "▸", key=f"{key_prefix}-toggle:{active_index}",
+            type="tertiary", width="content", help="收起子模块" if expanded else "展开子模块",
+            on_click=_toggle_expand, args=(expanded_key,),
+        )
+        if expanded:
+            with outline_slot, st.columns([1, 16], gap="small")[1]:
+                st.caption("  \n".join(f"[{title}](#{anchor})" for title, anchor in sections))
+
+    return selected, render_outline
 
 
 def _set_selected(keys, selected):
@@ -64,9 +132,6 @@ def sidebar_grouped_selector(items, *, title, group_key_fn, group_label_fn=str, 
     def toggle_group(parent_key, keys):
         _set_selected(keys, st.session_state[parent_key])
 
-    def toggle_expand(key):
-        st.session_state[key] = not st.session_state[key]
-
     def checkbox(item, label_fn):
         st.checkbox(label_fn(item), key=key_fn(item), help=help_fn(item) if help_fn else None,
                     persist_state="page")
@@ -94,7 +159,7 @@ def sidebar_grouped_selector(items, *, title, group_key_fn, group_label_fn=str, 
                             on_change=toggle_group, args=(parent_key, child_keys))
                 st.button("▾" if expanded else "▸", key=f"{key_prefix}-toggle:{group_id}",
                           type="tertiary", width="content", help="收起子项" if expanded else "展开子项",
-                          on_click=toggle_expand, args=(expanded_key,))
+                          on_click=_toggle_expand, args=(expanded_key,))
             if expanded:
                 with st.columns([1, 16], gap="small")[1]:
                     for item in group:

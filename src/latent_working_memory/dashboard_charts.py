@@ -124,11 +124,13 @@ def render_vega_chart(data, spec, *, width: str = "stretch") -> None:
 
 
 @contextmanager
-def dashboard_section(title: str | None = None, *, caption: str | None = None):
+def dashboard_section(
+    title: str | None = None, *, caption: str | None = None, anchor: str | bool | None = None,
+):
     """为看板功能板块提供统一的带边框容器与可选标题、说明。"""
     with st.container(border=True):
         if title:
-            st.subheader(title)
+            st.subheader(title, anchor=anchor)
         if caption:
             st.caption(caption)
         yield
