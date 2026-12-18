@@ -1,14 +1,28 @@
-"""上游分析沿用下游动力学的设置、顺序和配色。"""
+"""上游分析沿用下游动力学的设置定义与配色，统一按基线、LCLM、SDCC、ICAE 排序。"""
+
+from dataclasses import replace
 
 from ..downstream_dynamics.spec import (
     COHORTS as COHORTS,
-    DEFAULT_SETTINGS as DEFAULT_SETTINGS,
+    DEFAULT_SETTINGS as _DOWNSTREAM_SETTINGS,
     SettingSpec as SettingSpec,
     setting_color as setting_color,
 )
 from .hist_spec import (
     ATTN_HIST_SCHEMES as ATTN_HIST_SCHEMES,
     DIST_PROFILE_BIN_SIZE as DIST_PROFILE_BIN_SIZE,
+)
+
+SETTING_ORDER = (
+    "native_full",
+    "lclm_cr4", "lclm_cr8", "lclm_cr16",
+    "sdcc_dynamic", "sdcc_r025", "sdcc_r0125", "sdcc_r00625",
+    "icae_cr4",
+)
+_BY_KEY = {setting.key: setting for setting in _DOWNSTREAM_SETTINGS}
+DEFAULT_SETTINGS = tuple(
+    replace(_BY_KEY[key], sidebar_order=index, spectrum_order=index)
+    for index, key in enumerate(SETTING_ORDER, 1)
 )
 
 SHALLOW_LAYERS = tuple(range(0, 7))

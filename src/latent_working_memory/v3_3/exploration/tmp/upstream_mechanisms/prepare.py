@@ -1,4 +1,4 @@
-"""从本地 exp7 产物和补采记录提取上游指标、L0 注意力分布、距离剖面与同题反事实对照。"""
+"""从本地 exp7、exp7p 产物和补采记录提取上游指标、L0 注意力分布、距离剖面与同题反事实对照。"""
 
 import argparse
 from dataclasses import asdict
@@ -10,7 +10,13 @@ from time import perf_counter
 
 import numpy as np
 
-from . import DEFAULT_DASHBOARD_DATA_PATH, DEFAULT_L0_HIST_ROOT, DEFAULT_SUMMARY_PATH
+from ... import REGIONS
+from . import (
+    DEFAULT_DASHBOARD_DATA_PATH,
+    DEFAULT_EXP7P_SUMMARY_PATH,
+    DEFAULT_L0_HIST_ROOT,
+    DEFAULT_SUMMARY_PATH,
+)
 from .spec import (
     ATTN_HIST_SCHEMES,
     COHORTS,
@@ -343,16 +349,21 @@ def build_dashboard_data(
     settings=DEFAULT_SETTINGS,
     exp7_root=None,
     l0_hist_root=DEFAULT_L0_HIST_ROOT,
+    exp7p_summary_path=None,
 ) -> dict:
     with Path(summary_path).open(encoding="utf-8") as stream:
         summary = json.load(stream, parse_constant=lambda _: None)
+    exp7p_summary = {}
+    if exp7p_summary_path is not None and Path(exp7p_summary_path).is_file():
+        with Path(exp7p_summary_path).open(encoding="utf-8") as stream:
+            exp7p_summary = json.load(stream, parse_constant=lambda _: None)
     records_root = (
         Path(exp7_root) if exp7_root is not None else Path(summary_path).resolve().parent.parent
     )
     conditions = summary.get("conditions", {})
     groups = {
         name: {
-            "samples": {}, "overview": {}, "layers_full": {}, "phase_l0": {},
+            "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
             "counterfactual": {},
         }
@@ -378,6 +389,9 @@ def build_dashboard_data(
         run_geometry = summary.get("geometry", {}).get(run, {})
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
         vocab = run_geometry.get("vocab_baseline", {}).get("mean_norm")
+        exp7p_geometry = exp7p_summary.get("geometry", {}).get(run, {})
+        exp7p_vocab = exp7p_geometry.get("vocab_baseline", {}).get("mean_norm")
+        exp7p_full = exp7p_geometry.get("conditions", {}).get("s_dall_full", {})
         meta = {
             **asdict(spec), "color": setting_color(spec), "has_text": bool(text),
             "phase_kind": None, "phase_period": None,
@@ -395,6 +409,25 @@ def build_dashboard_data(
             control = _contrast_metrics({row["layer"]: row for row in text_layers})
             group["samples"][key] = cohort["samples"]
             group["overview"][key] = _overview(cohort["samples"], vocab, geo, layers, values)
+            l0_hidden = exp7p_full.get(name, {}).get("l0_hidden", {})
+            if isinstance(l0_hidden, dict) and any(
+                l0_hidden.get(region) is not None for region in REGIONS
+            ):
+                group["l0_entry"][key] = {
+                    "vocab_mean_norm": exp7p_vocab,
+                    "regions": {
+                        region: (
+                            {
+                                "tokens": int(row["tokens"]),
+                                "mean_norm": row.get("mean_norm"),
+                                "norm_ratio_vs_vocab": row.get("norm_ratio_vs_vocab"),
+                                "subspace_cos_vs_vocab": row.get("subspace_cos_vs_vocab"),
+                            }
+                            if (row := l0_hidden.get(region)) is not None else None
+                        )
+                        for region in REGIONS
+                    },
+                }
             group["layers_full"][key] = list(layers.values())
             if name in spikes:
                 group["spike_l0"][key] = spikes[name]
@@ -432,6 +465,7 @@ def build_dashboard_data(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary-path", type=Path, default=DEFAULT_SUMMARY_PATH)
+    parser.add_argument("--exp7p-summary-path", type=Path, default=DEFAULT_EXP7P_SUMMARY_PATH)
     parser.add_argument("--output-path", type=Path, default=DEFAULT_DASHBOARD_DATA_PATH)
     parser.add_argument("--exp7-root", type=Path, default=None)
     parser.add_argument("--l0-hist-root", type=Path, default=DEFAULT_L0_HIST_ROOT)
@@ -439,16 +473,19 @@ def main(argv=None):
     started = perf_counter()
     data = build_dashboard_data(
         args.summary_path, args.output_path, exp7_root=args.exp7_root, l0_hist_root=args.l0_hist_root,
+        exp7p_summary_path=args.exp7p_summary_path,
     )
     spike_settings = {key for group in data["cohorts"].values() for key in group["spike_l0"]}
     hist_settings = {key for group in data["cohorts"].values() for key in group["attn_hist_l0"]}
     attr_settings = {key for group in data["cohorts"].values() for key in group["attn_attr_l0"]}
     dist_settings = {key for group in data["cohorts"].values() for key in group["dist_profile_l0"]}
+    entry_settings = {key for group in data["cohorts"].values() for key in group["l0_entry"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
         f"{len(data['settings'])} 个设置 / {len(data['cohorts'])} 个题群  "
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
-        f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置  "
+        f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置 / "
+        f"l0_entry {len(entry_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 

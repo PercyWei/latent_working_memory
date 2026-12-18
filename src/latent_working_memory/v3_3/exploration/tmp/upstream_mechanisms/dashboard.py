@@ -25,6 +25,11 @@ from latent_working_memory.dashboard_sidebar import (
     sidebar_overview_card,
     sidebar_view_card,
 )
+from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize import (
+    REGION_LABELS,
+    REGION_PREFIX,
+)
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms import (
     DEFAULT_DASHBOARD_DATA_PATH,
     DEFAULT_FIGURES_DIR,
@@ -48,7 +53,8 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import 
 
 
 VIEWS = (
-    "浅层触发与双路径分叉（入口 · K · V · O）",
+    "L0 输入残差流（H）",
+    "浅层触发与双路径分叉（K · V · O）",
     "全层 RoPE 前 Key 分布几何",
     "同题反事实闭环（D=all full → D=all text）",
     "静态展示图预览（论文 / 报告用图）",
@@ -133,6 +139,23 @@ def _render(points, spec, description, axis_titles=None):
     render_vega_chart(points, spec)
 
 
+def _render_bars(points, spec, description, reference, log):
+    layers = spec["layer"][0]["layer"]
+    if reference is not None:
+        layers[0]["data"] = {"values": [{}]}
+    if log:
+        # 对数轴没有零点，给最短的柱也留出正值基底。
+        bar = next(layer for layer in layers if layer["mark"]["type"] == "bar")
+        y = bar["encoding"]["y"]
+        base = min(1.0, min(p[y["field"]] for p in points)) * 0.5
+        y["scale"] = {"type": "log", "zero": False, "domainMin": base}
+        bar["encoding"]["y2"] = {"datum": base}
+        # 已滤除非正值，无需绘制基线处的零值短条和标签。
+        layers[:] = [layer for layer in layers if layer["mark"]["type"] == "rule"] + [bar]
+        description += "（对数刻度）"
+    _render(points, spec, description)
+
+
 def _bar_chart(group, settings, metrics, title, reference=None, log=False, values_by_key=None) -> bool:
     source = group["overview"] if values_by_key is None else values_by_key
     labels = [s["short_label"] for key, s in settings.items() if key in source]
@@ -150,10 +173,6 @@ def _bar_chart(group, settings, metrics, title, reference=None, log=False, value
         "axis": {"labelAngle": -35 if len(labels) > 4 else 0},
     }
     y = {"field": "值", "type": "quantitative", "scale": {"zero": True}}
-    if log:
-        # 对数轴没有零点，给最短的柱也留出正值基底。
-        base = min(1.0, min(p["值"] for p in points)) * 0.5
-        y["scale"] = {"type": "log", "zero": False, "domainMin": base}
     spec = interactive_bar_chart_spec(
         x=x, y=y, colors=dict(zip(metrics.values(), ("#3168a0", "#d88439"), strict=True)),
         series_field="指标", height=280,
@@ -163,15 +182,53 @@ def _bar_chart(group, settings, metrics, title, reference=None, log=False, value
         ],
         y_references=() if reference is None else (reference,),
     )
-    layers = spec["layer"][0]["layer"]
-    if reference is not None:
-        layers[0]["data"] = {"values": [{}]}
-    if log:
-        # 已滤除非正值，无需绘制基线处的零值短条和标签。
-        bar = next(layer for layer in layers if layer["mark"]["type"] == "bar")
-        bar["encoding"]["y2"] = {"datum": base}
-        layers[:] = [layer for layer in layers if layer["mark"]["type"] == "rule"] + [bar]
-    _render(points, spec, f"横轴为设置，纵轴为{title}" + ("（对数刻度）" if log else ""))
+    _render_bars(points, spec, f"横轴为设置，纵轴为{title}", reference, log)
+    return True
+
+
+def _l0_entry_bar_chart(
+    entries, settings, field, title, value_label, fmt, reference=None, log=False,
+) -> bool:
+    is_norm = field == "norm_ratio_vs_vocab"
+    points = []
+    for key, entry in entries.items():
+        for region in REGIONS:
+            row = entry["regions"][region]
+            if row is None or row[field] is None or (log and row[field] <= 0):
+                continue
+            point = {
+                "设置": settings[key]["short_label"], "区域": REGION_LABELS[region],
+                value_label: row[field], "token 数": row["tokens"],
+            }
+            if is_norm:
+                point["平均模长"] = row["mean_norm"]
+                point["词表均值"] = entry["vocab_mean_norm"]
+            points.append(point)
+    if not points:
+        st.info(NO_POINTS)
+        return False
+    labels = [REGION_LABELS[r] for r in REGIONS]
+    colors, groups = _palette(settings, points)
+    tooltip = [
+        {"field": "设置"}, {"field": "区域"},
+        {"field": value_label, "type": "quantitative", "format": fmt},
+    ]
+    if is_norm:
+        tooltip.extend(
+            {"field": label, "type": "quantitative", "format": ".4g"}
+            for label in ("平均模长", "词表均值")
+        )
+    tooltip.append({"field": "token 数", "type": "quantitative", "format": ",d"})
+    spec = interactive_bar_chart_spec(
+        x={
+            "field": "区域", "type": "nominal", "sort": labels,
+            "scale": {"domain": labels}, "axis": {"labelAngle": 0},
+        },
+        y={"field": value_label, "type": "quantitative", "scale": {"zero": True}},
+        colors=colors, series_field="设置", legend_groups=groups, height=300, tooltip=tooltip,
+        y_references=() if reference is None else (reference,),
+    )
+    _render_bars(points, spec, f"横轴为区域，纵轴为{title}", reference, log)
     return True
 
 
@@ -753,7 +810,10 @@ def _dist_profile_chart(settings, rows, metric, x_max_k, cutoffs, reference, too
                 "opacity": _series_opacity_expr("设置", 0.12),
             },
         })
-    _render(rows, spec, f"横轴为距问题末位的距离 T−j（千 token），纵轴为{metric}。")
+    _render(
+        rows, spec, f"横轴为距问题末位的距离 T−j（千 token），纵轴为{metric}。",
+        axis_titles={"x": "距问题区末位距离 T−j（token）"},
+    )
 
 
 def _dist_profile_section(group, settings):
@@ -914,6 +974,78 @@ def _phase_curve(group, settings):
         )
 
 
+def _render_caption(spec=None, read=None):
+    lines = []
+    if spec:
+        lines.append(f"**定义**　{spec}")
+    if read:
+        lines.append(f"**解读**　{read}")
+    if lines:
+        st.caption("  \n".join(lines))
+
+
+def _l0_entry(group, settings):
+    with dashboard_section(
+        "L0 输入残差流（H）",
+        caption="本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。",
+    ):
+        entries = _selected_l0(group.get("l0_entry", {}), settings)
+        if not entries:
+            st.info(
+                "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
+                "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
+            )
+            return
+        left, right = st.columns(2, border=True)
+        with left:
+            title = "L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）"
+            st.markdown(f"**{title}**")
+            log = st.checkbox("对数纵轴", key="l0_entry_norm_log", help="仅显示正值。")
+            if _l0_entry_bar_chart(
+                entries, settings, "norm_ratio_vs_vocab", title, "模长比", ".4g", reference=1.0, log=log,
+            ):
+                _render_caption(
+                    "各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。",
+                    "`= 1`（虚线）与词表嵌入平均模长一致；`> 1` 高于词表基准；`< 1` 低于词表基准。",
+                )
+        with right:
+            title = "L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）"
+            st.markdown(f"**{title}**")
+            if _l0_entry_bar_chart(
+                entries, settings, "subspace_cos_vs_vocab", title, "主夹角余弦", ".4f",
+            ):
+                _render_caption(
+                    "分别对各区输入 H 与等权词表嵌入中心化，取前 16 主成分子空间的主夹角余弦均值。",
+                    "`→ 1` 主子空间重合；`→ 0` 近似正交（无负值）。",
+                )
+        with st.container(border=True):
+            st.markdown("**四区明细（sys / ev / di / ques）**")
+            rows = {
+                key: {
+                    "设置": s["short_label"],
+                    "词表均值": entries[key]["vocab_mean_norm"] if key in entries else None,
+                }
+                for key, s in settings.items()
+            }
+            column_config = {
+                "设置": st.column_config.TextColumn(pinned=True),
+                "词表均值": st.column_config.NumberColumn(help="等权词表嵌入平均 L2 模长 · vocab_baseline.mean_norm"),
+            }
+            for field, suffix, metric in (
+                ("norm_ratio_vs_vocab", "模长比", "输入 H 平均 L2 模长与词表均值之比"),
+                ("subspace_cos_vs_vocab", "余弦", "输入 H 与词表嵌入前 16 主成分子空间的主夹角余弦均值"),
+            ):
+                for region in REGIONS:
+                    label = f"{REGION_PREFIX[region]} {suffix}"
+                    column_config[label] = st.column_config.NumberColumn(
+                        help=f"{REGION_LABELS[region]} L0 {metric} · l0_h_{field}",
+                    )
+                    for key, row in rows.items():
+                        data = entries[key]["regions"][region] if key in entries else None
+                        row[label] = data[field] if data is not None else None
+            st.dataframe(list(rows.values()), hide_index=True, width="stretch", column_config=column_config)
+
+
 def _shallow(group, settings):
     with dashboard_section(
         "上游核心指标总览",
@@ -942,30 +1074,14 @@ def _shallow(group, settings):
             },
         )
     with dashboard_section(
-        "L0 输入模长与干扰区有效打分",
-        caption="对照左右两图可见：L0 输入模长放大本身不决定退化（层前 RMSNorm 屏蔽了纯尺度），"
-                "真正将健康组与漏检/退化区分开的是右侧干扰区有效打分的符号与构成。",
+        "L0 干扰区有效打分",
+        caption="比较各设置在 L0 层的干扰区有效打分与仅偏置有效打分。",
     ):
-        left, right = st.columns(2, border=True)
-        with left:
-            title = "输入模长比（相对词表）"
-            st.markdown(f"**{title}**")
-            log = st.checkbox("对数纵轴", help="仅显示正值。")
-            _bar_chart(
-                group, settings,
-                {"l0_di_norm_ratio": "干扰区 di_norm_ratio", "l0_ev_norm_ratio": "证据区 ev_norm_ratio"},
-                f"L0 {title}", reference=1, log=log,
-            )
-            st.caption(
-                "L0 输入处干扰区与证据区软压缩隐态平均 L2 模长相对词表 embedding 均值的倍数，"
-                "虚线为词表基准 1×。"
-            )
-        with right:
-            title = "干扰区有效打分 di_eff vs 干扰区仅偏置有效打分 di_beff"
-            st.markdown(f"**{title}**")
-            _bar_chart(
-                group, settings, {"l0_di_eff": "di_eff", "l0_di_beff": "di_beff"}, f"L0 {title}", 0,
-            )
+        title = "干扰区有效打分 di_eff vs 干扰区仅偏置有效打分 di_beff"
+        st.markdown(f"**{title}**")
+        if _bar_chart(
+            group, settings, {"l0_di_eff": "di_eff", "l0_di_beff": "di_beff"}, f"L0 {title}", 0,
+        ):
             st.caption(
                 "`di_eff` 为干扰区扣除长度项 ln(N_di) 后的单 token 等价有效 logit；"
                 "`di_beff` 仅保留双折样本外估计的干扰区公共静态均值 Key（施加 RoPE 后打分）。"
@@ -1118,7 +1234,7 @@ def _counterfactual(group, settings):
     for key, s in settings.items():
         rows[key] = {"设置": s["short_label"], "题数": group["samples"][key]}
     with dashboard_section(
-        VIEWS[2],
+        VIEWS[3],
         caption="固定同题证据区，仅将干扰区替换为等长纯文本；实心圆为 full，空心圈为 text，"
                 "仅绘制有配对的设置。对照上排上游与下排下游的同步回落，可验证异常由软压缩干扰表示触发。",
     ):
@@ -1218,10 +1334,12 @@ def main(argv=None):
             st.info("请勾选至少一个设置。")
         return
     if view == VIEWS[0]:
-        _shallow(group, settings)
+        _l0_entry(group, settings)
     elif view == VIEWS[1]:
-        _geometry(group, settings)
+        _shallow(group, settings)
     elif view == VIEWS[2]:
+        _geometry(group, settings)
+    elif view == VIEWS[3]:
         _counterfactual(group, settings)
     else:
         _static_preview(data, cohort, settings)

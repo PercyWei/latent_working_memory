@@ -1,4 +1,4 @@
-"""从本地 exp7 汇总到上游机理看板与静态图。"""
+"""从本地 exp7 和 exp7p 汇总到上游机理看板与静态图。"""
 
 import ast
 from bisect import bisect_right
@@ -31,6 +31,7 @@ from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory
 from latent_working_memory.v3_3.exploration.tmp.downstream_dynamics import spec as downstream
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms import (
     DEFAULT_DASHBOARD_DATA_PATH,
+    DEFAULT_EXP7P_SUMMARY_PATH,
     DEFAULT_FIGURES_DIR,
     DEFAULT_L0_HIST_ROOT,
     DEFAULT_SUMMARY_PATH,
@@ -152,11 +153,22 @@ def test_paths_and_shared_settings():
     root = Path("artifacts/v3-3/exploration")
     assert TOPIC_ARTIFACT_ROOT == root / "tmp/upstream_mechanisms"
     assert DEFAULT_SUMMARY_PATH == root / "exp7_unified_xray_probe/report/summary.json"
+    assert DEFAULT_EXP7P_SUMMARY_PATH == root / "exp7p_unified_xray_probe/report/summary.json"
     assert DEFAULT_DASHBOARD_DATA_PATH == TOPIC_ARTIFACT_ROOT / "dashboard_data.json"
     assert DEFAULT_FIGURES_DIR == TOPIC_ARTIFACT_ROOT / "figures"
     assert DEFAULT_L0_HIST_ROOT == TOPIC_ARTIFACT_ROOT / "l0_hist"
-    for name in ("COHORTS", "DEFAULT_SETTINGS", "SettingSpec", "setting_color"):
+    for name in ("COHORTS", "SettingSpec", "setting_color"):
         assert getattr(spec, name) is getattr(downstream, name)
+    assert [s.key for s in spec.DEFAULT_SETTINGS] == list(spec.SETTING_ORDER) == [
+        "native_full",
+        "lclm_cr4", "lclm_cr8", "lclm_cr16",
+        "sdcc_dynamic", "sdcc_r025", "sdcc_r0125", "sdcc_r00625",
+        "icae_cr4",
+    ]
+    assert {s.key for s in spec.DEFAULT_SETTINGS} == {s.key for s in downstream.DEFAULT_SETTINGS}
+    for index, setting in enumerate(spec.DEFAULT_SETTINGS, 1):
+        assert (setting.sidebar_order, setting.spectrum_order) == (index, index)
+        assert spec.setting_color(setting) == downstream.setting_color(setting)
     assert [(m["key"], m["short_title"], m["group_role"]) for m in spec.COUNTERFACTUAL_SPECS] == [
         ("l0_di_eff", "L0 di_eff", "上游"), ("l06_di_v_raw", "L0–L6 di_v_raw", "上游"),
         ("l1_q_cos", "L1 q_cos", "下游"), ("l7_q_norm_ratio", "L7 q_norm_ratio", "下游"),
@@ -176,6 +188,7 @@ def test_precomputed_metrics_and_phase(report):
     for name, count in SAMPLES.items():
         group = data["cohorts"][name]
         assert group["samples"] == dict.fromkeys(keys, count)
+        assert group["l0_entry"] == {}
         assert list(group["overview"]) == keys
         assert set(group["phase_l0"]) == set(PERIODS)
     group = data["cohorts"]["answerable"]
@@ -183,20 +196,20 @@ def test_precomputed_metrics_and_phase(report):
     expected = {
         "samples": 8, "vocab_mean_norm": 2, "l0_ev_norm": 6, "l0_ev_norm_ratio": 3,
         "l0_di_norm": 10, "l0_di_norm_ratio": 5, "l0_di_vocab_angle": 84,
-        "l0_di_eff": 5, "l0_di_beff": 4.5, "l0_di_top10_bias_lift": 6, "l0_di_top10_res_lift": -1,
-        "l0_di_c10": 0.5, "l0_di_jensen_gap": 2.5, "l0_di_mass": 0.7, "l06_di_v_raw": 0.58,
+        "l0_di_eff": 6, "l0_di_beff": 5.5, "l0_di_top10_bias_lift": 7, "l0_di_top10_res_lift": -2,
+        "l0_di_c10": 0.55, "l0_di_jensen_gap": 2.5, "l0_di_mass": 0.7, "l06_di_v_raw": 0.59,
         "l06_di_v_debias": 0.053, "l0_di_o_norm": 2, "l6_di_o_norm": 5, "l06_di_cos_to_l0": 0.97,
         "l16_di_k_erank": 13.5, "l2229_di_k_erank": 35.5, "l16_ev_k_erank": 23.5,
         "l2229_ev_k_erank": 45.5, "l16_di_k_cos": 0.865, "l2229_di_k_cos": 0.645,
         "l16_di_k_p_global": 0.535, "l2229_di_k_p_global": 0.755,
         "l16_ev_k_p_global": 0.435, "l2229_ev_k_p_global": 0.655,
-        "l1_q_cos": 0.94, "l7_q_norm_ratio": 2.2,
+        "l1_q_cos": 0.93, "l7_q_norm_ratio": 2.3,
     }
     assert group["overview"][key] == pytest.approx(expected)
     assert group["layers_full"][key][22] == pytest.approx({
-        "layer": 22, "di_o_norm": 13, "di_mass": 0.7, "di_eff": 27, "di_beff": 4.5,
-        "di_top10_bias_lift": 6, "di_top10_res_lift": -1, "di_c10": 0.5, "di_jensen_gap": 2.5,
-        "di_v_raw": 0.77, "di_v_debias": 0.072, "di_cos_to_l0": 0.78,
+        "layer": 22, "di_o_norm": 13, "di_mass": 0.7, "di_eff": 28, "di_beff": 5.5,
+        "di_top10_bias_lift": 7, "di_top10_res_lift": -2, "di_c10": 0.55, "di_jensen_gap": 2.5,
+        "di_v_raw": 0.78, "di_v_debias": 0.072, "di_cos_to_l0": 0.78,
         "di_k_erank": 32, "ev_k_erank": 42, "di_k_p_global": 0.72, "ev_k_p_global": 0.62,
         "di_k_cos": 0.68,
     })
@@ -230,12 +243,14 @@ def test_partial_windows_missing_settings_and_nonfinite_values(tmp_path):
     source.write_text(json.dumps(raw))
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+        "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
     ])
     data = json.loads(path.read_text())
     json.dumps(data, allow_nan=False)
     assert [s["key"] for s in data["settings"]] == [lclm.key]
     assert list(data["cohorts"]) == ["guard"]
     group = data["cohorts"]["guard"]
+    assert group["l0_entry"] == {}
     assert group["phase_l0"] == {}
     row = group["overview"][lclm.key]
     assert row["l0_di_c10"] is None and row["l06_di_v_raw"] == pytest.approx(0.53)
@@ -267,6 +282,7 @@ def test_cohort_specific_settings_and_text(tmp_path):
     assert phase["di_phase_lift"][:2] == [None, 2] and phase["l0_min_lift"] == 1
     assert phase["layer_max_lifts"] == {"0": 2, "1": None, "2": 4}
     app = _app(path)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1])
     app.sidebar.radio[1].set_value("guard").run()
     assert not app.exception and app.dataframe[0].value["设置"].tolist() == ["LCLM 4×"]
     _, rows = _chart(app.get("vega_lite_chart")[-1], {"x": "相位槽位"})
@@ -300,6 +316,8 @@ def test_missing_file_read_only_and_cache_invalidation(report, tmp_path):
         write_json(path, data)
         os.utime(path, (time, time))
         app.run()
+        if time == 1:
+            app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
         assert not app.exception and app.dataframe[0].value["L0 di_eff"].iloc[0] == score
         assert json.loads(path.read_text()) == data
 
@@ -313,19 +331,25 @@ def test_sidebar_selection_and_cohorts(report):
         "**数据概览**", "**看板视图**", "**题群**", "**设置**",
     ]
     assert app.sidebar.radio[0].options == [
-        "浅层触发与双路径分叉（入口 · K · V · O）",
+        "L0 输入残差流（H）",
+        "浅层触发与双路径分叉（K · V · O）",
         "全层 RoPE 前 Key 分布几何",
         "同题反事实闭环（D=all full → D=all text）",
         "静态展示图预览（论文 / 报告用图）",
     ]
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
     assert app.sidebar.radio[1].options == ["可答题", "不可答题", "全部"]
     assert app.sidebar.radio[1].value == "answerable"
     assert [cb.label for cb in app.sidebar.checkbox] == [
-        "Full-context", "ICAE 4×", "**LCLM**（3/3）", "**SDCC**（4/4）",
+        "Full-context", "**LCLM**（3/3）", "**SDCC**（4/4）", "ICAE 4×",
     ]
     assert app.dataframe[0].value["设置"].tolist() == [s.short_label for s in DEFAULT_SETTINGS]
     for method in ("lclm", "sdcc"):
         app.sidebar.button(key=f"setting-toggle:{method}").click().run()
+    assert [
+        cb.label for cb in app.sidebar.checkbox
+        if cb.key and cb.key.startswith("setting:sdcc_")
+    ] == ["dynamic", "ratio0.25", "ratio0.125", "ratio0.0625"]
     app.sidebar.checkbox(key="setting-group:lclm").uncheck().run()
     assert all(not app.sidebar.checkbox(key=f"setting:lclm_cr{r}").value for r in (4, 8, 16))
     assert app.dataframe[0].value["题数"].tolist() == [8] * 6
@@ -405,16 +429,150 @@ def _chart_captions(app, extra_captions=1):
     return captions
 
 
-def test_shallow_charts_log_scale_and_phase(report):
+def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
+    native, lclm, missing = DEFAULT_SETTINGS[:3]
+    source, exp7p, path = tmp_path / "summary.json", tmp_path / "exp7p.json", tmp_path / "data.json"
+    write_json(source, _summary((native, lclm, missing), depth=2))
+
+    def row(tokens, ratio, cosine):
+        return {
+            "tokens": tokens, "mean_norm": 4 * ratio, "norm_ratio_vs_vocab": ratio,
+            "subspace_cos_vs_vocab": cosine,
+        }
+
+    full = {
+        "sink_or_system": row(3, 0.5, 0.1), "evidence_soft": row(8, 1, 0.2),
+        "distractor_soft": row(21, 1.5, 0.3), "question_suffix": row(5, 2, 0.4),
+    }
+    partial = {**full, "evidence_soft": None, "distractor_soft": row(6, 8, None)}
+    exp7p.write_text(json.dumps({"geometry": {
+        native.run_relpath: {
+            "vocab_baseline": {"mean_norm": 4},
+            "conditions": {"s_dall_full": {
+                "answerable": {"l0_hidden": full},
+                "guard": {"l0_hidden": dict.fromkeys(full)},
+                "all": {"l0_hidden": {"distractor_soft": row(1, 0, float("nan"))}},
+            }},
+        },
+        lclm.run_relpath: {
+            "vocab_baseline": {"mean_norm": 4},
+            "conditions": {"s_dall_full": {"answerable": {"l0_hidden": partial}}},
+        },
+    }}))
+    prepare.main([
+        "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+        "--exp7p-summary-path", str(exp7p),
+    ])
+    assert " / l0_entry 2 个设置" in capsys.readouterr().out
+    groups = json.loads(path.read_text())["cohorts"]
+    assert groups["answerable"]["l0_entry"] == {
+        native.key: {"vocab_mean_norm": 4, "regions": full},
+        lclm.key: {"vocab_mean_norm": 4, "regions": partial},
+    }
+    assert groups["guard"]["l0_entry"] == {}
+    old = groups["answerable"]["overview"][lclm.key]
+    assert (old["vocab_mean_norm"], old["l0_di_norm_ratio"], old["l0_di_vocab_angle"]) == (2, 5, 84)
+
+    app = _app(path)
+    assert app.sidebar.radio[0].value == dashboard.VIEWS[0] == "L0 输入残差流（H）"
+    section = app.main.container[0]
+    assert section.subheader[0].value == "L0 输入残差流（H）"
+    assert section.caption[0].value == "本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。"
+    assert not section.info
+    assert [m.value for m in section.markdown] == [
+        "**L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）**",
+        "**L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）**",
+        "**四区明细（sys / ev / di / ques）**",
+    ]
+    assert _chart_captions(app) == [
+        "**定义**　各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。  \n"
+        "**解读**　`= 1`（虚线）与词表嵌入平均模长一致；`> 1` 高于词表基准；`< 1` 低于词表基准。",
+        "**定义**　分别对各区输入 H 与等权词表嵌入中心化，取前 16 主成分子空间的主夹角余弦均值。  \n"
+        "**解读**　`→ 1` 主子空间重合；`→ 0` 近似正交（无负值）。",
+    ]
+    regions = ["系统区", "证据区", "干扰区", "问题区"]
+    left, right = section.columns
+    for card, metric, formats in (
+        (left, "模长比", {"模长比": ".4g", "平均模长": ".4g", "词表均值": ".4g"}),
+        (right, "主夹角余弦", {"主夹角余弦": ".4f"}),
+    ):
+        assert card.proto.show_border
+        chart, = card.get("vega_lite_chart")
+        assert json.loads(chart.proto.spec)["height"] == 300
+        layers, rows = _chart(chart)
+        enc = next(layer["encoding"] for layer in layers if layer["mark"]["type"] == "bar")
+        assert enc["x"]["field"] == "区域" and enc["x"]["axis"]["gridDash"]
+        assert enc["x"]["sort"] == enc["x"]["scale"]["domain"] == regions
+        assert enc["xOffset"]["field"] == enc["color"]["field"] == "设置"
+        assert enc["xOffset"]["sort"] == [native.short_label, lclm.short_label]
+        assert enc["y"]["field"] == metric and enc["y"]["scale"]["zero"]
+        assert {t["field"]: t.get("format") for t in enc["tooltip"]} == {
+            "设置": None, "区域": None, **formats, "token 数": ",d",
+        }
+        rules = [layer for layer in layers if layer["mark"]["type"] == "rule"]
+        values = {(r["设置"], r["区域"]): r[metric] for r in rows}
+        assert (lclm.short_label, "证据区") not in values
+        if metric == "模长比":
+            assert len(rows) == 7 and values[lclm.short_label, "干扰区"] == 8
+            assert len(rules) == 1 and rules[0]["encoding"]["y"]["datum"] == 1
+            assert rules[0]["mark"]["strokeDash"]
+        else:
+            assert len(rows) == 6 and values[native.short_label, "干扰区"] == 0.3
+            assert not rules and (lclm.short_label, "干扰区") not in values
+
+    detail, = section.container
+    assert detail.proto.flex_container.border
+    table = detail.dataframe[0].value
+    assert table.columns.tolist() == [
+        "设置", "词表均值", "sys 模长比", "ev 模长比", "di 模长比", "ques 模长比",
+        "sys 余弦", "ev 余弦", "di 余弦", "ques 余弦",
+    ]
+    columns = json.loads(detail.dataframe[0].proto.columns)
+    assert columns["设置"]["pinned"]
+    for label in table.columns[1:]:
+        assert columns[label]["type_config"]["type"] == "number" and columns[label]["help"]
+    assert table["设置"].tolist() == [native.short_label, lclm.short_label, missing.short_label]
+    assert table.iloc[0, 1:].tolist() == [4, 0.5, 1, 1.5, 2, 0.1, 0.2, 0.3, 0.4]
+    assert table.loc[1, ["ev 模长比", "ev 余弦", "di 余弦"]].isna().all()
+    assert table.iloc[2, 1:].isna().all()
+
+    toggle = app.main.checkbox(key="l0_entry_norm_log")
+    assert toggle.label == "对数纵轴" and not toggle.value
+    toggle.check().run()
+    assert not app.exception and len(_chart_captions(app)) == 2
+    (rule, bar), _ = _chart(app.get("vega_lite_chart")[0])
+    assert rule["encoding"]["y"]["datum"] == 1 and bar["mark"]["type"] == "bar"
+    assert bar["encoding"]["y"]["scale"] == {"type": "log", "zero": False, "domainMin": 0.25}
+    assert bar["encoding"]["y2"] == {"datum": 0.25}
+
+    app.sidebar.radio[1].set_value("all").run()
+    assert not app.exception and not app.get("vega_lite_chart") and not _chart_captions(app)
+    assert [card.info[0].value for card in app.main.container[0].columns] == [dashboard.NO_POINTS] * 2
+    app.main.checkbox(key="l0_entry_norm_log").uncheck().run()
+    assert not app.exception and len(_chart_captions(app)) == 1
+    chart, = app.get("vega_lite_chart")
+    _, rows = _chart(chart)
+    assert len(rows) == 1 and rows[0]["模长比"] == 0
+    app.sidebar.radio[1].set_value("guard").run()
+    assert not app.exception and not app.dataframe and not app.get("vega_lite_chart")
+    assert not _chart_captions(app)
+    assert app.main.info[0].value == (
+        "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
+        "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
+    )
+
+
+def test_shallow_charts_and_phase(report):
     assert json.loads(report.read_text())["cohorts"]["answerable"]["spike_l0"] == {}
     app = _app(report)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
+    assert not app.exception and not app.main.checkbox
     assert [item.value for item in app.main.subheader] == [
-        "上游核心指标总览", "L0 输入模长与干扰区有效打分",
+        "上游核心指标总览", "L0 干扰区有效打分",
         "L0 干扰区归因与命中位置",
         "浅层干扰区 V 偏置、O 端注入与周期相位",
     ]
     assert [item.value for item in app.main.markdown] == [
-        "**输入模长比（相对词表）**",
         "**干扰区有效打分 di_eff vs 干扰区仅偏置有效打分 di_beff**",
         "**全量偏置与残差贡献拆解（注意力加权）**",
         "**Top-10 偏置与残差贡献拆解**",
@@ -422,10 +580,10 @@ def test_shallow_charts_log_scale_and_phase(report):
         "**L0–L7 干扰区输出投影模长 di_o_norm**",
         "**L0 干扰区周期槽位相位比 di_phase_lift**",
     ]
-    assert "L0 输入模长放大本身不决定退化" in app.main.caption[1].value
-    assert "全量注意力加权与 Top-10" in app.main.caption[4].value
-    assert "Top-10 命中位置分布" in app.main.caption[4].value
-    assert "联合三图可对照两类浅层注入路径" in app.main.caption[6].value
+    assert app.main.caption[1].value == "比较各设置在 L0 层的干扰区有效打分与仅偏置有效打分。"
+    assert "全量注意力加权与 Top-10" in app.main.caption[3].value
+    assert "Top-10 命中位置分布" in app.main.caption[3].value
+    assert "联合三图可对照两类浅层注入路径" in app.main.caption[5].value
     section = app.main.container[2]
     left, right = section.columns
     assert left.info[0].value == (
@@ -439,8 +597,7 @@ def test_shallow_charts_log_scale_and_phase(report):
     assert {r["指标"] for r in rows} == {"偏置增量 di_top10_bias_lift", "残差增量 di_top10_res_lift"}
     assert any(layer["encoding"]["y"].get("datum") == 0 for layer in layers)
     captions = _chart_captions(app, extra_captions=4)
-    norm_text, score_text, attr_text, bias_text, output_text, phase_text = captions
-    assert "词表基准 1×" in norm_text and "右侧打分符号" not in norm_text
+    score_text, attr_text, bias_text, output_text, phase_text = captions
     assert "ln(N_di)" in score_text and "双折样本外估计" in score_text
     assert score_text.splitlines()[1:] == [
         "- `di_eff` 高且 `di_beff` 几乎一样高（如 SDCC）：干扰区异常高分主要由全局公共静态均值偏置驱动；",
@@ -452,7 +609,7 @@ def test_shallow_charts_log_scale_and_phase(report):
     assert "di_top10_bias_lift" in attr_text and "di_top10_res_lift" in attr_text
     mode.set_value("二维象限").run()
     assert not app.exception
-    bubble_text = _chart_captions(app, extra_captions=4)[2]
+    bubble_text = _chart_captions(app, extra_captions=4)[1]
     assert "di_c10" in bubble_text and "纵轴高且气泡大" in bubble_text
     assert "di_v_raw" in bias_text and "di_v_debias" in bias_text
     assert "W_O" in output_text and "浅层残差流" in output_text and "ICAE" not in output_text
@@ -475,12 +632,11 @@ def test_shallow_charts_log_scale_and_phase(report):
     assert columns["L22–L29 ev_k_p_global"]["help"] == (
         "L22–L29 证据区 RoPE 前 Key 均值能量比 · evidence_k_p_global"
     )
-    norms, scores, bubbles, bias, output, phase = [
+    scores, bubbles, bias, output, phase = [
         _chart(chart, titles)
         for chart, titles in zip(
             app.get("vega_lite_chart"),
             (
-                None,
                 None,
                 {
                     "x": "Top-10 偏置增量 di_top10_bias_lift",
@@ -493,10 +649,6 @@ def test_shallow_charts_log_scale_and_phase(report):
             strict=True,
         )
     ]
-    assert _bar(norms[0])["y"].get("scale", {}).get("type") != "log"
-    assert {(r["指标"], r["值"]) for r in norms[1]} == {
-        ("证据区 ev_norm_ratio", 3), ("干扰区 di_norm_ratio", 5),
-    }
     assert {r["指标"] for r in scores[1]} == {"di_eff", "di_beff"}
     assert _bar(scores[0])["y"]["field"] == "值"
     assert any(layer["encoding"]["y"].get("datum") == 0 for layer in scores[0])
@@ -525,14 +677,10 @@ def test_shallow_charts_log_scale_and_phase(report):
     assert {r["di_phase_lift"] for r in phase[1] if r["槽位"] == 1} == {2}
     assert {r["设置"] for r in phase[1]} == {"ICAE 4×", "LCLM 8×"}
     assert len(phase[1]) == 256
-    assert app.main.checkbox[0].label == "对数纵轴"
-    app.main.checkbox[0].check()
     app.main.selectbox[0].select(64).run()
     assert not app.exception
     assert "按编码周期 P=64" in _chart_captions(app, extra_captions=4)[-1]
-    charts = app.get("vega_lite_chart")
-    assert _bar(_chart(charts[0])[0])["y"]["scale"]["type"] == "log"
-    _, rows = _chart(charts[-1], {"x": "相位槽位"})
+    _, rows = _chart(app.get("vega_lite_chart")[-1], {"x": "相位槽位"})
     assert len(rows) == 64 and {r["设置"] for r in rows} == {"LCLM 16×"}
 
 
@@ -605,13 +753,14 @@ def test_l0_spike_distributions_from_records(tmp_path):
             assert sum(spike[field]) == pytest.approx(1.0)
 
     app = _app(path)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
     assert [radio.value for radio in app.main.radio] == ["柱状拆解", "相对位置（0%→100%）"]
     headings = [item.value for item in app.main.markdown]
     assert "**Top-10 排名注意力占比分布**" not in headings
     assert "**Top-10 命中位置分布**" in headings
     captions = _chart_captions(app, extra_captions=4)
-    assert "偏置增量" in captions[2] and "均匀分布基准 5%" in captions[3]
-    attr, position = app.get("vega_lite_chart")[2:4]
+    assert "偏置增量" in captions[1] and "均匀分布基准 5%" in captions[2]
+    attr, position = app.get("vega_lite_chart")[1:3]
     assert _bar(_chart(attr)[0])["y"]["field"] == "值"
     layers, rows = _chart(position, {"x": "干扰区相对位置（0% 最远 → 100% 最近）"})
     rule, line = layers
@@ -622,14 +771,14 @@ def test_l0_spike_distributions_from_records(tmp_path):
     assert {r["区间"] for r in rows} == {f"{i * 5}–{(i + 1) * 5}%" for i in range(20)}
 
     app.main.radio(key="l0_spike_attr_mode").set_value("二维象限").run()
-    assert not app.exception and "气泡面积" in _chart_captions(app, extra_captions=4)[2]
-    layers, _ = _chart(app.get("vega_lite_chart")[2], {
+    assert not app.exception and "气泡面积" in _chart_captions(app, extra_captions=4)[1]
+    layers, _ = _chart(app.get("vega_lite_chart")[1], {
         "x": "Top-10 偏置增量 di_top10_bias_lift", "y": "Top-10 残差增量 di_top10_res_lift",
     })
     assert layers[-1]["encoding"]["size"]["field"] == "di_c10"
     app.main.radio(key="l0_spike_pos_mode").set_value("距问题末位距离（T−j）").run()
-    assert not app.exception and "各桶宽度不等" in _chart_captions(app, extra_captions=4)[3]
-    layers, rows = _chart(app.get("vega_lite_chart")[3], {"x": "距问题区末位距离（token）"})
+    assert not app.exception and "各桶宽度不等" in _chart_captions(app, extra_captions=4)[2]
+    layers, rows = _chart(app.get("vega_lite_chart")[2], {"x": "距问题区末位距离（token）"})
     assert len(layers) == 1
     x = layers[0]["encoding"]["x"]
     assert x["type"] == "ordinal" and x["sort"] == list(spec.DIST_BIN_LABELS)
@@ -675,6 +824,7 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
 
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(hist_root),
+        "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
     ])
     groups = json.loads(path.read_text())["cohorts"]
     hist = groups["answerable"]["attn_hist_l0"]
@@ -687,6 +837,7 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
     assert groups["all"]["attn_hist_l0"][lclm.key]["question_ids"] == ["a"]
 
     app = _app(path)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
 
     def hist_chart(x_title, scale, unit_bins=None):
         assert not app.exception
@@ -854,6 +1005,7 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     }])
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+        "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
     ])
     assert "attn_attr_l0 3 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -866,9 +1018,10 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     assert groups["all"]["attn_attr_l0"][lclm4.key]["question_ids"] == ["a", "g"]
 
     app = _app(path)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
     mode = app.main.radio(key="l0_all_attr_mode")
     assert mode.value == "柱状拆解" and mode.options == ["柱状拆解", "二维象限"]
-    layers, rows = _chart(app.get("vega_lite_chart")[2])
+    layers, rows = _chart(app.get("vega_lite_chart")[1])
     assert _bar(layers)["x"]["sort"] == [s.short_label for s in (native, lclm4, lclm8)]
     assert any(layer["encoding"]["y"].get("datum") == 0 for layer in layers)
     bars = {(r["设置"], r["指标"]): r["值"] for r in rows}
@@ -876,7 +1029,7 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     assert len(bars) == 6
     assert bars[native.short_label, bias_name] == 2.25
     assert bars[native.short_label, res_name] == -1.25
-    assert "di_all_bias_lift" in _chart_captions(app, extra_captions=5)[2]
+    assert "di_all_bias_lift" in _chart_captions(app, extra_captions=5)[1]
     part_mode = app.main.radio(key="l0_attr_part_mode")
     assert part_mode.options == ["堆叠（偏置+残差）", "仅偏置", "仅残差"]
     assert part_mode.value == "堆叠（偏置+残差）"
@@ -968,8 +1121,8 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     assert tail["非零题数"] == "2 / 2"
     assert (tail["mean_mass"], tail["增量"], tail["总增量"]) == pytest.approx((13 / 16, 33 / 13, 22 / 13))
     mode.set_value("二维象限").run()
-    assert not app.exception and "di_mass" in _chart_captions(app, extra_captions=5)[2]
-    layers, points = _chart(app.get("vega_lite_chart")[2], {
+    assert not app.exception and "di_mass" in _chart_captions(app, extra_captions=5)[1]
+    layers, points = _chart(app.get("vega_lite_chart")[1], {
         "x": "全量偏置增量 di_all_bias_lift", "y": "全量残差增量 di_all_res_lift",
     })
     assert {axis for layer in layers for axis, enc in layer["encoding"].items()
@@ -1083,6 +1236,7 @@ def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
     assert profiles["guard"]["bias_questions"] == 0 and profiles["guard"]["bias_sum"] == [0]
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+        "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
     ])
     assert " / dist_profile_l0 2 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -1091,6 +1245,7 @@ def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
         assert groups[name]["dist_profile_l0"][native.key] == profile
 
     app = _app(path)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
     title = "L0 干扰区全量 token 相对距离剖面"
     assert [s.value for s in app.main.subheader[3:5]] == ["L0 干扰区全量 token 分桶分布与归因", title]
 
@@ -1114,7 +1269,7 @@ def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
     def chart(card, metric, xmax, cutoffs, reference=None):
         assert not app.exception
         item, = profile_cards()[card].get("vega_lite_chart")
-        layers, rows = _chart(item)
+        layers, rows = _chart(item, {"x": "距问题区末位距离 T−j（token）"})
         line, = [layer for layer in layers if layer["mark"]["type"] == "line"]
         enc = line["encoding"]
         assert line["mark"]["clip"] and line["mark"]["point"]["size"] <= 12
@@ -1186,7 +1341,7 @@ def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
     _chart_captions(app, extra_captions=5)
     app.main.radio(key="l0_dist_score_part").set_value("总打分 s(Δ)").run()
     assert not app.exception
-    _, rows = _chart(profile_cards()[1].get("vega_lite_chart")[0])
+    _, rows = _chart(profile_cards()[1].get("vega_lite_chart")[0], {"x": "距问题区末位距离 T−j（token）"})
     assert rows[0]["总打分"] == 10 and rows[0]["偏置"] is rows[0]["残差"] is None
     app.sidebar.checkbox(key=f"setting:{native.key}").uncheck().run()
     assert not app.exception and all(r.key != "l0_dist_x_range" for r in app.main.radio)
@@ -1584,7 +1739,7 @@ def test_collect_l0_hist_validates_all_runs_before_loading(tmp_path, monkeypatch
 
 def test_geometry_windows_region_and_layer_range(report):
     app = _app(report)
-    app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[2]).run()
     assert not app.exception
     assert app.main.caption[0].value == (
         "区域切换作用于有效秩与均值能量比两张图；层号范围作用于下方全部三张图。"
@@ -1627,7 +1782,7 @@ def test_geometry_windows_region_and_layer_range(report):
 
 def test_counterfactual_dumbbells_and_table(report):
     app = _app(report)
-    app.sidebar.radio[0].set_value(dashboard.VIEWS[2]).run()
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[3]).run()
     assert not app.exception
     captions = _chart_captions(app, extra_captions=2)
     assert app.main.caption[0].value == (
@@ -1641,7 +1796,7 @@ def test_counterfactual_dumbbells_and_table(report):
         assert detail in text
     assert app.main.caption[-1].value == "表中保留全部设置，Δ = text − full；缺失值留空。"
     charts = app.get("vega_lite_chart")
-    values = [(5, 0), (0.58, 0.53), (0.94, 0.99), (2.2, 1.7)]
+    values = [(6, 0), (0.59, 0.53), (0.93, 0.99), (2.3, 1.7)]
     for chart, (full, text) in zip(charts, values, strict=True):
         layers, rows = _chart(chart)
         assert len(rows) == 8 and "原生基线" not in {r["设置"] for r in rows}
@@ -1664,7 +1819,7 @@ def test_counterfactual_dumbbells_and_table(report):
             assert label in table.columns
             assert columns[label]["type_config"]["type"] == "number"
             assert metric["full_name"] in columns[label]["help"]
-    assert table.loc["ICAE 4×", "L0 di_eff · Δ"] == -5
+    assert table.loc["ICAE 4×", "L0 di_eff · Δ"] == -6
     assert table.loc["原生基线", "L0 di_eff · full"] == -2
     assert table["L0 di_eff · text"].isna().sum() == 1
 
@@ -1700,14 +1855,14 @@ def test_figure_bundle_filtered_content_and_style(report):
         "di_mass", "di_jensen_gap", "P=128", "L0 di_phase_lift 峰值 2.00×", "槽位 1: 2.00×",
     ):
         assert name in scoring
-    for name in ("di_v_raw", "0.580", "di_v_debias", "0.053", "di_o_norm"):
+    for name in ("di_v_raw", "0.590", "di_v_debias", "0.053", "di_o_norm"):
         assert name in injection
     for name in ("di_k_erank", "ev_k_erank", "L22–L29 di_k_cos", "L22–L29 di_k_p_global"):
         assert name in geometry
     assert "Δ" in pairs
     for letter, metric in zip("abcd", spec.COUNTERFACTUAL_SPECS, strict=True):
         assert f"({letter})  {metric['group_role']} · {metric['short_title']}" in pairs
-    for delta in ("-5.00", "-0.050", "+0.050", "-0.50"):
+    for delta in ("-6.00", "-0.060", "+0.060", "-0.60"):
         assert delta in pairs
 
     _, lclm = figures.render_shallow_k_scoring(data, setting_keys=["lclm_cr4"], dpi=72)
@@ -1732,10 +1887,11 @@ def test_single_layer_without_text_or_phase(tmp_path):
     assert bundle[4]["svg_text"].count("没有同题 text 对照") == 1
     app = _app(path)
     assert app.sidebar.radio[1].options == ["不可答题"]
-    assert not app.main.selectbox and len(app.get("vega_lite_chart")) == 5
     app.sidebar.radio[0].set_value(dashboard.VIEWS[1]).run()
-    assert not app.exception and not app.main.slider
+    assert not app.exception and not app.main.selectbox and len(app.get("vega_lite_chart")) == 4
     app.sidebar.radio[0].set_value(dashboard.VIEWS[2]).run()
+    assert not app.exception and not app.main.slider
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[3]).run()
     assert not app.exception and not app.get("vega_lite_chart") and app.main.info
 
 
@@ -1758,7 +1914,7 @@ def test_preview_writes_only_on_export(report, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     app = _app(report)
     app.sidebar.checkbox(key="setting-group:lclm").uncheck()
-    app.sidebar.radio[0].set_value(dashboard.VIEWS[3]).run(timeout=60)
+    app.sidebar.radio[0].set_value(dashboard.VIEWS[4]).run(timeout=60)
     assert not app.exception and len(app.get("image")) == len(FIGURE_KEYS)
     assert [item.value for item in app.main.markdown] == [
         f"### {section}" for section in dict.fromkeys(FIGURE_SECTIONS)

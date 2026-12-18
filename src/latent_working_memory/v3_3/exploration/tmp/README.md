@@ -2,7 +2,7 @@
 
 创建时间：20261216 17:29:59 Asia/Shanghai
 
-最后修订时间：20261218 10:12:27 Asia/Shanghai
+最后修订时间：20261218 17:16:24 Asia/Shanghai
 
 每个主题使用独立的 `tmp/<主题>/` 目录。`spec.py` 定义设置和统计口径，`prepare.py`
 离线准备数据，`dashboard.py` 仅读取预计算结果，`scripts/dashboard.sh` 从仓库根目录启动。
@@ -68,6 +68,11 @@ src/latent_working_memory/v3_3/exploration/tmp/downstream_dynamics/scripts/dashb
 `artifacts/v3-3/exploration/tmp/upstream_mechanisms/dashboard_data.json`。
 可用 `--summary-path`、`--output-path`、`--exp7-root` 和 `--l0-hist-root` 指定输入与输出。
 
+`prepare.py` 默认从 `artifacts/v3-3/exploration/exp7p_unified_xray_probe/report/summary.json`
+读取 `s_dall_full` 下各题群的四区 `l0_hidden`，可用 `--exp7p-summary-path` 指定其他汇总文件。
+「L0 输入残差流（H）」按系统区、证据区、干扰区、问题区（`sys / ev / di / ques`）展示 exp7p 的模长比和
+子空间主夹角余弦。缺失的设置或区域留空，不用 exp7 指标补齐。
+
 ```bash
 .venv/bin/python -m latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.prepare
 ```
@@ -78,9 +83,10 @@ src/latent_working_memory/v3_3/exploration/tmp/downstream_dynamics/scripts/dashb
 src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashboard.sh
 ```
 
-前三个视图依次对照浅层触发路径、全层 RoPE 前 Key 分布和同题反事实。视图 1 的
-「L0 干扰区归因与命中位置」展示 Top-10 偏置与残差拆解及命中位置分布（相对位置或距问题末位的距离）。
-视图 1 还可从以下三个角度查看全部可见干扰 token。
+五个视图依次为「L0 输入残差流（H）」「浅层触发与双路径分叉（K · V · O）」「全层 RoPE 前 Key 分布几何」
+「同题反事实闭环（D=all full → D=all text）」和「静态展示图预览（论文 / 报告用图）」。
+第 2 个视图的「L0 干扰区归因与命中位置」展示 Top-10 偏置与残差拆解及命中位置分布
+（相对位置或距问题末位的距离），还可从以下三个角度查看全部可见干扰 token。
 
 - **全量偏置与残差贡献拆解（注意力加权）** 与 Top-10 并排展示，均可切换柱状拆解或二维象限。
   对每个头，以可见干扰区的平均 logit 为基准，按区内注意力占比 `p` 加权各位置增量。
@@ -101,13 +107,13 @@ src/latent_working_memory/v3_3/exploration/tmp/upstream_mechanisms/scripts/dashb
   **打分波形剖面**按桶内 token 均匀取均值或按注意力加权，用原始未中心化 logit 对齐不同长度下的
   RoPE 波形。总打分使用全部有效题，偏置和残差仅在能估计对侧折均值的题上计算。
 
-看板与预计算数据统一遵循 `<区域>_<指标>` 命名规范，`di` 为干扰区、`ev` 为证据区、`q` 为问题区。
+第 2 至 4 个视图采用 `<区域>_<指标>` 命名，`di` 为干扰区、`ev` 为证据区、`q` 为问题区。
 层区间保留两侧 `L`（如 `L0–L6`、`L1–L6`、`L22–L29`）。层窗口仅对窗口内有效层取均值，缺失值留空。
 有效秩（`di_k_erank` / `ev_k_erank`）与均值能量比（`di_k_p_global` / `ev_k_p_global`）可切换干扰区和证据区，
 Key 均值与 text 的余弦（`di_k_cos`）只在干扰区定义。反事实保留证据区，将干扰区替换为等长纯文本，
 图中差值按 `text − full` 计算，无配对的设置仅在表中保留已有数值。
 
-第 4 个视图按当前题群和设置在内存中预览 5 张复合图，可选 180 或 300 DPI。
+第 5 个视图按当前题群和设置在内存中预览 5 张复合图，可选 180 或 300 DPI。
 图组对应[机理分析第三章](../../../../../notes/v3-3/exploration/20261215_exp7_mechanism_analysis.md)的 4 个小节，
 依次展示 H 端入口几何、浅层触发机制、全层 Key 分布几何和同题反事实对照。
 其中第 2 小节分为 K 端打分与微观来源、V 端静态偏置与 O 端残差注入两张图。
