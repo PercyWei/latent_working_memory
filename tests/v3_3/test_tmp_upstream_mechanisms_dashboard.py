@@ -5,7 +5,7 @@ from bisect import bisect_right
 from contextlib import nullcontext
 from importlib.resources import files
 import json
-from math import log
+from math import exp, log
 import os
 from pathlib import Path
 import shlex
@@ -650,6 +650,12 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
         geometry[run] = {"conditions": {"s_dall_full": {
             "answerable": {"distractor_phase_lift": phase},
         }}}
+    conditions[f"{cr8.run_relpath}/s_dall_text"] = {"cohorts": {"answerable": {
+        "layers": [{"layer": 0, "di_eff": 2}],
+    }}}
+    conditions[f"{cr16.run_relpath}/s_dall_text"] = {"cohorts": {"answerable": {
+        "layers": [{"layer": 0, "di_eff": 8}],
+    }}}
     conditions[f"{cr8.run_relpath}/s_dall_full"]["cohorts"]["guard"] = {
         "layers": [{"layer": 8, "ques_h_norm": 0}],
     }
@@ -668,6 +674,7 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
     assert group["exp7p_layers"] == {
         s.key: [_exp7p_layer(i, score) for i in range(10)] for score, s in enumerate(shown)
     }
+    assert group["exp7p_l0_text_di_eff"] == {cr8.key: 2, cr16.key: 8}
     assert group["phase_l0"][missing.key]["phase_period"] == 256
     assert group["phase_l0"][cr8.key]["l0_max_lift"] == 2
     assert set(group["exp7p_phase_l0"]) == {s.key for s in shown}
@@ -689,7 +696,7 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
     assert [item.value for item in app.main.markdown] == [
         "**各层输入 H 的余弦相似度（h_cos_vs_l0）**",
         "**问题区输入 H 的平均模长（ques_h_norm）**",
-        "**L0 干扰区有效打分（di_eff vs di_eff_bias_only）**",
+        "**L0 干扰区有效打分（di_eff / di_eff_bias_only）**",
         "**全量偏置与残差增量拆解（注意力加权）**",
         "**L0 干扰区周期槽位相位比（distractor_phase_lift）**",
         "**干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）**",
@@ -821,6 +828,29 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
     (line,), rows = _chart(app.get("vega_lite_chart")[1])
     assert line["encoding"]["y"]["scale"] == {"type": "log"}
     assert len(rows) == 29 and min(r["值"] for r in rows) == 1
+    eff_mode = second.columns[0].radio(key="l0_eff_mode")
+    assert eff_mode.value == "原始有效打分（logit）"
+    eff_mode.set_value("相对 di_eff(text) 倍率").run()
+    assert not app.exception
+    eff_card = [c for c in app.main.container if c.subheader][1].columns[0]
+    layers, rows = _chart(eff_card.get("vega_lite_chart")[0])
+    assert layers[0]["encoding"]["y"]["datum"] == 1 and layers[0]["data"] == {"values": [{}]}
+    assert {(r["设置"], r["指标"]): r["值"] for r in rows} == {
+        (cr8.short_label, "di_eff"): pytest.approx(exp(0 - 2)),
+        (cr8.short_label, "di_eff_bias_only"): pytest.approx(exp(-3 - 2)),
+        (cr16.short_label, "di_eff"): pytest.approx(exp(10 - 8)),
+        (cr16.short_label, "di_eff_bias_only"): pytest.approx(exp(-2 - 8)),
+    }
+    eff_caption = eff_card.caption[0].value
+    assert "di_eff_text" in eff_caption and "几何平均" in eff_caption
+    ratio_log = eff_card.checkbox(key="l0_eff_ratio_log")
+    assert ratio_log.label == "对数纵轴" and not ratio_log.value
+    ratio_log.check().run()
+    assert not app.exception
+    log_layers, _ = _chart([c for c in app.main.container if c.subheader][1].columns[0].get("vega_lite_chart")[0])
+    assert log_layers[1]["encoding"]["y"]["scale"]["type"] == "log"
+    app.main.checkbox(key="l0_eff_ratio_log").uncheck()
+    app.main.radio(key="l0_eff_mode").set_value("原始有效打分（logit）").run()
     app.sidebar.radio[0].set_value("guard").run()
     assert not app.exception and not app.main.selectbox
     assert "当前范围没有正值，使用线性纵轴。" in [c.value for c in app.main.caption]
@@ -839,6 +869,12 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
         "当前选中设置尚未接入 exp7p 的 L0 逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。",
         missing_layers,
     ]
+    app.sidebar.radio[0].set_value("answerable").run()
+    app.main.radio(key="l0_eff_mode").set_value("相对 di_eff(text) 倍率")
+    app.sidebar.checkbox(key="setting-group:lclm").uncheck().run()
+    assert not app.exception
+    empty_card = [c for c in app.main.container if c.subheader][1].columns[0]
+    assert empty_card.info[0].value == "当前选中设置没有对应的 exp7p `D=all text` 对照，无法计算相对 `di_eff(text)` 倍率。"
 
 
 def test_l0_spike_distributions_from_records(tmp_path):

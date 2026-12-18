@@ -1083,23 +1083,50 @@ def _shallow(group, settings):
     ):
         left, right = st.columns(2, border=True)
         with left:
-            st.markdown("**L0 干扰区有效打分（di_eff vs di_eff_bias_only）**")
+            st.markdown("**L0 干扰区有效打分（di_eff / di_eff_bias_only）**")
             l0_scores = {
                 key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
                 for key, rows in exp7p_layers.items() for row in rows if row["layer"] == 0
             }
             if not l0_scores:
                 st.info("当前选中设置尚未接入 exp7p 的 L0 逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。")
-            elif _bar_chart(
-                group, settings, {"di_eff": "di_eff", "di_eff_bias_only": "di_eff_bias_only"},
-                "L0 干扰区有效打分", reference=0, values_by_key=l0_scores,
-            ):
-                _render_caption(
-                    "`di_eff` 为干扰区头均 LSE 减去区域总位置数的自然对数 `ln(N_di)`；"
-                    "`di_eff_bias_only` 仅保留双折样本外估计的 RoPE 前干扰区均值 Key，按各位置旋转后计算。虚线为 0。",
-                    "`↑` 扣除长度后的单 token 等效打分越高；两者越接近，打分越贴近公共均值 Key；"
-                    "差值越大，个体残差贡献越大。",
+            else:
+                mode = st.radio(
+                    "L0 有效打分口径", ["原始有效打分（logit）", "相对 di_eff(text) 倍率"],
+                    horizontal=True, label_visibility="collapsed", key="l0_eff_mode",
                 )
+                metrics = {"di_eff": "di_eff", "di_eff_bias_only": "di_eff_bias_only"}
+                if mode == "相对 di_eff(text) 倍率":
+                    log = st.checkbox("对数纵轴", key="l0_eff_ratio_log", help="仅显示正值。")
+                    text_base = group.get("exp7p_l0_text_di_eff", {})
+                    ratios = {
+                        key: {
+                            field: math.exp(row[field] - base) if row[field] is not None else None
+                            for field in metrics
+                        }
+                        for key, row in l0_scores.items()
+                        if (base := text_base.get(key)) is not None
+                    }
+                    if not ratios:
+                        st.info("当前选中设置没有对应的 exp7p `D=all text` 对照，无法计算相对 `di_eff(text)` 倍率。")
+                    elif _bar_chart(
+                        group, settings, metrics, "L0 干扰区相对 di_eff(text) 倍率",
+                        reference=1.0, log=log, values_by_key=ratios,
+                    ):
+                        _render_caption(
+                            "计算 `exp(di_eff − di_eff_text)` 与 `exp(di_eff_bias_only − di_eff_text)`，"
+                            "其中 `di_eff_text` 为同设置同题在 `D=all text`（等长同位纯文本干扰）下的 `L0` 有效打分。"
+                            "仅展示有 `D=all text` 对照的设置；虚线为 `1`。",
+                            "表示相对等长纯文本干扰的单 token 注意力倍率（跨头跨题几何平均）。"
+                            "`= 1` 与纯文本一致；`> 1` 高于纯文本；`< 1` 低于纯文本。",
+                        )
+                elif _bar_chart(group, settings, metrics, "L0 干扰区有效打分", reference=0, values_by_key=l0_scores):
+                    _render_caption(
+                        "`di_eff` 为干扰区头均 LSE 减去区域总位置数的自然对数 `ln(N_di)`；"
+                        "`di_eff_bias_only` 仅保留双折样本外估计的 RoPE 前干扰区均值 Key，按各位置旋转后计算。虚线为 0。",
+                        "`↑` 扣除长度后的单 token 等效打分越高；两者越接近，打分越贴近公共均值 Key；"
+                        "差值越大，个体残差贡献越大。",
+                    )
         with right:
             st.markdown("**全量偏置与残差增量拆解（注意力加权）**")
             _all_attribution(group, settings)

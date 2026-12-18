@@ -372,7 +372,7 @@ def build_dashboard_data(
     groups = {
         name: {
             "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
-            "exp7p_layers": {}, "exp7p_phase_l0": {},
+            "exp7p_layers": {}, "exp7p_phase_l0": {}, "exp7p_l0_text_di_eff": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
             "counterfactual": {},
         }
@@ -399,6 +399,7 @@ def build_dashboard_data(
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
         vocab = run_geometry.get("vocab_baseline", {}).get("mean_norm")
         exp7p_cohorts = exp7p_conditions.get(f"{run}/s_dall_full", {}).get("cohorts", {})
+        exp7p_text_cohorts = exp7p_conditions.get(f"{run}/s_dall_text", {}).get("cohorts", {})
         exp7p_geometry = exp7p_summary.get("geometry", {}).get(run, {})
         exp7p_vocab = exp7p_geometry.get("vocab_baseline", {}).get("mean_norm")
         exp7p_full = exp7p_geometry.get("conditions", {}).get("s_dall_full", {})
@@ -425,6 +426,16 @@ def build_dashboard_data(
                     {"layer": int(row["layer"]), **{f: row.get(f) for f in _EXP7P_LAYER_FIELDS}}
                     for row in sorted(exp7p_rows, key=lambda r: int(r["layer"]))
                 ]
+                text_l0 = next(
+                    (
+                        row.get("di_eff")
+                        for row in exp7p_text_cohorts.get(name, {}).get("layers", [])
+                        if int(row["layer"]) == 0
+                    ),
+                    None,
+                )
+                if text_l0 is not None:
+                    group["exp7p_l0_text_di_eff"][key] = text_l0
             exp7p_geo = exp7p_full.get(name, {})
             exp7p_phase = exp7p_geo.get("distractor_phase_lift", {})
             if exp7p_phase.get("phase_kind") and exp7p_phase.get("layers"):
