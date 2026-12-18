@@ -27,7 +27,7 @@ out=artifacts/v3-3/exploration/exp1p_behavior_eval
 
 ## 条件与产物
 
-`full` 保留原输入。非零 D 的压缩模式同时测 `text`，按每场干扰自己的正文等长替换其软槽，共用边界优先归证据，位置和总长度与 `full` 相同。可用 `--no-text` 关闭。SDCC 指定固定保留比例（如 `--ratio 0.125`）时可加 `--with-slice`，在非零 D 下单独读出证据切片，与同来源 D=0 的证据比较余弦和范数比。仅为比较而计算的 D=0 不额外写出。
+`full` 保留原输入。非零 D 的压缩模式同时测 `text`，按每场干扰自己的正文等长替换其 soft token，共用边界优先归证据，位置和总长度与 `full` 相同。可用 `--no-text` 关闭。SDCC 指定固定保留比例（如 `--ratio 0.125`）时可加 `--with-slice`，在非零 D 下单独读出证据切片，与同来源 D=0 的证据比较余弦和范数比。仅为比较而计算的 D=0 不额外写出。
 
 运行目录为 `<output-root>/<benchmark>/<method>/<checkpoint>/<compression>_<source>/`，与 exp7 对齐。指定非自然位置时末级为 `<compression>_<position>_<source>`。已有运行目录拒绝覆盖。根层保存 `plan.json` 和完成标记 `done.json`。每个 `<source>_d<D>_<variant>/` 含 `condition.json`、原题序的 `records.jsonl` 与可独立送评的 `predictions.jsonl`。
 
@@ -52,7 +52,7 @@ src/latent_working_memory/v3_3/exploration/exp1p_behavior_eval/scripts/dashboard
 ### 指标与配对口径
 
 - 按全部题、可答题和不可答题分别取题均值。复读率为耗尽生成预算且 token 三元组独特率低于 0.2 的题占比，异常率为首步 EOS 或复读的题占比。`delta_eos` 为首步 EOS logit 减最高非 EOS logit。模板拒答匹配归一化后的 “no information available”。
-- 生成长度含 EOS。实际超窗比较输入长度加生成长度减一与读端窗口（仅汇总与按需告警，不再单列预算超窗）。有效压缩比为编码长度除以读端历史长度。`text` 只计证据软槽，纯文本模式软槽数为 0。
+- 生成长度含 EOS。实际超窗比较输入长度加生成长度减一与读端窗口（仅汇总与按需告警，不再单列预算超窗）。有效压缩比为编码长度除以读端历史长度。`text` 只计证据 soft token，纯文本模式 soft token 数为 0。
 - 裁判准确率和语义拒答率按各自有效判定统计，缺失记为 `null`。拒答柱的两段均以有拒答判定的题数为分母，将判为拒答的回答按是否命中模板拆分，柱高为语义拒答率。表中的模板拒答率按该题群全部题目计算。某条件在该题群中没有拒答判定时，图中仅展示这一项。
 - 同题差值先按题号配对，再对双方有值的题取均值。比较项为 `full` 的 D=all 减 D=0，以及各非零 D 的 `full − text`、`slice − full`。
 

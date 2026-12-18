@@ -58,7 +58,7 @@ METRICS = {
     **BEHAVIOR_METRICS, **LENGTH_METRICS,
     "actual_exceeds_window_rate": "实际超窗率",
     "max_new_tokens_rate": "预算耗尽率", "distinct_trigram_ratio": "三元组独特比例",
-    "reader_window": "读端窗口", "soft_tokens": "软槽数",
+    "reader_window": "读端窗口", "soft_tokens": "soft token 数",
     "history_tokens": "历史长度", "encoder_tokens": "编码长度",
     "effective_compression_ratio": "有效压缩倍数", "extra_score": "附加分",
 }

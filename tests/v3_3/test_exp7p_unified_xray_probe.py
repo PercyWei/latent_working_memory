@@ -465,6 +465,10 @@ def test_dashboard_views(artifacts):
         app.sidebar.radio[0].set_value(view).run()
         assert not app.exception
         assert app.expander[0].label == "实验摘要"
+        if view == dashboard.VIEWS[0]:
+            captions = [c.value for c in app.caption]
+            assert any("**口径**　中心化前 16" in text and "**解读**" in text for text in captions)
+            assert any("**口径**　中心化协方差谱熵" in text and "**解读**" in text for text in captions)
         assert any(e.type == "flex_container" and e.proto.flex_container.border for e in app.main)
         specs = [json.loads(e.proto.spec) for e in app.main if e.type == "vega_lite_chart"]
         assert specs

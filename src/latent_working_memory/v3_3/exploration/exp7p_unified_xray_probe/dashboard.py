@@ -395,8 +395,18 @@ def _metric_columns(fields, delta=False, pct_fields=(), int_fields=(), text_fiel
     return columns
 
 
+def _render_caption(spec=None, read=None):
+    lines = []
+    if spec:
+        lines.append(f"**口径**　{spec}")
+    if read:
+        lines.append(f"**解读**　{read}")
+    if lines:
+        st.caption("  \n".join(lines))
+
+
 def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x="层号",
-           bars=None, caption=None, delta=False, legend_labels=None):
+           bars=None, caption=None, read=None, delta=False, legend_labels=None):
     """默认绘制逐层曲线。柱状图由 bars 提供横轴各组对应的指标行。"""
     labels = {field: _metric_spec(field, delta)[0] for field in fields}
     heading = title or _metric_spec(fields[0], delta)[1]
@@ -405,8 +415,6 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
     else:
         st.markdown(f"**{heading}**")
         st.caption(f"（{' / '.join(labels.values())}）")
-    if caption:
-        st.caption(caption)
     if log:
         observed = [row[key] for e in entries for row in e["layers"] for key in fields
                     if row[key] is not None]
@@ -449,6 +457,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
             groups.setdefault(group, []).append(series)
     if not points:
         st.info(NO_POINTS)
+        _render_caption(caption, read)
         return
     y = {"field": "值", "type": "quantitative", "title": None}
     fmt = ".4g"
@@ -482,6 +491,7 @@ def _chart(entries, *fields, title=None, pct=False, reference=None, log=False, x
             description=description, **options,
         )
     render_vega_chart(points, spec)
+    _render_caption(caption, read)
 
 
 def _linked_region_grid(entries, metric, pct=False, reference=None):
@@ -572,9 +582,11 @@ def _residual(entries):
             with left:
                 _chart(entries, "norm_ratio_vs_vocab", x="区域", bars=_l0_regions, reference=1.0)
             with right:
-                _chart(entries, "subspace_cos_vs_vocab", x="区域", bars=_l0_regions,
-                       caption="中心化前 16 主成分子空间的主夹角余弦均值（0 正交，1 重合）；"
-                               "建议横向对比 full、text 与 full_context。")
+                _chart(
+                    entries, "subspace_cos_vs_vocab", x="区域", bars=_l0_regions,
+                    caption="中心化前 16 主成分子空间的主夹角余弦均值。",
+                    read="`→ 1` 主子空间重合；`→ 0` 近似正交（无负值）。",
+                )
         with st.container(border=True):
             st.markdown("**与 L0 输入 H 的比较**")
             st.caption("逐位置计算当前层输入 H 与 L0 输入 H 的余弦相似度，再对位置和题目取平均。")
@@ -614,16 +626,21 @@ def _residual(entries):
             last_entries.append({**entry, "layers": layers})
         with st.container(border=True):
             st.markdown("**不同题目的末位归一化输入 H**")
-            st.caption(f"各层取 input_layernorm 后的问题区末位输入 H（L0–L{max_layer}）；"
-                       f"当层号范围包含最后一层且最终输出有效时，在 L{max_layer + 1} 追加最终 norm 后的结果"
-                       "（对应 final_last_ln_h_erank / final_last_ln_h_pair_cos）。")
+            st.caption(
+                f"取问题区最后一个 token 处每层（L0–L{max_layer}）input_layernorm 后的残差流 H；"
+                f"L{max_layer + 1} 表示最终 norm 后的输出"
+                "（对应 final_last_ln_h_erank / final_last_ln_h_pair_cos）。"
+            )
             left, right = st.columns(2)
             with left:
-                _chart(last_entries, "ques_last_ln_h_erank_centered",
-                       caption="中心化协方差谱熵的指数，理论上限为有效题数 n − 1。")
+                _chart(
+                    last_entries, "ques_last_ln_h_erank_centered",
+                    caption="中心化协方差谱熵的指数，理论上限为有效题数 n − 1。",
+                    read="`↑` 各题占用越多独立方向，区分度越高；`↓` 差异集中在少数方向，趋向低维坍缩。",
+                )
             with right:
                 _chart(last_entries, "ques_last_ln_h_pair_cos", reference=0)
-        with st.expander("输入 H 的绝对模长", expanded=False):
+        with st.container(border=True):
             log = st.checkbox("使用对数纵轴")
             _chart(entries, "ques_h_norm", log=log)
 
@@ -638,7 +655,7 @@ def _paired(data, runs, cohort, layer_range):
     if "full_minus_text" not in options:
         st.info("当前运行没有 D=all 的 full − text 配对。")
     contrast = st.selectbox("配对方向", options, format_func=CONTRASTS.__getitem__)
-    st.caption("按所选运行和题群配对，逐题、逐层作差后取均值，任一侧无定义的指标留空。")
+    st.caption("逐题、逐层作差后取均值。")
     entries = []
     for pair in pairs:
         if pair["contrast"] != contrast:
@@ -657,7 +674,6 @@ def _paired(data, runs, cohort, layer_range):
     with left:
         _chart(entries, "ev_eff", "di_eff", "ev_minus_di_eff",
                title="有效打分差值", delta=True, reference=0,
-               caption="Δ(ev−di) 表示证据区与干扰区打分差在两条件间的变化。",
                legend_labels=("Δev", "Δdi", "Δ(ev−di)"))
     with right:
         _chart(entries, "ev_mass", "di_mass", title="注意力占比差值", delta=True, pct=True,
@@ -690,9 +706,22 @@ def _keys(entries):
         metric = st.radio("四区 K 指标", K_METRICS, format_func=lambda k: REGION_METRICS[k][1],
                           horizontal=True, label_visibility="collapsed")
         _linked_region_grid(entries, metric, pct=metric == "k_pre_rope_p_global")
+        if metric == "k_pre_rope_p_global":
+            _render_caption(
+                "均值平方模长占 K 总平均平方模长的比例（跨 KV 头求和后相除）。",
+                "`↑` 公共偏置主导，各位置趋同；`↓` 各位置分散，个体差异主导。",
+            )
+        elif metric == "k_pre_rope_erank_centered":
+            _render_caption(
+                "逐 KV 头去均值后求中心化协方差谱熵的指数，再对头平均（上限不超过单头维度）。",
+                "`↑` 去偏后差异展开在越多独立方向；`↓` 差异集中在少数方向，趋向低维坍缩。",
+            )
     with dashboard_section("干扰区 K 均值方向"):
-        _chart(entries, "di_k_pre_rope_mean_cos_vs_text", reference=1.0,
-               caption="同 D 下比较 full 与 text 干扰区 RoPE 前 K 均值向量，逐 KV 头平均；记录在 full 条件下。")
+        _chart(
+            entries, "di_k_pre_rope_mean_cos_vs_text", reference=1.0,
+            caption="同 D 下比较 full 与 text 干扰区 RoPE 前 K 均值方向，逐 KV 头平均。",
+            read="`→ 1` 方向一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+        )
     with dashboard_section(
         "干扰区 K 偏置对打分的影响",
         caption="D=all 下用另一折估计的 K 均值重新旋转并打分；raw 为原始结果，bias 为仅保留 K 偏置的结果。",
@@ -744,7 +773,6 @@ def _phase(entries, layer_range):
     ]
     short, title, _ = METRIC_SPECS["phase_lift"]
     st.markdown(f"**L{layer} 各槽位{title}（{short}）**")
-    st.caption("累计注意力权重除以均匀分配下的累计期望权重，1 倍为均匀基准。")
     render_vega_chart(slots, {
         "description": f"L{layer} 横轴为周期内槽位 phase_slot，纵轴为{title}（{short}），均匀分布基准为 1",
         "height": 260,
@@ -762,6 +790,10 @@ def _phase(entries, layer_range):
         ],
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
     })
+    _render_caption(
+        "累计注意力权重除以均匀分配下的累计期望权重。",
+        "`> 1` 该相位被偏好聚集；`= 1` 均匀基准；`< 1` 被抑制。",
+    )
     st.markdown(f"**L{layer} {title}最高的 10 个槽位**")
     table = sorted(slots, key=lambda s: s["phase_lift"], reverse=True)[:10]
     st.dataframe(table, hide_index=True, width="stretch", column_config={
@@ -776,18 +808,27 @@ def _attention(entries, layer_range):
     with dashboard_section("四区注意力分配"):
         metric = st.radio("四区注意力指标", ATTN_METRICS, format_func=lambda k: REGION_METRICS[k][1],
                           horizontal=True, label_visibility="collapsed")
-        if metric in ("eff", "jensen_gap"):
-            st.caption("有效打分以区域总位置数归一化，Jensen 差距仅计入可见位置。")
         _linked_region_grid(
             entries, metric, pct=metric == "mass",
             reference=0 if metric in ("eff", "mean_logit", "jensen_gap") else None,
         )
+        if metric == "eff":
+            _render_caption("头均 LSE − ln(总位置数)，以区域总位置数归一化。")
+        elif metric == "jensen_gap":
+            _render_caption(
+                "头均 LSE − ln(可见位置数) − 平均 logit，仅计入可见位置。",
+                "`↑` 注意力越集中在少数高分位置；`≈ 0` 各位置 logit 越均匀。",
+            )
     with dashboard_section("干扰区注意力集中度", caption="各头按分给干扰区的注意力占比加权。"):
         left, right = st.columns(2)
         with left:
             _chart(entries, "di_c10", pct=True, caption="分母为干扰区内部注意力总量。")
         with right:
-            _chart(entries, "di_r_eff", pct=True, caption="exp(熵) / 可见位置数。")
+            _chart(
+                entries, "di_r_eff", pct=True,
+                caption="exp(熵) / 可见位置数。",
+                read="`↑` 注意力在干扰区内分布越均匀；`↓` 越集中在极少数位置。",
+            )
     with dashboard_section(
         "干扰区 Top-10 位置分析",
         caption="各头分别取原始 logit 最高的 10 个可见位置；头间按干扰区注意力占比加权，头对按乘积加权。",
@@ -796,16 +837,15 @@ def _attention(entries, layer_range):
         with left:
             _chart(entries, "di_top10_bias_lift", "di_top10_residual_lift",
                    title="logit 增量分解", reference=0,
-                   caption="增量为 Top-10 均值减去干扰区可见位置均值；残差项为总增量减偏置项。",
+                   caption="增量为 Top-10 均值减干扰区可见位置均值；残差项 = 总增量 − 偏置项。",
                    legend_labels=("bias", "res"))
         with right:
             _chart(entries, "di_top10_head_jaccard", pct=True)
         left, right = st.columns(2)
         with left:
-            _chart(entries, "di_top10_session_boundary_rate", pct=True,
-                   caption="落在会话首个或末个 token 上的比例。")
+            _chart(entries, "di_top10_session_boundary_rate", pct=True)
         with right:
-            _chart(entries, "di_top10_mean_rel_distance", caption="从问题末位向前计算 T − j，单位为 token。")
+            _chart(entries, "di_top10_mean_rel_distance", caption="从问题末位向前计算 T − j（单位：token）。")
     with dashboard_section("干扰区槽位相位分布"):
         _phase(entries, layer_range)
 
@@ -816,8 +856,11 @@ def _values_and_output(entries):
         caption="四区展示原始 V 偏置比；逐 KV 头计算 V 均值向量模长与 V 平均模长之比。",
     ):
         _linked_region_grid(entries, "v_r_bias_raw", pct=True)
+        _render_caption(read="`→ 1` 各位置 V 方向高度一致（公共偏置强）；`→ 0` 方向分散相互抵消。")
         _chart(entries, "di_v_r_bias_raw", "di_v_r_bias_debias_mean", title="干扰区 V 偏置比",
-               pct=True, caption="D=all 下从本题 V 均值中移除沿另一折 V 均值方向的投影，分母沿用原始 V 平均模长。",
+               pct=True,
+               caption="D=all 下，debias 从本题 V 均值中移除沿另一折 V 均值方向的投影，分母沿用原始 V 平均模长。",
+               read="`debias` 越低于 `raw`，说明跨题共享的 V 静态偏置越强。",
                legend_labels=("raw", "debias"))
     with dashboard_section(
         "四区与全序列的 O 投影模长",
@@ -926,7 +969,7 @@ def main(argv=None):
         entry["layers"] = entry["layers"][layer_range[0]:layer_range[1] + 1]
 
     with st.expander("实验摘要", expanded=False):
-        st.caption("L0 指标按 sys / ev / di / ques 顺序排列；“—” 表示无有效观测。")
+        st.caption("L0 指标按 sys / ev / di / ques 顺序排列。")
         _summary_table(entries)
 
     if view == VIEWS[0]:

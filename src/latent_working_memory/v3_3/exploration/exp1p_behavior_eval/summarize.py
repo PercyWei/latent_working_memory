@@ -215,7 +215,7 @@ def _report(result):
         _table(lines, "生成行为", ["条件", *headers],
                ([key, *behavior(group, s)] for key, group, s in rows))
         _table(lines, "平均长度与实际超窗",
-               ["条件", "题群", "编码", "历史", "软槽", "有效压缩比", "读端", "生成", "实际超窗"],
+               ["条件", "题群", "编码", "历史", "soft token", "有效压缩比", "读端", "生成", "实际超窗"],
                ([key, group, *[_fmt(s[k]) for k in ("encoder_tokens", "history_tokens", "soft_tokens",
                     "effective_compression_ratio", "reader_tokens", "generated_tokens")],
                  s["actual_exceeds_window"]] for key, group, s in rows))
