@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from operator import itemgetter
 from pathlib import Path
 from shlex import quote
@@ -10,12 +11,10 @@ import numpy as np
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
-    GROUPED_BAR_CONFIG,
     _interactive_legend_group,
     _series_opacity_expr,
     _visible_pin_transforms,
     dashboard_section,
-    grouped_bar_x_encoding,
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
     reference_rule_layer,
@@ -329,7 +328,7 @@ def _attribution(group, settings, summary=None):
 
 
 def _selected_l0(records, settings):
-    return {key: records[key] for key in settings if key in records and records[key]["question_ids"]}
+    return {key: records[key] for key in settings if key in records}
 
 
 def _all_lifts(attr):
@@ -495,13 +494,14 @@ def _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse):
     return spec
 
 
-def _attn_attr_facets(attrs, settings, labels, mode, coarse):
-    facets = {}
-    lo = hi = 0.0
-    for key, attr in attrs.items():
-        rows = facets[key] = []
+def _attn_attr_rows(attrs, settings, labels, mode, coarse, part_mode):
+    rows = []
+    stacked = part_mode == "堆叠（偏置+残差）"
+    for key in settings:
+        if key not in attrs:
+            continue
         masses, bias_num, total_num = _attn_bins(
-            attr, mode, ("masses", "bias_num", "total_num"), coarse,
+            attrs[key], mode, ("masses", "bias_num", "total_num"), coarse,
         )
         for i, label in enumerate(labels):
             mass = float(masses[:, i].sum())
@@ -511,34 +511,34 @@ def _attn_attr_facets(attrs, settings, labels, mode, coarse):
             bias = float(bias_num[:, i].sum()) / mass
             total = float(total_num[:, i].sum()) / mass
             res = total - bias
-            lo = min(lo, min(0, bias) + min(0, res))
-            hi = max(hi, max(0, bias) + max(0, res))
-            row = {
+            base = {
                 "设置": settings[key]["short_label"], "区间": label,
                 "偏置增量": bias, "残差增量": res, "总增量": total,
                 "mean_mass": mass / len(masses),
                 "非零题数": f"{(masses[:, i] > 0).sum()} / {len(masses)}",
+                "异号": bias * res < 0,
             }
-            for part in ("偏置增量", "残差增量"):
-                rows.append({**row, "分量": part, "增量": row[part]})
+            if stacked or part_mode == "仅偏置":
+                rows.append({**base, "分量": "偏置增量", "增量": bias, "y0": 0.0, "y1": bias})
+            if stacked or part_mode == "仅残差":
+                ry0, ry1 = (bias, bias + res) if stacked and not base["异号"] else (0.0, res)
+                rows.append({**base, "分量": "残差增量", "增量": res, "y0": ry0, "y1": ry1})
+
+    lo = hi = 0.0
+    for row in rows:
+        lo = min(lo, row["y0"], row["y1"])
+        hi = max(hi, row["y0"], row["y1"])
     pad = (hi - lo) * 0.06 if hi > lo else 1.0
-    return facets, [lo - pad, hi + pad]
+    return rows, [lo - pad, hi + pad]
 
 
-def _attn_attr_spec(labels, mode, coarse, y_domain):
-    parts = ["偏置增量", "残差增量"]
-    color = {
-        "field": "分量", "type": "nominal", "legend": None,
-        "scale": {"domain": parts, "range": ["#3168a0", "#d88439"]},
-    }
-    legend = _interactive_legend_group(
-        parts, 2, "分量", {"color": color}, {"shape": "square", "size": 70},
-    )
-    x = grouped_bar_x_encoding({
-        "field": "区间", "type": "nominal", "sort": labels, "axis": {"labelAngle": -40},
+def _attn_attr_spec(labels, rows, settings, mode, coarse, part_mode, y_domain):
+    colors, groups = _palette(settings, rows)
+    x = {
+        "field": "区间", "type": "nominal", "sort": labels, "axis": {"labelAngle": -30},
         "scale": {"domain": labels, "paddingInner": 0, "paddingOuter": 0},
-    })
-    y = {"type": "quantitative", "scale": {"domain": y_domain, "nice": False}}
+    }
+    y = {"field": "y1", "type": "quantitative", "scale": {"domain": y_domain, "nice": False}}
     tooltip = [
         {"field": "设置"}, {"field": "区间"},
         {"field": "偏置增量", "type": "quantitative", "format": "+.4g"},
@@ -547,33 +547,70 @@ def _attn_attr_spec(labels, mode, coarse, y_domain):
         {"field": "mean_mass", "title": "平均注意力贡献", "type": "quantitative", "format": ".3~%"},
         {"field": "非零题数"},
     ]
-    zero = reference_rule_layer("y", 0)
-    zero["data"] = {"values": [{}]}
-    layers = [
-        zero,
-        {
-            "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
-            "mark": {"type": "bar", "width": {"band": 0.8}},
-            "encoding": {
-                "x": x, "y": {**y, "field": "增量", "stack": "zero"},
-                "color": color, "opacity": _series_opacity_expr("分量", 0.12), "tooltip": tooltip,
+    spec = interactive_bar_chart_spec(
+        x=x, y=y, colors=colors, series_field="设置", tooltip=tooltip, height=320,
+        legend_groups=groups, y_references=(0,),
+    )
+    plot_group = spec["layer"][0]
+    zero_rule, bar = plot_group["layer"][:2]
+    zero_rule["data"] = {"values": [{}]}
+    visible = bar["transform"][0]
+    bar_enc = {**bar["encoding"], "y": {**y, "field": "y0"}, "y2": {"field": "y1"}}
+    bar_x = bar_enc["x"]
+    x_enc = {k: bar_x[k] for k in ("field", "type", "sort")}
+    layers = [zero_rule]
+    if part_mode != "仅残差":
+        layers.append({
+            "transform": [visible, {"filter": "datum['分量'] === '偏置增量'"}],
+            "mark": {"type": "bar", "fillOpacity": 0.88},
+            "encoding": bar_enc,
+        })
+    if part_mode != "仅偏置":
+        layers.append({
+            "transform": [visible, {"filter": "datum['分量'] === '残差增量'"}],
+            "mark": {
+                "type": "bar", "fillOpacity": 0.25 if part_mode == "堆叠（偏置+残差）" else 0.35,
+                "strokeWidth": 1.0,
             },
-        },
-        {
-            # 每桶只绘一个总增量点，始终保留完整的两项之和。
-            "transform": [{"filter": "datum['分量'] === '偏置增量'"}],
-            "mark": {"type": "circle", "color": "#1f2937", "size": 38},
-            "encoding": {"x": x, "y": {**y, "field": "总增量"}, "tooltip": tooltip},
-        },
-    ]
-    _add_unit_rule(layers, mode, coarse, x)
-    return {
-        "height": 230,
-        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
-        "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
-        "layer": [{"transform": _visible_pin_transforms("分量"), "layer": layers}, legend],
-        "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
-    }
+            "encoding": {
+                **bar_enc, "x": bar_x if part_mode == "仅残差" else x_enc, "stroke": bar_enc["color"],
+            },
+        })
+    if part_mode == "堆叠（偏置+残差）":
+        layers.append({
+            "transform": [visible, {"filter": "datum['分量'] === '偏置增量' && datum['异号']"}],
+            "mark": {"type": "circle", "color": "#1f2937", "size": 22},
+            "encoding": {
+                "x": x_enc, "xOffset": bar_enc["xOffset"], "y": {**y, "field": "总增量"},
+                "opacity": bar_enc["opacity"], "tooltip": tooltip,
+            },
+        })
+    _add_unit_rule(layers, mode, coarse, bar_x)
+    plot_group["layer"] = layers
+    return spec
+
+
+def _attn_attr_section(attrs, settings, labels, mode, coarse, x_title):
+    with st.container(border=True):
+        st.markdown("**偏置与残差增量拆解**")
+        if not attrs:
+            st.info("尚未补采偏置与残差增量拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。")
+            return
+        part_mode = st.radio(
+            "拆解显示", ["堆叠（偏置+残差）", "仅偏置", "仅残差"], horizontal=True,
+            label_visibility="collapsed", key="l0_attr_part_mode",
+        )
+        rows, y_domain = _attn_attr_rows(attrs, settings, labels, mode, coarse, part_mode)
+        spec = _attn_attr_spec(labels, rows, settings, mode, coarse, part_mode, y_domain)
+        _render(
+            rows, spec, f"偏置与残差增量拆解（{part_mode}）。横轴为{x_title}，纵轴为增量（logit）。",
+            axis_titles={"x": x_title, "y": "增量（logit）"},
+        )
+        st.caption(
+            "按设置配色并在各桶内并排分组。同色深色实心段为偏置增量，浅色带框段为残差增量；"
+            "同号沿同侧堆叠，异号从 0 双向展开并以深色圆点标出两者净和（总增量）。各桶按注意力质量跨题加权，"
+            "再按桶的平均注意力质量加权求和，即为上方全量注意力加权拆解的结果。"
+        )
 
 
 def _attn_hist_section(group, settings):
@@ -581,12 +618,16 @@ def _attn_hist_section(group, settings):
     attrs = _selected_l0(group.get("attn_attr_l0", {}), settings)
     if not hists and not attrs:
         return
-    with dashboard_section("L0 干扰区全量 token 注意力分布"):
-        controls = st.columns([1.2, 1.8, 1.0] if hists else 2)
-        x_mode = controls[0].radio(
+    with dashboard_section(
+        "L0 干扰区全量 token 分桶分布与归因",
+        caption="两张图共用上方横轴分桶与粗细粒度：先看各区间的 token 数量与注意力占比分布，"
+                "再看对应区间的偏置与残差 logit 增量拆解。",
+    ):
+        left, right = st.columns([1.4, 1.0])
+        x_mode = left.radio(
             "横轴", ["绝对占比 p", "相对均匀倍率 N·p"], horizontal=True, key="l0_hist_x_mode",
         )
-        granularity = controls[-1].radio(
+        granularity = right.radio(
             "粒度", ["粗桶", "细桶"], horizontal=True, key="l0_hist_granularity",
         )
         mode = "prob" if x_mode == "绝对占比 p" else "ratio"
@@ -597,52 +638,193 @@ def _attn_hist_section(group, settings):
         )
         x_title = "干扰区注意力占比区间 p" if mode == "prob" else "相对均匀倍率区间 N_di · p"
         if hists:
-            y_mode = controls[1].radio(
-                "纵轴", ["token 数量", "注意力贡献占比", "token 占比"],
-                horizontal=True, key="l0_hist_y_mode",
+            with st.container(border=True):
+                st.markdown("**注意力分布**")
+                y_mode = st.radio(
+                    "纵轴", ["token 数量", "注意力贡献占比", "token 占比"],
+                    horizontal=True, key="l0_hist_y_mode",
+                )
+                rows = _attn_hist_rows(hists, settings, labels, mode, y_mode, coarse)
+                spec = _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse)
+                _render(
+                    rows, spec,
+                    f"横轴为{x_title}，纵轴为{y_mode}。柱高为各设置跨题均值，误差线为 p10–p90 区间。",
+                    axis_titles={"x": x_title},
+                )
+                st.caption(
+                    "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
+                    "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"
+                    "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数，相对均匀倍率模式下虚线 1× "
+                    "表示均匀分配。跨题统计包含零值；token 数量和 token 占比采用 symlog 对称对数轴，使 0 落在基线，"
+                    "高数量级保持对数间隔。"
+                )
+        _attn_attr_section(attrs, settings, labels, mode, coarse, x_title)
+
+
+def _dist_profile_rows(profiles, settings, merge, x_max_k, mass_mode, part, weighted):
+    mass_rows, score_rows = [], []
+    ratio = mass_mode == "相对均匀倍率"
+    weight = "masses_sum" if weighted else "counts_sum"
+    suffix = "attn_sum" if weighted else "sum"
+    for key, profile in profiles.items():
+        questions = profile["questions"]
+        size = profile["bin_size"]
+        stride = 1000 // size if merge else 1
+        step_k = stride * size / 1000
+        coverage = profile["coverage"]
+        min_coverage = math.ceil(questions / 2)
+        for m, start in enumerate(range(0, len(coverage), stride)):
+            center = (m + 0.5) * step_k
+            if center > x_max_k:
+                break
+            sl = slice(start, start + stride)
+            cov = max(coverage[sl])
+            if cov < min_coverage:
+                continue
+            interval = (
+                f"{m}–{m + 1}k" if step_k == 1
+                else f"{start * size / 1000}–{(start + stride) * size / 1000}k"
             )
-            rows = _attn_hist_rows(hists, settings, labels, mode, y_mode, coarse)
-            spec = _attn_hist_spec(labels, rows, settings, mode, y_mode, coarse)
-            _render(
-                rows, spec,
-                f"横轴为{x_title}，纵轴为{y_mode}。柱高为各设置跨题均值，误差线为 p10–p90 区间。",
-                axis_titles={"x": x_title},
+            base = {
+                "设置": settings[key]["short_label"], "距离k": center, "距离区间": interval,
+                "覆盖题数": f"{cov} / {questions}",
+            }
+            counts = sum(profile["counts_sum"][sl])
+            mass = sum(profile["masses_sum"][sl])
+            if not ratio or counts > 0:
+                value = mass / questions
+                if ratio:
+                    value = (mass / counts) * (profile["total_distractor_tokens"] / questions)
+                mass_rows.append({
+                    **base, mass_mode: value, "平均暴露 token": counts / questions,
+                    "最远距离中位数": f"{profile['max_dist_median'] / 1000:.1f}k",
+                })
+
+            # 先合并分子、分母。残差两项只使用能估计对侧折均值的同一批题。
+            denom = mass if weighted else counts
+            bias_denom = sum(profile[f"bias_{weight}"][sl])
+            total = bias = residual = None
+            if denom > 0 and math.isfinite(denom):
+                total = sum(profile[f"total_{suffix}"][sl]) / denom
+            if bias_denom > 0 and math.isfinite(bias_denom):
+                bias_sum = sum(profile[f"bias_{suffix}"][sl])
+                bias = bias_sum / bias_denom
+                residual = (sum(profile[f"bias_total_{suffix}"][sl]) - bias_sum) / bias_denom
+            scores = {"偏置": bias, "总打分": total, "残差": residual}
+            if scores[part] is not None and math.isfinite(scores[part]):
+                score_rows.append({**base, **scores})
+    return mass_rows, score_rows
+
+
+def _dist_profile_chart(settings, rows, metric, x_max_k, cutoffs, reference, tooltip):
+    if not rows:
+        st.info(NO_POINTS)
+        return
+    colors, groups = _palette(settings, rows)
+    x = {
+        "field": "距离k", "type": "quantitative", "axis": {"labelExpr": "datum.value + 'k'"},
+        "scale": {"domain": [0, x_max_k], "nice": False},
+    }
+    y = {"field": metric, "type": "quantitative", "scale": {"zero": True}}
+    if metric == "桶内注意力占比":
+        y["axis"] = {"format": ".1%"}
+    spec = interactive_line_chart_spec(
+        x=x, y=y, series_field="设置", colors=colors, legend_groups=groups, height=300,
+        tooltip=[{"field": "设置"}, {"field": "距离区间"}, *tooltip],
+        y_references=() if reference is None else (reference,),
+    )
+    layers = spec["layer"][0]["layer"]
+    line = layers[-1]
+    line["mark"].update(clip=True, point={"size": 8})
+    if reference is not None:
+        layers[0]["data"] = {"values": [{}]}
+    cutoffs = [row for row in cutoffs if row["设置"] in colors]
+    if any(row["距离k"] <= x_max_k for row in cutoffs):
+        # 先让所有曲线参与图钉联动，再裁掉视窗外的截断线。
+        layers.insert(-1, {
+            "data": {"values": cutoffs},
+            "transform": [
+                *_visible_pin_transforms("设置"), *line["transform"],
+                {"filter": {"field": "距离k", "lte": x_max_k}},
+            ],
+            "mark": {"type": "rule", "strokeDash": [4, 3], "strokeOpacity": 0.4},
+            "encoding": {
+                "x": x, "color": line["encoding"]["color"],
+                "opacity": _series_opacity_expr("设置", 0.12),
+            },
+        })
+    _render(rows, spec, f"横轴为距问题末位的距离 T−j（千 token），纵轴为{metric}。")
+
+
+def _dist_profile_section(group, settings):
+    profiles = _selected_l0(group.get("dist_profile_l0", {}), settings)
+    if not profiles:
+        return
+    with dashboard_section(
+        "L0 干扰区全量 token 相对距离剖面",
+        caption="横轴为干扰位置 j 距问题末位 T 的距离 T−j。仅展示至少半数有效题覆盖的桶，"
+                "合并时取子桶覆盖题数的最大值。同色竖虚线标出各设置最远可见干扰距离的中位数。",
+    ):
+        left, middle, right = st.columns([1.6, 1, 1], vertical_alignment="bottom")
+        span = left.radio(
+            "距离范围", ["0–60k", "0–30k", "全范围"], horizontal=True, key="l0_dist_x_range",
+        )
+        width = middle.radio("桶宽", ["1k", "0.5k"], horizontal=True, key="l0_dist_bin_width")
+        show_cutoff = right.checkbox("显示截断线", value=True, key="l0_dist_show_cutoff")
+        merge = width == "1k" and all(1000 % p["bin_size"] == 0 for p in profiles.values())
+        if span == "全范围":
+            farthest = max(p["max_dist_max"] for p in profiles.values())
+            x_max_k = max(1, math.ceil(farthest / 5000) * 5)
+        else:
+            x_max_k = 60 if span == "0–60k" else 30
+        cutoffs = [
+            {"设置": settings[key]["short_label"], "距离k": p["max_dist_median"] / 1000}
+            for key, p in profiles.items() if show_cutoff
+        ]
+
+        mass_card = st.container(border=True)
+        mass_card.markdown("**注意力占比剖面**")
+        mode = mass_card.radio(
+            "注意力口径", ["桶内注意力占比", "相对均匀倍率"], horizontal=True,
+            label_visibility="collapsed", key="l0_dist_mass_mode",
+        )
+        score_card = st.container(border=True)
+        score_card.markdown("**打分波形剖面**")
+        left, right = score_card.columns(2)
+        parts = {"偏置 b(Δ)": "偏置", "总打分 s(Δ)": "总打分", "残差 r(Δ)": "残差"}
+        part = parts[left.radio("分量", list(parts), horizontal=True, key="l0_dist_score_part")]
+        weight = right.radio(
+            "桶内口径", ["桶内均匀均值", "桶内注意力加权"], horizontal=True, key="l0_dist_score_weight",
+        )
+        mass_rows, score_rows = _dist_profile_rows(
+            profiles, settings, merge, x_max_k, mode, part, weight == "桶内注意力加权",
+        )
+        with mass_card:
+            ratio = mode == "相对均匀倍率"
+            _dist_profile_chart(settings, mass_rows, mode, x_max_k, cutoffs, 1 if ratio else None, [
+                {"field": mode, "type": "quantitative", "format": ".4g" if ratio else ".3%"},
+                {"field": "平均暴露 token", "type": "quantitative", "format": ".2f"},
+                {"field": "覆盖题数"}, {"field": "最远距离中位数"},
+            ])
+            if mass_rows:
+                st.caption(
+                    "占比为桶内注意力占干扰区注意力的比例，按题取均值。相对均匀倍率为桶内单 token "
+                    "平均占比乘以题均可见干扰 token 数，水平虚线表示 1 倍。"
+                )
+        with score_card:
+            tooltip = [
+                {"field": field, "type": "quantitative", "format": "+.5g"}
+                for field in dict.fromkeys((part, "偏置", "总打分", "残差"))
+                if any(row[field] is not None for row in score_rows)
+            ]
+            _dist_profile_chart(
+                settings, score_rows, part, x_max_k, cutoffs, 0, [*tooltip, {"field": "覆盖题数"}],
             )
-            st.caption(
-                "柱高为跨题均值，无端帽细竖线表示跨题 p10–p90 区间（悬停可查看中位数、min–max 与非零题数）。"
-                "每题先在各头的干扰区内归一化得到 p，按 p 或 N_di · p 分箱，再按 32 个头的干扰注意力质量"
-                "加权，因此 token 数量可以是小数。N_di 为该题可见干扰 token 数，相对均匀倍率模式下虚线 1× "
-                "表示均匀分配。跨题统计包含零值；token 数量和 token 占比采用 symlog 对称对数轴，使 0 落在基线，"
-                "高数量级保持对数间隔。"
-            )
-        with st.container(border=True):
-            st.markdown("**分桶偏置与残差增量拆解**")
-            if not attrs:
-                st.info("尚未补采分桶偏置与残差拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。")
-                return
-            st.caption(
-                "与全量分布图共用横轴分桶和粗细粒度，各分面共用纵轴刻度。正负堆叠柱表示偏置增量与残差增量，"
-                "黑点表示总增量。各桶按注意力质量跨题加权，再按桶的平均注意力质量加权求和，"
-                "即为上方全量注意力加权拆解的结果。空桶表示落入 0 个 token。"
-            )
-            facets, y_domain = _attn_attr_facets(attrs, settings, labels, mode, coarse)
-            for i, (key, rows) in enumerate(facets.items()):
-                if i % 2 == 0:
-                    columns = st.columns(2)
-                with columns[i % 2], st.container(border=True):
-                    label = settings[key]["short_label"]
-                    st.markdown(f"**{label}**")
-                    spec = _attn_attr_spec(labels, mode, coarse, y_domain)
-                    _render(
-                        rows, spec, f"{label} 分桶偏置与残差增量拆解。横轴为{x_title}，纵轴为增量（logit）。",
-                        axis_titles={"x": x_title, "y": "增量（logit）"},
-                    )
-                    lifts = _all_lifts(attrs[key])
-                    n_q = len(attrs[key]["question_ids"])
-                    st.caption(
-                        f"全量汇总：偏置 {lifts['di_all_bias_lift']:+.2f} · 残差 {lifts['di_all_res_lift']:+.2f}"
-                        f" · 合计 {lifts['di_all_total_lift']:+.2f}（{n_q} 题）"
-                    )
+            if score_rows:
+                st.caption(
+                    "使用原始未中心化 logit，按物理距离直接对齐不同长度设置的 RoPE 波形。"
+                    "总打分使用全部有效题，偏置和残差仅使用有对侧折均值的题。"
+                )
 
 
 def _line_chart(
@@ -829,6 +1011,7 @@ def _shallow(group, settings):
                 st.markdown("**Top-10 命中位置分布**")
                 _spike_position_chart(settings, spikes)
     _attn_hist_section(group, settings)
+    _dist_profile_section(group, settings)
     with dashboard_section(
         "浅层干扰区 V 偏置、O 端注入与周期相位",
         caption="联合三图可对照两类浅层注入路径：SDCC 以持续偏高的 V 端静态偏置为主，"

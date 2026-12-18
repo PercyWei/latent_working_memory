@@ -1,4 +1,4 @@
-"""按 exp7 设置补采 L0 全量干扰注意力分布，用对侧折的 RoPE 前 K 均值回填归因。"""
+"""按 exp7 设置补采 L0 全量干扰注意力分布与相对距离剖面，用对侧折的 RoPE 前 K 均值回填归因。"""
 
 import argparse
 from contextlib import ExitStack
@@ -31,27 +31,37 @@ from ...exp7_unified_xray_probe.run import (
 )
 from ...probe import _lm, _region_map
 from . import DEFAULT_L0_HIST_ROOT
-from .hist_spec import ATTN_HIST_SCHEMES
+from .hist_spec import ATTN_HIST_SCHEMES, DIST_PROFILE_BIN_SIZE
 
 
-def _centered_rope_sums(angles, positions, probs, indices, masses, chunk_size):
-    """按头和细桶累计加权旋转因子，减去可见干扰位置的均值项。"""
+def _rope_sums(angles, positions, probs, indices, bins, chunk_size, center_masses):
+    """按头和桶累计加权旋转因子，只有直方图需要减去全区均值项。"""
     dim = angles.shape[-1]
-    sums = probs.new_zeros(masses.numel(), dim)
+    heads = probs.shape[0]
+    sums = probs.new_zeros(heads * bins, dim)
     total = probs.new_zeros(dim)
     for start in range(0, len(positions), chunk_size):
         sl = slice(start, start + chunk_size)
         values = angles[0].index_select(0, positions[sl]).double()
-        total.add_(values.sum(0))
+        if center_masses is not None:
+            total.add_(values.sum(0))
         sums.index_add_(
             0, indices[:, sl].flatten(), (probs[:, sl, None] * values).flatten(0, 1),
         )
-    return sums.view(*masses.shape, dim) - masses[:, :, None] * (total / len(positions))
+    sums = sums.view(heads, bins, dim)
+    if center_masses is not None:
+        sums -= center_masses[:, :, None] * (total / len(positions))
+    return sums
 
 
 @torch.inference_mode()
-def compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size=8192, fit_mask=None):
-    """一次投影得到直方图、拟合用 K 统计及每桶关于对侧折 K 均值的线性系数。"""
+def compute_l0_attention_stats(
+    decoder, prefix, suffix, regions, chunk_size=8192, fit_mask=None,
+    dist_bin_size=DIST_PROFILE_BIN_SIZE,
+):
+    """一次投影得到直方图、距离剖面、拟合用 K 统计及每桶关于对侧折 K 均值的线性系数。"""
+    if type(dist_bin_size) is not int or dist_bin_size < 1:
+        raise ValueError("dist_bin_size must be a positive integer")
     lm = _lm(decoder)
     if lm.config.model_type not in {"mistral", "qwen3"} or lm.training:
         raise ValueError("expected a Mistral or Qwen3 decoder in evaluation mode")
@@ -128,6 +138,10 @@ def compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size=8192
     total = a.sum()
     state = {"k_sum": k_sum.cpu(), "k_count": k_count, "prob_u": None, "ratio_u": None}
     if not n_di or total <= 0:
+        state.update(
+            dist_counts=None, dist_masses=None, dist_max=None, dist_total_sum=None,
+            dist_total_attn_sum=None, dist_u_mean=None, dist_u_attn=None,
+        )
         return {
             "eligible_tokens": n_di, "prob_counts": None, "prob_masses": None,
             "ratio_counts": None, "ratio_masses": None,
@@ -140,6 +154,15 @@ def compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size=8192
     weighted_scores = probs * (di_logits - di_logits.mean(dim=1, keepdim=True))
     positions = torch.where(distractor[left:])[0].to(device)
     q_scaled = q.reshape(heads, 1, dim).double() * attn.scaling
+
+    def weighted_u(indices, bins, center_masses=None):
+        # 把位置旋转移到 Q 一侧，再按 GQA 的 KV 头合并。回填时只需与均值做内积。
+        c = _rope_sums(cos, positions, probs, indices, bins, chunk_size, center_masses)
+        s = _rope_sums(sin, positions, probs, indices, bins, chunk_size, center_masses)
+        u = (q_scaled * c - rotate_half(q_scaled) * s) * w[:, None, None]
+        u = u.view(kv_heads, heads // kv_heads, bins, dim).sum(dim=1)
+        return u.transpose(0, 1).cpu()
+
     result = {"eligible_tokens": n_di}
     for name, log_vals in (("prob", log_p), ("ratio", log_ratio)):
         scheme = ATTN_HIST_SCHEMES[name]
@@ -156,13 +179,35 @@ def compute_l0_attention_stats(decoder, prefix, suffix, regions, chunk_size=8192
         totals = torch.bincount(flat, weights=weighted_scores.flatten(), minlength=heads * bins)
         state[f"{name}_total_num"] = (w @ totals.view(heads, bins)).tolist()
         state[f"{name}_masses"] = result[f"{name}_masses"]
+        state[f"{name}_u"] = weighted_u(indices, bins, masses)
 
-        # 把位置旋转移到 Q 一侧，再按 GQA 的 KV 头合并。回填时只需与均值做内积。
-        c = _centered_rope_sums(cos, positions, probs, indices, masses, chunk_size)
-        s = _centered_rope_sums(sin, positions, probs, indices, masses, chunk_size)
-        u = (q_scaled * c - rotate_half(q_scaled) * s) * w[:, None, None]
-        u = u.view(kv_heads, heads // kv_heads, bins, dim).sum(dim=1)
-        state[f"{name}_u"] = u.transpose(0, 1).cpu()
+    # positions 相对可见窗口左界。距离桶对各头相同，保留原始打分以便跨长度对齐。
+    dists = (end - 1 - left) - positions
+    max_dist = int(dists.max().item())
+    n_bins = max_dist // dist_bin_size + 1
+    dist_bins = torch.div(dists, dist_bin_size, rounding_mode="floor")
+    state["dist_max"] = max_dist
+    state["dist_counts"] = torch.bincount(dist_bins, minlength=n_bins).tolist()
+    state["dist_masses"] = torch.bincount(dist_bins, weights=w @ probs, minlength=n_bins).tolist()
+    state["dist_total_sum"] = torch.bincount(
+        dist_bins, weights=w @ di_logits, minlength=n_bins,
+    ).tolist()
+    state["dist_total_attn_sum"] = torch.bincount(
+        dist_bins, weights=w @ (probs * di_logits), minlength=n_bins,
+    ).tolist()
+
+    c_mean = probs.new_zeros(n_bins, dim)
+    s_mean = probs.new_zeros(n_bins, dim)
+    for start in range(0, n_di, chunk_size):
+        sl = slice(start, start + chunk_size)
+        c_mean.index_add_(0, dist_bins[sl], cos[0].index_select(0, positions[sl]).double())
+        s_mean.index_add_(0, dist_bins[sl], sin[0].index_select(0, positions[sl]).double())
+    q_bar = (q_scaled[:, 0, :] * w[:, None]).view(kv_heads, heads // kv_heads, dim).sum(dim=1)
+    state["dist_u_mean"] = (
+        q_bar[None] * c_mean[:, None, :] - rotate_half(q_bar)[None] * s_mean[:, None, :]
+    ).cpu()
+    indices = dist_bins[None, :] + torch.arange(heads, device=device)[:, None] * n_bins
+    state["dist_u_attn"] = weighted_u(indices, n_bins)
     return result, state
 
 
@@ -185,6 +230,23 @@ def finalize_l0_attention_attr(qid, cohort, distractor_tokens, attr_state, mu_k)
     bias = float(sum(row["prob_bias_num"]))
     total = float(sum(row["prob_total_num"]))
     return {**row, "all_bias_lift": bias, "all_res_lift": total - bias, "all_total_lift": total}
+
+
+def finalize_l0_dist_profile(
+    qid, cohort, distractor_tokens, attr_state, mu_k, dist_bin_size=DIST_PROFILE_BIN_SIZE,
+):
+    row = {
+        "question_id": qid, "cohort": cohort, "distractor_tokens": distractor_tokens,
+        "bin_size": dist_bin_size, "max_dist": attr_state["dist_max"],
+        "counts": attr_state["dist_counts"], "masses": attr_state["dist_masses"],
+        "total_sum": attr_state["dist_total_sum"], "bias_sum": None,
+        "total_attn_sum": attr_state["dist_total_attn_sum"], "bias_attn_sum": None,
+    }
+    if row["counts"] is not None and mu_k is not None:
+        mu = mu_k[None].double()
+        row["bias_sum"] = (attr_state["dist_u_mean"] * mu).sum(dim=(-2, -1)).tolist()
+        row["bias_attn_sum"] = (attr_state["dist_u_attn"] * mu).sum(dim=(-2, -1)).tolist()
+    return row
 
 
 def _records(job, question_ids, started):
@@ -276,7 +338,7 @@ def _run_parallel(output_dir, job, all_qids, devices):
                     yield i, row, state
 
 
-def _attr_records(target, by_qid):
+def _fold_means(target, by_qid):
     """各设置独立跨分片汇总，按拟合 token 数计算对侧折均值。"""
     mu_by_qid = {}
     for fold, qids in enumerate(target["folds"]):
@@ -285,9 +347,23 @@ def _attr_records(target, by_qid):
         mu_k = sum(state["k_sum"] for state in states) / count if count else None
         for qid in target["folds"][1 - fold]:
             mu_by_qid[qid] = mu_k
+    return mu_by_qid
+
+
+def _attr_records(target, by_qid):
+    mu_by_qid = _fold_means(target, by_qid)
     for qid in target["question_ids"]:
         row, state = by_qid[qid]
         yield finalize_l0_attention_attr(
+            qid, row["cohort"], row["distractor_tokens"], state, mu_by_qid[qid],
+        )
+
+
+def _dist_profile_records(target, by_qid):
+    mu_by_qid = _fold_means(target, by_qid)
+    for qid in target["question_ids"]:
+        row, state = by_qid[qid]
+        yield finalize_l0_dist_profile(
             qid, row["cohort"], row["distractor_tokens"], state, mu_by_qid[qid],
         )
 
@@ -361,7 +437,10 @@ def _prepare_job(args):
         raise ValueError("duplicate output path for --run-dir targets")
     if not args.overwrite:
         for hist_path in output_paths:
-            for path in (hist_path, hist_path.with_name("l0_attn_attr.jsonl")):
+            for path in (
+                hist_path, hist_path.with_name("l0_attn_attr.jsonl"),
+                hist_path.with_name("l0_dist_profile.jsonl"),
+            ):
                 if path.exists():
                     raise FileExistsError(f"{path} already exists, use --overwrite to replace it")
     questions = json.loads(Path(job["alignment"]).read_text(encoding="utf-8"))["questions"]
@@ -386,7 +465,9 @@ def run(args):
     job, output_paths = _prepare_job(args)
     all_qids = list(job["active_by_qid"])
     summary = f"{len(output_paths)} 个目标 | {len(all_qids)} 题"
-    outputs = "\n".join(f"  {path} + l0_attn_attr.jsonl" for path in output_paths)
+    outputs = "\n".join(
+        f"  {path} + l0_attn_attr.jsonl + l0_dist_profile.jsonl" for path in output_paths
+    )
     print(f"L0 开始 | {summary} | 输出\n{outputs}", flush=True)
     for path in output_paths:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -401,6 +482,7 @@ def run(args):
     for path, target, by_qid in zip(output_paths, job["targets"], rows, strict=True):
         write_jsonl(path, (by_qid[qid][0] for qid in target["question_ids"]))
         write_jsonl(path.with_name("l0_attn_attr.jsonl"), _attr_records(target, by_qid))
+        write_jsonl(path.with_name("l0_dist_profile.jsonl"), _dist_profile_records(target, by_qid))
     print(f"完成 | {summary} | {perf_counter() - started:.1f}s | 输出\n{outputs}", flush=True)
     return output_paths[0] if len(output_paths) == 1 else output_paths
 

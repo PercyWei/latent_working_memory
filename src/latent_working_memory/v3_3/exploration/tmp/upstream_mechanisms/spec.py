@@ -6,7 +6,10 @@ from ..downstream_dynamics.spec import (
     SettingSpec as SettingSpec,
     setting_color as setting_color,
 )
-from .hist_spec import ATTN_HIST_SCHEMES as ATTN_HIST_SCHEMES
+from .hist_spec import (
+    ATTN_HIST_SCHEMES as ATTN_HIST_SCHEMES,
+    DIST_PROFILE_BIN_SIZE as DIST_PROFILE_BIN_SIZE,
+)
 
 SHALLOW_LAYERS = tuple(range(0, 7))
 RETRIEVAL_LAYERS = tuple(range(22, 30))

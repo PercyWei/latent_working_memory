@@ -1,4 +1,4 @@
-"""从本地 exp7 产物和补采记录提取上游指标、L0 注意力分布与同题反事实对照。"""
+"""从本地 exp7 产物和补采记录提取上游指标、L0 注意力分布、距离剖面与同题反事实对照。"""
 
 import argparse
 from dataclasses import asdict
@@ -203,6 +203,13 @@ def _extract_l0_spikes(records_path, plan_path=None) -> dict[str, dict]:
     return spikes
 
 
+def _validate_finite_bins(path, qid, field, values, size):
+    if not isinstance(values, list) or len(values) != size:
+        raise ValueError(f"{path}: expected {size} bins in {field} for {qid}")
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+        raise ValueError(f"{path}: expected finite values in {field} for {qid}")
+
+
 def _load_l0_bins(path, plan_path, kinds, valid_field, scalars=()):
     sizes = {
         f"{mode}_{kind}": len(scheme["fine_labels"])
@@ -221,11 +228,7 @@ def _load_l0_bins(path, plan_path, kinds, valid_field, scalars=()):
             if type(n_di) is not int or n_di < 0:
                 raise ValueError(f"{path}: invalid distractor_tokens for {qid}")
             for field, size in sizes.items():
-                values = row[field]
-                if not isinstance(values, list) or len(values) != size:
-                    raise ValueError(f"{path}: expected {size} bins in {field} for {qid}")
-                if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
-                    raise ValueError(f"{path}: expected finite values in {field} for {qid}")
+                _validate_finite_bins(path, qid, field, row[field], size)
             for field in scalars:
                 if type(row[field]) not in (int, float) or not math.isfinite(row[field]):
                     raise ValueError(f"{path}: expected finite value in {field} for {qid}")
@@ -249,6 +252,91 @@ def _load_l0_attn_attr(attr_path, plan_path=None) -> dict[str, dict]:
     )
 
 
+def _summarize_l0_dist_profile(rows):
+    max_bins = max(len(row["counts"]) for row in rows)
+    distances = [row["max_dist"] for row in rows]
+    p10, median, p90 = np.percentile(distances, [10, 50, 90]).tolist()
+    count_fields = ("coverage", "counts_sum", "bias_counts_sum")
+    float_fields = (
+        "masses_sum", "total_sum", "total_attn_sum", "bias_masses_sum",
+        "bias_sum", "bias_attn_sum", "bias_total_sum", "bias_total_attn_sum",
+    )
+    sums = {field: np.zeros(max_bins, dtype=int) for field in count_fields}
+    sums.update({field: np.zeros(max_bins) for field in float_fields})
+    bias_questions = 0
+    for row in rows:
+        counts = np.asarray(row["counts"])
+        n = len(counts)
+        sums["coverage"][:n] += counts > 0
+        sums["counts_sum"][:n] += counts
+        sums["masses_sum"][:n] += row["masses"]
+        sums["total_sum"][:n] += row["total_sum"]
+        sums["total_attn_sum"][:n] += row["total_attn_sum"]
+        # 残差只在可估计偏置的同一批题上从总打分中扣除偏置。
+        if row["bias_sum"] is not None:
+            bias_questions += 1
+            sums["bias_counts_sum"][:n] += counts
+            sums["bias_masses_sum"][:n] += row["masses"]
+            sums["bias_sum"][:n] += row["bias_sum"]
+            sums["bias_attn_sum"][:n] += row["bias_attn_sum"]
+            sums["bias_total_sum"][:n] += row["total_sum"]
+            sums["bias_total_attn_sum"][:n] += row["total_attn_sum"]
+    return {
+        "bin_size": rows[0]["bin_size"],
+        "questions": len(rows),
+        "bias_questions": bias_questions,
+        "total_distractor_tokens": sum(row["distractor_tokens"] for row in rows),
+        "max_dist_median": median, "max_dist_p10": p10, "max_dist_p90": p90,
+        "max_dist_max": max(distances),
+        **{field: values.tolist() for field, values in sums.items()},
+    }
+
+
+def _load_l0_dist_profile(path, plan_path=None) -> dict[str, dict]:
+    groups = {name: [] for name in COHORTS}
+    bin_size = None
+    fields = ("masses", "total_sum", "total_attn_sum")
+    bias_fields = ("bias_sum", "bias_attn_sum")
+    with Path(path).open(encoding="utf-8") as stream:
+        for qid, cohort, row in _cohort_records(stream, plan_path):
+            size = row["bin_size"]
+            if type(size) is not int or size < 1 or (bin_size is not None and size != bin_size):
+                raise ValueError(f"{path}: invalid or inconsistent bin_size for {qid}")
+            bin_size = size
+            n_di = row["distractor_tokens"]
+            if type(n_di) is not int or n_di < 0:
+                raise ValueError(f"{path}: invalid distractor_tokens for {qid}")
+            counts = row["counts"]
+            if counts is None:
+                for field in ("max_dist", *fields, *bias_fields):
+                    if row[field] is not None:
+                        raise ValueError(f"{path}: non-null {field} with null counts for {qid}")
+                continue
+            max_dist = row["max_dist"]
+            if type(max_dist) is not int or max_dist < 0:
+                raise ValueError(f"{path}: invalid max_dist for {qid}")
+            n_bins = max_dist // size + 1
+            if (
+                not isinstance(counts, list)
+                or len(counts) != n_bins
+                or not all(type(c) is int and c >= 0 for c in counts)
+                or sum(counts) != n_di
+            ):
+                raise ValueError(
+                    f"{path}: expected {n_bins} counts summing to distractor_tokens for {qid}"
+                )
+            if (row["bias_sum"] is None) != (row["bias_attn_sum"] is None):
+                raise ValueError(f"{path}: inconsistent bias_sum and bias_attn_sum for {qid}")
+            for field in fields:
+                _validate_finite_bins(path, qid, field, row[field], n_bins)
+            if row["bias_sum"] is not None:
+                for field in bias_fields:
+                    _validate_finite_bins(path, qid, field, row[field], n_bins)
+            for name in (cohort, "all"):
+                groups[name].append(row)
+    return {name: _summarize_l0_dist_profile(rows) for name, rows in groups.items() if rows}
+
+
 def build_dashboard_data(
     summary_path=DEFAULT_SUMMARY_PATH,
     output_path=DEFAULT_DASHBOARD_DATA_PATH,
@@ -265,7 +353,8 @@ def build_dashboard_data(
     groups = {
         name: {
             "samples": {}, "overview": {}, "layers_full": {}, "phase_l0": {},
-            "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "counterfactual": {},
+            "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
+            "counterfactual": {},
         }
         for name in COHORTS
     }
@@ -283,6 +372,8 @@ def build_dashboard_data(
         hists = _load_l0_attn_hist(hist_path, plan_path) if hist_path.is_file() else {}
         attr_path = hist_path.with_name("l0_attn_attr.jsonl")
         attrs = _load_l0_attn_attr(attr_path, plan_path) if attr_path.is_file() else {}
+        dist_path = hist_path.with_name("l0_dist_profile.jsonl")
+        profiles = _load_l0_dist_profile(dist_path, plan_path) if dist_path.is_file() else {}
         text = conditions.get(f"{run}/s_dall_text", {}).get("cohorts", {})
         run_geometry = summary.get("geometry", {}).get(run, {})
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
@@ -311,6 +402,8 @@ def build_dashboard_data(
                 group["attn_hist_l0"][key] = hists[name]
             if name in attrs:
                 group["attn_attr_l0"][key] = attrs[name]
+            if name in profiles:
+                group["dist_profile_l0"][key] = profiles[name]
             group["counterfactual"][key] = {"has_text": name in text}
             for metric in COUNTERFACTUAL_SPECS:
                 field = metric["key"]
@@ -350,11 +443,12 @@ def main(argv=None):
     spike_settings = {key for group in data["cohorts"].values() for key in group["spike_l0"]}
     hist_settings = {key for group in data["cohorts"].values() for key in group["attn_hist_l0"]}
     attr_settings = {key for group in data["cohorts"].values() for key in group["attn_attr_l0"]}
+    dist_settings = {key for group in data["cohorts"].values() for key in group["dist_profile_l0"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
         f"{len(data['settings'])} 个设置 / {len(data['cohorts'])} 个题群  "
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
-        f"attn_attr_l0 {len(attr_settings)} 个设置  "
+        f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 

@@ -691,7 +691,7 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
     def hist_chart(x_title, scale, unit_bins=None):
         assert not app.exception
         assert not any(s.key == "l0_hist_focus" for s in app.main.selectbox)
-        captions = _chart_captions(app, extra_captions=4)
+        captions = _chart_captions(app, extra_captions=5)
         assert any("无端帽" in text and "p10–p90" in text for text in captions)
         assert all("悬停图例" not in text for text in captions)
         charts = [(c, json.loads(c.proto.spec)) for c in app.get("vega_lite_chart")]
@@ -756,9 +756,12 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
             assert x["field"] == "区间" and x["bandPosition"] == enc["x"]["axis"]["bandPosition"]
         return rows
 
-    assert app.main.subheader[3].value == "L0 干扰区全量 token 注意力分布"
+    assert app.main.subheader[3].value == "L0 干扰区全量 token 分桶分布与归因"
+    assert [c.markdown[0].value for c in app.main.container[3].container] == [
+        "**注意力分布**", "**偏置与残差增量拆解**",
+    ]
     assert app.main.container[3].info[0].value == (
-        "尚未补采分桶偏置与残差拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。"
+        "尚未补采偏置与残差增量拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。"
     )
     rows = hist_chart(
         "干扰区注意力占比区间 p", {"type": "symlog", "constant": 0.1, "zero": True},
@@ -874,62 +877,92 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     assert bars[native.short_label, bias_name] == 2.25
     assert bars[native.short_label, res_name] == -1.25
     assert "di_all_bias_lift" in _chart_captions(app, extra_captions=5)[2]
+    part_mode = app.main.radio(key="l0_attr_part_mode")
+    assert part_mode.options == ["堆叠（偏置+残差）", "仅偏置", "仅残差"]
+    assert part_mode.value == "堆叠（偏置+残差）"
 
-    def facets(scheme, coarse):
+    def stacked_bins(scheme, coarse):
         assert not app.exception
         section = app.main.container[3]
-        card = section.container[0]
-        assert card.markdown[0].value == "**分桶偏置与残差增量拆解**"
-        assert [len(c.container) for c in card.columns] == [1, 1, 1, 0]
-        assert len(section.get("vega_lite_chart")) == 4
+        assert section.subheader[0].value == "L0 干扰区全量 token 分桶分布与归因"
+        hist_card, card = section.container
+        assert hist_card.proto.flex_container.border and card.proto.flex_container.border
+        assert hist_card.markdown[0].value == "**注意力分布**"
+        assert card.markdown[0].value == "**偏置与残差增量拆解**"
+        assert len(section.get("vega_lite_chart")) == 2
+        chart, = card.get("vega_lite_chart")
         title = "干扰区注意力占比区间 p" if scheme == "prob" else "相对均匀倍率区间 N_di · p"
         hist, _ = _chart(section.get("vega_lite_chart")[0], {"x": title})
         labels = hist[0]["encoding"]["x"]["sort"]
         layout = spec.ATTN_HIST_SCHEMES[scheme]
         expected = [label for label, _ in layout["coarse_groups"]] if coarse else list(layout["fine_labels"])
         assert labels == expected
-        domains, bins = set(), {}
-        for cell, setting in zip(card.container, (native, lclm4, lclm8), strict=True):
+        assert json.loads(chart.proto.spec)["height"] == 320
+        layers, rows = _chart(chart, {"x": title, "y": "增量（logit）"})
+        bias_bar, res_bar = [layer for layer in layers if layer["mark"]["type"] == "bar"]
+        assert bias_bar["mark"]["fillOpacity"] == 0.88
+        assert res_bar["mark"]["fillOpacity"] == 0.25
+        assert res_bar["encoding"]["stroke"] == bias_bar["encoding"]["color"]
+        x = bias_bar["encoding"]["x"]
+        assert x["scale"]["domain"] == x["sort"] == labels
+        assert x["axis"] == hist[0]["encoding"]["x"]["axis"]
+        lo, hi = bias_bar["encoding"]["y"]["scale"]["domain"]
+        assert lo < -3 and hi > 6
+        visible = {"filter": {"not": {"param": "legend_hidden", "empty": False}}}
+        for bar, part in ((bias_bar, "偏置增量"), (res_bar, "残差增量")):
+            assert bar["transform"] == [visible, {"filter": f"datum['分量'] === '{part}'"}]
+            enc = bar["encoding"]
+            assert enc["xOffset"]["field"] == enc["color"]["field"] == "设置"
+            assert enc["y"]["field"] == "y0" and enc["y2"]["field"] == "y1"
+            assert enc["y"]["scale"] == {"domain": [lo, hi], "nice": False}
+            assert {t["field"] for t in enc["tooltip"]} == {
+                "设置", "区间", "偏置增量", "残差增量", "总增量", "mean_mass", "非零题数",
+            }
+        dot, = [layer for layer in layers if layer["mark"]["type"] == "circle"]
+        assert dot["transform"] == [visible, {"filter": "datum['分量'] === '偏置增量' && datum['异号']"}]
+        assert dot["encoding"]["y"]["field"] == "总增量"
+        assert not {"color", "stroke"} & dot["encoding"].keys()
+        for field in ("xOffset", "opacity", "tooltip"):
+            assert dot["encoding"][field] == bias_bar["encoding"][field] == res_bar["encoding"][field]
+        rules = [layer for layer in layers if layer["mark"]["type"] == "rule"]
+        zero, = [rule for rule in rules if rule["encoding"].get("y", {}).get("datum") == 0]
+        assert zero["data"] == {"values": [{}]}
+        vertical = [rule for rule in rules if "x" in rule["encoding"]]
+        if scheme == "ratio":
+            boundary, = vertical
+            assert boundary["mark"]["strokeDash"] and boundary["encoding"]["x"]["bandPosition"] == 0
+            assert boundary["data"] == {"values": [{"区间": "1–10×" if coarse else "1–2×"}]}
+        else:
+            assert not vertical
+
+        # 逐桶检查同号堆叠与异号双向展开，再以桶的跨题平均质量还原全量柱。
+        bins = {}
+        settings = (native, lclm4, lclm8)
+        assert list(dict.fromkeys(r["设置"] for r in rows)) == [s.short_label for s in settings]
+        for setting in settings:
             label = setting.short_label
-            assert cell.proto.flex_container.border and cell.markdown[0].value == f"**{label}**"
-            chart, = cell.get("vega_lite_chart")
-            assert json.loads(chart.proto.spec)["height"] == 230
-            layers, rows = _chart(chart, {"x": title, "y": "增量（logit）"})
-            bar, = [layer["encoding"] for layer in layers if layer["mark"]["type"] == "bar"]
-            assert bar["x"]["scale"]["domain"] == labels
-            assert bar["color"]["field"] == "分量" and bar["y"]["stack"] == "zero"
-            domains.add(tuple(bar["y"]["scale"]["domain"]))
-            dot, = [layer for layer in layers if layer["mark"]["type"] == "circle"]
-            assert dot["transform"] == [{"filter": "datum['分量'] === '偏置增量'"}]
-            assert dot["encoding"]["y"]["field"] == "总增量"
-            assert not {"color", "stroke"} & dot["encoding"].keys()
-            rules = [layer for layer in layers if layer["mark"]["type"] == "rule"]
-            assert any(rule["encoding"].get("y", {}).get("datum") == 0 for rule in rules)
-            vertical = [rule for rule in rules if "x" in rule["encoding"]]
-            if scheme == "ratio":
-                boundary, = vertical
-                assert boundary["mark"]["strokeDash"] and boundary["encoding"]["x"]["bandPosition"] == 0
-                assert boundary["data"] == {"values": [{"区间": "1–10×" if coarse else "1–2×"}]}
-            else:
-                assert not vertical
-            # 逐桶校验正负增量相加等于黑点，再以桶的跨题平均质量还原全量柱。
-            bias = {r["区间"]: r for r in rows if r["分量"] == "偏置增量"}
-            res = {r["区间"]: r for r in rows if r["分量"] == "残差增量"}
-            assert bias.keys() == res.keys() and len(rows) == 2 * len(bias)
+            setting_rows = [r for r in rows if r["设置"] == label]
+            bias = {r["区间"]: r for r in setting_rows if r["分量"] == "偏置增量"}
+            res = {r["区间"]: r for r in setting_rows if r["分量"] == "残差增量"}
+            assert bias.keys() == res.keys() and len(setting_rows) == 2 * len(bias)
             for bucket, r in bias.items():
                 assert r["mean_mass"] > 0
-                assert r["增量"] + res[bucket]["增量"] == pytest.approx(r["总增量"], abs=1e-12)
+                b, delta = r["增量"], res[bucket]["增量"]
+                assert (b, delta) == (r["偏置增量"], r["残差增量"])
+                assert b + delta == pytest.approx(r["总增量"], abs=1e-12)
+                assert r["异号"] == (b * delta < 0)
+                assert (r["y0"], r["y1"]) == (0, b)
+                start = 0 if r["异号"] else b
+                assert (res[bucket]["y0"], res[bucket]["y1"]) == (start, start + delta)
             for component, metric in ((bias, bias_name), (res, res_name)):
                 weighted = sum(r["mean_mass"] * r["增量"] for r in component.values())
                 assert weighted == pytest.approx(bars[label, metric], abs=1e-12)
             bins[setting.key] = bias
-        (lo, hi), = domains
-        assert lo < -3 and hi > 6
         captions = _chart_captions(app, extra_captions=5)
-        assert "全量汇总：偏置 +2.25 · 残差 -1.25 · 合计 +1.00（2 题）" in captions
+        assert any("同号沿同侧堆叠" in text and "异号从 0 双向展开" in text for text in captions)
         return bins[native.key]
 
-    bins = facets("prob", True)
+    bins = stacked_bins("prob", True)
     assert set(bins) == {"10–20%", "≥20%"} and bins["10–20%"]["非零题数"] == "1 / 2"
     tail = bins["≥20%"]
     assert tail["非零题数"] == "2 / 2"
@@ -950,15 +983,30 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     point = next(r for r in points if r["设置"] == native.short_label)
     assert [point[f"di_{f}"] for f in lifts] == [2.25, -1.25, 1] and point["di_mass"] == 0.7
     app.main.radio(key="l0_hist_granularity").set_value("细桶").run()
-    assert set(facets("prob", False)) == {"10–20%", "20–50%", "≥50%"}
+    assert set(stacked_bins("prob", False)) == {"10–20%", "20–50%", "≥50%"}
     app.main.radio(key="l0_hist_x_mode").set_value("相对均匀倍率 N·p").run()
-    assert set(facets("ratio", False)) == {"0.5–1×", "1–2×", "2–5×"}
+    assert set(stacked_bins("ratio", False)) == {"0.5–1×", "1–2×", "2–5×"}
     app.main.radio(key="l0_hist_granularity").set_value("粗桶").run()
-    assert set(facets("ratio", True)) == {"0.1–1×", "1–10×"}
+    assert set(stacked_bins("ratio", True)) == {"0.1–1×", "1–10×"}
+    for choice, part, opacity in (("仅偏置", "偏置增量", 0.88), ("仅残差", "残差增量", 0.35)):
+        app.main.radio(key="l0_attr_part_mode").set_value(choice).run()
+        assert not app.exception
+        chart, = app.main.container[3].container[1].get("vega_lite_chart")
+        layers, rows = _chart(chart, {"x": "相对均匀倍率区间 N_di · p", "y": "增量（logit）"})
+        bar, = [layer for layer in layers if layer["mark"]["type"] == "bar"]
+        assert bar["mark"]["fillOpacity"] == opacity
+        assert bar["encoding"]["xOffset"]["field"] == "设置"
+        assert not any(layer["mark"]["type"] == "circle" for layer in layers)
+        assert {r["分量"] for r in rows} == {part}
+        assert all(r["y0"] == 0 and r["y1"] == r[part] == r["增量"] for r in rows)
+    app.main.radio(key="l0_attr_part_mode").set_value("堆叠（偏置+残差）")
     app.sidebar.radio[1].set_value("guard").run()
     assert not app.exception and app.main.container[2].columns[0].info[0].value == dashboard.NO_POINTS
     section = app.main.container[3]
-    assert {r.key for r in section.radio} == {"l0_hist_x_mode", "l0_hist_granularity"}
+    assert [c.markdown[0].value for c in section.container] == ["**偏置与残差增量拆解**"]
+    assert {r.key for r in section.radio} == {
+        "l0_hist_x_mode", "l0_hist_granularity", "l0_attr_part_mode",
+    }
     chart, = section.get("vega_lite_chart")
     _chart(chart, {"x": "相对均匀倍率区间 N_di · p", "y": "增量（logit）"})
     _chart_captions(app, extra_captions=5)
@@ -973,6 +1021,194 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
         attr_path.write_text(json.dumps({**a, field: invalid}) + "\n")
         with pytest.raises(ValueError, match=field):
             prepare._load_l0_attn_attr(attr_path, run / "plan.json")
+
+
+def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
+    native, lclm, missing = DEFAULT_SETTINGS[:3]
+    source, path = tmp_path / "report/summary.json", tmp_path / "dashboard_data.json"
+    source.parent.mkdir()
+    write_json(source, _summary((native, lclm, missing), depth=2))
+    a = {
+        "question_id": "a", "cohort": "answerable", "distractor_tokens": 3,
+        "bin_size": 500, "max_dist": 999, "counts": [2, 1], "masses": [0.25, 0.75],
+        "total_sum": [6, 8], "bias_sum": [2, 3],
+        "total_attn_sum": [0.75, 6], "bias_attn_sum": [0.25, 2.25],
+    }
+    b = {
+        "question_id": "b", "cohort": "answerable", "distractor_tokens": 1,
+        "bin_size": 500, "max_dist": 499, "counts": [1], "masses": [1],
+        "total_sum": [10], "bias_sum": None, "total_attn_sum": [10], "bias_attn_sum": None,
+    }
+    g = {**b, "question_id": "g", "cohort": "guard"}
+    fields = ("masses", "total_sum", "bias_sum", "total_attn_sum", "bias_attn_sum")
+    empty = {
+        **a, "question_id": "e", "distractor_tokens": 0,
+        **dict.fromkeys(("max_dist", "counts", *fields)),
+    }
+    # 四题中两题延伸至 61k，只有一题覆盖 67k 的两个子桶。48 号桶有曝光但质量为零。
+    long_rows = []
+    for last in (49, 63, 123, 135):
+        counts = [int(i in (48, 49, 63, 123, 134, 135)) for i in range(last + 1)]
+        tokens = sum(counts)
+        masses = [c / (tokens - 1) if i != 48 else 0 for i, c in enumerate(counts)]
+        long_rows.append({
+            **a, "question_id": str(last), "max_dist": (last + 1) * 500 - 1,
+            "distractor_tokens": tokens, "counts": counts, "masses": masses,
+            "total_sum": [2 * c for c in counts], "bias_sum": counts,
+            "total_attn_sum": [2 * m for m in masses], "bias_attn_sum": masses,
+        })
+    for setting, rows in ((native, [a, b, empty, g]), (lclm, long_rows)):
+        run = tmp_path / setting.run_relpath
+        run.mkdir(parents=True)
+        write_json(run / "plan.json", {"cohorts": {r["question_id"]: r["cohort"] for r in rows}})
+        write_jsonl(run / "l0_dist_profile.jsonl", rows)
+    run = tmp_path / native.run_relpath
+    dist_path, plan = run / "l0_dist_profile.jsonl", run / "plan.json"
+    write_jsonl(run / "l0_attn_hist.jsonl", [{
+        "question_id": "b", "cohort": "answerable", "distractor_tokens": 1,
+        "prob_counts": [0] * 15 + [1], "prob_masses": [0] * 15 + [1],
+        "ratio_counts": [0] * 6 + [1] + [0] * 7, "ratio_masses": [0] * 6 + [1] + [0] * 7,
+    }])
+    profiles = prepare._load_l0_dist_profile(dist_path, plan)
+    assert profiles["answerable"] == {
+        "bin_size": 500, "questions": 2, "bias_questions": 1, "total_distractor_tokens": 4,
+        "max_dist_median": 749, "max_dist_p10": 549, "max_dist_p90": 949, "max_dist_max": 999,
+        "coverage": [2, 1], "counts_sum": [3, 1], "masses_sum": [1.25, 0.75],
+        "total_sum": [16, 8], "total_attn_sum": [10.75, 6],
+        "bias_counts_sum": [2, 1], "bias_masses_sum": [0.25, 0.75],
+        "bias_sum": [2, 3], "bias_attn_sum": [0.25, 2.25],
+        "bias_total_sum": [6, 8], "bias_total_attn_sum": [0.75, 6],
+    }
+    assert profiles["all"]["questions"] == 3 and profiles["all"]["coverage"] == [3, 1]
+    assert profiles["guard"]["bias_questions"] == 0 and profiles["guard"]["bias_sum"] == [0]
+    prepare.main([
+        "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+    ])
+    assert " / dist_profile_l0 2 个设置" in capsys.readouterr().out
+    groups = json.loads(path.read_text())["cohorts"]
+    assert list(groups["answerable"]["dist_profile_l0"]) == [native.key, lclm.key]
+    for name, profile in profiles.items():
+        assert groups[name]["dist_profile_l0"][native.key] == profile
+
+    app = _app(path)
+    title = "L0 干扰区全量 token 相对距离剖面"
+    assert [s.value for s in app.main.subheader[3:5]] == ["L0 干扰区全量 token 分桶分布与归因", title]
+
+    def profile_cards():
+        section, = [c for c in app.main.container if c.subheader and c.subheader[0].value == title]
+        return section.container
+
+    cards = profile_cards()
+    assert [c.markdown[0].value for c in cards] == ["**注意力占比剖面**", "**打分波形剖面**"]
+    assert all(c.proto.flex_container.border for c in cards)
+    for key, default in (
+        ("x_range", "0–60k"), ("bin_width", "1k"), ("mass_mode", "桶内注意力占比"),
+        ("score_part", "偏置 b(Δ)"), ("score_weight", "桶内均匀均值"),
+    ):
+        assert app.main.radio(key=f"l0_dist_{key}").value == default
+    assert app.main.checkbox(key="l0_dist_show_cutoff").value
+    captions = _chart_captions(app, extra_captions=6)
+    assert any("原始未中心化 logit" in c for c in captions)
+    assert all("悬停图例" not in c for c in captions)
+
+    def chart(card, metric, xmax, cutoffs, reference=None):
+        assert not app.exception
+        item, = profile_cards()[card].get("vega_lite_chart")
+        layers, rows = _chart(item)
+        line, = [layer for layer in layers if layer["mark"]["type"] == "line"]
+        enc = line["encoding"]
+        assert line["mark"]["clip"] and line["mark"]["point"]["size"] <= 12
+        assert enc["x"]["field"] == "距离k" and enc["x"]["type"] == "quantitative"
+        assert enc["x"]["axis"]["labelExpr"] == "datum.value + 'k'"
+        assert enc["x"]["scale"] == {"domain": [0, xmax], "nice": False}
+        assert enc["y"]["field"] == metric
+        if metric == "桶内注意力占比":
+            assert enc["y"]["scale"]["zero"] and enc["y"]["axis"]["format"] == ".1%"
+        extra = {"偏置", "总打分", "残差"} if card else {"平均暴露 token", "最远距离中位数"}
+        assert {t["field"] for t in enc["tooltip"]} == {"设置", "距离区间", metric, "覆盖题数"} | extra
+        rules = [layer for layer in layers if layer["mark"]["type"] == "rule"]
+        horizontal = [r for r in rules if "y" in r["encoding"]]
+        assert len(horizontal) == int(reference is not None)
+        if horizontal:
+            assert horizontal[0]["data"] == {"values": [{}]} and horizontal[0]["mark"]["strokeDash"]
+            assert horizontal[0]["encoding"]["y"]["datum"] == reference
+        vertical = [r for r in rules if "x" in r["encoding"]]
+        assert len(vertical) == int(bool(cutoffs))
+        if vertical:
+            rule, = vertical
+            assert "y" not in rule["encoding"] and rule["mark"]["strokeDash"] == [4, 3]
+            assert rule["encoding"]["color"] == enc["color"]
+            assert rule["transform"][-1] == {"filter": {"field": "距离k", "lte": xmax}}
+            assert "_has_visible_pin" in str(rule["transform"][:-1])
+            distances = {r["设置"]: r["距离k"] for r in rule["data"]["values"]}
+            assert distances == cuts
+            assert {k: v for k, v in distances.items() if v <= xmax} == cutoffs
+        assert all(r["距离k"] <= xmax for r in rows)
+        return {(r["设置"], r["距离k"]): r for r in rows}
+
+    short, long = native.short_label, lclm.short_label
+    cuts = {short: 0.749, long: 46.999}
+    mass = chart(0, "桶内注意力占比", 60, cuts)
+    scores = chart(1, "偏置", 60, cuts, 0)
+    assert mass.keys() == scores.keys() == {(short, 0.5), (long, 24.5), (long, 31.5)}
+    assert mass[short, 0.5] == {
+        "设置": short, "距离k": 0.5, "距离区间": "0–1k", "覆盖题数": "2 / 2",
+        "桶内注意力占比": 1, "平均暴露 token": 2, "最远距离中位数": "0.7k",
+    }
+    assert mass[long, 24.5]["距离区间"] == "24–25k" and mass[long, 24.5]["覆盖题数"] == "4 / 4"
+    parts = ("偏置", "总打分", "残差")
+    assert [scores[short, 0.5][k] for k in parts] == pytest.approx([5 / 3, 6, 3])
+    app.main.radio(key="l0_dist_x_range").set_value("0–30k")
+    app.main.radio(key="l0_dist_score_part").set_value("总打分 s(Δ)")
+    app.main.radio(key="l0_dist_score_weight").set_value("桶内注意力加权").run()
+    scores = chart(1, "总打分", 30, {short: 0.749}, 0)
+    assert set(scores) == {(short, 0.5), (long, 24.5)}
+    assert [scores[short, 0.5][k] for k in parts] == pytest.approx([2.5, 8.375, 4.25])
+    app.main.radio(key="l0_dist_x_range").set_value("全范围")
+    app.main.radio(key="l0_dist_score_part").set_value("残差 r(Δ)").run()
+    mass = chart(0, "桶内注意力占比", 70, cuts)
+    scores = chart(1, "残差", 70, cuts, 0)
+    assert max(x for _, x in mass) == max(x for _, x in scores) == 61.5
+    assert scores[long, 61.5]["覆盖题数"] == "2 / 4" and scores[short, 0.5]["残差"] == 4.25
+    app.main.checkbox(key="l0_dist_show_cutoff").uncheck()
+    app.main.radio(key="l0_dist_mass_mode").set_value("相对均匀倍率")
+    app.main.radio(key="l0_dist_bin_width").set_value("0.5k").run()
+    mass = chart(0, "相对均匀倍率", 70, {}, 1)
+    scores = chart(1, "残差", 70, {}, 0)
+    assert mass[long, 24.25]["距离区间"] == "24.0–24.5k"
+    assert mass[long, 24.25]["相对均匀倍率"] == 0 and (long, 24.25) not in scores
+    assert mass[short, 0.25]["相对均匀倍率"] == pytest.approx(1.25 / 3 * 2)
+    assert mass[short, 0.75]["相对均匀倍率"] == 1.5
+    assert scores[short, 0.25]["残差"] == 2 and scores[short, 0.75]["残差"] == 5
+    _chart_captions(app, extra_captions=6)
+    app.sidebar.radio[1].set_value("guard").run()
+    assert not app.exception and profile_cards()[1].info[0].value == dashboard.NO_POINTS
+    _chart_captions(app, extra_captions=5)
+    app.main.radio(key="l0_dist_score_part").set_value("总打分 s(Δ)").run()
+    assert not app.exception
+    _, rows = _chart(profile_cards()[1].get("vega_lite_chart")[0])
+    assert rows[0]["总打分"] == 10 and rows[0]["偏置"] is rows[0]["残差"] is None
+    app.sidebar.checkbox(key=f"setting:{native.key}").uncheck().run()
+    assert not app.exception and all(r.key != "l0_dist_x_range" for r in app.main.radio)
+    _chart_captions(app, extra_captions=4)
+
+    for field, invalid in (
+        ("cohort", "guard"), ("bin_size", 0), ("bin_size", 500.0), ("bin_size", True),
+        ("distractor_tokens", -1), ("distractor_tokens", 3.0), ("max_dist", -1), ("max_dist", 999.0),
+        ("counts", [3]), ("counts", [1, 1]), ("counts", [4, -1]), ("counts", [2, True]),
+        ("bias_sum", None), ("bias_attn_sum", None),
+        *((f, a[f][:-1]) for f in fields), *((f, [float("nan"), 0]) for f in fields),
+    ):
+        dist_path.write_text(json.dumps({**a, field: invalid}) + "\n")
+        with pytest.raises(ValueError, match=field):
+            prepare._load_l0_dist_profile(dist_path, plan)
+    for field in ("max_dist", *fields):
+        write_jsonl(dist_path, [{**empty, field: a[field]}])
+        with pytest.raises(ValueError, match=field):
+            prepare._load_l0_dist_profile(dist_path)
+    write_jsonl(dist_path, [a, {**empty, "bin_size": 1000}])
+    with pytest.raises(ValueError, match="bin_size"):
+        prepare._load_l0_dist_profile(dist_path)
 
 
 @torch.inference_mode()
@@ -1037,7 +1273,11 @@ def test_collect_l0_attention_attr_matches_bruteforce(kind, window, positions):
     # 窗前的 4、5 参与拟合，7 只参与可见区打分。分块 [6, 8) 跨过窗口左界 7。
     fit_mask = torch.zeros(9, dtype=torch.bool)
     fit_mask[[4, 5, 8]] = True
-    hist, state = compute_l0_attention_stats(model, x[:9], x[9:], REGION_SPANS, 2, fit_mask)
+    with pytest.raises(ValueError):
+        compute_l0_attention_stats(model, x[:9], x[9:], REGION_SPANS, dist_bin_size=0)
+    hist, state = compute_l0_attention_stats(
+        model, x[:9], x[9:], REGION_SPANS, 2, fit_mask, dist_bin_size=2,
+    )
     assert hist["eligible_tokens"] == len(positions)
     layer = model.model.layers[0]
     attn = layer.self_attn
@@ -1060,8 +1300,21 @@ def test_collect_l0_attention_attr_matches_bruteforce(kind, window, positions):
     args = ("q", "answerable", len(positions), state)
     assert finalize_l0_attention_attr(*args, None) == empty
     row = finalize_l0_attention_attr(*args, mu_k)
+    profile = collect_l0_hist.finalize_l0_dist_profile(*args, mu_k, dist_bin_size=2)
+    no_mu = collect_l0_hist.finalize_l0_dist_profile(*args, None, dist_bin_size=2)
+    assert no_mu == {**profile, "bias_sum": None, "bias_attn_sum": None}
+    metadata = {
+        "question_id": "q", "cohort": "answerable", "distractor_tokens": len(positions),
+        "bin_size": 2, "max_dist": len(x) - 1 - min(positions) if positions else None,
+    }
     if not positions:
         assert row == empty and state["prob_u"] is state["ratio_u"] is None
+        assert profile == {
+            **metadata, "counts": None, "masses": None, "total_sum": None, "bias_sum": None,
+            "total_attn_sum": None, "bias_attn_sum": None,
+        }
+        for name in ("counts", "masses", "max", "total_sum", "total_attn_sum", "u_mean", "u_attn"):
+            assert state[f"dist_{name}"] is None
         return
 
     # 整段显式旋转 K，另将同一对侧均值在每个干扰位置直接旋转，逐头逐位置分箱。
@@ -1101,6 +1354,34 @@ def test_collect_l0_attention_attr_matches_bruteforce(kind, window, positions):
     assert sum(row["prob_total_num"]) == row["all_total_lift"]
     lifted = row["all_bias_lift"] + row["all_res_lift"]
     assert lifted == pytest.approx(row["all_total_lift"], abs=1e-15)
+
+    # 用绝对位置计算距离，直接累加每个头的原始打分与显式旋转后的偏置。
+    bins = metadata["max_dist"] // 2 + 1
+    for u in (state["dist_u_mean"], state["dist_u_attn"]):
+        assert u.shape == (bins, *mu_k.shape) and u.dtype == torch.float64 and u.device.type == "cpu"
+    counts = [0] * bins
+    expected = {key: [0.0] * bins for key in (
+        "masses", "total_sum", "bias_sum", "total_attn_sum", "bias_attn_sum",
+    )}
+    head_weights = weights.sum(1).tolist()
+    for i, j in enumerate(positions):
+        b = (len(x) - 1 - j) // 2
+        counts[b] += 1
+        for h, w in enumerate(head_weights):
+            mass = weights[h, i].item()
+            expected["masses"][b] += mass
+            for name, values in (("total", logits), ("bias", bias)):
+                value = values[h, i].item()
+                expected[f"{name}_sum"][b] += w * value
+                expected[f"{name}_attn_sum"][b] += mass * value
+    assert profile == {
+        **metadata, "counts": counts,
+        **{key: pytest.approx(values, abs=1e-12) for key, values in expected.items()},
+    }
+    assert sum(profile["counts"]) == len(positions)
+    assert sum(profile["masses"]) == pytest.approx(1, abs=1e-12)
+    lift = sum(profile["bias_attn_sum"]) - sum(profile["bias_sum"]) / len(positions)
+    assert lift == pytest.approx(row["all_bias_lift"], abs=1e-12)
 
 
 @pytest.fixture
@@ -1205,15 +1486,31 @@ def test_collect_l0_hist_sdcc_runs(tmp_path, monkeypatch, l0_run, devices, secon
         assert all(row["distractor_tokens"] == count for row in rows)
         attr_path = path.with_name("l0_attn_attr.jsonl")
         attrs = [json.loads(line) for line in attr_path.read_text().splitlines()]
-        for row, attr in zip(rows, attrs, strict=True):
-            for field in ("question_id", "cohort", "distractor_tokens"):
-                assert attr[field] == row[field]
+        dist_path = path.with_name("l0_dist_profile.jsonl")
+        profiles = [json.loads(line) for line in dist_path.read_text().splitlines()]
+        for row, attr, profile in zip(rows, attrs, profiles, strict=True):
+            metadata = {"question_id", "cohort", "distractor_tokens"}
+            assert row.keys() == metadata | {"prob_counts", "prob_masses", "ratio_counts", "ratio_masses"}
+            assert attr.keys() == metadata | {
+                "prob_masses", "prob_bias_num", "prob_total_num", "ratio_masses", "ratio_bias_num",
+                "ratio_total_num", "all_bias_lift", "all_res_lift", "all_total_lift",
+            }
+            for field in metadata:
+                assert profile[field] == attr[field] == row[field]
+            assert profile["bin_size"] == spec.DIST_PROFILE_BIN_SIZE == 500
+            assert profile["counts"] == [count]
+            assert profile["masses"] == pytest.approx([1.0], abs=1e-12)
+            assert len(profile["total_sum"]) == len(profile["total_attn_sum"]) == 1
             qid = row["question_id"]
             if count == 1 and second_ids == "312" and qid in "32":
                 assert row["prob_masses"] is not None
                 assert all(v is None for k, v in attr.items()
                            if k.startswith(("prob_", "ratio_", "all_")))
+                assert profile["bias_sum"] is profile["bias_attn_sum"] is None
+                assert profile["total_sum"] == pytest.approx(profile["total_attn_sum"], abs=1e-12)
                 continue
+            lift = profile["bias_attn_sum"][0] - profile["bias_sum"][0] / count
+            assert lift == pytest.approx(attr["all_bias_lift"], abs=1e-12)
             for name in spec.ATTN_HIST_SCHEMES:
                 assert attr[f"{name}_masses"] == row[f"{name}_masses"]
                 assert sum(attr[f"{name}_bias_num"]) == pytest.approx(attr["all_bias_lift"])
@@ -1276,7 +1573,7 @@ def test_collect_l0_hist_validates_all_runs_before_loading(tmp_path, monkeypatch
     write_json(plan_path, plan)
     root = tmp_path / "longmemeval/sdcc/tiny"
     (root / "two_s").mkdir(parents=True)
-    for filename in ("l0_attn_hist.jsonl", "l0_attn_attr.jsonl"):
+    for filename in ("l0_attn_hist.jsonl", "l0_attn_attr.jsonl", "l0_dist_profile.jsonl"):
         existing = root / "two_s" / filename
         existing.write_text("keep")
         with pytest.raises(FileExistsError, match="--overwrite"):
