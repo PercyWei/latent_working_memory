@@ -540,8 +540,8 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
     assert section.caption[0].value == "本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。"
     assert not section.info
     assert [m.value for m in section.markdown] == [
-        "**L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）**",
-        "**L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）**",
+        "**L0 输入 H 的模长比**",
+        "**L0 输入 H 的子空间主夹角余弦**",
     ]
     assert _chart_captions(app) == [
         "**定义**　各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。  \n"
@@ -616,8 +616,8 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
     assert not app.exception and not app.dataframe and not app.get("vega_lite_chart")
     assert not _chart_captions(app)
     assert app.main.info[0].value == (
-        "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
-        "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
+        "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据；"
+        "运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
     )
 
 
@@ -774,20 +774,44 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
     assert l0.value["设置"].tolist() == [native.short_label, periodic.short_label]
     assert l0.value["between_share"].isna().tolist() == [True, False]
     assert l0.value["mean_norm"].tolist() == [1.5, 1.5]
-    assert json.loads(l0.proto.columns)["设置"]["pinned"]
+    l0_cols = json.loads(l0.proto.columns)
+    assert l0_cols["设置"]["pinned"]
+    assert "l0_hidden.raw.distractor_soft.mean_cos_vs_text" in l0_cols["mean_cos_vs_text"]["help"]
+    assert [m.value for m in l0_section.markdown] == [
+        "**L0 输入 H 的全局均值能量比**",
+        "**L0 输入 H 的中心化有效秩**",
+        "**L0 干扰区输入 H 均值与 text 的余弦相似度**",
+        "**L0 干扰区输入 H 的正交偏置信噪比**",
+    ]
     charts = l0_section.get("vega_lite_chart")
     assert len(charts) == 4
+    assert "l0_hidden.raw.<region>.p_global" in json.loads(charts[0].proto.spec)["description"]
     bars, _ = _chart(charts[0])
     bar = next(layer["encoding"] for layer in bars if layer["mark"]["type"] == "bar")
     assert bar["y"]["scale"]["zero"]
     assert {"mean_energy", "centered_energy", "total_energy", "tokens"} <= {
         item["field"] for item in bar["tooltip"]
     }
-    _, rows = _chart(charts[2])
-    assert len(rows) == 4 and {row["设置"] for row in rows} == {periodic.short_label}
+    for chart, ref, field in ((charts[2], 0.0, "mean_cos_vs_text"), (charts[3], 1.0, "r_perp")):
+        assert f"l0_hidden.raw.distractor_soft.{field}" in json.loads(chart.proto.spec)["description"]
+        di_layers, rows = _chart(chart)
+        assert len(rows) == 1 and {row["设置"] for row in rows} == {periodic.short_label}
+        assert di_layers[0]["encoding"]["y"]["datum"] == ref
+        di_bar = next(layer["encoding"] for layer in di_layers if layer["mark"]["type"] == "bar")
+        assert di_bar["x"]["field"] == "设置" and "xOffset" not in di_bar
+        assert "区域" not in {item["field"] for item in di_bar["tooltip"]}
     app.main.radio(key="vd_l0_space").set_value("normed")
     app.main.checkbox(key="vd_l0_erank_log").check().run()
     assert not app.exception and app.dataframe[0].value["mean_norm"].tolist() == [2, 2]
+    assert [m.value for m in vector_sections()[0].markdown] == [
+        "**L0 归一化输入 H 的全局均值能量比**",
+        "**L0 归一化输入 H 的中心化有效秩**",
+        "**L0 干扰区归一化输入 H 均值与 text 的余弦相似度**",
+        "**L0 干扰区归一化输入 H 的正交偏置信噪比**",
+    ]
+    assert "l0_hidden.normed.distractor_soft.mean_cos_vs_text" in (
+        json.loads(vector_sections()[0].dataframe[0].proto.columns)["mean_cos_vs_text"]["help"]
+    )
 
     _select_view(app, 1).run()
     shallow_titles = [
@@ -807,15 +831,23 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
     assert top.value["槽位"].tolist() == list(range(period - 1, period - 11, -1))
     assert top.value["占槽间方差比"].tolist() == pytest.approx((top.value["方差贡献占比"] / 0.5).tolist())
     assert mlp.value["m_energy"].tolist() == [7, 7]
-    assert json.loads(mlp.proto.columns)["设置"]["pinned"]
+    mlp_cols = json.loads(mlp.proto.columns)
+    assert mlp_cols["设置"]["pinned"]
+    assert "layers[6].ques_mlp.m_energy" in mlp_cols["m_energy"]["help"]
+    assert "layers[0].k_slots.per_slot_variance_share" in json.loads(top.proto.columns)["方差贡献占比"]["help"]
     charts = slots_section.get("vega_lite_chart")
     assert len(charts) == 4 and len(mlp_section.get("vega_lite_chart")) == 6
+    assert "layers[i].k_slots.between_share" in json.loads(charts[0].proto.spec)["description"]
+    assert "layers[0].k_slots.per_slot_variance_share" in json.loads(charts[2].proto.spec)["description"]
     lines, _ = _chart(charts[2], {"x": "相位槽位"})
     assert {"槽位", "方差贡献占比", "曝光比例"} <= {
         item["field"] for item in lines[-1]["encoding"]["tooltip"]
     }
     _, rows = _chart(charts[3], {"x": "相位槽位"})
     assert len(rows) == 2 * period - 1
+    assert "layers[i].ques_mlp.m_energy" in json.loads(
+        mlp_section.get("vega_lite_chart")[0].proto.spec
+    )["description"]
     lines, _ = _chart(mlp_section.get("vega_lite_chart")[0])
     energy = lines[-1]["encoding"]
     assert energy["y"]["scale"]["type"] == "log"
@@ -857,8 +889,8 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
     app.sidebar.checkbox(key=f"setting:{missing.key}").check()
     _select_view(app, 2).run()
     _assert_view_outline(app, 2, [
-        "Key 分布几何 · 区域与层号", "干扰区 RoPE 前 Key 有效秩 di_k_erank",
-        "干扰区 RoPE 前 Key 均值与 text 余弦 di_k_cos", "干扰区 RoPE 前 Key 均值能量比 di_k_p_global",
+        "Key 分布几何 · 区域与层号", "干扰区 RoPE 前 Key 有效秩",
+        "干扰区 RoPE 前 Key 均值与 text 余弦", "干扰区 RoPE 前 Key 均值能量比",
         "全层 K / V 均值与方差分解 · 纯向量分解",
     ])
     captions += _chart_captions(app, extra_captions=2)[3:]
@@ -876,7 +908,8 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
         layers, rows = _chart(chart)
         assert len(rows) == 3 * 7
         assert layers[-2]["encoding"]["strokeDash"]["scale"]["range"] == [[], [], [6, 4]]
-    for chart, value in zip(charts[2:], (0.9, 0.4), strict=True):
+    for chart, value, field in zip(charts[2:], (0.9, 0.4), ("mean_cos_vs_text_concat", "r_perp_concat"), strict=True):
+        assert f"layers[i].v.evidence_soft.{field}" in json.loads(chart.proto.spec)["description"]
         _, rows = _chart(chart)
         assert {r["值"] for r in rows} == {value}
 
@@ -967,13 +1000,13 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
         "层残差流（H）演化", "L0 干扰区打分与注意力分布", "L0–L7 V / O 注入与问题区写入",
     ]
     assert [item.value for item in app.main.markdown] == [
-        "**各层输入 H 的余弦相似度（h_cos_vs_l0）**",
-        "**问题区输入 H 的平均模长（ques_h_norm）**",
-        "**L0 干扰区有效打分（di_eff / di_eff_bias_only）**",
+        "**各层输入 H 的余弦相似度**",
+        "**问题区输入 H 的平均模长**",
+        "**L0 干扰区有效打分**",
         "**全量偏置与残差增量拆解（注意力加权）**",
-        "**L0 干扰区周期槽位相位比（distractor_phase_lift）**",
-        "**干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）**",
-        "**干扰区 O 投影模长（di_post_o_norm）**",
+        "**L0 干扰区周期槽位相位比**",
+        "**干扰区 V 偏置比**",
+        "**干扰区 O 投影模长**",
         "**问题区 Attn / MLP 写入方向余弦（相对 D=0）**",
         "**问题区 Attn / MLP 写入模长比（相对 D=0）**",
     ]
@@ -1000,8 +1033,7 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
     VEGA_LITE.validate(config)
     legend, facet = config["vconcat"]
     assert config["background"] == "transparent" and facet["columns"] == 2
-    panels = ["系统区（sys_h_cos_vs_l0）", "证据区（ev_h_cos_vs_l0）",
-              "干扰区（di_h_cos_vs_l0）", "问题区（ques_h_cos_vs_l0）"]
+    panels = ["系统区", "证据区", "干扰区", "问题区"]
     assert facet["facet"]["field"] == "区域" and facet["facet"]["sort"] == panels
     band, rule, line, point = facet["spec"]["layer"]
     assert band["params"][0]["select"]["fields"] == point["params"][0]["select"]["fields"] == ["层号"]

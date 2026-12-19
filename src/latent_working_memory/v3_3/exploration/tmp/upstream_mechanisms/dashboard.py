@@ -868,7 +868,7 @@ def _phase_curve(group, settings):
     with st.container(border=True):
         periods = sorted({p["phase_period"] for p in phases.values()})
         period = periods[0]
-        title = "L0 干扰区周期槽位相位比（distractor_phase_lift）"
+        title = "L0 干扰区周期槽位相位比"
         st.markdown(f"**{title}**")
         if len(periods) > 1:
             period = st.selectbox(
@@ -916,13 +916,13 @@ def _l0_entry(group, settings):
         entries = _selected_l0(group.get("l0_entry", {}), settings)
         if not entries:
             st.info(
-                "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
-                "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
+                "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据；"
+                "运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
             )
         else:
             left, right = st.columns(2, border=True)
             with left:
-                title = "L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）"
+                title = "L0 输入 H 的模长比"
                 st.markdown(f"**{title}**")
                 log = st.checkbox("对数纵轴", key="l0_entry_norm_log", help="仅显示正值。")
                 if _l0_entry_bar_chart(
@@ -933,7 +933,7 @@ def _l0_entry(group, settings):
                         "`= 1`（虚线）与词表嵌入平均模长一致；`> 1` 高于词表基准；`< 1` 低于词表基准。",
                     )
             with right:
-                title = "L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）"
+                title = "L0 输入 H 的子空间主夹角余弦"
                 st.markdown(f"**{title}**")
                 if _l0_entry_bar_chart(
                     entries, settings, "subspace_cos_vs_vocab", title, "主夹角余弦", ".4f",
@@ -980,7 +980,7 @@ def _layer_x():
 
 
 def _h_cos_grid(layers, settings):
-    panels = {r: f"{REGION_LABELS[r]}（{REGION_PREFIX[r]}_h_cos_vs_l0）" for r in REGIONS}
+    panels = {r: REGION_LABELS[r] for r in REGIONS}
     points = [
         {"区域": panels[r], "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
         for r in REGIONS for key, rows in layers.items() for row in rows
@@ -1001,7 +1001,7 @@ def _h_cos_grid(layers, settings):
             {"field": "区域"}, {"field": "设置"}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".4g"},
         ],
-        description="横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度（h_cos_vs_l0）。",
+        description="横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度。",
     )
     spec["background"] = "transparent"
     render_vega_chart(points, spec, width="content")
@@ -1081,10 +1081,10 @@ def _shallow(group, settings):
             st.info(missing)
         else:
             with st.container(border=True):
-                st.markdown("**各层输入 H 的余弦相似度（h_cos_vs_l0）**")
+                st.markdown("**各层输入 H 的余弦相似度**")
                 _h_cos_grid(exp7p_layers, settings)
             with st.container(border=True):
-                title = "问题区输入 H 的平均模长（ques_h_norm）"
+                title = "问题区输入 H 的平均模长"
                 st.markdown(f"**{title}**")
                 log = st.checkbox("对数纵轴", key="shallow_ques_h_norm_log", help="仅显示正值。")
                 if _exp7p_layer_chart(exp7p_layers, settings, title, {"ques_h_norm": ""}, log=log):
@@ -1099,7 +1099,7 @@ def _shallow(group, settings):
     ):
         left, right = st.columns(2, border=True)
         with left:
-            st.markdown("**L0 干扰区有效打分（di_eff / di_eff_bias_only）**")
+            st.markdown("**L0 干扰区有效打分**")
             l0_scores = {
                 key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
                 for key, rows in exp7p_layers.items() for row in rows if row["layer"] == 0
@@ -1166,7 +1166,7 @@ def _shallow(group, settings):
             }
             left, right = st.columns(2, border=True)
             with left:
-                title = "干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）"
+                title = "干扰区 V 偏置比"
                 st.markdown(f"**{title}**")
                 if _exp7p_layer_chart(
                     shallow, settings, title, {"di_v_r_bias_raw": "raw", "di_v_r_bias_debias_mean": "debias"},
@@ -1179,7 +1179,7 @@ def _shallow(group, settings):
                         "`debias` 越低于 `raw`，跨题共享的 V 静态偏置越强。",
                     )
             with right:
-                title = "干扰区 O 投影模长（di_post_o_norm）"
+                title = "干扰区 O 投影模长"
                 st.markdown(f"**{title}**")
                 if _exp7p_layer_chart(shallow, settings, title, {"di_post_o_norm": ""}, zero=True):
                     _render_caption(
@@ -1233,17 +1233,17 @@ def _geometry(group, settings):
     label = GEOMETRY_REGIONS[region]
     for metric, title, caption in (
         (
-            f"{region}_k_erank", f"{label} RoPE 前 Key 有效秩 {region}_k_erank",
+            f"{region}_k_erank", f"{label} RoPE 前 Key 有效秩",
             "施加 RoPE 前区域中心化 Key 协方差奇异值谱的指数有效秩，"
             "衡量去均值后的内容维度多样性（数值越低说明维度坍缩越严重）。",
         ),
         (
-            "di_k_cos", "干扰区 RoPE 前 Key 均值与 text 余弦 di_k_cos",
+            "di_k_cos", "干扰区 RoPE 前 Key 均值与 text 余弦",
             "施加 RoPE 前干扰区均值 Key 与同题等长纯文本对照（D=all text）均值 Key 的余弦相似度，"
             "衡量压缩表示与文本流形的对齐程度（仅在干扰区定义，不随上方区域切换改变；原生基线无对照）。",
         ),
         (
-            f"{region}_k_p_global", f"{label} RoPE 前 Key 均值能量比 {region}_k_p_global",
+            f"{region}_k_p_global", f"{label} RoPE 前 Key 均值能量比",
             "施加 RoPE 前区域公共均值方向所占 Key 总能量的比例；"
             "越接近 1 说明各位置 Key 越被单一公共方向主导、个体语义差异越小。",
         ),
@@ -1287,6 +1287,14 @@ def _dumbbell(settings, metric, points):
     )
 
 
+_CF_TITLES = {
+    "l0_di_eff": "L0 干扰区有效打分",
+    "l06_di_v_raw": "L0–L6 干扰区 V 偏置比（原始）",
+    "l1_q_cos": "L1 问题区方向余弦",
+    "l7_q_norm_ratio": "L7 问题区模长比",
+}
+
+
 def _counterfactual(group, settings):
     rows = {}
     column_config = {
@@ -1321,7 +1329,7 @@ def _counterfactual(group, settings):
                 row[f"{label} · text"] = text
                 row[f"{label} · Δ"] = delta
             with columns[i % 2]:
-                st.markdown(f"**{metric['group_role']} · {metric['title']}**")
+                st.markdown(f"**{metric['group_role']} · {_CF_TITLES[field]}**")
                 _dumbbell(settings, metric, points)
                 if points:
                     st.caption(metric["caption"])
