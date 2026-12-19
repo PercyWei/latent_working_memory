@@ -911,8 +911,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             del rotated_kv, k, v
         return padded_kv, ctx_lens
 
-    def _decode_views(self, views, prompts, max_new_tokens):
-        padded_kv, ctx_lens = self._pad_contexts(views)
+    def _decode_contexts(self, padded_kv, ctx_lens, prompts, max_new_tokens):
         # DynamicCache 初始化时会拷贝每层 KV，逐层移交以免同时保留两份完整上下文。
         cache = DynamicCache(padded_kv.pop(0) for _ in range(len(padded_kv)))
         return self._greedy_decode_batch(
@@ -925,7 +924,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         views = self._prefill_views(memories, expanded)
         del memories
         prompts = [self._question(sample["question_ids"]) for sample in samples]
-        return self._decode_views(views, prompts, max_new_tokens)
+        return self._decode_contexts(*self._pad_contexts(views), prompts, max_new_tokens)
 
     @torch.inference_mode()
     def first_halt_probs_batch(self, memories, samples, chunk_counts):
@@ -942,7 +941,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         k = self.config.model.expansion.num_latent_tokens
         return self.m9(hidden[:, -k:]).sigmoid().cpu()
 
-    def _decision_batch(self, memories, expanded_sets, prefixes):
+    def _decision_batch(self, memories, expanded_sets, prefixes, answer_tokens=None):
         views = self._prefill_views(memories, expanded_sets)
         padded_kv, ctx_lens = self._pad_contexts(views)
         prompts, mask = self._pad_prompts(prefixes, ctx_lens)
@@ -960,6 +959,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             torch.arange(prompts.size(1) - rows, prompts.size(1), device=self.device),
             columns, rotated_kv=padded_kv, attention_mask=mask,
         )
+        # 诊断时让作答直接接管同轮已旋转、填充的上下文。生成的答案不进入后续决策。
+        decoded = None
+        if answer_tokens is not None:
+            decoded = self._decode_contexts(padded_kv, ctx_lens, prefixes, answer_tokens)
         del padded_kv
         z = hidden[:, -k:]
         if isinstance(self.m8, InnerAttentionRouter):
@@ -974,11 +977,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             full = score.new_full((len(memory.token_ids),), -torch.inf)
             full[self._ids(view.remaining)] = score[:len(view.remaining)]
             full_scores.append(full)
-        return z, full_scores, self.m9(z).sigmoid().cpu()
+        return z, full_scores, self.m9(z).sigmoid().cpu(), decoded
 
     @torch.inference_mode()
-    def read_loop_batch(self, memories, samples, max_new_tokens=32, ignore_halt_rounds=0):
-        """前 ignore_halt_rounds 轮只记录 M9 概率，选块与作答预算始终生效。"""
+    def read_loop_batch(self, memories, samples, max_new_tokens=32, ignore_halt_rounds=0, collect_rounds=False):
+        """前 ignore_halt_rounds 轮忽略 M9。collect_rounds 沿完整轨迹在每个可达状态作答。"""
         if not self._has_latent_controller:
             raise RuntimeError("read_loop_batch requires a latent controller")
         prefixes = [self._question(sample["question_ids"]) for sample in samples]
@@ -987,6 +990,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         traces = [[] for _ in samples]
         halt_probs = [[] for _ in samples]
         stop_reasons = ["round_limit"] * len(samples)
+        answers = [[] for _ in samples]
         active = list(range(len(samples)))
         expansion = self.config.model.expansion
         for r in range(expansion.max_rounds):
@@ -996,15 +1000,17 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             active = [i for i in active if len(expanded[i]) < len(memories[i].token_ids)]
             if not active or r + 1 == expansion.max_rounds:
                 break
-            z, scores, probs = self._decision_batch(
+            z, scores, probs, decoded = self._decision_batch(
                 [memories[i] for i in active], [expanded[i] for i in active],
-                [prefixes[i] for i in active],
+                [prefixes[i] for i in active], max_new_tokens if collect_rounds else None,
             )
             stopped = (probs >= expansion.halt_threshold).tolist()
             continuing = []
             for row, (i, prob) in enumerate(zip(active, probs.tolist(), strict=True)):
                 halt_probs[i].append(prob)
-                if r >= ignore_halt_rounds and stopped[row]:
+                if collect_rounds:
+                    answers[i].append((decoded[row], self._ecr(memories[i], expanded[i])))
+                elif r >= ignore_halt_rounds and stopped[row]:
                     stop_reasons[i] = "m9"
                     continue
                 added = self._select(memories[i], expanded[i], scores[row])
@@ -1016,17 +1022,28 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 previous[i] = z[row:row + 1]
                 continuing.append(i)
             active = continuing
-        views = self._prefill_views(memories, expanded)
-        decoded = self._decode_views(views, prefixes, max_new_tokens)
-        return [
-            {
-                "token_ids": ids, "logps": logps, "margins": margins,
-                "expansions": tuple(traces[i]), "ecr": self._ecr(memory, expanded[i]),
-                "halt_probs": halt_probs[i],
+        # 轨迹中 no_selection 的终态已经随决策作答。读完全部块或达到上限的终态无需决策。
+        pending = [i for i, reason in enumerate(stop_reasons) if not collect_rounds or reason != "no_selection"]
+        if pending:
+            views = self._prefill_views([memories[i] for i in pending], [expanded[i] for i in pending])
+            decoded = self._decode_contexts(
+                *self._pad_contexts(views), [prefixes[i] for i in pending], max_new_tokens,
+            )
+            for i, answer in zip(pending, decoded, strict=True):
+                answers[i].append((answer, self._ecr(memories[i], expanded[i])))
+        results = []
+        for i, memory in enumerate(memories):
+            result = {
+                "expansions": tuple(traces[i]), "halt_probs": halt_probs[i],
                 "stop_reason": "all_expanded" if len(expanded[i]) == len(memory.token_ids) else stop_reasons[i],
             }
-            for i, ((ids, logps, margins), memory) in enumerate(zip(decoded, memories, strict=True))
-        ]
+            if collect_rounds:
+                result["answers"] = answers[i]
+            else:
+                (ids, logps, margins), ecr = answers[i][0]
+                result.update(token_ids=ids, logps=logps, margins=margins, ecr=ecr)
+            results.append(result)
+        return results
 
     @torch.no_grad()
     def read_loop(self, memory, question_ids, max_new_tokens=32):

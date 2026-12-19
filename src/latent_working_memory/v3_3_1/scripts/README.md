@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261218 02:11:06 Asia/Shanghai
+最后修订时间：20261219 14:10:40 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -582,3 +582,38 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_halt
 上例结果写入 `$run/eval/global_step_1000/musique_dev_halting_length/`。`details.jsonl` 每题一行，保留官方行号、ID，各档正文长度、块数以及两阶段的 `halt_prob` 和 `halt`。`summary.json` 按总体和跳数汇总概率均值、中位数及首轮停机率。`halt_to_continue` 和 `continue_to_halt` 以各自阶段的原版为基准，统计同题判断发生变化的两个方向。
 
 这个对照测量在官方输入末尾追加干扰文本后的变化。正文长度、干扰内容和原始证据到问题的距离都会随之改变，解释结果时需保留这一区别。
+
+### 4.10 停机阈值与展开预算联合诊断
+
+`eval_qa.sh --halting-grid` 复用第 4.7 节的两种 MuSiQue 输入。每题按 M8 的原始选块规则一直展开到上限、读完全部块或无块可选。M9 只记录停机概率。同一轮决策和作答共享上下文 KV，生成的答案不带入下一轮。R0 在第一次展开前使用自主循环的隐状态作答，与常规 `zero_expand` 的输入不同。
+
+新版 Stage B 的 `max_rounds=5` 包含最终作答。默认将阈值 0.05、0.1、0.2、0.3、0.4、0.5 与最多展开 1、2、3、4 轮交叉组合。每题在预算内首次满足 `p_stop >= 阈值` 时作答，否则取预算上限或更早的自然终点。另有 0–4 轮忽略 M9 的对照（`off`），共 29 组。改变 M8 选块规则需要重新推理。
+
+以下命令将 GPU 推理与 Judge 分开运行。诊断目录追加 `_halting_grid`，与常规评估和三策略对照分开。
+
+```bash
+run=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_20261218
+out="$run/eval/global_step_1600"
+scripts=src/latent_working_memory/v3_3_1/scripts
+for data in data/benchmarks/musique/musique_ans_v1.0_dev.jsonl data/v3-3-1/musique-dev-ext/dev.jsonl; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_qa.sh" \
+    --checkpoint "$run/train/checkpoints/global_step_1600" --data "$data" \
+    --halting-grid --max-tokens 32768 --max-new-tokens 32 --batch-size 8 --no-llm-as-judge
+done
+
+bash "$scripts/eval_qa_judge.sh" --run-dir "$out/musique_dev_halting_grid" \
+  --reuse-judge-from "$out/musique_dev" "$out/musique-dev-ext"
+bash "$scripts/eval_qa_judge.sh" --run-dir "$out/musique-dev-ext_halting_grid" \
+  --reuse-judge-from "$out/musique-dev-ext" "$out/musique_dev" "$out/musique_dev_halting_grid"
+```
+
+每题相同预测只评一次。`--reuse-judge-from` 按给定顺序读取已完成的 QA 评分，核对 Judge 模型、提示和参数，仅复用来源、ID、问题、参考答案及预测文本完全相同的判定。续评时保留原参数并加 `--resume`。没有既有评分时可省略 `--reuse-judge-from`。
+
+`details.jsonl` 与 `qualitative.md` 保存逐题轨迹和各可达轮次的答案。`summary.json` 的 `overall.policies` 汇总 EM、F1、ECR、平均展开轮数和块数、证据召回、首轮 M9 停机率、到达预算上限的比例和结束原因。读完全部块与达到上限可以同时发生，结束原因优先记为 `all_expanded`。`judge_summary.json` 增加 Judge 准确率，以及相对原策略（阈值 0.5、最多 4 轮）同题由错转对、由对转错的题数。两份汇总也按来源和跳数分组。
+
+以下命令直接查看两组结果。可追加 `--thresholds 0.01 0.025 0.05 0.075` 在 CPU 上重新汇总，始终保留 checkpoint 原阈值。不调用模型或 Judge，也不修改原文件。
+
+```bash
+uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
+  --run-dir "$out/musique_dev_halting_grid" "$out/musique-dev-ext_halting_grid"
+```

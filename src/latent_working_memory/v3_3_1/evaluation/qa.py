@@ -35,6 +35,7 @@ from ._common import (
     run_distributed_evaluation,
     validate_output_id,
 )
+from .halting_grid import DEFAULT_THRESHOLDS, print_grid, round_views, summarize_grid
 from .judge import VIEW_ORDER, score_qa_run
 
 
@@ -135,7 +136,7 @@ def _qa_ecr(sample, expanded, config):
     )
 
 
-def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=None):
+def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=None, halting_grid=False):
     samples = [sample for _, _, sample in batch]
     coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
     eos_ids = model._stop_token_ids()
@@ -150,7 +151,9 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
         ]
         memories = model.prefill_memory_batch(inputs, coarse)
         del coarse
-        if halt_policies is None:
+        if halting_grid:
+            trajectories = model.read_loop_batch(memories, inputs, max_new_tokens, collect_rounds=True)
+        elif halt_policies is None:
             decoded = model.generate_from_memories(memories, inputs, max_new_tokens)
             adaptive["adaptive_expand"] = model.read_loop_batch(memories, inputs, max_new_tokens)
             gold_decoded = model.generate_from_memories(
@@ -188,6 +191,16 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
             "num_chunks": len(sample["chunks"]),
             "evidence_chunks": sorted(evidence),
         }
+        if halting_grid:
+            trajectory = trajectories[k]
+            for key in ("expansions", "halt_probs", "stop_reason"):
+                detail[key] = trajectory[key]
+            for r, (answer, ecr) in enumerate(trajectory["answers"]):
+                view = f"round_{r}"
+                detail.update(_score_prediction(tokenizer, references, *answer, eos_ids, view))
+                detail[f"{view}_ecr"] = ecr
+            yield detail
+            continue
         if halt_policies is None:
             detail.update(_score_prediction(tokenizer, references, *decoded[k], eos_ids, "zero_expand"))
             detail.update(_score_prediction(tokenizer, references, *gold_decoded[k], eos_ids, "gold_expand"))
@@ -255,9 +268,13 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     if first_row is None:
         raise ValueError(f"no QA samples in {data_path}")
     first_row = _normalize_qa_row(first_row)
-    stages = _ADAPTIVE_STAGES if args.compare_halting else ("stage0", "stage_a", *_ADAPTIVE_STAGES)
+    stages = _ADAPTIVE_STAGES if args.compare_halting or args.halting_grid else ("stage0", "stage_a", *_ADAPTIVE_STAGES)
     model, tokenizer, config, step = load_eval_model(checkpoint, device, allowed_stages=stages)
-    if args.compare_halting:
+    if args.halting_grid:
+        task = "qa_halting_grid"
+        evaluate_batch = partial(_evaluate_qa_batch, halting_grid=True)
+    elif args.compare_halting:
+        task = "qa_halting"
         halt_policies = {
             "adaptive_expand": 0,
             "force_first": 1,
@@ -266,6 +283,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         views = tuple(halt_policies)
         evaluate_batch = partial(_evaluate_qa_batch, halt_policies=halt_policies)
     else:
+        task = "qa"
         views = VIEW_ORDER if config.stage in _ADAPTIVE_STAGES else VIEW_ORDER[:2]
         evaluate_batch = _evaluate_qa_batch
     read_mode = "causal" if config.stage == "stage0" else "block_prefill"
@@ -326,7 +344,6 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     results = sorted(chain.from_iterable(map(read_rows, parts)), key=lambda row: row["index"])
     if any(row["index"] != i for i, row in enumerate(results)):
         raise ValueError("QA results must cover consecutive input indices")
-    task = "qa_halting" if args.compare_halting else "qa"
     summary = base_summary(task, output_id, checkpoint, step, config, model, {
         "data": str(data_path),
         "max_samples": args.max_samples,
@@ -343,7 +360,12 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         summary["config"]["halt_supervision"] = config.training.objective.halt_supervision
     if config.stage == "stage_c":
         summary["config"]["attribution_control"] = config.training.objective.attribution_control
-    summary.update(summarize_qa_groups(results, partial(_summarize_qa, config=config, views=views)))
+    if args.halting_grid:
+        summary["inputs"]["thresholds"] = sorted({*DEFAULT_THRESHOLDS, config.model.expansion.halt_threshold})
+        summary.update(summarize_grid(results, summary))
+        print_grid(summary["overall"])
+    else:
+        summary.update(summarize_qa_groups(results, partial(_summarize_qa, config=config, views=views)))
 
     with atomic_output(output / "details.jsonl") as stream:
         for row in results:
@@ -356,6 +378,16 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
             stream.write(f"### 样本 {row['index']}\n\n<pre>{escape(row['question'])}</pre>\n\n")
             references = "\n".join(row["references"])
             stream.write(f"参考\n\n<pre>{escape(references)}</pre>\n\n")
+            if args.halting_grid:
+                stream.write(f"证据块 {row['evidence_chunks']}，终止原因 {row['stop_reason']}\n\n")
+                for r, view in enumerate(round_views(len(row["expansions"]) + 1)):
+                    added = row["expansions"][r - 1] if r else []
+                    prob = f"{row['halt_probs'][r]:.4f}" if r < len(row["halt_probs"]) else "—"
+                    stream.write(
+                        f"R{r} 新增块 {added}，M9 {prob}，ECR {row[f'{view}_ecr']:.2f}\n\n"
+                        f"<pre>{escape(row[f'{view}_prediction'])}</pre>\n\n"
+                    )
+                continue
             for view in views:
                 label = _VIEW_LABELS[view]
                 prediction = escape(row[f"{view}_prediction"])
@@ -381,9 +413,14 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-tokens", type=int, default=MAX_CONTEXT_TOKENS)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--compare-halting", action="store_true",
         help="仅对比正常停机、强制首轮展开和全程忽略停机头，结果目录追加 _halting",
+    )
+    mode.add_argument(
+        "--halting-grid", action="store_true",
+        help="在同一自主展开轨迹上对比停机阈值与展开轮数上限，结果目录追加 _halting_grid",
     )
     add_judge_arguments(parser)
     parser.add_argument("--judge-concurrency", type=int, default=DEFAULT_CONCURRENCY)
@@ -396,7 +433,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
     checkpoint = resolve_checkpoint(args.checkpoint)
     data_path = Path(args.data).expanduser().resolve()
     output_id = args.output_id if args.output_id is not None else default_qa_output_id(data_path)
-    if args.compare_halting:
+    if args.halting_grid:
+        output_id = f"{validate_output_id(output_id)}_halting_grid"
+    elif args.compare_halting:
         output_id = f"{validate_output_id(output_id)}_halting"
     output = run_distributed_evaluation(
         args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate,
