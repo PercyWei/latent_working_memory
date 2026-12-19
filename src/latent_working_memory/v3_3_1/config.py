@@ -10,6 +10,10 @@ from ..v3_1_1.io import write_json
 DEFAULT_MODEL_PATH = "~/models/Qwen3-4B-Instruct-2507"
 STAGES = ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
 QA_LENGTHS = ("original", "4k", "8k", "8k-16k", "16k-32k")
+MULTIHOP_SOURCES = ("musique", "hotpotqa", "2wiki")
+SINGLEHOP_SOURCES = ("squad", "nq")
+QA_SOURCES = MULTIHOP_SOURCES + SINGLEHOP_SOURCES
+_MIXED_QA_FIELDS = ("qa_singlehop_path", "dev_qa_singlehop_path", "qa_source_ratios")
 
 
 def _integer(name, value, minimum=1, maximum=math.inf):
@@ -343,7 +347,7 @@ _DATA_DEFAULTS = {
         stage: {
             **_QA_DATA_DEFAULTS, "qa_gain_path": None, "dev_qa_gain_path": None,
             "max_context_tokens": 32768,
-            **({"qa_length_ratios": None, "qa_no_expand_ratio": None}
+            **({"qa_length_ratios": None, "qa_no_expand_ratio": None, **dict.fromkeys(_MIXED_QA_FIELDS)}
                if stage in {"stage_b", "stage_c"} else {}),
         }
         for stage in ("stage_b", "stage_b_explicit", "stage_c")
@@ -378,15 +382,26 @@ class TrainingDataConfig:
     dev_qa_gain_path: str | None = None
     qa_length_ratios: dict[str, float] | None = None
     qa_no_expand_ratio: float | None = None
+    qa_singlehop_path: str | None = None
+    dev_qa_singlehop_path: str | None = None
+    qa_source_ratios: dict[str, float] | None = None
 
     def __post_init__(self):
         for name in (
             "lm_path", "qa_path", "instruct_path", "dev_lm_path", "dev_qa_path", "dev_instruct_path",
-            "qa_gain_path", "dev_qa_gain_path",
+            "qa_gain_path", "dev_qa_gain_path", "qa_singlehop_path", "dev_qa_singlehop_path",
         ):
             _text(name, getattr(self, name), optional=True)
         if self.dispersion_ratio is not None:
             _number("dispersion_ratio", self.dispersion_ratio, maximum=1)
+        if self.qa_source_ratios is not None:
+            ratios = self.qa_source_ratios
+            if not isinstance(ratios, dict) or ratios.keys() != set(QA_SOURCES):
+                raise ValueError(f"qa_source_ratios requires {QA_SOURCES}")
+            for name, ratio in ratios.items():
+                _number(f"qa_source_ratios.{name}", ratio, maximum=1, positive=True)
+            if not math.isclose(sum(ratios.values()), 1):
+                raise ValueError("qa_source_ratios must sum to one")
         if self.qa_length_ratios is not None:
             ratios = self.qa_length_ratios
             if not isinstance(ratios, dict) or ratios.keys() != set(QA_LENGTHS):
@@ -583,7 +598,7 @@ class OnlineGainObjective:
     loo_temperature: float = 1.0
 
     def __post_init__(self):
-        _choice("halt_supervision", self.halt_supervision, ("online_gain",))
+        _choice("halt_supervision", self.halt_supervision, ("online_gain", "continuous_gain"))
         _validate_mix(self)
         for name in ("route_weight", "halt_weight", "r0_answer_weight", "halt_expand_cost"):
             _number(name, getattr(self, name))
@@ -786,6 +801,10 @@ class TrainingConfig:
     def online_gain(self):
         return isinstance(self.objective, OnlineGainObjective)
 
+    @property
+    def continuous_gain(self):
+        return self.online_gain and self.objective.halt_supervision == "continuous_gain"
+
     def __post_init__(self):
         _validate_groups(self, _TRAINING_GROUPS)
         stage = _OBJECTIVE_STAGES.get(type(self.objective))
@@ -793,6 +812,16 @@ class TrainingConfig:
             raise ValueError("objective must be a stage objective config")
         _validate_scoped_fields(self.data, stage, _DATA_DEFAULTS[stage], _SCOPED_DATA_FIELDS)
         _validate_scoped_fields(self.optimizer, stage, _LR_DEFAULTS[stage], _SCOPED_LR_FIELDS)
+        if self.continuous_gain:
+            if not self.data.qa_path or not self.data.qa_singlehop_path or not self.data.qa_source_ratios:
+                raise ValueError("continuous_gain requires both training QA pools and qa_source_ratios")
+            if self.data.max_train_samples is not None and self.data.max_train_samples < len(QA_SOURCES):
+                raise ValueError("continuous_gain needs at least one training example per QA source")
+            if bool(self.data.dev_qa_singlehop_path) != bool(self.data.dev_qa_path):
+                raise ValueError("continuous_gain validation requires both QA pools")
+            _number("halt_expand_cost", self.objective.halt_expand_cost, positive=True)
+        elif any(getattr(self.data, field) is not None for field in _MIXED_QA_FIELDS):
+            raise ValueError("mixed QA fields require continuous_gain")
         if self.online_gain:
             if self.data.qa_length_ratios is None:
                 raise ValueError("online_gain requires qa_length_ratios")
@@ -860,11 +889,11 @@ def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):
     return payload.copy()
 
 
-def _excluded_training_fields(stage, online_gain):
+def _excluded_training_fields(stage, online_gain, continuous_gain):
     return {
         "run": ("init_checkpoint",) if stage == "stage0" else (),
         "data": (_SCOPED_DATA_FIELDS - _DATA_DEFAULTS[stage].keys()).union(
-            _OFFLINE_GAIN_FIELDS if online_gain else ()
+            _OFFLINE_GAIN_FIELDS if online_gain else (), () if continuous_gain else _MIXED_QA_FIELDS
         ),
         "optimizer": _SCOPED_LR_FIELDS - _LR_DEFAULTS[stage].keys(),
     }
@@ -913,18 +942,18 @@ def config_from_dict(payload) -> ExperimentConfig:
         top["training"], TrainingConfig, "training", required=groups,
         excluded=("dev",) if stage == "stage0" else (),
     )
-    online_gain = (
-        stage in _ONLINE_OBJECTIVES and isinstance(training["objective"], dict)
-        and training["objective"].get("halt_supervision") == "online_gain"
-    )
+    supervision = training["objective"].get("halt_supervision") if isinstance(training["objective"], dict) else None
+    online_gain = stage in _ONLINE_OBJECTIVES and supervision in ("online_gain", "continuous_gain")
     if online_gain:
         groups["objective"] = _ONLINE_OBJECTIVES[stage]
-    excluded = _excluded_training_fields(stage, online_gain)
+    excluded = _excluded_training_fields(stage, online_gain, supervision == "continuous_gain")
     defaults = {
         "data": _DATA_DEFAULTS[stage],
         "optimizer": _LR_DEFAULTS[stage],
         "dev": _DEV_DEFAULTS.get(stage, {}),
     }
+    if online_gain and supervision == "continuous_gain":
+        defaults["objective"] = {"halt_expand_cost": 0.03}
     arrays = {"data": ("length_curriculum",), "swanlab": ("tags",)}
     for name, cls in groups.items():
         section = _config_fields(
@@ -955,7 +984,8 @@ def config_to_dict(config: ExperimentConfig) -> dict:
         del training["dev"]
     if config.stage == "stage_a":
         training["data"]["length_curriculum"] = list(training["data"]["length_curriculum"])
-    for group, names in _excluded_training_fields(config.stage, config.training.online_gain).items():
+    excluded = _excluded_training_fields(config.stage, config.training.online_gain, config.training.continuous_gain)
+    for group, names in excluded.items():
         for name in names:
             del training[group][name]
     return payload

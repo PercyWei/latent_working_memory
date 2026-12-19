@@ -16,7 +16,7 @@ _STOPWORDS = {
 
 
 class BM25:
-    def __init__(self, passages, k1=1.5, b=0.75):
+    def __init__(self, passages, k1=1.5, b=0.75, filter_title_answers=False):
         self.passages = []
         self.texts = []
         self.titles = []
@@ -32,7 +32,7 @@ class BM25:
             terms = f"{title} {body}".split()
             self.titles.append(title)
             self.passages.append(paragraph)
-            self.texts.append(f" {body} ")
+            self.texts.append(f" {title} {body} " if filter_title_answers else f" {body} ")
             lengths.append(len(terms))
             for word, frequency in Counter(terms).items():
                 self.postings[word].append((idx, frequency))

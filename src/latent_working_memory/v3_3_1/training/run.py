@@ -62,8 +62,9 @@ def main(argv=None):
         config = load_config(args.config or "configs/v3_3_1/stage0.json")
         run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
+        variant = "_continuous-gain" if config.training.continuous_gain else ""
         run_id = args.run_id or run.run_id or (
-            f"latent-loop_m{config.model.encoding.num_coarse_tokens}_{config.stage}_{stamp}"
+            f"latent-loop_m{config.model.encoding.num_coarse_tokens}_{config.stage}{variant}_{stamp}"
         )
         inherited = args.init_checkpoint or run.init_checkpoint
         if config.stage != "stage0" and not inherited:

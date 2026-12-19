@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:24:00 Asia/Shanghai
 
-最后修订时间：20261218 02:11:06 Asia/Shanghai
+最后修订时间：20261219 16:13:29 Asia/Shanghai
 
 本文档介绍路线二（`v3.3.1`）的基础数据原则、各训练阶段的数据构造逻辑，以及各阶段训练数据集的数据结构与特征，不涉及底层代码实现。设计动机与训练公式衔接见[训练方案 §4](../../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md#4-训练数据体系与数据构造流程)，原始语料下载指令、目录布局及具体执行命令见[运行指南](../scripts/README.md)，整体模块分工见[包说明](../README.md)。
 
@@ -26,8 +26,13 @@
 * **多跳问答过滤与扩长（`multihop-gold-qa/{train,dev}.jsonl`）**
   * **Step 1：离线去裸答（参数记忆过滤）**：训练集可选开启冻结基座 `Qwen3-4B-Instruct-2507` 无上下文批量零样本贪心过滤，剔除无需上下文即可规范化命中的题（保留二元 `yes`/`no` 题不因盲猜丢弃）；正式评测集 `MuSiQue-dev-ext` 严禁过滤。
   * **Step 2：离线同源扩长（`qa_pool.py`）**：保留 `MuSiQue`、`HotpotQA`、`2WikiMultihopQA`（或无标注问答）的原题段落，干扰池由同源 `Wikipedia`（单段上限放宽至 `≤ 2048` tokens，按标题哈希约半数取紧凑首段、半数连续拼接多段以兼含短段与跨块长段）与同划分其他 QA 的去重原生段落均衡组成，默认按 **1:1（50% BM25 高相关干扰段 + 50% 随机干扰段）** 扩长至 `16K–32K`（高相关候选耗尽时自动回退至随机候选）。高相关干扰段以“问题 + 支撑/桥接实体”检索，答案泄漏过滤仅排除原题已有标题及正文包含非二元最终答案或别名的段落，不再排除支撑实体；磁盘仅保存段落级结构与标注。
-  * **Step 3：训练/推理在线统一渲染与切块**：Stage A 按课程选段，B/C 的多长度输入按打分时的段号拼接纯文本后，送入与推理完全一致的 `[448, 512]` 边界回退切块，再按不含末尾 `\n\n` 的字符区间正交叠反推块级证据与 `E-CoT` 动作。
+  * **训练与推理共用切块规则**。Stage A 按课程选段，B/C 覆盖停机版读取增益旁表的段号，两种在线收益版在采样时确定段号。各阶段拼接纯文本后按 `[448, 512]` 边界回退切块，再按不含末尾 `\n\n` 的字符区间交叠反推块级证据与 `E-CoT` 动作。
   * Gold QA 扩长后由 `split-qa` 划分训练集和在线验证集。切分成功后删除临时输入 `multihop-gold-qa/all.jsonl`，保留 `multihop-gold-qa/preparation.json`。MuSiQue-dev-ext 直接写入 `musique-dev-ext/dev.jsonl`，构造记录保存在 `musique-dev-ext/preparation.json`。
+* **单跳问答（`singlehop-gold-qa/{train,dev}.jsonl`）**仅供连续收益版 B/C 使用。
+  * SQuAD 1.1 采用 train 中答案字符区间与正文一致的题。Natural Questions 采用官方 simplified train，按原始 token 下标取出一个段落型长答案和其内部的唯一短答案，排除无答案、是非题、列表、表格及多段答案。单跳指只有一个标注支撑段，切块后可能对应多个真值块。
+  * 按归一化问题去重，排除已有多跳问题、MuSiQue 正式评估题及其拆解子问题（含代入前跳答案的形式）。排除 MuSiQue 正式评估和多跳内部验证的支撑标题、支撑段正文及预留 Wikipedia 标题。沿用冻结基座的裸答过滤。每个来源默认最多保留 20,000 道题。
+  * 按归一化证据段跨来源分组，整组划入训练或验证。已作多跳训练证据的段落仅可分配给训练。内部验证每个来源至少留 150 题，同段多问可能使数量略多。
+  * 干扰段来自训练侧 Wikipedia，排除单跳支撑标题及标题或正文含非二元答案的段落。BM25 高相关干扰段与随机干扰段各约占一半。先补至 2,048–3,072 词元，打乱所有候选并记录支撑段号，用作 `original`。再追加干扰段至 16K–32K。每题只存一行，各长度档共享该行。构造参数、裸答过滤及各划分数量保存在 `preparation.json`。
 * **证据归因（真值支撑段与 Pure-LOO）**保留带标注数据的真值支撑段与拆解跳序。无标注问答和去标签消融用冻结教师在 `2K–16K` 窗口内执行 `Pure-LOO`。
   * 窗口内至多 16 段时全扫。段落更多时，将上半层注意力在问题位置与答案预测位置的两份段落排名交替合并去重，取前 16 段。两份排名均按段落注意力密度沿位置取最大值，再对最高四分之一的注意力头取均值。
   * 屏蔽单段后，真值答案正文词元的平均对数概率下降超过 0.1 时，该段进入证据集。计算不计 EOS，且仅复用最早被删段之前的教师 KV。单段未达阈值的候选中，按交替排名取前六段做成对屏蔽。联合贡献超过阈值且超过两段单独正贡献之和时，纳入两段。只有找不到证据的样本才丢弃，教师的贪心解码结果不参与判断。
@@ -73,7 +78,12 @@ Stage B 和 C 共用 `multihop-gold-qa` 基础池和以下五档构造规则。�
 
 #### 在线展开收益（Stage B 与 Stage C Dense Hard）
 
-设置 `training.objective.halt_supervision="online_gain"` 后直接读取基础 QA、LM 和通用指令文件。主 QA 占 75%，五档各自洗牌，按累计长度配额采样。各进程推进相同的全局游标，负责实际样本的进程才构造段落顺序。遇到当前长度档不可用的题目时在同档确定性补抽，补抽可能与该档其他抽样重复。验证按来源和可用长度档分层。全程保留原始真值证据，M8 监督剩余证据，M9 的标签由本条轨迹的回答净收益确定。
+两版都直接读取基础 QA、LM 和通用指令文件。主 QA 占 75%。各进程推进相同的全局游标，负责实际样本的进程才构造段落顺序。遇到当前长度档不可用的题目时在同组确定性补抽。全程保留原始真值证据，M8 监督剩余证据，M9 按当前轨迹的净收益监督。
+
+| `halt_supervision` | 主 QA 内部配额 | 抽样与在线验证 |
+| --- | --- | --- |
+| `online_gain` | 全部多跳 | 五档各自洗牌，按累计长度配额抽样。验证按来源和可用长度分层 |
+| `continuous_gain` | MuSiQue、HotpotQA、2Wiki 均分 70%，SQuAD 与 NQ 各 15% | 先按 `qa_source_ratios` 补足累计来源配额，再在该来源内按 `qa_length_ratios` 补足长度配额。25 组独立洗牌。默认验证 140 个多跳、60 个单跳视图，两池内部按来源与可用长度分层 |
 
 零展开正则只使用最多 8K 的 LM 续写（10%）。主 QA 在 R0 和最终状态监督答案。PwC 仅用于原文通用指令（15%）和原文指令验证。输入和损失细节见[在线展开收益](../README.md#stage-b--c-在线展开收益)。
 
@@ -116,6 +126,7 @@ Stage B 和 C 共用 `multihop-gold-qa` 基础池和以下五档构造规则。�
 | :--- | :--- | :--- | :--- | :--- |
 | `lm/{train,dev}.jsonl` | `Stage 0`、`Stage A`、`Stage B`、`Stage B-Explicit`、`Stage C` | 由无标注长文档截取而成，包含两类来源：1）`FineWeb` 占 `70%`（开放域网页，无标题）；2）`Wikipedia` 训练划分占 `30%`（百科词条，带标题） | 1）默认总计 `25,000` 条（按源文档留 `5%` 为 `dev`）；2）两个来源各自数据的长度分布为 `2K–4K` `25%`、`4K–6K` `35%`、`6K–8K` `40%` | `id`、`source`、`split`、`title`（FineWeb 为空）、`paragraphs: list[str]`、`token_count` |
 | `multihop-gold-qa/{train,dev}.jsonl` | Stage A–C（显式分支为 E-Direct） | 对 `MuSiQue-Ans`、`HotpotQA`、`2WikiMultihopQA` 的原生段落添加同源干扰段（`50%` BM25 高相关干扰段 + `50%` 随机干扰段） | 运行指南示例限制每个来源最多 `20,000` 题，合计留 `300` 题为 `dev`。原生段落约 `2K–3K` 词元，扩展后总长为 `16K–32K` 词元，每条额外干扰段最多 `2048` 词元 | `id`、`source`、`split`、`question`、`answer`、`answer_aliases`、`paragraphs: list[{title, text}]`、`native_paragraph_count`、`supporting_indices`、`hop_order`、`token_count`。经 Pure-LOO 归因时包含 `loo_scores`、`loo_pairs` |
+| `singlehop-gold-qa/{train,dev}.jsonl` | Stage B、C 连续收益 | SQuAD 1.1 与 Natural Questions | 短档 2K–3K，完整池 16K–32K | 与多跳池字段相同。`source` 取 `squad` 或 `nq`，`supporting_indices` 与 `hop_order` 均指向同一支撑段 |
 | `<variant>/expand-gain-multilength/{train,dev}.jsonl` | Stage B、C 覆盖停机 | Stage A checkpoint | 每题一行，最多五档 | `index`、`id`、`source`、`lengths`。各档保存 `order`（从 0 开始的段号序列）、`tokens`、`zero_expand_ll`、`gold_expand_ll` 和 `expand_gain` |
 | `<variant>/expand-gain/{train,dev}.jsonl` | 单预算训练、B-Explicit | Stage A checkpoint | 与对应 QA 文件逐行对齐 | `index`（从 0 开始）、`id`（字符串）、`zero_expand_ll`、`gold_expand_ll`、`expand_gain` |
 | `<variant>/ecot/{train,dev}.jsonl` | `Stage B-Explicit`（仅 `E-CoT` 子分支） | 教师动作轨迹校验通过的 QA 样本 | 上下文长度为 `16K–32K` 词元 | 在原 QA 字段上增加 `actions: list[str]`（若干 `<think>...</think><expand>k</expand>` 接末尾 `<answer>...</answer>`，段号 `k` 从 1 起始） |
@@ -135,7 +146,8 @@ Stage B 和 C 共用 `multihop-gold-qa` 基础池和以下五档构造规则。�
 | :--- | :--- | :--- | :--- | :--- |
 | **Stage 0** | `lm/train.jsonl` 的交错 **LM** 续写（监督词元 `80%–85%`）与局部 **AE** 重构（监督词元 `15%–20%`） | 全量随机抽样，无证据标注 | 预热阶段 `≤ 4K`，解冻写入端后 `≤ 8K`。有标题时首段前加 `[<title>]\n`，按统一纯文本回退切块（`[448, 512]` 词元，优先句子或换行边界） | **LM** 交错压缩段和原文段，监督原文段。**AE** 用 ChatML 复述连续 `1–2` 块的原文并监督 EOS（若提供） |
 | **Stage A** | `multihop-gold-qa/train.jsonl` 提供主 QA（`60%`），`lm/train.jsonl` 提供零展开 LM（约 `12.5%`），`instruct/train.jsonl` 提供零展开问答（约 `12.5%`）与通用指令（`15%`） | 主 QA 保留原证据，零展开问答仅抽取含 `context` 的指令并置空证据 | 主 QA 使用 `4K → 16K → 32K` 课程窗口，零展开两路最多 `min(当前档位, 8K)`，通用指令原长直入 | 主 QA 用粗细混合视图作答，零展开两路分别凭粗表示续写与作答，通用指令用无压缩原文作答 |
-| **Stage B / C 在线收益** | 主 QA 75%、LM 续写 10%、原文指令 15% | 主 QA 按五档长度抽样，保留全部证据 | 主 QA 五档，LM 最多 8K | R0 与终轮答案、独立路由与在线停机监督 |
+| **Stage B / C 在线二值收益** | 多跳 QA 75%、LM 续写 10%、原文指令 15% | 主 QA 按五档长度抽样，保留全部证据 | 主 QA 五档，LM 最多 8K | R0 与终轮答案、路由 KL、二值质量净收益停机 |
+| **Stage B / C 在线连续收益** | 多跳 QA 52.5%、单跳 QA 22.5%、LM 续写 10%、原文指令 15% | 各来源独立分配五档长度，保留全部证据 | 主 QA 五档，LM 最多 8K | R0 与终轮答案、路由 KL、连续质量净收益及收齐停机 |
 | **Stage B 覆盖停机** | 主 QA 使用 `multihop-gold-qa`，零展开阅读使用 LM、`instruct_ctx` 或 `no_expand` QA | B.1/B.2 每档均按 85:15 抽样 | 主 QA 五档，零展开最多 8K | 主 QA 逐轮监督答案、路由与停机，零展开正则只监督阅读 |
 | **Stage B-Explicit** | E-Direct 使用 `multihop-gold-qa`，E-CoT 使用 `<variant>/ecot` | 按 B.1/B.2 单预算日程采样 | 主 QA 32K，零展开最多 8K | 监督编号块的显式展开动作及最终答案 |
 | **Stage C 覆盖停机** | 复用 Stage B 的数据与任务配比 | 主 QA 每档按 85:15 抽取两组，`no_expand` 置空证据 | 同 Stage B | 主 QA 联合训练写入与读取，零展开梯度覆盖所有粗块 |

@@ -14,7 +14,7 @@ from latent_working_memory.v3_1_1.io import write_json
 from ..config import config_to_dict
 
 
-def _restore_metrics(path, checkpoint_step):
+def _restore_metrics(path, checkpoint_step, required_key="train/loss"):
     """核对 checkpoint 之前的记录，再原子截去其后的完整或部分行。"""
     with path.open("r+b") as stream:
         for step in range(1, checkpoint_step + 1):
@@ -22,7 +22,7 @@ def _restore_metrics(path, checkpoint_step):
             if not line.endswith(b"\n"):
                 raise ValueError(f"incomplete metrics at checkpoint step {step}")
             row = json.loads(line)
-            if row["step"] != step or "train/loss" not in row:
+            if row["step"] != step or required_key not in row:
                 raise ValueError(f"missing training metrics at step {step}")
         stream.truncate(stream.tell())
         os.fsync(stream.fileno())
@@ -41,9 +41,12 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
     settings = config.training.swanlab
     loop = config.training.loop
     metrics = output_dir / "metrics.jsonl"
+    gains = output_dir / "gain_diagnostics.jsonl"
     gradients = output_dir / "writer_gradients.jsonl"
     if resume_step is not None:
         _restore_metrics(metrics, resume_step)
+        if config.training.continuous_gain:
+            _restore_metrics(gains, resume_step, "train")
         # 梯度诊断仅在指定步追加，恢复时即使关闭诊断也须截去未提交的尾部。
         if gradients.exists():
             with gradients.open("r+b") as stream:
@@ -120,12 +123,17 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
             metrics.open("xb" if resume_step is None else "ab", buffering=0)
         )
 
-        def record(step, values=None, writer_metrics=None):
+        if config.training.continuous_gain:
+            gain_stream = stack.enter_context(gains.open("xb" if resume_step is None else "ab", buffering=0))
+
+        def record(step, values=None, writer_metrics=None, diagnostics=None):
             if writer_metrics is not None:
                 with gradients.open("ab", buffering=0) as output:
                     _append_metrics(output, step, writer_metrics)
             if values is None:
                 return
+            if diagnostics:
+                _append_metrics(gain_stream, step, diagnostics)
             _append_metrics(stream, step, values)
             if run is not None:
                 rng = capture_rng(device)

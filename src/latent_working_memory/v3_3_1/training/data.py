@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import random
 
-from ..config import QA_LENGTHS
+from ..config import MULTIHOP_SOURCES, QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
 from ..model import MemoryCoupledLatentLoopModel
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
@@ -53,6 +53,17 @@ def _select_stratified(records, limit):
     return sorted(selected)
 
 
+def _source_quotas(limit, ratios):
+    """按来源分摊训练样本上限，每个来源至少保留一题。"""
+    target = {s: limit * ratios[s] for s in QA_SOURCES}
+    counts = {s: max(1, math.floor(n)) for s, n in target.items()}
+    while sum(counts.values()) < limit:
+        counts[max(QA_SOURCES, key=lambda s: target[s] - counts[s])] += 1
+    while sum(counts.values()) > limit:
+        counts[max((s for s in QA_SOURCES if counts[s] > 1), key=lambda s: counts[s] - target[s])] -= 1
+    return counts
+
+
 class _Pool:
     """常驻行偏移、分组与段号索引，恢复时校验已选行与展开评分。"""
 
@@ -70,6 +81,11 @@ class _Pool:
             raise ValueError(f"multi-length QA requires a gain sidecar for {self.path}")
         digest = blake2b(digest_size=16)
         stratify = dev and limit is not None
+        mixed = online_config is not None and online_config.training.continuous_gain
+        sources = SINGLEHOP_SOURCES if name == "qa_singlehop" else MULTIHOP_SOURCES
+        if mixed and not dev and limit is not None:
+            # 限量训练也按来源保留样本，不能直接截取按来源拼接的文件头。
+            quotas = _source_quotas(limit, online_config.training.data.qa_source_ratios)
         records = []
         use_gain = name == "qa" and gain_path is not None
         gain_digest = blake2b(digest_size=16) if use_gain else None
@@ -78,10 +94,20 @@ class _Pool:
             (Path(gain_path).expanduser().open("rb") if use_gain else nullcontext()) as gain_stream,
         ):
             for raw_index, line in enumerate(iter(stream.readline, b"")):
-                capped = not stratify and limit is not None and raw_index >= limit
+                capped = not mixed and not stratify and limit is not None and raw_index >= limit
                 if capped and gain_stream is None:
                     break
                 row = json.loads(line)
+                if mixed:
+                    source = row["source"]
+                    if source not in sources:
+                        raise ValueError(f"{self.path}: unexpected QA source {source!r}")
+                    if not dev and limit is not None:
+                        if not any(quotas[s] for s in sources):
+                            break
+                        if not quotas[source]:
+                            continue
+                        quotas[source] -= 1
                 if online_config and dev:
                     # 验证集按来源和长度分层。训练仅索引原始行，在负责该样本的 rank 上构造输入。
                     views = [
@@ -140,6 +166,8 @@ class _Pool:
                     self.ids.add(("instruct", (row.get("context", ""), row["question"], row["answer"])))
                 contextual = name == "instruct" and bool((row.get("context") or "").strip())
                 for group, view in views:
+                    if mixed:
+                        group = source
                     if stratify:
                         records.append((offset, line, source, group, contextual, view))
                     else:
@@ -194,12 +222,21 @@ def load_pools(config, dev=False, tokenizer=None):
     limit = data.max_dev_samples if dev else data.max_train_samples
     prefix = "dev_" if dev else ""
     pools = {}
-    for name in ("lm", "qa", "instruct"):
+    names = ["lm", "qa", "instruct"]
+    if config.training.continuous_gain:
+        names.append("qa_singlehop")
+    for name in names:
         path = getattr(data, f"{prefix}{name}_path")
         if not path:
             continue
-        if name == "qa" and config.training.online_gain:
-            pools[name] = _Pool(path, name, limit, dev, online_config=config, tokenizer=tokenizer)
+        if name in ("qa", "qa_singlehop") and config.training.online_gain:
+            qa_limit = limit
+            if dev and config.training.continuous_gain and limit is not None:
+                single = round(limit * sum(data.qa_source_ratios[k] for k in SINGLEHOP_SOURCES))
+                qa_limit = single if name == "qa_singlehop" else limit - single
+                if not qa_limit:
+                    continue
+            pools[name] = _Pool(path, name, qa_limit, dev, online_config=config, tokenizer=tokenizer)
         elif name == "qa" and config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
             objective = config.training.objective
             pools[name] = _Pool(
@@ -243,9 +280,10 @@ class MixedSampleCursor:
         self.identity.update({f"dev_{k}": p.identity for k, p in self.dev_pools.items()})
         self.order = {}
         for name, pool in self.train_pools.items():
-            if config.training.online_gain and name == "qa":
-                for length in QA_LENGTHS:
-                    self.order[f"qa/{length}"] = list(range(len(pool.offsets)))
+            if config.training.online_gain and name in ("qa", "qa_singlehop"):
+                for source, indices in pool.groups.items():
+                    for length in QA_LENGTHS:
+                        self.order[f"{source}/{length}"] = indices.copy()
             elif pool.views:
                 # 正则只从短上下文取样，独立洗牌，不推进主 QA 的配额和游标。
                 short = [i for i in pool.groups["no_expand"] if pool.views[i][1] <= 8192]
@@ -267,6 +305,10 @@ class MixedSampleCursor:
                 and name == "instruct" and pool.contextual
             ):
                 self.order["instruct_ctx"] = pool.contextual.copy()
+        if config.training.continuous_gain:
+            for source in QA_SOURCES:
+                if f"{source}/original" not in self.order:
+                    raise ValueError(f"empty QA training source: {source}")
         for order in self.order.values():
             self.rng.shuffle(order)
         objective = config.training.objective
@@ -352,14 +394,19 @@ class MixedSampleCursor:
         data = cfg.training.data
         counts = self.qa_counts()
         n = sum(counts.values()) + 1
-        length = max(QA_LENGTHS, key=lambda k: n * data.qa_length_ratios[k] - counts[f"qa/{k}"])
-        key = f"qa/{length}"
+        source = "qa"
+        if cfg.training.continuous_gain:
+            totals = {s: sum(counts[f"{s}/{k}"] for k in QA_LENGTHS) for s in QA_SOURCES}
+            source = max(QA_SOURCES, key=lambda s: n * data.qa_source_ratios[s] - totals[s])
+            n = totals[source] + 1
+        length = max(QA_LENGTHS, key=lambda k: n * data.qa_length_ratios[k] - counts[f"{source}/{k}"])
+        key = f"{source}/{length}"
         index = self._take_index(key)
         self_expand = cfg.stage == "stage_c" and self.rng.random() < cfg.training.objective.self_expand_prob
         if not materialize:
             return None
 
-        pool = self.train_pools["qa"]
+        pool = self.train_pools["qa_singlehop" if source in SINGLEHOP_SOURCES else "qa"]
         row = pool[index]
         orders = qa_length_orders(row, self.tokenizer, cfg, index, length)
         if length not in orders:
@@ -377,6 +424,8 @@ class MixedSampleCursor:
                 raise ValueError(f"no question fits {length} in {pool.path}")
         row["qa_view"] = (length, None, orders[length])
         sample = pack_qa(row, self.tokenizer, cfg, data.max_context_tokens)
+        if cfg.training.continuous_gain:
+            sample["qa_type"] = "singlehop" if source in SINGLEHOP_SOURCES else "multihop"
         if cfg.stage == "stage_c":
             sample["self_expand"] = self_expand
         return sample

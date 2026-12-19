@@ -358,6 +358,9 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         summary["config"]["expansion"] = asdict(config.model.expansion)
     if config.training.online_gain:
         summary["config"]["halt_supervision"] = config.training.objective.halt_supervision
+    if config.training.continuous_gain:
+        summary["config"]["halt_expand_cost"] = config.training.objective.halt_expand_cost
+        summary["config"]["qa_source_ratios"] = config.training.data.qa_source_ratios
     if config.stage == "stage_c":
         summary["config"]["attribution_control"] = config.training.objective.attribution_control
     if args.halting_grid:

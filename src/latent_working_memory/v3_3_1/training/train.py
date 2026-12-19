@@ -175,7 +175,9 @@ def train(
     elif inherited is not None:
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
     if is_primary:
-        if config.training.online_gain:
+        if config.training.continuous_gain:
+            print("[train] continuous_gain: sampling QA by source and length", flush=True)
+        elif config.training.online_gain:
             print("[train] online_gain: QA views sampled by length at training time", flush=True)
         elif counts := cursor.qa_counts():
             print(
@@ -232,6 +234,9 @@ def train(
             prev_phase = model.stage0_phase
             started = time.perf_counter()
             scalars = engine.step(cursor.next_step(engine.world_size, engine.rank))
+            diagnostics = {}
+            if config.training.continuous_gain:
+                diagnostics["train"] = scalars.pop("gain_diagnostics")
             step = engine.completed_steps
             writer_metrics = None
             if writer_grad_every is not None and step % writer_grad_every == 0:
@@ -302,6 +307,8 @@ def train(
                     )
                 dev_started = time.perf_counter()
                 dev_metrics = validate(model, step, cursor.dev_pools)
+                if "gain_diagnostics" in dev_metrics:
+                    diagnostics["dev"] = dev_metrics.pop("gain_diagnostics")
                 dev_elapsed = time.perf_counter() - dev_started
                 values.update(dev_metrics)
                 dev_time_total += dev_elapsed
@@ -326,7 +333,7 @@ def train(
                     )
             with _primary_io(engine) as primary:
                 if primary:
-                    record(step, values, writer_metrics)
+                    record(step, values, writer_metrics, diagnostics)
             if final or step % loop.save_every == 0:
                 ckpt_started = time.perf_counter()
                 checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict())

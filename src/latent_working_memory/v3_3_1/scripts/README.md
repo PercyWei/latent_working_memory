@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261219 14:10:40 Asia/Shanghai
+最后修订时间：20261219 16:13:29 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -17,6 +17,7 @@
 | `prepare_corpus.sh` | `preparation.corpus` | 以 `prepare-sources` 抽样 FineWeb 与 Wikipedia 源数据，以 `prepare-instruct` 生成并切分通用指令数据（`instruct`），以 `split-lm` 和 `split-qa` 切分长文与问答数据 |
 | `prepare_stage0.sh` | `preparation.stage0` | 从原始 Parquet 分片按来源与长度配额构造 Stage 0 语料及独立测试集 |
 | `prepare_qa_pool.sh` | `preparation.qa_pool` | 组装多跳 QA 段落级证据与同源高相关/随机干扰段（可选训练集无上下文裸答过滤），支持构造 MuSiQue 扩长评测集 |
+| `prepare_singlehop.sh` | `preparation.singlehop` | 过滤 SQuAD 与 NQ 训练题，构造连续收益版共用的单跳训练与内部验证池 |
 | `prepare_loo.sh` | `preparation.loo` | 冻结教师短上下文 `Pure-LOO` 离线归因（多卡自动 `torchrun` 分片并合并） |
 | `prepare_expand_gain.sh` | `preparation.expand_gain` | 使用 Stage A checkpoint 做教师强制打分，写出展开增益旁表 |
 | `prepare_ecot.sh` | `preparation.ecot` | 生成并校验显式动作轨迹，供 Stage B-Explicit 的 E-CoT 分支使用 |
@@ -33,7 +34,7 @@
 
 基座模型默认下载到 `~/models/Qwen3-4B-Instruct-2507`。原始下载保存在 `data/raw/`，公共评估集由 [公共 Benchmark 数据准备](../../../../benchmarks/README.md) 统一下载至 `data/raw/` 并在 `data/benchmarks/` 下建立相对软链接。通用清洗结果写入 `data/processed/`，v3.3.1 专用数据写入 `data/v3-3-1/`。
 
-`data/raw/musique/musique_ans_v1.0_dev.jsonl` 的 2,417 题专供正式评估与构造 `MuSiQue-dev-ext`，严禁入训。
+`data/raw/musique/musique_ans_v1.0_dev.jsonl` 的 2,417 题用于正式评估与构造 `MuSiQue-dev-ext`，严禁入训。单跳数据准备仅读取它来排除重叠题与支撑段。
 
 ```text
 data/
@@ -44,6 +45,8 @@ data/
 │   │   ├── musique_ans_v1.0_train.jsonl      # MuSiQue-Ans train
 │   │   └── musique_ans_v1.0_dev.jsonl        # MuSiQue-Ans dev（正式评估与 dev-ext 唯一源文件）
 │   ├── hotpotqa/hotpot_train_v1.json         # HotpotQA train
+│   ├── squad/train-v1.1.json                 # SQuAD 1.1 train
+│   ├── natural-questions/simplified-nq-train.jsonl.gz
 │   ├── 2wikimultihopqa/train.parquet         # 2WikiMultihopQA train
 │   ├── pwc/PwC_train.jsonl                   # PwC 短阅读问答
 │   ├── longmemeval/
@@ -76,6 +79,10 @@ data/
     │   ├── train.jsonl
     │   ├── dev.jsonl
     │   └── preparation.json
+    ├── singlehop-gold-qa/                    # 连续收益版 B/C
+    │   ├── train.jsonl
+    │   ├── dev.jsonl
+    │   └── preparation.json
     ├── musique-dev-ext/
     │   ├── dev.jsonl                         # 正式评测用 MuSiQue-dev-ext（16K–32K）
     │   └── preparation.json
@@ -97,7 +104,10 @@ data/
 | Stage 0（独立 LM 评估） | `data/v3-3-1/lm/test.jsonl` | `3.4（独立 LM 测试集）` |
 | Stage 0（独立 QA 评估） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue 原版与扩长版）` |
 | Stage A（训练与在线验证） | 复用 `lm/{train,dev}.jsonl`，新增 `instruct/{train,dev}.jsonl` 与 `multihop-gold-qa/{train,dev}.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
-| Stage B / B-Explicit / Stage C | 复用 Stage A 数据。B / C 需准备五档增益旁表。E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | `4.3（展开增益与动作轨迹）` |
+| Stage B / C 证据覆盖 | Stage A 数据和五档增益旁表 | 4.3 覆盖停机 |
+| Stage B / C 在线二值收益 | Stage A 数据 | 4.3、4.4 二值收益 |
+| Stage B / C 在线连续收益 | Stage A 数据和 `singlehop-gold-qa/{train,dev}.jsonl` | 3.3 单跳 QA，4.3、4.4 连续收益 |
+| Stage B-Explicit | Stage A 数据和单预算旁表，E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | 4.3 显式动作轨迹 |
 | 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为展开增益打分输入） | `3.3（可选：Pure-LOO）` |
 | Stage A–C 独立正式评估 | `data/v3-3-1/lm/test.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl`、`data/benchmarks/{musique,longmemeval,locomo}/` | `3.4（独立 LM 测试集、公共 Benchmark 与 MuSiQue-dev-ext）` |
 
@@ -202,6 +212,22 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_corpus.sh split-qa \
   --dev-output data/v3-3-1/multihop-gold-qa/dev.jsonl &&
 rm data/v3-3-1/multihop-gold-qa/all.jsonl
 ```
+
+#### 连续收益版 B/C 的单跳 QA
+
+准备好上述多跳池、Wikipedia 素材、冻结基座和第 3.4 节的 MuSiQue 官方 dev 入口后，使用 [SQuAD 1.1](https://rajpurkar.github.io/SQuAD-explorer/) 和 [Natural Questions](https://github.com/google-research-datasets/natural-questions) 的官方训练文件。NQ 需要保留文档和区间标注的 simplified train。已有文件可跳过对应下载。
+
+```bash
+mkdir -p data/raw/squad data/raw/natural-questions
+curl -fL https://rajpurkar.github.io/SQuAD-explorer/dataset/train-v1.1.json \
+  -o data/raw/squad/train-v1.1.json
+curl -fL https://storage.googleapis.com/natural_questions/v1.0-simplified/simplified-nq-train.jsonl.gz \
+  -o data/raw/natural-questions/simplified-nq-train.jsonl.gz
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/prepare_singlehop.sh \
+  --max-per-source 20000 --dev-per-source 150 --filter-batch-size 64 --seed 42
+```
+
+脚本按第 2 节目录读取输入，裸答过滤按可见卡分片。输出为 `singlehop-gold-qa/{train,dev}.jsonl` 和 `preparation.json`，保留多跳池与已有增益旁表。每个来源的上限含内部验证，按证据整组留出。筛选与短档构造见[数据构造说明](../preparation/README.md#2-基础语料与监督信号构造)。
 
 #### 可选（无标注 QA / 去标签消融）：Pure-LOO 离线归因
 
@@ -313,7 +339,23 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 
-#### 在线收益 Stage B
+三套配对配置见[方案选择](../README.md#stage-b--c-方案选择)。两种在线收益训练都直接使用段落池，无需执行 `prepare_expand_gain.sh`。下列四卡示例沿用已分配的物理卡。
+
+#### 连续收益 Stage B
+
+使用第 3.3 节的多跳和单跳池，从 Stage A 的第 1,500 步初始化。四卡各累积 16 个单样本微批，全局 batch 为 64。
+
+```bash
+continuous_b="mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
+CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_GPUS=1,3,5,7 \
+  bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json \
+  --run-id "$continuous_b"
+```
+
+连续收益版 B/C 在 `train/summary.json` 的 `qa_sample_counts` 按来源和长度记录实际抽样次数。`train/gain_diagnostics.jsonl` 保存逐步五档成本诊断及验证步的分组指标，详见[训练目标与指标](../README.md#stage-b--c-在线展开收益)。
+
+#### 二值收益 Stage B
 
 直接使用第 3 节的 `multihop-gold-qa`、`lm` 和 `instruct`，跳过 `prepare_expand_gain.sh`。配置指定从 Stage A 的 `global_step_1500` 初始化。按四卡、每卡微批 1、累积 16 次设计，全局 batch 为 64。示例沿用已分配的四张卡。
 
@@ -379,9 +421,20 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 ### 4.4 Stage C：端到端协同训练
 
-#### 在线收益 Stage C Dense Hard
+#### 连续收益 Stage C Dense Hard
 
-`online_b` 使用第 4.3 节在线收益 Stage B 的实际运行名。C 继承该运行第 1,600 步，使用双卡、每卡微批 1、累积 32 次，全局 batch 为 64。两阶段均可用 `--stop-at-step` 暂停并按第 4.5 节恢复。分项梯度探针 `--writer-grad-every` 仅适用于覆盖停机对照。
+将 `continuous_b` 设为上节连续收益 B 的实际运行名。双卡各累积 32 个单样本微批，全局 batch 为 64。连续收益 B、C 必须配对。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --config configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json \
+  --init-checkpoint "artifacts/v3-3-1/$continuous_b/train/checkpoints/global_step_1600/state.pt" \
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
+```
+
+#### 二值收益 Stage C Dense Hard
+
+`online_b` 使用第 4.3 节二值收益 Stage B 的实际运行名。C 继承该运行第 1,600 步，使用双卡、每卡微批 1、累积 32 次，全局 batch 为 64。两阶段均可用 `--stop-at-step` 暂停并按第 4.5 节恢复。分项梯度探针 `--writer-grad-every` 仅适用于覆盖停机对照。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
@@ -587,7 +640,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_halt
 
 `eval_qa.sh --halting-grid` 复用第 4.7 节的两种 MuSiQue 输入。每题按 M8 的原始选块规则一直展开到上限、读完全部块或无块可选。M9 只记录停机概率。同一轮决策和作答共享上下文 KV，生成的答案不带入下一轮。R0 在第一次展开前使用自主循环的隐状态作答，与常规 `zero_expand` 的输入不同。
 
-新版 Stage B 的 `max_rounds=5` 包含最终作答。默认将阈值 0.05、0.1、0.2、0.3、0.4、0.5 与最多展开 1、2、3、4 轮交叉组合。每题在预算内首次满足 `p_stop >= 阈值` 时作答，否则取预算上限或更早的自然终点。另有 0–4 轮忽略 M9 的对照（`off`），共 29 组。改变 M8 选块规则需要重新推理。
+两种在线收益 Stage B 的 `max_rounds=5` 包含最终作答。默认将阈值 0.05、0.1、0.2、0.3、0.4、0.5 与最多展开 1、2、3、4 轮交叉组合。每题在预算内首次满足 `p_stop >= 阈值` 时作答，否则取预算上限或更早的自然终点。另有 0–4 轮忽略 M9 的对照（`off`），共 29 组。改变 M8 选块规则需要重新推理。
 
 以下命令将 GPU 推理与 Judge 分开运行。诊断目录追加 `_halting_grid`，与常规评估和三策略对照分开。
 

@@ -11,6 +11,7 @@ from latent_working_memory.runtime import capture_rng, restore_rng
 from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
 from ..model import _ACTION
 from ..scoring import score_answer
+from .continuous_gain import gain_diagnostics
 from .data import context_cap, load_pools
 from .samples import (
     continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_span_indices, pack_qa,
@@ -118,6 +119,7 @@ def validate(model, completed_steps, pools=None):
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
     totals = defaultdict(lambda: [0.0, 0])
+    trajectories = []
     state = capture_rng(model.device)
     training = model.training
     stage = cfg.stage
@@ -133,6 +135,17 @@ def validate(model, completed_steps, pools=None):
         totals[key][0] += float(value) * weight
         totals[key][1] += weight
 
+    def add_qa(key, value, weight=1):
+        add(key, value, weight)
+        if not cfg.training.continuous_gain or key not in {
+            "dev/em", "dev/f1", "read/ecr", "halt/avg_rounds", "halt/r0_rate", "halt/r0_quality",
+            "halt/covered_stop_rate", "halt/premature_stop_rate", "halt/unprofitable_expand_rate",
+        }:
+            return
+        metric = key.split("/")[1]
+        for group in (qa_type, sample["qa_length"]):
+            add(f"qa_group/{group}/{metric}", value, weight)
+
     model.eval()
     error = None
     try:
@@ -140,15 +153,23 @@ def validate(model, completed_steps, pools=None):
             for i in range(rank, len(pool.offsets), world):
                 row = pool[i]
                 coarse, memory = None, None
-                if name == "qa":
+                if name in ("qa", "qa_singlehop"):
+                    qa_type = "singlehop" if name == "qa_singlehop" else "multihop"
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
                     is_no_expand = i in pool.no_expand_indices
-                    _, memory = _qa_metrics(model, row, sample, add, is_no_expand=is_no_expand)
+                    _, memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
                     if cfg.training.online_gain:
                         # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
                         sample["self_expand"] = True
                         details = {}
                         add("dev/loss", model(sample, details, memory=memory))
+                        if cfg.training.continuous_gain:
+                            trajectories.append((
+                                qa_type, sample["qa_length"], details["quality"], details.get("covered_stop_rate"),
+                            ))
+                            add_qa("halt/r0_quality", details["r0_quality"])
+                            if "covered_stop_rate" in details:
+                                add_qa("halt/covered_stop_rate", details["covered_stop_rate"])
                         if "gains" in details:
                             gains = details["gains"].tolist()
                             stops = details["stops"].tolist()
@@ -156,9 +177,9 @@ def validate(model, completed_steps, pools=None):
                                 add(f"halt/r{t}_gain", gain)
                                 add(f"halt/r{t}_positive_gain", gain > 0)
                                 if stop:
-                                    add("halt/premature_stop_rate", gain > 0)
+                                    add_qa("halt/premature_stop_rate", gain > 0)
                                 else:
-                                    add("halt/unprofitable_expand_rate", gain <= 0)
+                                    add_qa("halt/unprofitable_expand_rate", gain <= 0)
                         continue
                     b2 = (
                         stage in {"stage_b", "stage_b_explicit"}
@@ -238,6 +259,19 @@ def validate(model, completed_steps, pools=None):
         raise error
 
     result = {name: total / count for name, (total, count) in totals.items()}
+    if cfg.training.continuous_gain:
+        capacity = sum(len(p.offsets) for k, p in pools.items() if k in ("qa", "qa_singlehop"))
+        if capacity:
+            diagnostics = gain_diagnostics(
+                trajectories, capacity, cfg.model.expansion.max_rounds, model.device,
+            )
+            grouped = defaultdict(dict)
+            for key in list(result):
+                if key.startswith("qa_group/"):
+                    _, group, metric = key.split("/")
+                    grouped[group][metric] = result.pop(key)
+            diagnostics["by_group"] = dict(grouped)
+            result["gain_diagnostics"] = diagnostics
     if "ntp" in result:
         ntp_share = cfg.training.objective.ntp_token_share
         result["dev/loss"] = ntp_share * result.pop("ntp") + (1 - ntp_share) * result.pop("ae")

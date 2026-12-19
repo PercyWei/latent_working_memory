@@ -18,6 +18,7 @@ from verl.workers.engine import BaseEngine
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
 from .config import config_from_dict, config_to_dict
+from .training.continuous_gain import gain_diagnostics
 from .training.samples import ntp_span_indices
 
 
@@ -286,9 +287,12 @@ class TrainingEngine(BaseEngine):
         keys = ("loss", "ans_loss", "route_loss", "halt_loss", "reg_loss", "ntp_loss", "ae_loss")
         if training.online_gain:
             keys += ("r0_answer_loss", "r0_gain", "r0_positive_gain", "instruct_loss")
+            if training.continuous_gain:
+                keys += ("r0_quality", "covered_stop_rate")
         elif stage == "stage_c":
             keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
+        trajectories = []
         for sample in self._local_samples(batches):
             assert sample is not None
             if stage in {"stage_b", "stage_b_explicit"} and "self_probability" not in sample:
@@ -307,6 +311,10 @@ class TrainingEngine(BaseEngine):
                     if not forward_only:
                         (weight * loss).backward()
             components["loss"] = loss.detach()
+            if "quality" in components:
+                trajectories.append((
+                    sample["qa_type"], sample["qa_length"], components["quality"], components.get("covered_stop_rate"),
+                ))
             if stage == "stage0":
                 components[f"{sample['kind']}_loss"] = components["loss"]
             for index, key in enumerate(keys):
@@ -325,6 +333,10 @@ class TrainingEngine(BaseEngine):
             if count
         }
         metrics["samples"] = sum(map(len, batches))
+        if training.continuous_gain:
+            metrics["gain_diagnostics"] = gain_diagnostics(
+                trajectories, metrics["samples"], self.config.model.expansion.max_rounds, self.device,
+            )
         if stage == "stage0":
             metrics["stage0_phase"] = self.model.stage0_phase
         if stage == "stage_c" and training.objective.use_soft_gate:
@@ -474,6 +486,8 @@ class TrainingEngine(BaseEngine):
             if self.completed_steps or source not in predecessors[target]:
                 raise ValueError(f"cannot initialize {target} from {source}")
 
+            if target == "stage_c" and saved.training.continuous_gain != self.config.training.continuous_gain:
+                raise ValueError("continuous_gain Stage B and Stage C must be paired")
             if target == "stage_c" and self.config.training.online_gain and not saved.training.online_gain:
                 raise ValueError("online_gain Stage C requires an online_gain Stage B checkpoint")
 

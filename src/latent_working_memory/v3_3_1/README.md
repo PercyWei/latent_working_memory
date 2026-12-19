@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261219 14:10:40 Asia/Shanghai
+最后修订时间：20261219 16:13:29 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -17,14 +17,15 @@
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
 | `training/` | 计划与启动、可恢复混合采样、在线分片验证、写入端梯度诊断、SwanLab 和本地逐步指标。 |
 | `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
-| `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
+| `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_singlehop.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
 
-独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`。专用数据在 `data/v3-3-1/` 下按数据集和划分组织。各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)，目录布局与执行命令见[运行指南](scripts/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，配置模板的示例预算为各阶段 1,000 步。
+独立入口脚本位于 `src/latent_working_memory/v3_3_1/scripts/`。专用数据在 `data/v3-3-1/` 下按数据集和划分组织。各阶段数据逻辑与判定阈值见[数据构造说明](preparation/README.md)，目录布局与执行命令见[运行指南](scripts/README.md)。默认 tokenizer 和基座位于 `~/models/Qwen3-4B-Instruct-2507`，具体步数由各实验配置的 `training.loop.total_steps` 指定。
 
 - **LM** 使用 `lm/{train,dev,test}.jsonl`，构造记录保存在 `lm/preparation-{train,test}.json`。每行含 `id`、`source`、`split`、`paragraphs`、`token_count` 及可选的 `title`。每个会话独占一行，可将会话编号与日期写入 `title`。`prepare_stage0.sh` 默认从原始 Parquet 分片构造 25,000 条文档前缀，FineWeb 占 70%、Wikipedia 占 30%，各来源按 2K–4K、4K–6K、6K–8K 词元分配 25%、35%、40% 的配额。训练和在线验证按文档划分，`split-lm` 成功后删除临时文件 `lm/all.jsonl`。独立测试集另行抽样，排除训练与在线验证的文档，并从预留的 10% Wikipedia 文档中抽取该来源的样本。可用 `--exclude-qa-titles` 从 LM 语料中排除指定 QA 评估集中的 Wikipedia 标题。
 - **QA** 使用 `multihop-gold-qa/{train,dev}.jsonl`，构造记录保存在 `multihop-gold-qa/preparation.json`。`split-qa` 成功后删除临时文件 `multihop-gold-qa/all.jsonl`。样本保存原生段落和额外干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。独立评估数据 `musique-dev-ext/dev.jsonl` 使用按标题预留的 10% Wikipedia 文档扩长，构造记录保存在 `musique-dev-ext/preparation.json`。可重复传入 `--train-pool` 指定 Gold QA 的 `train.jsonl` 和 `dev.jsonl`，从新增干扰段排除两份文件中的段落标题，并核对题目 ID。
+- **单跳 QA** 仅供连续收益版使用。`singlehop-gold-qa/{train,dev}.jsonl` 与多跳池采用相同的段落级格式，两池独立存储，在训练时混合。
 - **通用指令数据** 使用 `instruct/{train,dev}.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。有上下文时将正文保存到 `context`。
 
 无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
@@ -61,17 +62,30 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，覆盖停机配置分别为 0.60、0.25、0.15，在线收益配置分别为 0.75、0.10、0.15。覆盖停机 Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
 
+### Stage B / C 方案选择
+
+下表链接到 CR8 mean-pool 的三套配对配置。每组从同一个 Stage A 出发，B 训练 1,600 步，C 使用本组 B 的权重训练 1,000 步。选择时同时比较 MuSiQue 原版、扩长版的问答质量与 ECR。在线验证集的组成随方案变化，跨方案比较以相同的独立评估集为准。
+
+| 方案 | Stage B | Stage C Dense Hard | 主 QA | M9 停机监督 |
+| --- | --- | --- | --- | --- |
+| 证据覆盖 | [B](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600.json) | [C](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard.json) | 多跳，需五档增益旁表 | 离线分组后按剩余证据决定 |
+| 在线二值收益 | [B](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_online-gain.json) | [C](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_online-gain.json) | 多跳 | `online_gain`，严格命中，成本 0.05 |
+| 在线连续收益 | [B](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json) | [C](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json) | 70% 多跳、30% 单跳 | `continuous_gain`，正确性饱和，成本 0.03，收齐后监督停机 |
+
 ### Stage B / C 在线展开收益
 
-[Stage B 配置](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_online-gain.json)和 [Stage C Dense Hard 配置](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_online-gain.json)显式设置 `training.objective.halt_supervision="online_gain"`。两阶段从基础 QA 池构造五档输入，保留全部证据。主 QA 占 75%，零展开 LM 续写占 10%，原文通用指令占 15%。只有主 QA 进入[在线收益训练循环](training/online_gain.py)。
+两套在线方案由 `training.objective.halt_supervision` 区分。两阶段从基础 QA 池构造五档输入，保留全部证据。主 QA 占 75%，零展开 LM 续写占 10%，原文通用指令占 15%。只有主 QA 进入[在线收益训练循环](training/online_gain.py)。
 
 - **训练轨迹**从仅有粗表示与初始 latent 的 R0 开始。Stage B 按上述日程逐轮选块，Stage C 每题以 0.5 的概率选择自主硬路由，其余走教师轨迹。训练忽略 M9 的预测，到证据收齐、无合法选择或用尽预算时作答。默认最多 5 个状态、4 次展开。推理时 M9 仍按阈值决定是否停止。
-- **回答质量**在每轮决策前缀后追加移位的真值答案，共用一次因果前向。M8、M9 及传给下一轮的状态只读答案之前的位置。所有目标 token（含 EOS）的 argmax 均命中时 `r_t=1`，否则为 0。该信号不回传梯度，也不做别名归一化或 Judge 评分。
+- **回答质量**在每轮决策前缀后追加移位的真值答案，共用一次因果前向。M8、M9 及传给下一轮的状态只读答案之前的位置。所有目标 token（含 EOS）的 argmax 均命中时，两版均取 `r_t=1`。未全部命中时，二值版取 0，[连续版](training/continuous_gain.py)取 `exp(-NLL_sum / L)`，即 L 个目标 token 条件概率的几何平均。质量信号不回传梯度。
 - **M8** 在每次实际展开前，对未覆盖的真值证据计算路由 KL，与 M9 的标签独立。
-- **M9** 对每个有后继的状态计算 `G_t = max_{j>t}(r_j - r_t - halt_expand_cost × (j-t))`，每次展开的默认成本为 0.05。停机目标为 `G_t <= 0`，BCE 乘以 `abs(G_t)` 后按有效决策数取均值。终止轮仅提供回答质量。
+- **M9** 对每个有真实后继的状态计算 `G_t = max_{j>t}(r_j - r_t - c × (j-t))`，其中 `c = halt_expand_cost`。停机目标为 `G_t <= 0`，BCE 乘以 `abs(G_t)` 后按有效决策数取均值。
+- **终止轮 T** 在二值版只提供回答质量。连续版若已收齐证据且还有轮次和合法候选，则假设再展开一次质量不变，取 `G_T = -c`，以相同的加权 BCE 监督停机。直接复用当前状态，无额外展开、路由 KL 或答案前向。预算耗尽或无合法候选时，终轮不监督 M9。
 - **主 QA 损失**为 `NLL_final + r0_answer_weight × NLL_R0 + route_weight × KL + halt_weight × BCE`，路由与停机系数分别为 1.0、0.5。B 的答案 NLL 按 token 求和，R0 系数为 0.1。C 按 token 平均，R0 系数为 0.025，全部粗块直接反传。R0 即终轮时只计算一次 NLL。LM 与通用指令在 B 中沿用原始序列损失，在 C 中分别乘以 0.25。
 
 训练记录 `train/ans_loss`、`train/r0_answer_loss`、`train/r0_gain` 和 `train/r0_positive_gain` 等分项。验证保留正常推理的 EM/F1、ECR、证据块召回率、完整证据覆盖率、`halt/r0_rate_<长度档>` 与平均展开次数。另用自主选块的完整训练轨迹统计各轮净收益及正收益比例。对所有可比较的决策，`halt/premature_stop_rate` 是预测停止中仍有正收益的比例，`halt/unprofitable_expand_rate` 是预测继续中净收益非正的比例。零展开 EM/F1 沿用独立评估的直接粗读方式，与带 latent 的 R0 区分。
+
+连续版另存 `train/gain_diagnostics.jsonl`。每步对同一批真实轨迹按成本 0.01、0.02、0.03、0.05、0.10 统计决策数、净收益均值、分位数、正收益率、正负权重总量，以及按轮次、题型、长度划分的正收益率。仅配置中的成本参与反传。`covered_count` 与 `covered_stop_rate` 单独统计收齐且仍能展开的终点。验证步的 `dev.by_group` 记录单跳、多跳和各长度档的 EM、F1、ECR、展开次数与停机指标。无有效决策的指标留空。
 
 ### Stage B / C 证据覆盖停机
 

@@ -45,6 +45,15 @@ def answer_loss(logits, labels):
     )
 
 
+@torch.no_grad()
+def expansion_gains(quality, cost):
+    """最后一维为轮次，计算真实后继中的最大净收益。"""
+    rounds = torch.arange(quality.size(-1), device=quality.device)
+    utility = quality.float() - cost * rounds
+    best_future = utility[..., 1:].flip(-1).cummax(-1).values.flip(-1)
+    return best_future - utility[..., :-1]
+
+
 def routing_kl(scores, remaining, loo_scores=None, temperature=1.0):
     """单轮 KL(q || p)。已展开块在 scores 中为 -inf，remaining 仅含未覆盖正例。"""
     indices = torch.tensor(list(remaining), dtype=torch.long, device=scores.device)
