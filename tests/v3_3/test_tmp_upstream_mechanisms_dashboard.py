@@ -536,7 +536,7 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
     app = _app(path)
     assert app.sidebar.button(key="view-option:0").label == f"**{dashboard.VIEWS[0]}**"
     section = app.main.container[0]
-    assert section.subheader[0].value == "L0 输入残差流（H）"
+    assert section.subheader[0].value == "词表基准对比"
     assert section.caption[0].value == "本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。"
     assert not section.info
     assert [m.value for m in section.markdown] == [
@@ -763,11 +763,14 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
         ]
 
     _assert_view_outline(app, 0, [
-        "L0 输入残差流（H）", "L0 输入残差流分解（H / RMSNorm(H)） · 纯向量分解",
+        "词表基准对比", "均值与方差分解",
     ])
     assert not data["cohorts"]["answerable"]["l0_entry"]
     captions = _chart_captions(app, extra_captions=2)
-    l0_section, = vector_sections()
+    l0_section = next(
+        card for card in app.main.container
+        if card.subheader and card.subheader[0].value == "均值与方差分解"
+    )
     assert l0_section.expander[0].label == "干扰区（di）L0 明细表"
     assert not l0_section.expander[0].proto.expanded
     l0, = l0_section.dataframe
@@ -802,15 +805,19 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
         assert "区域" not in {item["field"] for item in di_bar["tooltip"]}
     app.main.radio(key="vd_l0_space").set_value("normed")
     app.main.checkbox(key="vd_l0_erank_log").check().run()
+    normed_section = next(
+        card for card in app.main.container
+        if card.subheader and card.subheader[0].value == "均值与方差分解"
+    )
     assert not app.exception and app.dataframe[0].value["mean_norm"].tolist() == [2, 2]
-    assert [m.value for m in vector_sections()[0].markdown] == [
+    assert [m.value for m in normed_section.markdown] == [
         "**L0 归一化输入 H 的全局均值能量比**",
         "**L0 归一化输入 H 的中心化有效秩**",
         "**L0 干扰区归一化输入 H 均值与 text 的余弦相似度**",
         "**L0 干扰区归一化输入 H 的正交偏置信噪比**",
     ]
     assert "l0_hidden.normed.distractor_soft.mean_cos_vs_text" in (
-        json.loads(vector_sections()[0].dataframe[0].proto.columns)["mean_cos_vs_text"]["help"]
+        json.loads(normed_section.dataframe[0].proto.columns)["mean_cos_vs_text"]["help"]
     )
 
     _select_view(app, 1).run()
@@ -918,7 +925,10 @@ def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
     for index in range(3):
         _select_view(app, index).run()
         assert not app.exception and not app.dataframe
-        assert all("· 纯向量分解" not in h.value for h in app.main.subheader)
+        assert all(
+            "· 纯向量分解" not in h.value and h.value != "均值与方差分解"
+            for h in app.main.subheader
+        )
         assert len(app.get("vega_lite_chart")) == (3 if index == 2 else 0)
         assert all("纯向量" not in info.value for info in app.main.info)
 

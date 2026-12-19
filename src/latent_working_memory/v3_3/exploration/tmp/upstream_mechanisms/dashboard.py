@@ -910,7 +910,7 @@ def _vector_ui():
 
 def _l0_entry(group, settings):
     with _section(
-        "L0 输入残差流（H）",
+        "词表基准对比",
         caption="本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。",
     ):
         entries = _selected_l0(group.get("l0_entry", {}), settings)

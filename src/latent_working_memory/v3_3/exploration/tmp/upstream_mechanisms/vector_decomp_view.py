@@ -20,14 +20,14 @@ _PROJECTIONS = {"k": "K（RoPE 前）", "v": "V"}
 _SLOT_TARGETS = {"raw": "L0 原始 H", "normed": "L0 RMSNorm(H)", "k": "逐层 K（RoPE 前）", "v": "逐层 V"}
 _H_LABELS = {"raw": "输入 H", "normed": "归一化输入 H"}
 _P_DEF = "用区域均值向量的平方模除以各位置向量平方模的均值。"
-_P_READ = "越接近 1，区域均值占总能量的比例越高，中心化后的能量占比越低。"
+_P_READ = "越接近 1，各位置向量越被同一个公共方向主导，token 之间携带的个体差异占比越小；越接近 0，个体差异占比越大。"
 _RANK_DEF = "将中心化协方差矩阵的特征值归一化为概率，取其信息熵的指数。"
-_RANK_READ = "有效秩越高，方差越分散。若方差均匀分布在 d 个正交方向上，有效秩为 d。"
+_RANK_READ = "数值越高，去均值后的个体内容分布在越多正交方向上，表达维度越丰富（均匀分布在 d 个方向上时等于 d）；越低，表示个体差异集中在少数方向上。"
 _COS_DEF = "计算 D=all full 与同题 D=all text 在同一区域的均值向量余弦。"
-_COS_READ = "接近 1 表示方向相近，0 表示正交，负值表示夹角大于 90°。"
+_COS_READ = "接近 1 表示公共偏置方向与纯文本接近；接近 0 表示几乎无关（正交）；为负表示方向相反（夹角大于 90°）。"
 _MEAN_COS_READ = "平均余弦越接近 1，方向越一致。均值接近 0 也可能来自正负余弦相抵。"
 _PERP_DEF = "取 full 均值中与 text 均值正交的分量，将其模长除以 full 中心化能量的平方根。"
-_PERP_READ = "虚线为 1，对应正交分量的模长与中心化向量的均方根模长相等。"
+_PERP_READ = "远大于 1 表示偏离纯文本方向的公共偏置远强于 token 自身的内容波动；远小于 1 表示自身内容波动占主导（虚线 1 为两者相等）。"
 _L0_TABLE_HELP = {
     "mean_norm": "L0 干扰区平均 L2 模长 · l0_hidden.{space}.distractor_soft.mean_norm",
     "p_global": "L0 干扰区全局均值能量比 · l0_hidden.{space}.distractor_soft.p_global",
@@ -583,19 +583,20 @@ def _mlp(entries, settings, ui):
         st.dataframe(rows, hide_index=True, width="stretch", column_config=column_config)
 
 
-def _render_section(group, settings, ui, render, title, caption):
+def _render_section(group, settings, ui, render, title, caption, suffix=" · 纯向量分解"):
     entries = ui.selected(group.get("vector_decomp", {}), settings)
     if not entries:
         return
-    with ui.section(f"{title} · 纯向量分解", caption=caption):
+    with ui.section(f"{title}{suffix}", caption=caption):
         render(entries, settings, ui)
 
 
 def render_vector_l0(group, settings, ui):
     _render_section(
-        group, settings, ui, _l0, "L0 输入残差流分解（H / RMSNorm(H)）",
+        group, settings, ui, _l0, "均值与方差分解",
         caption="按系统区（sys）、证据区（ev）、干扰区（di）和问题区（ques）汇总 D=all full 的输入向量。"
                 "与 D=all text 的方向对照仅展示干扰区（di）。",
+        suffix="",
     )
 
 
