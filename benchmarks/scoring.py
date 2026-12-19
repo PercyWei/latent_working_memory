@@ -17,12 +17,14 @@ def score_sample(benchmark, sample, prediction):
         metric = string_match_part if sample.metadata["task"].startswith("qa_") else string_match_all
         return metric([prediction], [sample.references]) / 100
     if benchmark == "locomo":
-        reference = sample.references[0]
-        category = sample.metadata["category"]
-        if category == 3:
-            reference = reference.split(";")[0].strip()
-        return float(f1(prediction, reference) if category == 1 else f1_score(prediction, reference))
+        return score_locomo(prediction, sample.references[0], sample.metadata["category"])
     raise ValueError("benchmark must be ruler or locomo")
+
+
+def score_locomo(prediction, reference, category):
+    if category == 3:
+        reference = reference.split(";")[0].strip()
+    return float(f1(prediction, reference) if category == 1 else f1_score(prediction, reference))
 
 
 def summarize_scores(benchmark, records):

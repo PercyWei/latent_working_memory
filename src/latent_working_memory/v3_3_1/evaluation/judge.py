@@ -16,12 +16,13 @@ from .halting_grid import print_grid, round_views, summarize_grid
 
 
 VIEW_ORDER = ("zero_expand", "gold_expand", "adaptive_expand")
-JUDGE_BENCHMARK = "musique"
 
 
 def _question_views(config, detail):
     if config["task"] == "qa_halting_grid":
         return round_views(len(detail["expansions"]) + 1)
+    if "evidence_sets" in detail and not detail["evidence_sets"]:
+        return [view for view in config["views"] if view != "gold_expand"]
     return config["views"]
 
 
@@ -76,10 +77,13 @@ def _cached_judgments(directories, config):
 
 
 def _summarize(rows, views, compare_halting):
-    summary = {
-        "samples": len(rows),
-        **{f"{view}_judge_acc": sum(row[f"{view}_judge_correct"] for row in rows) / len(rows) for view in views},
-    }
+    summary = {"samples": len(rows)}
+    for view in views:
+        key = f"{view}_judge_correct"
+        scores = [row[key] for row in rows if key in row]
+        summary[f"{view}_judge_acc"] = sum(scores) / len(scores) if scores else None
+        if view == "gold_expand" and "group" in rows[0]:
+            summary["gold_expand_samples"] = len(scores)
     if compare_halting:
         for view in views:
             if view == "adaptive_expand":
@@ -142,9 +146,10 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
             views = VIEW_ORDER[:2]
         else:
             views = VIEW_ORDER[:1]
-        system_prompt = judge_system_prompt(JUDGE_BENCHMARK)
+        benchmark = summary.get("benchmark", "musique")
+        system_prompt = judge_system_prompt(benchmark)
         config = {
-            "task": summary["task"], "benchmark": JUDGE_BENCHMARK, "views": list(views),
+            "task": summary["task"], "benchmark": benchmark, "views": list(views),
             "model": JUDGE_MODEL, **JUDGE_OPTIONS, "system_prompt": system_prompt,
             "details_sha256": details_sha256,
         }
@@ -186,10 +191,17 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
             for view in _question_views(config, detail):
                 prediction = detail[f"{view}_prediction"]
                 if prediction not in judgments:
-                    judgments[prediction] = judge_answer(JUDGE_BENCHMARK, {
-                        "question_id": detail["id"], "question": detail["question"],
-                        "references": detail["references"], "predicted_answer": prediction,
-                    }, system_prompt)
+                    if benchmark == "locomo":
+                        item = {
+                            "id": detail["id"], "references": detail["references"], "prediction": prediction,
+                            "metadata": {"question": detail["question"], "category_name": detail["group"]},
+                        }
+                    else:
+                        item = {
+                            "question_id": detail["id"], "question": detail["question"],
+                            "references": detail["references"], "predicted_answer": prediction,
+                        }
+                    judgments[prediction] = judge_answer(benchmark, item, system_prompt)
                 judgment = judgments[prediction]
                 row[f"{view}_judge_correct"] = judgment["correct"]
                 row[f"{view}_judge_reason"] = judgment["reason"]
@@ -205,7 +217,8 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
             print_grid(result["overall"])
         else:
             summarize = partial(_summarize, views=views, compare_halting=compare_halting)
-            result = {**config, **summarize_qa_groups(rows.values(), summarize)}
+            graded = [{**detail, **rows[i]} for i, detail in enumerate(details)]
+            result = {**config, **summarize_qa_groups(graded, summarize)}
         write_json(summary_path, result)
         if compare_halting:
             _print_halting_comparison(summary["overall"], result["overall"], views)
@@ -232,7 +245,10 @@ def main(argv=None) -> Path:
     if summary["task"] == "qa":
         overall = summary["overall"]
         for view in summary["views"]:
-            print(f"{view} Judge Accuracy {overall[f'{view}_judge_acc']:.2%} ({overall['samples']} questions)", flush=True)
+            score = overall[f"{view}_judge_acc"]
+            if score is not None:
+                count = overall.get(f"{view}_samples", overall["samples"])
+                print(f"{view} Judge Accuracy {score:.2%} ({count} questions)", flush=True)
     return directory / "judge_summary.json"
 
 

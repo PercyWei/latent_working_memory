@@ -18,13 +18,31 @@ def round_views(count):
     return tuple(f"round_{r}" for r in range(count))
 
 
+def round_statistics(stops, budget, ignore_rounds=0):
+    """仅主动停机或成功继续的轮次存在可采纳的 M9 决策。终止分布包含所有原因。"""
+    counts = Counter(stops)
+    remaining = len(stops)
+    rows = []
+    for r in range(budget + 1):
+        ended = sum(n for (t, _), n in counts.items() if t == r)
+        remaining -= ended
+        halted = counts[r, "m9"]
+        decisions = remaining + halted if ignore_rounds <= r < budget else 0
+        rows.append({
+            "round": r, "decisions": decisions, "m9_stops": halted,
+            "halt_rate": halted / decisions if decisions else None,
+            "stops": ended, "stop_fraction": ended / len(stops),
+        })
+    return rows
+
+
 def _stop(row, threshold, budget):
-    # 每轮先检查硬上限，再采纳 M9，最后尝试选块。无块可选的末轮也可能有 M9 读数。
+    # 只有完整轨迹中实际能够继续展开的状态才允许 M9 主动停机。
+    end = len(row["expansions"])
     if threshold is not None:
-        for r, prob in enumerate(row["halt_probs"][:budget]):
+        for r, prob in enumerate(row["halt_probs"][:min(end, budget)]):
             if prob >= threshold:
                 return r, "m9"
-    end = len(row["expansions"])
     if end < budget or (end == budget and row["stop_reason"] == "all_expanded"):
         return end, row["stop_reason"]
     return budget, "round_limit"
@@ -52,7 +70,7 @@ def summarize_grid(details, summary, judgments=None, thresholds=None):
             result = {
                 "threshold": threshold, "budget": budget,
                 "avg_rounds": sum(rounds) / len(rows),
-                "first_halt_rate": stops.count((0, "m9")) / len(rows),
+                "by_round": round_statistics(stops, budget, budget if threshold is None else 0),
                 "budget_reached_rate": rounds.count(budget) / len(rows),
                 "stop_counts": reasons,
                 **{key: mean(selected, key) for key in ("em", "f1", "ecr", "evidence_recall", "all_evidence_recall")},
@@ -91,17 +109,18 @@ def summarize_grid(details, summary, judgments=None, thresholds=None):
 
 def print_grid(overall):
     print(f"n={overall['samples']}  off = ignore M9")
-    print("cap     M9   Judge      EM      F1    ECR  rounds  chunks  R0 halt  at cap  gains/losses")
+    print("cap     M9   Judge      EM      F1    ECR  rounds  chunks   at cap  gains/losses  halt R0…")
     for row in overall["policies"]:
         threshold = "off" if row["threshold"] is None else f"{row['threshold']:g}"
         judge = changes = "-"
         if "judge_acc" in row:
             judge = f"{row['judge_acc']:.2%}"
             changes = f"+{row['judge_gains']}/-{row['judge_losses']}"
+        rates = " ".join("-" if r["halt_rate"] is None else f"{r['halt_rate']:.1%}" for r in row["by_round"][:-1])
         print(
             f"{row['budget']:3} {threshold:>6} {judge:>7} {row['em']:7.2%} {row['f1']:7.2%} "
             f"{row['ecr']:6.2f} {row['avg_rounds']:7.2f} {row['avg_expanded_chunks']:7.2f} "
-            f"{row['first_halt_rate']:8.2%} {row['budget_reached_rate']:7.2%}  {changes}"
+            f"{row['budget_reached_rate']:7.2%}  {changes}  {rates}"
         )
 
 

@@ -989,11 +989,12 @@ def interactive_bar_chart_spec(
     legend_max_cols: int = 4,
     legend_min_cols: int = 1,
     description: str | None = None,
+    stacked: bool = False,
     legend_groups: Sequence[Sequence[str]] | None = None,
     legend_group_titles: Sequence[str] | None = None,
     legend_display_labels: Mapping[str, str] | None = None,
 ) -> dict:
-    """生成带响应式图例的分组柱状图，支持悬停凸显、单击显隐与图钉锁定。"""
+    """生成带响应式图例的分组或堆叠柱状图，支持悬停凸显、单击显隐与图钉锁定。"""
     if not colors:
         raise ValueError("colors must be non-empty")
 
@@ -1019,12 +1020,15 @@ def interactive_bar_chart_spec(
     opacity = _series_opacity_expr(series_field, dim_opacity)
     visible_series = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
     bar_encoding = {
-        "x": grouped_bar_x_encoding(x),
-        "xOffset": x_offset,
-        "y": y,
+        "x": x if stacked else grouped_bar_x_encoding(x),
+        "y": {**y, "stack": "zero"} if stacked else y,
         "color": color_enc,
         "opacity": opacity,
     }
+    if stacked:
+        bar_encoding["order"] = {"field": series_field, "type": "nominal", "sort": "ascending"}
+    else:
+        bar_encoding["xOffset"] = x_offset
     if tooltip is not None:
         bar_encoding["tooltip"] = tooltip
     bar_layer = {
@@ -1033,7 +1037,7 @@ def interactive_bar_chart_spec(
         "encoding": bar_encoding,
     }
     plot_layers = [*(reference_rule_layer("y", value) for value in y_references), bar_layer]
-    if (y_field := y.get("field")) is not None:
+    if not stacked and (y_field := y.get("field")) is not None:
         plot_layers.extend(
             zero_bar_indicator_layers(
                 x, x_offset, y_field, color_enc,

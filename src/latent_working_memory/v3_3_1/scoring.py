@@ -1,4 +1,4 @@
-"""MuSiQue 的多参考答案评分与分组统计。"""
+"""MuSiQue 的多参考答案评分与独立 QA 评估的公共分组。"""
 
 from collections import Counter, defaultdict
 import re
@@ -29,9 +29,12 @@ def summarize_qa_groups(rows, summarize):
     """各评分方式共用题目划分。MuSiQue 的跳数来自原题 ID，和分块后的证据数量无关。"""
     by_source = defaultdict(list)
     by_hops = defaultdict(list)
+    by_group = defaultdict(list)
     for row in rows:
         by_source[row["source"]].append(row)
-        if match := re.match(r"^([234])hop", str(row["id"])):
+        if "group" in row:
+            by_group[row["group"]].append(row)
+        elif match := re.match(r"^([234])hop", str(row["id"])):
             by_hops[match[1]].append(row)
     result = {
         "overall": summarize(rows),
@@ -39,4 +42,9 @@ def summarize_qa_groups(rows, summarize):
     }
     if sum(map(len, by_hops.values())) == len(rows):
         result["by_hops"] = {hops: summarize(group) for hops, group in sorted(by_hops.items())}
+    if by_group:
+        result["by_group"] = {label: summarize(group) for label, group in sorted(by_group.items())}
+        paired = [row for row in rows if "gold_expand_prediction" in row]
+        if 0 < len(paired) < len(rows):
+            result["on_gold"] = summarize_qa_groups(paired, summarize)
     return result

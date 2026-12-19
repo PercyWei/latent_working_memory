@@ -1048,7 +1048,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 if collect_rounds:
                     answers[i].append((decoded[row], self._ecr(memories[i], expanded[i])))
                 elif r >= ignore_halt_rounds and stopped[row]:
-                    stop_reasons[i] = "m9"
+                    # 已受硬预算限制时没有真实选择，即使 M9 也预测停机，仍按被迫终止计。
+                    possible = any(
+                        self._permitted(memories[i], expanded[i], j)
+                        for j in range(len(memories[i].token_ids))
+                    )
+                    stop_reasons[i] = "m9" if possible else "no_selection"
                     continue
                 added = self._select(memories[i], expanded[i], scores[row])
                 if not added:

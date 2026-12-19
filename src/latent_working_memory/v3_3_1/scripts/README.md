@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261219 16:13:29 Asia/Shanghai
+最后修订时间：20261220 01:35:12 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -52,13 +52,15 @@ data/
 │   ├── longmemeval/
 │   │   ├── longmemeval_s_cleaned.json        # LongMemEval-S
 │   │   └── longmemeval_oracle.json           # LongMemEval-Oracle
-│   └── locomo/locomo10.json                  # LoCoMo 原始 JSON
+│   ├── locomo/locomo10.json                  # LoCoMo 原始 JSON
+│   └── qasper/qasper-test-v0.3.json          # QASPER test
 ├── benchmarks/                               # 公共 benchmark 评估入口
 │   ├── musique/musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
 │   ├── longmemeval/
 │   │   ├── longmemeval_s_cleaned.json -> ../../raw/longmemeval/longmemeval_s_cleaned.json
 │   │   └── longmemeval_oracle.json -> ../../raw/longmemeval/longmemeval_oracle.json
-│   └── locomo/locomo10.json -> ../../raw/locomo/locomo10.json
+│   ├── locomo/locomo10.json -> ../../raw/locomo/locomo10.json
+│   └── qasper/qasper-test-v0.3.json -> ../../raw/qasper/qasper-test-v0.3.json
 ├── processed/                               # 通用清洗结果
 │   ├── hotpotqa/train.jsonl
 │   └── 2wikimultihopqa/train.jsonl
@@ -102,14 +104,13 @@ data/
 | :--- | :--- | :--- |
 | Stage 0（训练与在线验证） | `data/v3-3-1/lm/{train,dev}.jsonl` | `3.1（基座 + Stage 0 语料）→ 3.3（Stage 0）` |
 | Stage 0（独立 LM 评估） | `data/v3-3-1/lm/test.jsonl` | `3.4（独立 LM 测试集）` |
-| Stage 0（独立 QA 评估） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl` | `3.4（MuSiQue 原版与扩长版）` |
+| Stage 0、A、B、C 独立 QA 评估 | `data/benchmarks/{musique,locomo,qasper}/`、`data/v3-3-1/musique-dev-ext/dev.jsonl` | 3.4 公共评估集与 MuSiQue 扩长版 |
 | Stage A（训练与在线验证） | 复用 `lm/{train,dev}.jsonl`，新增 `instruct/{train,dev}.jsonl` 与 `multihop-gold-qa/{train,dev}.jsonl` | `3.1（Stage A–C 语料）→ 3.2（源数据 + 通用指令 + QA 清洗）→ 3.3（Stage A–C）` |
 | Stage B / C 证据覆盖 | Stage A 数据和五档增益旁表 | 4.3 覆盖停机 |
 | Stage B / C 在线二值收益 | Stage A 数据 | 4.3、4.4 二值收益 |
 | Stage B / C 在线连续收益 | Stage A 数据和 `singlehop-gold-qa/{train,dev}.jsonl` | 3.3 单跳 QA，4.3、4.4 连续收益 |
 | Stage B-Explicit | Stage A 数据和单预算旁表，E-CoT 分支使用 `<variant>/ecot/{train,dev}.jsonl` | 4.3 显式动作轨迹 |
 | 无标注 / 去标签消融（可选） | `artifacts/v3-3-1/preparation/loo.jsonl`（替代 `multihop-gold-qa/train.jsonl` 作为展开增益打分输入） | `3.3（可选：Pure-LOO）` |
-| Stage A–C 独立正式评估 | `data/v3-3-1/lm/test.jsonl`、`data/v3-3-1/musique-dev-ext/dev.jsonl`、`data/benchmarks/{musique,longmemeval,locomo}/` | `3.4（独立 LM 测试集、公共 Benchmark 与 MuSiQue-dev-ext）` |
 
 ### 3.1 下载基座模型与训练原始语料
 
@@ -252,12 +253,12 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_stage0.sh --test \
   --output-dir data/v3-3-1/lm
 ```
 
-#### Stage A–C：公共 Benchmark 评估集
+#### 独立 QA 公共评估集
 
-下载主评测集 `musique`（2,417 道 dev 题，同时作为 `MuSiQue-dev-ext` 源文件）、`longmemeval`（S / Oracle）与 `locomo` 至 `data/raw/`，并在 `data/benchmarks/` 下建立相对软链接：
+下载主评测集 `musique`（2,417 道 dev 题，同时作为 `MuSiQue-dev-ext` 源文件）、`locomo` 和 `qasper`（test）至 `data/raw/`，并在 `data/benchmarks/` 下建立相对软链接。
 
 ```bash
-for name in musique longmemeval locomo; do
+for name in musique locomo qasper; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$name"
 done
 ```
@@ -307,13 +308,17 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.s
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。QA 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。MuSiQue 原版 `musique_ans_v1.0_dev.jsonl` 的默认 `output-id` 为 `musique_dev`。其他 QA 数据默认取去掉扩展名的文件名。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。MuSiQue 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。MuSiQue 原版 `musique_ans_v1.0_dev.jsonl` 的默认 `output-id` 为 `musique_dev`。LoCoMo 和 QASPER 分别写入 `locomo` 和 `qasper_test`。其余 JSONL 数据默认取去掉扩展名的文件名。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
 本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
-扫描默认根目录时，看板也会读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下的[同题 Full Context 基线](../../full_context/README.md#4-musique-ans)。原版（`official`）对应 `musique_dev`，扩长版（`v331-ext`）对应 `musique-dev-ext`。看板按评估配置识别 seed 42、生成上限为 32 或 128 tokens 的结果。两档默认全选，图例在 Stage 0 前共用一行，32 用浅灰、128 用深灰。全文 ECR 为 1×，多 checkpoint 趋势图中以水平线显示，逐题区并排展示两档回答和 Judge 判定。
+扫描默认根目录时，看板同时读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Full Context 基线](../../full_context/README.md)。MuSiQue 原版（`official`）与扩长版（`v331-ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
+
+LoCoMo 和 QASPER 的全量范围展示零展开、自主展开和全文质量。切换到“有效证据”后，全部模式在同一批题上比较，并加入真值展开。请同步各运行的 `details.jsonl`，以及评分后的 `judge_summary.json` 和 `judge_details.jsonl`。看板按题号、题面和参考答案核对选中的运行，并用基线逐题分数重新汇总。样例区可查看每题可用的全部模式。
+
+看板按问答质量、压缩与展开效率、停机行为、证据检索组织图表，缺少有效数值的图表自动省略。每轮主动停机率用折线图展示，悬停可查看分子与分母。最终停机分布使用堆叠柱状图。汇总表列出跳数或题型分组和有效证据题数。只有包含逐轮决策信息的评估才有主动停机率，单靠展开次数无法还原停机原因。
 
 指定其他路径时，可通过同一 `--input` 同时传入训练 run 和基线结果目录。同一评估集的每档生成上限只选一份结果。
 
@@ -547,7 +552,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 - `prepare_expand_gain.sh` 接受 Stage A 的 `--checkpoint`（`state.pt` 或所在目录），`--multi-length` 启用五档打分，与单预算 `--max-tokens`（默认 32768）互斥。每进程默认 `--batch-size 8`。
 - `prepare_ecot.sh` 的 `--checkpoint` 接受基座模型目录或用于定位基座的 checkpoint。默认 `--min-tokens 4096`、`--max-tokens 16384`、`--max-rounds 5`（含最终作答）。
 - `eval_lm.sh` 的 `--data` 默认为 `data/v3-3-1/lm/test.jsonl`，`--split` 选择 `train`、`dev` 或 `test`，`--max-tokens 8192` 限制上下文预算，`--num-ae-gen 40` 设置 AE 样例数（`0` 关闭生成）。切换划分时通过 `--data` 指定相应文件。
-- `eval_qa.sh` 必须提供 `--data`，`--max-tokens 32768` 限制上下文预算，`--max-new-tokens 32` 限制每题生成的答案长度。
+- `eval_qa.sh` 通过 `--benchmark` 选择 `musique`（默认）、`locomo` 或 `qasper`。`--data` 可指定输入文件，`--max-tokens` 默认 32,768，`--max-new-tokens` 可覆盖各任务的默认生成上限。
 - 两个评估脚本都必填 `--checkpoint`，可用 `--max-samples` 限制样本数。`--batch-size` 设置每个进程的评估批大小，默认为 `8`，最小为 `1`。默认使用 `--device cuda`。输出控制使用 `--output-id`、`--output-root` 和 `--overwrite`。
 - `dashboard.sh` 的 `--input` 接受一个或多个目录，也可重复指定。可传产物根目录、训练 run 目录、`eval/global_step_<N>` 目录或直接包含 `summary.json` 的评估结果目录。省略时扫描 `artifacts/v3-3-1`。
 
@@ -563,28 +568,45 @@ Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时�
 | `gold_expand` | 一次性展开全部标注证据块，作为阅读能力对照 |
 | `adaptive_expand` | 从空集起步，基于问题、上下文和 latent 状态自主选块、停机、作答。推理时不提供真值证据索引和参考答案 |
 
-- **原版 `musique_dev`** 采用[公共 MuSiQue 协议](../../../../benchmarks/musique/README.md#评估约定)，全部候选按官方顺序拼接，分块前不筛选、不重排。超出正文预算时直接报错。分块完成后才映射真值证据，用于真值展开和指标计算。
-- **扩长版 `musique-dev-ext`** 保留支撑段优先的选段和证据分散策略，按配置种子加题目原始序号确定段落排列。
+#### 数据与评分
 
-训练暂停或结束后，可对该运行的 checkpoint 启动独立评估。以下示例对 Stage C 的两组第 800 步 checkpoint 分别评估 MuSiQue 原版与扩长版，每版 2,417 题。上下文预算为 32,768 token，答案最多生成 32 个 token。`--batch-size` 按单卡计，长上下文需要为原文块和批内最长混合视图的 KV 预留显存。
+| 结果目录 | 输入与范围 | 默认生成上限 | 任务评分 |
+| --- | --- | ---: | --- |
+| `musique_dev` | [MuSiQue-Ans v1.0 dev](../../../../benchmarks/musique/README.md)，2,417 题 | 32 | EM、F1 |
+| `musique-dev-ext` | 同一批题的 16K–32K 扩长版 | 32 | EM、F1 |
+| `locomo` | [LoCoMo](../../../../benchmarks/locomo/README.md) 全部 10 段对话，类别 1–4，共 1,540 题 | 50 | 官方 F1 |
+| `qasper_test` | [QASPER v0.3 test](../../../../benchmarks/qasper/README.md)，416 篇论文、1,451 题 | 128 | 官方 Answer F1 |
+
+默认输入来自 `data/benchmarks/` 下的 `musique/musique_ans_v1.0_dev.jsonl`、`locomo/locomo10.json` 和 `qasper/qasper-test-v0.3.json`。扩长版通过 `--data` 指定。以下命令对同一个 checkpoint 分别启动四套独立评估，每卡每批 8 题。
 
 ```bash
-for control in dense dense-hard; do
-  run="artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-${control}_sft_20261214"
-  for data in data/benchmarks/musique/musique_ans_v1.0_dev.jsonl data/v3-3-1/musique-dev-ext/dev.jsonl; do
-    CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.sh \
-      --checkpoint "$run/train/checkpoints/global_step_800" --data "$data" --batch-size 8
-  done
+run=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219
+checkpoint="$run/train/checkpoints/global_step_1600"
+scripts=src/latent_working_memory/v3_3_1/scripts
+for benchmark in musique locomo qasper; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_qa.sh" \
+    --checkpoint "$checkpoint" --benchmark "$benchmark" --batch-size 8
 done
+CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_qa.sh" \
+  --checkpoint "$checkpoint" --data data/v3-3-1/musique-dev-ext/dev.jsonl --batch-size 8
 ```
 
-结果分别写入各运行的 `eval/global_step_800/{musique_dev,musique-dev-ext}/`。Stage C 的 `summary.json` 在 `config.attribution_control` 中记录训练设置，Dense Soft 为 `dense`，Dense Hard 为 `dense_hard`。评估 Stage B 时将 `--checkpoint` 指向对应运行的 `train/checkpoints/global_step_1600`，其余参数相同。
+MuSiQue 原版保留官方候选段落及其顺序。扩长版沿用支撑段优先选段和证据分散策略，按配置种子加原始行号确定段落排列。两版均按原题 ID 分 2、3、4 跳统计。
 
-每批结果写入 `details.rank<N>.jsonl`。全部进程完成后，按输入顺序合并为 `details.jsonl`。其中 `evidence_chunks` 为真值块，`adaptive_expand_expansions` 按轮记录新增块号，从 0 编号，空数组表示零轮作答。汇总按总体、来源和 MuSiQue 题目 ID 的 2/3/4 跳分组。看板把三种回答并列展示，分跳与路由诊断共用一张表。
+LoCoMo 和 QASPER 复用公共评估的聊天模板、系统提示和题面。按整段对话或整篇论文分卡，同一正文只分块和编码一次，Stage A 起跨题共享粗块 KV。每题从独立状态开始。正文超出预算时报错，不截断或按标注重排。
 
-- 各模式报告 EM、F1、Confidence、Margin、Judge Accuracy 和有效压缩率 ECR。ECR 按最终混合视图计算，计入系统提示与实际使用的边界。零轮自主作答保留 latent 前缀，与直接零展开的输入不同。
-- 自主展开按逐题所选块并集与标注证据块的交集计算召回率、精确率和全部覆盖率，再对题目取平均。无证据标注时跳过两项召回统计，未展开时跳过精确率统计。平均展开轮数、平均展开块数、零轮率与达上限率均以全部题目为分母。最后一次决策必须作答，实际展开上限为 `max_rounds - 1`。
-- Judge 默认开启，同题相同预测只评分一次。若需将 GPU 推理和评分分开调度，推理加 `--no-llm-as-judge`，完成后执行 `bash src/latent_working_memory/v3_3_1/scripts/eval_qa_judge.sh --run-dir <结果目录>`。中断续评时加 `--resume`。同步到本地看板时一并复制 `judge_summary.json` 和 `judge_details.jsonl`。
+- LoCoMo 保留日期、说话人、发言和已有图片描述。按多跳、时间、开放域和单跳分组。每条证据发言 ID 都必须唯一匹配，时间题同时定位相关场次的日期。按原始标注可定位 1,527 题。
+- QASPER 仅按 `full_text` 原序拼接章节名和非空段落，保留涉及图表与不可回答的题目。每个预测取全部参考答案中的最高 F1，按原序首个最高分标注记录 `<模式>_answer_type`，按此类型汇总的 F1 见 `<模式>_by_answer_type` 和看板的“QASPER 官方答案类型”。跨模式对照按标注是否一致可答分组，`answerable`、`mixed`、`unanswerable` 分别为 1,208、164、79 题。
+- QASPER 对每份可回答标注独立匹配，将段落内部换行替换为空格并去除首尾空白。整组证据须非空且每段均能唯一匹配正文段落。按标注顺序选择第一组有效证据作真值展开，保留其余有效组用于检索评分。共 1,221 题符合条件。
+
+#### 统一指标与产物
+
+每批写入 `details.rank<N>.jsonl`。所有进程结束后按原序合并为 `details.jsonl`，同时写出 `summary.json` 和 `qualitative.md`。`evidence_sets` 保存所有有效块集合，`evidence_chunks` 为真值展开采用的集合。块号从 0 开始，取与证据字符区间重叠的全部块。同一块只展开一次。无有效标注时跳过真值展开及对应 Judge，零展开和自主展开仍照常评分。
+
+- **质量与效率**。各模式报告任务分数、Confidence、Margin 和最终 ECR。自主与真值展开报告平均展开块数，自主展开另报平均展开轮数。零轮自主作答仍含 latent 前缀。各模式以实际评分题数为分母，`on_gold` 在仅部分题目有证据时保存同题对照。
+- **停机**。逐题记录 `adaptive_expand_expansions`、`adaptive_expand_halt_probs` 和 `adaptive_expand_stop_reason`。汇总 `adaptive_expand_by_round` 的 `halt_rate` 为本轮 `m9_stops / decisions`，分母仅含可继续且 M9 决策生效的题。`stop_fraction` 为本轮结束题数 `stops` 除以全部题数，包含被迫终止。默认 R0–R3 可决策，R0–R4 均可结束。无决策时停机率留空。`adaptive_expand_stop_counts` 按原因计数。
+- **证据**。按逐题展开块并集计算召回率、精确率和完整覆盖率，再对有效题求平均。多组标注取召回率最高的一组，并列取第一组。覆盖任一完整集合即算全覆盖。缺证据时三项均为空，未展开时精确率为空。各指标的 `_samples` 记录有效题数。
+- **补充 Judge**。四套评估均默认调用对应 benchmark 的裁判规则。同一题预测文本相同只评一次。推理与评分分开调度时加 `--no-llm-as-judge`，之后运行 `bash "$scripts/eval_qa_judge.sh" --run-dir <结果目录>`，中断续评时加 `--resume`。评估结果保存到 `$run/eval/global_step_1600/<结果目录名>/`。
 
 ### 4.8 停机策略对比
 
@@ -612,7 +634,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_G
 诊断目录在默认数据集名或 `--output-id` 后追加 `_halting`。上例写入 `$run/eval/global_step_1000/musique_dev_halting/`，与常规看板结果分开。Judge 分开调度和续评方式同上节，`--run-dir` 指向诊断目录。
 
 - `details.jsonl` 和 `qualitative.md` 按题并列答案、展开轨迹和实际决策轮的 M9 停机概率。结束原因包括 M9 主动停机（`m9`）、读完全部块（`all_expanded`）、没有可选块（`no_selection`）和达到轮数上限（`round_limit`）。
-- `summary.json` 沿用自主展开指标，另统计各策略的停机原因。`first_halt_rate` 只统计因采纳 M9 信号而首轮停机的题目占比，`zero_round_rate` 包含所有未展开即作答的题目。
+- `summary.json` 沿用自主展开指标，另统计各策略的停机原因。在强制忽略 M9 的轮次，`<策略>_by_round` 中的主动停机率为空。
 - `judge_summary.json` 按总体、来源和跳数报告 Judge 准确率。两种干预均以本次 `adaptive_expand` 为基准，`judge_gains` 和 `judge_losses` 分别统计同题由错转对和由对转错的题数。
 
 ### 4.9 首轮停机长度对照
@@ -662,7 +684,7 @@ bash "$scripts/eval_qa_judge.sh" --run-dir "$out/musique-dev-ext_halting_grid" \
 
 每题相同预测只评一次。`--reuse-judge-from` 按给定顺序读取已完成的 QA 评分，核对 Judge 模型、提示和参数，仅复用来源、ID、问题、参考答案及预测文本完全相同的判定。续评时保留原参数并加 `--resume`。没有既有评分时可省略 `--reuse-judge-from`。
 
-`details.jsonl` 与 `qualitative.md` 保存逐题轨迹和各可达轮次的答案。`summary.json` 的 `overall.policies` 汇总 EM、F1、ECR、平均展开轮数和块数、证据召回、首轮 M9 停机率、到达预算上限的比例和结束原因。读完全部块与达到上限可以同时发生，结束原因优先记为 `all_expanded`。`judge_summary.json` 增加 Judge 准确率，以及相对原策略（阈值 0.5、最多 4 轮）同题由错转对、由对转错的题数。两份汇总也按来源和跳数分组。
+`details.jsonl` 与 `qualitative.md` 保存逐题轨迹和各可达轮次的答案。`summary.json` 的 `overall.policies` 汇总 EM、F1、ECR、平均展开轮数和块数、证据召回、各轮 M9 主动停机率与最终停机分布（`by_round`）、到达预算上限的比例和结束原因。读完全部块与达到上限可以同时发生，结束原因优先记为 `all_expanded`。`judge_summary.json` 增加 Judge 准确率，以及相对原策略（阈值 0.5、最多 4 轮）同题由错转对、由对转错的题数。两份汇总也按来源和跳数分组。
 
 以下命令直接查看两组结果。可追加 `--thresholds 0.01 0.025 0.05 0.075` 在 CPU 上重新汇总，始终保留 checkpoint 原阈值。不调用模型或 Judge，也不修改原文件。
 

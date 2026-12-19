@@ -34,17 +34,29 @@ class QasperPaper:
 def load_qasper(split, data_dir):
     """保留官方论文、题目和标注顺序。每个题号对应一组参考答案。"""
     path = Path(data_dir).expanduser() / SPLIT_FILES[split]
+    return tuple(paper for paper, _, _ in iter_qasper_papers(path))
+
+
+def iter_qasper_papers(path):
+    """同时提供段落在正文中的字符区间和原始标注，不将证据写入题面或答案。"""
     with path.open(encoding="utf-8") as stream:
         corpus = json.load(stream)
-    papers, seen = [], set()
+    if not corpus:
+        raise ValueError(f"{path}: empty dataset")
+    seen = set()
     for paper_id, raw in corpus.items():
         paragraphs = []
+        spans = {}
+        offset = 0
         for section in raw["full_text"]:
             if section["section_name"] is not None:
                 paragraphs.append(section["section_name"])
+                offset += len(section["section_name"]) + 2
             for paragraph in section["paragraphs"]:
                 text = paragraph.replace("\n", " ").strip()
                 if text:
+                    spans[text] = None if text in spans else (offset, offset + len(text))
+                    offset += len(text) + 2
                     paragraphs.append(text)
         history = "\n\n".join(paragraphs)
         if not history.strip():
@@ -61,10 +73,7 @@ def load_qasper(split, data_dir):
             questions.append(AnnotatedQuestion(qid, question, refs))
         if not questions:
             raise ValueError(f"{paper_id}: no questions")
-        papers.append(QasperPaper(paper_id, history, tuple(questions)))
-    if not papers:
-        raise ValueError(f"{path}: empty dataset")
-    return tuple(papers)
+        yield QasperPaper(paper_id, history, tuple(questions)), spans, raw["qas"]
 
 
 def qasper_data_identity(papers, data_dir, split):

@@ -11,6 +11,8 @@ import re
 
 import streamlit as st
 
+from benchmarks.data import LOCOMO_CATEGORIES
+from benchmarks.qasper.evaluate import summarize_scores as summarize_qasper
 from latent_working_memory.dashboard_charts import (
     GROUPED_BAR_CONFIG,
     dashboard_section,
@@ -22,11 +24,12 @@ from latent_working_memory.dashboard_charts import (
     render_vega_chart,
     zero_bar_indicator_layers,
 )
+from latent_working_memory.v3_3_1.scoring import summarize_qa_groups
 
 
 DEFAULT_INPUT_ROOT = Path("artifacts/v3-3-1")
 FULL_CONTEXT_ROOT = Path("artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507")
-FULL_CONTEXT_COLORS = {32: "#aaaaaa", 128: "#555555"}
+FULL_CONTEXT_COLORS = {32: "#aaaaaa", 50: "#555555", 128: "#555555"}
 FULL_CONTEXT_VARIANTS = {
     "official": ("musique_dev", "musique"),
     "v331-ext": ("musique-dev-ext", "musique-dev-ext"),
@@ -87,8 +90,6 @@ QA_ROUTING = {
     "all_evidence_recall": "全覆盖率",
     "avg_rounds": "平均轮数",
     "avg_expanded_chunks": "平均块数",
-    "zero_round_rate": "零轮率",
-    "max_round_rate": "达上限率",
 }
 
 
@@ -187,20 +188,27 @@ def _file_sha256(signature):
 
 
 def _full_context_groups(metrics, source):
-    """将公共 MuSiQue 的总体与分跳指标映射到独立的全文模式。"""
+    """公共基线的 F1、可选 EM 和 Judge 使用同一套看板字段。"""
     def scores(row):
         if metrics["metric"] == "judge_accuracy":
             return {"full_context_judge_acc": row["score"]}
         return {
-            "samples": row["samples"], "full_context_em": row["exact_match"],
+            "samples": row["samples"],
+            **({"full_context_em": row["exact_match"]} if "exact_match" in row else {}),
             "full_context_f1": row["score"], "full_context_ecr": 1.0,
         }
 
     overall = scores(metrics)
-    return {
-        "task": "qa", "overall": overall, "by_source": {source: overall},
-        "by_hops": {str(row["hops"]): scores(row) for row in metrics["groups"] if row["samples"]},
-    }
+    result = {"task": "qa", "overall": overall, "by_source": {source: overall}}
+    groups = [row for row in metrics["groups"] if row["samples"]]
+    if source == "locomo":
+        result["by_group"] = {LOCOMO_CATEGORIES[row["category"]]: scores(row) for row in groups}
+    elif source == "qasper":
+        if metrics["metric"] == "answer_f1":
+            overall["full_context_by_answer_type"] = groups
+    else:
+        result["by_hops"] = {str(row["hops"]): scores(row) for row in groups}
+    return result
 
 
 def _load_judge_summary(directory, has_details, full_context_source=None):
@@ -209,7 +217,8 @@ def _load_judge_summary(directory, has_details, full_context_source=None):
     except OSError:
         return None, False
     if full_context_source and isinstance(summary, dict):
-        if summary.get("benchmark") != "musique" or summary.get("metrics", {}).get("metric") != "judge_accuracy":
+        benchmark = full_context_source if full_context_source in ("locomo", "qasper") else "musique"
+        if summary.get("benchmark") != benchmark or summary.get("metrics", {}).get("metric") != "judge_accuracy":
             return None, False
         summary = {**summary, **_full_context_groups(summary["metrics"], full_context_source)}
     if (
@@ -249,25 +258,39 @@ def discover_eval_entries(input_paths):
             continue
         has_details = (directory / "details.jsonl").is_file()
         if summary.get("method") == "full-context":
-            settings = summary.get("settings", {})
+            settings = dict(summary.get("settings", {}))
+            benchmark = summary.get("benchmark")
             variant = settings.get("input_variant")
-            budget = settings.get("max_new_tokens")
+            if benchmark == "locomo":
+                output_id = source = "locomo"
+                protocol = summary["protocol"]
+                if protocol["categories"] != [1, 2, 3, 4] or protocol["max_new_tokens"] != 50:
+                    continue
+                settings["max_new_tokens"] = 50
+            elif benchmark == "qasper" and summary.get("split") == "test":
+                output_id, source = "qasper_test", "qasper"
+                if settings.get("max_new_tokens") != 128:
+                    continue
+            elif benchmark == "musique" and summary.get("split") == "dev" and variant in FULL_CONTEXT_VARIANTS:
+                output_id, source = FULL_CONTEXT_VARIANTS[variant]
+                if settings.get("max_new_tokens") not in (32, 128):
+                    continue
+            else:
+                continue
+            budget = settings["max_new_tokens"]
             if (
-                summary.get("benchmark") != "musique" or summary.get("split") != "dev"
-                or variant not in FULL_CONTEXT_VARIANTS
-                or settings.get("seed") != 42 or budget not in FULL_CONTEXT_COLORS
+                settings.get("seed") != 42
                 or Path(settings["model"]["model_name_or_path"]).name != FULL_CONTEXT_ROOT.name
-                or summary.get("metrics", {}).get("metric") != "answer_f1"
+                or summary.get("metrics", {}).get("metric") != ("f1" if benchmark == "locomo" else "answer_f1")
             ):
                 continue
-            output_id, source = FULL_CONTEXT_VARIANTS[variant]
             judge_summary, judge_stale = _load_judge_summary(directory, has_details, source)
             entries.append({
                 "directory": directory, "task": "qa", "output_id": output_id,
                 "run_name": f"Full Context · {budget}", "step": None, "stage": None,
                 "full_context_source": source,
                 "summary": {
-                    "config": settings, "inputs": summary["data"],
+                    "config": settings, "inputs": summary["data"], "benchmark": benchmark,
                     **_full_context_groups(summary["metrics"], source),
                 },
                 "has_details": has_details, "judge_summary": judge_summary, "judge_stale": judge_stale,
@@ -286,11 +309,11 @@ def discover_eval_entries(input_paths):
             overall = summary["overall"]
             if (
                 summary["output_id"] == "musique_ans_v1.0_dev"
-                or not isinstance(overall.get("zero_expand_em"), (int, float))
+                or not isinstance(overall.get("zero_expand_f1"), (int, float))
                 or "zero_expand_easy_rate" in overall
                 or (
-                    "gold_expand_em" in overall
-                    and ("gold_expand_confidence" not in overall or "gold_expand_margin" not in overall)
+                    ("gold_expand_f1" in overall or "gold_expand_em" in overall)
+                    and not {"gold_expand_f1", "gold_expand_confidence", "gold_expand_margin"} <= overall.keys()
                 )
             ):
                 continue
@@ -359,6 +382,91 @@ def load_judge_details(directory, full_context_source=None):
     return {(row["source"], row["id"]): row for row in rows}
 
 
+def _full_context_detail(row, source, index):
+    if source == "locomo":
+        identity, question, prediction = row["id"], row["metadata"]["question"], row["prediction"]
+    else:
+        identity, question, prediction = row["question_id"], row["question"], row["predicted_answer"]
+    return {
+        "source": source, "index": index, "id": identity, "question": question, "references": row["references"],
+        "full_context_prediction": prediction, "full_context_f1": row["score"], "full_context_ecr": 1.0,
+        **({"full_context_em": row["exact_match"]} if "exact_match" in row else {}),
+        **({"full_context_answer_type": row["answer_type"]} if source == "qasper" else {}),
+    }
+
+
+def _document_scope(runs, output_id):
+    """对齐所有 checkpoint 与全文基线。真值子集固定题号，不能混入全量分数。"""
+    entries = [entry for steps in runs.values() for entry in steps.values()]
+    methods = [entry for entry in entries if entry["step"] is not None]
+    if not methods or methods[0]["summary"].get("benchmark") not in ("locomo", "qasper"):
+        return
+    summary = methods[0]["summary"]
+    n = summary["overall"]["samples"]
+    gold = summary["overall"]["gold_expand_samples"]
+    paired = False
+    if 0 < gold < n:
+        scopes = [f"全量 · {n} 题", f"有效证据 · {gold} 题"]
+        paired = st.segmented_control(
+            "比较范围", scopes, default=scopes[0], required=True, key=f"qa-scope:{output_id}",
+        ) == scopes[1]
+
+    reference = None
+    for entry in methods:
+        rows = load_details(entry["directory"])
+        current = {
+            row["id"]: (row["question"], row["references"], row["group"])
+            for row in rows if not paired or "gold_expand_prediction" in row
+        }
+        if len(current) != (gold if paired else n) or (reference is not None and current != reference):
+            st.error("所选运行缺少逐题记录或题集不一致，请选择相同题集的结果。")
+            st.stop()
+        reference = current
+        if paired:
+            for key in ("summary", "judge_summary"):
+                stats = entry[key]
+                if stats and "on_gold" in stats:
+                    entry[key] = {**stats, **stats["on_gold"]}
+        else:
+            entry["hide_gold"] = gold < n
+
+    def aggregate(rows):
+        count = len(rows)
+        result = {
+            "samples": count, "full_context_ecr": 1.0,
+            "full_context_f1": sum(row["full_context_f1"] for row in rows) / count,
+        }
+        if all("full_context_judge_correct" in row for row in rows):
+            result["full_context_judge_acc"] = sum(row["full_context_judge_correct"] for row in rows) / count
+        if "full_context_answer_type" in rows[0]:
+            result["full_context_by_answer_type"] = summarize_qasper([
+                {"score": row["full_context_f1"], "answer_type": row["full_context_answer_type"]}
+                for row in rows
+            ])["groups"]
+        return result
+
+    for entry in entries:
+        entry["question_ids"] = reference.keys()
+        if entry["step"] is not None:
+            continue
+        source = entry["full_context_source"]
+        judgments = load_judge_details(entry["directory"], source) if entry["judge_summary"] else {}
+        matched = {}
+        for index, item in enumerate(load_details(entry["directory"])):
+            row = _full_context_detail(item, source, index)
+            identity = row["id"]
+            if identity in reference and (row["question"], row["references"]) == reference[identity][:2]:
+                row["group"] = reference[identity][2]
+                matched[identity] = {**row, **judgments.get((source, identity), {})}
+        if matched.keys() != reference.keys():
+            st.error("Full Context 缺少同题记录或参考答案不一致，请检查基线文件或取消勾选该基线。")
+            st.stop()
+        groups = summarize_qa_groups(list(matched.values()), aggregate)
+        entry["summary"].update(groups)
+        if entry["judge_summary"]:
+            entry["judge_summary"].update(groups)
+
+
 def run_color(run_index: int, lightness: float = 0.46, saturation: float = 0.65) -> str:
     hue = (0.60 + run_index * 0.61803398875) % 1.0
     return "#" + "".join(f"{round(channel * 255):02x}" for channel in hls_to_rgb(hue, lightness, saturation))
@@ -390,17 +498,21 @@ def _chart_legend(entries, run_indices):
     }
 
 
-def _stats(entry, source=None, hops=None):
-    key, group = ("by_hops", hops) if hops is not None else ("by_source", source)
+def _stats(entry, source=None, group=None):
     summary = entry["summary"]
+    key = "by_group" if "by_group" in summary else "by_hops"
+    if group is None:
+        key, group = "by_source", source
     stats = summary["overall"] if group is None else summary[key].get(group, {})
     if judge_summary := entry.get("judge_summary"):
         judge_stats = judge_summary["overall"] if group is None else judge_summary.get(key, {}).get(group)
         if isinstance(judge_stats, dict):
-            return {
+            stats = {
                 **stats,
                 **{metric: value for metric, value in judge_stats.items() if metric.endswith("_judge_acc")},
             }
+    if entry.get("hide_gold"):
+        stats = {k: v for k, v in stats.items() if not k.startswith("gold_expand_")}
     return stats
 
 
@@ -577,8 +689,8 @@ def _render_lm_charts(entries, legend, history):
 def _render_qa_charts(entries, legend, history):
     displayed = history or entries
     output_id = entries[0]["output_id"]
-    present = {metric for entry in displayed for metric in _stats(entry)}
-    views = [view for view in reversed(QA_VIEWS) if view != "full_context" and f"{view}_em" in present]
+    present = {k for entry in displayed for k, value in _stats(entry).items() if value is not None}
+    views = [view for view in reversed(QA_VIEWS) if view != "full_context" and f"{view}_f1" in present]
     adaptive = "adaptive_expand" in views
     baselines = [entry for entry in entries if entry["step"] is None]
 
@@ -596,6 +708,8 @@ def _render_qa_charts(entries, legend, history):
         source = _source_scope(_sources(displayed), f"qa-metrics-source:{output_id}")
         has_judge = any(metric.endswith("_judge_acc") for metric in present)
         title = "问答质量（Judge / EM / F1）" if has_judge else "问答 EM / F1"
+        if not any(k.endswith("_em") for k in present):
+            title = "问答质量（Judge / F1）" if has_judge else "问答 F1"
         if not history and (adaptive or baselines):
             # 展开模式决定横轴分组，全文柱始终读取原始基线指标。
             rows, categories = [], []
@@ -609,7 +723,7 @@ def _render_qa_charts(entries, legend, history):
                         categories.append(category)
                         rows.extend(points)
             _bar_chart(title, rows, legend, categories, percent=True, height=220, compact=True)
-            return
+            return source
 
         scores = metrics_by_view(QA_SCORES)
         confidence = metrics_by_view(QA_CONFIDENCE)
@@ -619,7 +733,7 @@ def _render_qa_charts(entries, legend, history):
                 # 全文结果没有训练步数，只作为同指标的水平参考线。
                 metric = st.segmented_control(
                     "趋势指标", [k for k in QA_METRICS if any(f"{v}_{k}" in present for v in views)],
-                    format_func=QA_METRICS.__getitem__, default="em", required=True,
+                    format_func=QA_METRICS.__getitem__, default="em" if "zero_expand_em" in present else "f1", required=True,
                     key=f"qa-trend:{output_id}",
                 )
                 references = _metric_points(baselines, {f"full_context_{metric}": QA_METRICS[metric]}, source)
@@ -629,12 +743,12 @@ def _render_qa_charts(entries, legend, history):
                 ]
                 _render_trend_grid(history, specs, {**legend, "y_reference_rows": references},
                                    source=source, columns=len(specs))
-                return
+                return source
             for metrics in [*scores, *confidence, ecr]:
                 if metrics:
                     specs = [(metric, label, metrics is not ecr, ()) for metric, label in metrics.items()]
                     _render_trend_grid(history, specs, legend, source=source, columns=len(metrics))
-            return
+            return source
 
         scores = {k: v for group in scores for k, v in group.items()}
         confidence = {k: v for group in confidence for k, v in group.items()}
@@ -645,6 +759,86 @@ def _render_qa_charts(entries, legend, history):
         if ecr:
             _bar_chart("有效压缩率（ECR）", _metric_points(entries, ecr, source=source),
                        legend, ecr.values(), percent=False)
+        return source
+
+
+def _series_legend(legend, rows):
+    used = {row["run"] for row in rows}
+    groups = [[run for run in group if run in used] for group in legend["legend_groups"]]
+    return {
+        **legend, "colors": {k: c for k, c in legend["colors"].items() if k in used},
+        "legend_groups": [group for group in groups if group],
+        "legend_max_cols": max(map(len, groups)), "legend_min_cols": 1,
+    }
+
+
+def _render_qa_diagnostics(entries, legend, source):
+    methods = [entry for entry in entries if entry["step"] is not None]
+    if not methods:
+        return
+    ecr = {f"{view}_ecr": label for view, label in reversed(QA_VIEWS.items()) if view != "full_context"}
+    costs = {
+        "adaptive_expand_avg_expanded_chunks": "自主展开块数",
+        "gold_expand_avg_expanded_chunks": "真值展开块数",
+        "adaptive_expand_avg_rounds": "自主展开轮数",
+    }
+    efficiency = []
+    for title, metrics in (("有效压缩率（ECR）", ecr), ("平均展开块数与轮数", costs)):
+        if points := _metric_points(methods, metrics, source):
+            efficiency.append((title, points))
+    if efficiency:
+        with dashboard_section("压缩与展开效率"):
+            for col, (title, points) in zip(st.columns(len(efficiency)), efficiency, strict=True):
+                with col:
+                    st.markdown(f"**{title}**")
+                    _bar_chart(title, points, _series_legend(legend, points),
+                               list(dict.fromkeys(row["category"] for row in points)), compact=True, height=185)
+
+    rounds = [
+        {"run": entry["run_name"], "step": entry["step"], "label": f"R{item['round']}", **item}
+        for entry in methods for item in _stats(entry, source).get("adaptive_expand_by_round", [])
+    ]
+    if rounds:
+        tooltip = [
+            {"field": "run", "type": "nominal", "title": "运行"},
+            {"field": "step", "type": "nominal", "title": "Step"},
+            {"field": "label", "type": "nominal", "title": "轮次"},
+        ]
+        rates = [{**r, "value": r["halt_rate"]} for r in rounds if r["decisions"]]
+        with dashboard_section("停机行为"):
+            columns = st.columns(2 if rates else 1)
+            if rates:
+                with columns[0]:
+                    st.markdown("**每轮主动停机率**")
+                    spec = interactive_line_chart_spec(
+                        **_series_legend(legend, rates), height=190,
+                        x={"field": "label", "type": "ordinal", "sort": {"field": "round"},
+                           "axis": {"title": None, "labelAngle": 0}},
+                        y=_y_encoding(rates, True),
+                        tooltip=[*tooltip, {"field": "decisions", "title": "有效决策"},
+                                 {"field": "m9_stops", "title": "主动停机"},
+                                 {"field": "value", "title": "停机率", "type": "quantitative", "format": ".2%"}],
+                    )
+                    render_vega_chart(rates, {**spec, "description": "每轮主动停机率"})
+            with columns[-1]:
+                st.markdown("**最终停机轮次分布**")
+                colors = {r["label"]: run_color(r["round"]) for r in rounds}
+                render_vega_chart(rounds, interactive_bar_chart_spec(
+                    series_field="label", colors=colors, stacked=True, height=190,
+                    legend_max_cols=len(colors), description="最终停机轮次分布",
+                    x={"field": "run", "type": "nominal", "sort": list(legend["colors"]),
+                       "axis": {"title": None, "labelAngle": -15, "labelLimit": 165}},
+                    y={"field": "stop_fraction", "type": "quantitative", "title": None,
+                       "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
+                    tooltip=[*tooltip, {"field": "stops", "title": "结束题数"},
+                             {"field": "stop_fraction", "title": "占比", "type": "quantitative", "format": ".2%"}],
+                ))
+
+    evidence = {f"adaptive_expand_{k}": v for k, v in QA_ROUTING.items() if "evidence" in k}
+    if points := _metric_points(methods, evidence, source):
+        with dashboard_section("证据检索"):
+            _bar_chart("证据检索", points, _series_legend(legend, points),
+                       list(dict.fromkeys(row["category"] for row in points)), percent=True, compact=True, height=185)
 
 
 def _select_entries_by_step(runs, *, key_prefix):
@@ -668,31 +862,44 @@ def _select_entries_by_step(runs, *, key_prefix):
 
 
 def _render_qa_tables(entries, source):
-    comparisons, routing = [], []
+    comparisons, routing, types = [], [], []
     for entry in entries:
         stats = _stats(entry, source)
         run = {"运行": entry["run_name"], "步数": entry["step"]}
         for view, label in reversed(QA_VIEWS.items()):
-            if f"{view}_em" in stats:
+            if stats.get(f"{view}_f1") is not None:
+                for item in stats.get(f"{view}_by_answer_type", []):
+                    if item["samples"]:
+                        types.append({
+                            **run, "模式": label, "答案类型": item["answer_type"],
+                            "题数": item["samples"], "F1": item["score"],
+                        })
                 comparisons.append({
-                    **run, "模式": label, "题数": stats["samples"],
+                    **run, "模式": label, "题数": stats.get(f"{view}_samples", stats["samples"]),
                     **{name: stats[f"{view}_{key}"]
                        for key, name in (QA_METRICS | QA_CONFIDENCE).items()
                        if f"{view}_{key}" in stats},
                 })
         view = "full_context" if entry["step"] is None else "adaptive_expand"
-        if f"{view}_em" not in stats:
+        if f"{view}_f1" not in stats:
             continue
-        # 分跳汇总跨来源，不能与单一来源的筛选结果混用。
-        hops = sorted(entry["summary"].get("by_hops", {})) if source is None else []
-        for hop in [None, *hops]:
-            values = _stats(entry, source, hop)
-            routing.append({
-                **run, "范围": f"{hop}-hop" if hop else source or "总体", "题数": values["samples"],
+        summary = entry["summary"]
+        subgroups = summary.get("by_group", summary.get("by_hops", {})) if source is None else {}
+        for group in [None, *subgroups]:
+            values = _stats(entry, source, group)
+            label = f"{group}-hop" if group and "by_hops" in summary else group
+            record = {
+                **run, "范围": label or source or "总体", "题数": values["samples"],
                 **{name: values[f"{view}_{key}"]
                    for key, name in (QA_METRICS | QA_ROUTING).items()
-                   if f"{view}_{key}" in values},
-            })
+                   if values.get(f"{view}_{key}") is not None},
+            }
+            if f"{view}_evidence_recall_samples" in values:
+                record["证据题数"] = values[f"{view}_evidence_recall_samples"]
+            for item in values.get(f"{view}_by_round", []):
+                if item["decisions"]:
+                    record[f"R{item['round']} 停机率"] = item["halt_rate"]
+            routing.append(record)
     columns = {
         label: st.column_config.NumberColumn(format="percent", step=0.0001)
         for label in (QA_SCORES | QA_CONFIDENCE | QA_ROUTING).values()
@@ -707,11 +914,15 @@ def _render_qa_tables(entries, source):
     if all(entry["step"] is None for entry in entries):
         columns["步数"] = None
     st.dataframe(comparisons, hide_index=True, column_config=columns)
+    if types:
+        with st.expander("QASPER 官方答案类型"):
+            st.caption("按每个预测匹配到的最高 F1 标注分组，各模式的题数可能不同。")
+            st.dataframe(types, hide_index=True, column_config=columns)
     if routing:
         runs = {row["运行"] for row in routing}
-        title = "自主展开 · 证据覆盖与停机"
-        if any(row["步数"] is None for row in routing):
-            title = "全文分跳统计" if all(row["步数"] is None for row in routing) else "分跳对照与自主展开诊断"
+        for key in {k for row in routing for k in row if k.endswith("停机率")}:
+            columns[key] = st.column_config.NumberColumn(format="percent", step=0.0001)
+        title = "分组统计与自主展开诊断" if any(row["步数"] is not None for row in routing) else "全文分组统计"
         st.markdown(f"**{title}**")
         if len(runs) == 1:
             if routing[0]["步数"] is not None:
@@ -720,11 +931,13 @@ def _render_qa_tables(entries, source):
         st.dataframe(routing, hide_index=True, column_config=columns)
 
 
-def _render_statistics(runs, *, task, output_id):
+def _render_statistics(entries, *, task, output_id):
     with dashboard_section("汇总统计"):
-        entries = _select_entries_by_step(runs, key_prefix=f"stats-step:{task}:{output_id}")
         source = _source_scope(_sources(entries), f"stats-source:{task}:{output_id}")
-        if any(entry["step"] is None or "adaptive_expand_em" in entry["summary"]["overall"] for entry in entries):
+        if task == "qa" and any(
+            entry["step"] is None or "adaptive_expand_f1" in entry["summary"]["overall"]
+            or "by_group" in entry["summary"] for entry in entries
+        ):
             _render_qa_tables(entries, source)
         else:
             st.dataframe([
@@ -746,7 +959,7 @@ def _render_statistics(runs, *, task, output_id):
                         key: value for key, value in judge_summary.items()
                         if key not in (
                             "task", "benchmark", "system_prompt", "details_sha256", "overall", "by_source", "by_hops",
-                            "metrics",
+                            "metrics", "by_group", "on_gold",
                         )
                     }
                 st.json(configuration, expanded=False)
@@ -767,13 +980,9 @@ def _group_details(entries):
             missing.append(run)
         for index, row in enumerate(rows):
             if source := entry.get("full_context_source"):
-                row = {
-                    "source": source, "index": index, "id": row["question_id"],
-                    "question": row["question"], "references": row["references"],
-                    "full_context_prediction": row["predicted_answer"],
-                    "full_context_em": row["exact_match"], "full_context_f1": row["score"],
-                    "full_context_ecr": 1.0,
-                }
+                row = _full_context_detail(row, source, index)
+            if "question_ids" in entry and row["id"] not in entry["question_ids"]:
+                continue
             groups.setdefault((row["source"], row["id"]), {})[run] = row
     if missing:
         st.info(f"这些 run 缺少可用的 details.jsonl（{'、'.join(missing)}）。")
@@ -899,13 +1108,14 @@ def render_lm_samples(runs, *, output_id):
 def _qa_status_matches(rows, status):
     if status == "全部":
         return True
-    if status == "仅看答错":
+    if status in ("仅看答错", "仅看 F1 为零"):
+        key = "em" if status == "仅看答错" else "f1"
         return any(
-            next(row[f"{v}_em"] for v in reversed(QA_VIEWS) if f"{v}_em" in row) == 0
+            next(row[f"{v}_{key}"] for v in reversed(QA_VIEWS) if f"{v}_{key}" in row) == 0
             for row in rows.values()
         )
     return len({
-        (row[f"{v}_prediction"], row[f"{v}_em"])
+        (row[f"{v}_prediction"], row[f"{v}_f1"])
         for row in rows.values() for v in QA_VIEWS if f"{v}_prediction" in row
     }) > 1
 
@@ -913,7 +1123,9 @@ def _qa_status_matches(rows, status):
 def _show_qa_prediction(answer, judgment, view, compact=False):
     st.code(answer[f"{view}_prediction"] or "（空回答）", language=None, wrap_lines=True)
     if compact:
-        scores = [f"EM {answer[f'{view}_em']:.0f}", f"F1 {answer[f'{view}_f1']:.1%}"]
+        scores = [f"F1 {answer[f'{view}_f1']:.1%}"]
+        if f"{view}_em" in answer:
+            scores.insert(0, f"EM {answer[f'{view}_em']:.0f}")
         if (ecr := answer.get(f"{view}_ecr")) is not None:
             scores.append(f"ECR {ecr:.2f}×")
         confidence = [
@@ -941,9 +1153,11 @@ def _show_qa_comparison(answer, judgment):
     if "adaptive_expand_expansions" in answer:
         rounds = answer["adaptive_expand_expansions"]
         trace = " → ".join(map(str, rounds)) or "未展开"
-        st.caption(
-            f"块编号从 0 开始 · 真值 {answer['evidence_chunks']} · 自主展开 {trace}"
-        )
+        gold = answer.get("evidence_sets") or answer["evidence_chunks"] or "无可定位证据"
+        st.caption(f"块编号从 0 开始 · 真值 {gold} · 自主展开 {trace}")
+        if "adaptive_expand_stop_reason" in answer:
+            probs = " → ".join(f"R{i} {p:.1%}" for i, p in enumerate(answer["adaptive_expand_halt_probs"]))
+            st.caption(f"M9 {probs or '无决策'} · 结束原因 {answer['adaptive_expand_stop_reason']}")
 
 
 def render_qa_samples(runs, *, output_id):
@@ -965,10 +1179,11 @@ def render_qa_samples(runs, *, output_id):
             )
         else:
             status_col, query_col = st.columns([1, 2])
+        has_em = any(k.endswith("_em") for k in next(iter(references.values())))
         status = status_col.selectbox(
-            "答题状态", ["全部", "仅看答错", "仅看分歧"],
-            help="答错指任一运行的主模式 EM 为 0，基线使用全文，其他运行依次优先自主展开、真值展开、零展开。"
-                 "分歧指不同运行或模式的预测文本或 EM 有差异。",
+            "答题状态", ["全部", "仅看答错" if has_em else "仅看 F1 为零", "仅看分歧"],
+            help="按各运行的主模式筛选，基线使用全文，其他运行依次优先自主展开、真值展开、零展开。"
+                 "分歧指不同运行或模式的预测文本或 F1 有差异。",
             key=f"qa-sample-status:{scope}",
         )
         query = query_col.text_input("问题关键词", key=f"qa-sample-query:{scope}").strip().casefold()
@@ -990,10 +1205,13 @@ def render_qa_samples(runs, *, output_id):
         selected = groups[sample]
         st.text(references[sample]["question"])
         _show_references("参考答案", {
-            run: "\n".join(row["references"]) for run, row in selected.items()
+            run: "\n".join(ref["answer"] if isinstance(ref, dict) else ref for ref in row["references"])
+            for run, row in selected.items()
         })
         has_gold = any("gold_expand_em" in answer for answer in selected.values())
-        compact = any("adaptive_expand_em" in answer or "full_context_em" in answer for answer in selected.values())
+        compact = not has_em or any(
+            "adaptive_expand_f1" in answer or "full_context_f1" in answer for answer in selected.values()
+        )
         judgments = {}
         for entry in entries:
             run = entry["run_name"]
@@ -1116,15 +1334,20 @@ def main(argv=None):
         st.info("请在侧边栏勾选需要比较的运行。")
         return
 
+    if task == "qa":
+        _document_scope(selected, output_id)
     multiple_steps = any(len(by_step) > 1 for by_step in selected.values())
     latest = [by_step[max(by_step)] for by_step in selected.values()]
     history = [entry for by_step in selected.values() for entry in by_step.values()] if multiple_steps else []
     legend = _chart_legend(latest, run_indices)
+    stats_entries = _select_entries_by_step(selected, key_prefix=f"stats-step:{task}:{output_id}")
     if task == "lm":
         _render_lm_charts(latest, legend, history)
     else:
-        _render_qa_charts(latest, legend, history)
-    _render_statistics(selected, task=task, output_id=output_id)
+        source = _render_qa_charts(latest, legend, history)
+        if any(entry["step"] is None or "adaptive_expand_f1" in _stats(entry) for entry in stats_entries):
+            _render_qa_diagnostics(stats_entries, legend, source)
+    _render_statistics(stats_entries, task=task, output_id=output_id)
     if task == "lm":
         render_lm_samples(selected, output_id=output_id)
     else:

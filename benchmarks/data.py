@@ -96,7 +96,7 @@ def _load_ruler(data_dir, lengths):
     return tuple(samples)
 
 
-def _locomo_history(conversation, location):
+def _locomo_history(conversation, location, turn_spans=None):
     if not isinstance(conversation, dict):
         raise ValueError(f"{location}: expected a conversation object")
     speaker_a = _nonempty_string(conversation["speaker_a"], f"{location}.speaker_a")
@@ -113,12 +113,15 @@ def _locomo_history(conversation, location):
         "is written at the beginning of the conversation.\n"
     ]
     turn_count = 0
+    offset = len(parts[0])
     for key in session_keys:
         date = _nonempty_string(conversation[f"{key}_date_time"], f"{location}.{key}_date_time")
         turns = conversation[key]
         if not isinstance(turns, list) or not turns:
             raise ValueError(f"{location}.{key}: expected a nonempty turn list")
         parts.append(f"\nDATE: {date}\nCONVERSATION:\n")
+        date_span = (offset + 1, offset + len(f"\nDATE: {date}"))
+        offset += len(parts[-1])
         for turn_index, turn in enumerate(turns):
             turn_location = f"{location}.{key}[{turn_index}]"
             if not isinstance(turn, dict):
@@ -127,13 +130,17 @@ def _locomo_history(conversation, location):
             text = turn["text"]
             if not isinstance(text, str):
                 raise ValueError(f"{turn_location}.text: expected a string")
-            parts.append(f'{speaker} said, "{text}"')
+            line = f'{speaker} said, "{text}"'
             if "blip_caption" in turn:
                 caption = turn["blip_caption"]
                 if not isinstance(caption, str):
                     raise ValueError(f"{turn_location}.blip_caption: expected a string")
-                parts.append(f" and shared {caption}.")
-            parts.append("\n\n")
+                line += f" and shared {caption}."
+            if turn_spans is not None and (dia_id := turn.get("dia_id")):
+                # 重复编号无法唯一定位，保留正文并跳过依赖该编号的证据诊断。
+                turn_spans[dia_id] = None if dia_id in turn_spans else ((offset, offset + len(line)), date_span)
+            parts.append(line + "\n\n")
+            offset += len(parts[-1])
             turn_count += 1
     return "".join(parts), len(session_keys), turn_count
 
@@ -155,8 +162,8 @@ def locomo_history(sample):
     return sample.prompt.removesuffix(suffix)
 
 
-def _load_locomo(data_dir):
-    path = data_dir / "locomo10.json"
+def load_locomo(path, with_evidence=False):
+    """按原题序读取，按需提供独立于输入文本的发言和日期区间。"""
     with path.open(encoding="utf-8") as stream:
         conversations = json.load(stream)
     if not isinstance(conversations, list) or not conversations:
@@ -170,7 +177,8 @@ def _load_locomo(data_dir):
         if conversation_id in conversation_ids:
             raise ValueError(f"{location}: duplicate sample_id {conversation_id}")
         conversation_ids.add(conversation_id)
-        history, sessions, turns = _locomo_history(row["conversation"], f"{location}.conversation")
+        spans = {} if with_evidence else None
+        history, sessions, turns = _locomo_history(row["conversation"], f"{location}.conversation", spans)
         if not isinstance(row["qa"], list) or not row["qa"]:
             raise ValueError(f"{location}.qa: expected a nonempty QA list")
         for question_index, qa in enumerate(row["qa"]):
@@ -188,6 +196,13 @@ def _load_locomo(data_dir):
                 raise ValueError(f"{qa_location}.answer: expected a text or numeric answer")
             answer = _nonempty_string(str(answer), f"{qa_location}.answer")
             prompt = history + locomo_question_prompt(question, category)
+            evidence = {}
+            if with_evidence:
+                locations = [spans.get(key) for key in qa.get("evidence", [])]
+                evidence["evidence_spans"] = (
+                    [span for item in locations for span in (item if category == 2 else item[:1])]
+                    if all(locations) else []
+                )
             samples.append(
                 BenchmarkSample(
                     id=f"locomo/{conversation_id}/{question_index}",
@@ -202,6 +217,7 @@ def _load_locomo(data_dir):
                         "question": question,
                         "sessions": sessions,
                         "turns": turns,
+                        **evidence,
                     },
                 )
             )
@@ -216,7 +232,7 @@ def load_samples(benchmark: str, data_dir: Path, lengths: tuple[int, ...] = DEFA
     if benchmark == "ruler":
         return _load_ruler(data_dir, lengths)
     if benchmark == "locomo":
-        return _load_locomo(data_dir)
+        return load_locomo(data_dir / "locomo10.json")
     if benchmark in LONGMEMEVAL_FILES:
         return load_longmemeval(benchmark, data_dir)
     raise ValueError(f"unknown benchmark: {benchmark}")

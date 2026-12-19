@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261219 17:57:28 Asia/Shanghai
+最后修订时间：20261220 01:35:12 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -46,7 +46,7 @@
 
 Stage 0 按 `model.wrapping.wrap_coarse` 和 `wrap_memory` 启用 M4 的粗块和记忆标记，`wrap_fine`、`num_sink_tokens` 和 `model.lora.decoder` 均为 `null`。Stage A 起配置这三个字段，并按需创建细块标记和 `ephemeral sink`。Block Attention 中，已包裹块的起始标记兼作局部 sink，未包裹块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。模板默认使用 `wrap_coarse=false` 和 `wrap_memory=true`，Stage A 起默认使用 `wrap_fine=true` 和 `num_sink_tokens=1`。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
 
-压缩指令输入以基座原生 ChatML 角色标记为外层，在 `user` 消息的 `Context:\n` 后插入经 `M4` 包裹的记忆序列（启用 `wrap_memory` 时外包 `<|mem_*|>`，启用块包裹时内包逐块 `<|coarse_*|>` 或 `<|fine_*|>`），再以 `\n\n` 连接任务指令。QA 在记忆后接 `\n\nQuestion: ` 与问题并使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）；AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在 `user` 消息内直接以 `\n\n` 拼接非空 `context` 与 `question`。完整序列对照见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md#chatml-组合方式与各阶段序列形态)。
+压缩指令输入以基座原生 ChatML 角色标记为外层，在 `user` 消息的 `Context:\n` 后插入经 `M4` 包裹的记忆序列（启用 `wrap_memory` 时外包 `<|mem_*|>`，启用块包裹时内包逐块 `<|coarse_*|>` 或 `<|fine_*|>`），再以 `\n\n` 连接任务指令。训练 QA 和 MuSiQue 评估在记忆后接 `\n\nQuestion: ` 与问题并使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）；AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在 `user` 消息内直接以 `\n\n` 拼接非空 `context` 与 `question`。完整序列对照见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md#chatml-组合方式与各阶段序列形态)。
 
 Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `model.expansion` 只设置 `max_rounds`、`max_total_expanded` 和 `min_ecr`，其余字段为 `null`。Stage B 和 Stage C 创建 M6–M9，默认用 `inner_attention` 根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
 
@@ -150,11 +150,23 @@ QA 分项共用同一次前向，固定使用完整梯度选出的证据块和�
 
 常规独立 QA 评估在 Stage 0、A、B、C 均包含零展开与真值展开。Stage 0 将粗表示、展开的证据原文和 ChatML 拼成单一因果前缀，使用冻结的基座解码。Stage A 起使用 Block Attention 预填和 decoder LoRA。
 
-Stage B 和 C 还评估自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。Stage C 的 Dense Soft 和 Dense Hard 均使用各自 checkpoint 的路由器和停机头做硬决策，Soft Gate 仅用于训练。两种 MuSiQue 输入及评分方式见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
+Stage B 和 C 还评估自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。Stage C 的 Dense Soft 和 Dense Hard 均使用各自 checkpoint 的路由器和停机头做硬决策，Soft Gate 仅用于训练。MuSiQue 原版、扩长版、LoCoMo 与 QASPER 的输入、生成预算和运行命令见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
 
-Stage B 和 C 可用 `--compare-halting` 单独[对比停机策略](scripts/README.md#48-停机策略对比)。同一题分别按原阈值停机、只忽略首轮停机信号、全程忽略停机信号。三组沿用相同的 M8 选块规则和展开预算，记录逐轮 M9 概率、实际停机原因及作答结果。
+LoCoMo 和 QASPER 复用公共 benchmark 的正文、任务提示、官方评分和 Judge 协议。同一段对话或论文只分块、压缩一次，Stage A 起可跨题共享系统前缀与粗块 KV。每道题的展开集合、原文 KV、latent 和解码状态独立。只有真值展开和事后证据诊断读取标注。
 
-用 `--halting-grid` [联合诊断停机阈值与展开预算](scripts/README.md#410-停机阈值与展开预算联合诊断)时，每题只运行一条完整的 M8 轨迹。保存各轮的作答、停机概率和压缩率后，可在 CPU 上调整 M9 阈值并比较不同展开轮数上限，复用同轮答案和 Judge 评分。
+独立 QA 的汇总指标由三部分组成。
+
+| 范围 | 统计内容 |
+| --- | --- |
+| 方法通用 | 最终 ECR、平均展开块数、平均展开轮数、每轮 M9 主动停机率、最终停机轮次分布、证据块召回率、精确率与完整覆盖率。仅统计适用的模式和有标注的样本。 |
+| 任务评分 | MuSiQue 两版使用 EM 和 F1，LoCoMo 使用分题型 F1，QASPER 使用多标注 Answer F1。 |
+| 补充评分 | 四套评估默认计算各自协议的 Judge Accuracy。官方评分已经采用 LLM Judge 的任务无需重复评分。 |
+
+R0 是尚未展开的自主状态。第 `t` 轮的主动停机率分母为该轮可继续展开且采纳 M9 决策的题数，分子为其中 M9 主动停机的题数。达到硬上限、读完全部块或没有合法候选的题不计入当轮分母。最终停机分布则按结束时已展开的轮数统计全部题目，包含被迫终止。无有效决策时主动停机率为空。
+
+在两种 MuSiQue 输入上，Stage B 和 C 可用 `--compare-halting` 单独[对比停机策略](scripts/README.md#48-停机策略对比)。同一题分别按原阈值停机、只忽略首轮停机信号、全程忽略停机信号。三组沿用相同的 M8 选块规则和展开预算，记录逐轮 M9 概率、实际停机原因及作答结果。
+
+在 MuSiQue 上用 `--halting-grid` [联合诊断停机阈值与展开预算](scripts/README.md#410-停机阈值与展开预算联合诊断)时，每题只运行一条完整的 M8 轨迹。保存各轮的作答、停机概率和压缩率后，可在 CPU 上调整 M9 阈值并比较不同展开轮数上限，复用同轮答案和 Judge 评分。
 
 [首轮停机长度对照](scripts/README.md#49-首轮停机长度对照)将 Stage C Dense Hard 与其初始化所用的 Stage B 配对。固定 MuSiQue 官方候选和分块，只在末尾追加干扰文本，测量原长、4K、8K、16K 和 32K 下的 M9 概率与停机率。每个阶段独立编码最长输入，五档共享粗块 KV，按实际前缀长度计算首轮判断。
 
