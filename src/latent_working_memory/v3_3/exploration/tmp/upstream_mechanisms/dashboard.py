@@ -979,35 +979,67 @@ def _layer_x():
     }
 
 
-def _h_cos_grid(layers, settings):
+def _region_grid(
+    layers, settings, field_fn, grid_key, description, definition, read,
+    *, reference=None, zero=False, log=False,
+):
     panels = {r: REGION_LABELS[r] for r in REGIONS}
     points = [
         {"区域": panels[r], "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
         for r in REGIONS for key, rows in layers.items() for row in rows
-        if (value := row[f"{REGION_PREFIX[r]}_h_cos_vs_l0"]) is not None
+        if (value := field_fn(row, r)) is not None
     ]
     if not points:
         st.info(NO_POINTS)
         return
+    if log:
+        positive = [p for p in points if p["值"] > 0]
+        if not positive:
+            log = False
+            st.caption("当前范围没有正值，使用线性纵轴。")
+        elif len(positive) < len(points):
+            points = positive
+            st.caption("对数纵轴仅显示正值。")
     colors, groups = _palette(settings, points)
-    width = measure_container_width("upstream-grid-h-cos-vs-l0")
+    width = measure_container_width(grid_key)
     panel_width, panel_height = linked_grid_panel_size(width, columns=2)
     spec = interactive_linked_line_grid_spec(
         x=_layer_x(),
-        y={"field": "值", "type": "quantitative", "title": None, "scale": {"zero": False}},
-        series_field="设置", colors=colors, legend_groups=groups, y_references=(0,),
+        y={"field": "值", "type": "quantitative", "title": None,
+           "scale": {"type": "log"} if log else {"zero": zero}},
+        series_field="设置", colors=colors, legend_groups=groups,
+        y_references=() if reference is None else (reference,),
         panel_order=list(panels.values()), panel_width=panel_width, panel_height=panel_height,
         tooltip=[
             {"field": "区域"}, {"field": "设置"}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".4g"},
         ],
-        description="横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度。",
+        description=description,
     )
     spec["background"] = "transparent"
     render_vega_chart(points, spec, width="content")
-    _render_caption(
+    _render_caption(definition, read)
+
+
+def _h_cos_grid(layers, settings):
+    _region_grid(
+        layers, settings, lambda row, r: row[f"{REGION_PREFIX[r]}_h_cos_vs_l0"],
+        "upstream-grid-h-cos-vs-l0",
+        "横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度。",
         "逐位置计算当前层输入 H 与 L0 输入 H 的余弦相似度（不去均值），再对位置和题目取平均。",
         "`→ 1` 与 L0 输入方向一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+        reference=0,
+    )
+
+
+def _h_norm_grid(layers, settings, log=False):
+    _region_grid(
+        layers, settings, lambda row, r: row["h_norm"][r],
+        "upstream-grid-h-norm",
+        "横轴为层号，纵轴为各区输入 H 的平均 L2 模长（layers[i].h_norm.<region>）。",
+        "各层输入残差流 H_in 在区域内各位置的平均 L2 模长，按区域内全部 token 等权累计。",
+        "`↑` 该区输入残差流整体幅值更大；`↓` 整体幅值更小。",
+        log=log,
     )
 
 
@@ -1073,25 +1105,32 @@ def _exp7p_layer_chart(
 
 def _shallow(group, settings):
     exp7p_layers = _selected_l0(group.get("exp7p_layers", {}), settings)
+    vector_layers = {
+        key: entry["layers"]
+        for key, entry in _selected_l0(group.get("vector_decomp", {}), settings).items()
+    }
     missing = "当前选中设置尚未接入 exp7p 的逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。"
     with _section(
-        "层残差流（H）演化", caption="本节展示 exp7p 在 D=all full 下的全层残差流 H 演化。",
+        "层残差流（H）演化",
+        caption="本节展示 D=all full 下的全层残差流 H 演化（方向来自 exp7p，四区模长来自 vector_decomp）。",
     ):
-        if not exp7p_layers:
+        if not exp7p_layers and not vector_layers:
             st.info(missing)
         else:
+            if exp7p_layers:
+                with st.container(border=True):
+                    st.markdown("**各层输入 H 的余弦相似度**")
+                    _h_cos_grid(exp7p_layers, settings)
             with st.container(border=True):
-                st.markdown("**各层输入 H 的余弦相似度**")
-                _h_cos_grid(exp7p_layers, settings)
-            with st.container(border=True):
-                title = "问题区输入 H 的平均模长"
-                st.markdown(f"**{title}**")
-                log = st.checkbox("对数纵轴", key="shallow_ques_h_norm_log", help="仅显示正值。")
-                if _exp7p_layer_chart(exp7p_layers, settings, title, {"ques_h_norm": ""}, log=log):
-                    _render_caption(
-                        "各层输入残差流 H_in 在问题区各位置的平均 L2 模长，再跨题取平均。",
-                        "`↑` 问题区输入残差流整体幅值更大；`↓` 整体幅值更小。",
+                st.markdown("**各层输入 H 的平均模长**")
+                if not vector_layers:
+                    st.info(
+                        "当前选中设置尚未接入包含四区 h_norm 的 vector_decomp.json；"
+                        "重跑 collect_vector_decomp.py 与 prepare.py 后自动展示。"
                     )
+                else:
+                    log = st.checkbox("对数纵轴", key="shallow_h_norm_log", help="仅显示正值。")
+                    _h_norm_grid(vector_layers, settings, log=log)
 
     with _section(
         "L0 干扰区打分与注意力分布",

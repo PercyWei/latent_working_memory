@@ -409,6 +409,7 @@ def _load_vector_decomp(path):
             layers.append({
                 "layer": index,
                 **_vector_spaces(row, reference, ("k", "v"), ("p_global", "erank_centered")),
+                "h_norm": {region: row["h_norm"][region] for region in REGIONS},
                 "ques_mlp": row["ques_mlp"],
             })
         groups[name] = {

@@ -322,10 +322,22 @@ class VectorAccumulator:
         self.moments = defaultdict(dict)
         self.slots = {}
         self.mlp = defaultdict(_MLP)
+        self.h_norm = defaultdict(dict)
 
     def check_phase(self, kind, period):
         if (kind, period) != (self.phase_kind, self.phase_period):
             raise ValueError("phase_kind and phase_period must match within each condition")
+
+    def update_h_norm(self, index, region, norms):
+        if not len(norms):
+            return
+        regions = self.h_norm[index]
+        total = norms.double().sum()
+        if region not in regions:
+            regions[region] = [total, len(norms)]
+        else:
+            regions[region][0].add_(total)
+            regions[region][1] += len(norms)
 
     def update(self, index, name, region, x, phases=None):
         # 输入以 token 为首维，K/V 仅在调用 _KeyEnergy 时转成头优先。
@@ -351,6 +363,10 @@ class VectorAccumulator:
             },
             "slots": {key: slot.state_dict() for key, slot in self.slots.items()},
             "mlp": {i: acc.state_dict() for i, acc in self.mlp.items()},
+            "h_norm": {
+                i: {name: [total.cpu(), count] for name, (total, count) in regions.items()}
+                for i, regions in self.h_norm.items()
+            },
         }
 
     def merge_state_(self, state):
@@ -371,6 +387,14 @@ class VectorAccumulator:
             self.slots[key].merge_state_(data)
         for i, data in state["mlp"].items():
             self.mlp[i].merge_state_(data)
+        for i, regions in state["h_norm"].items():
+            dest = self.h_norm[i]
+            for name, (total, count) in regions.items():
+                if name not in dest:
+                    dest[name] = [total.double().clone(), count]
+                else:
+                    dest[name][0].add_(total.to(dest[name][0]))
+                    dest[name][1] += count
 
     def summary(self, text_reference=None, device=None):
         def spaces(index, names):
@@ -396,8 +420,18 @@ class VectorAccumulator:
             "questions": self.questions,
             "l0_hidden": spaces(0, ("raw", "normed")),
             "layers": [
-                {"layer": i, **spaces(i, ("k", "v")),
-                 "ques_mlp": mlp.summary(text_reference.mlp[i] if text_reference else None)}
+                {
+                    "layer": i, **spaces(i, ("k", "v")),
+                    "h_norm": {
+                        region: (
+                            float(entry[0] / entry[1])
+                            if (entry := self.h_norm[i].get(region)) is not None and entry[1] > 0
+                            else None
+                        )
+                        for region in REGIONS
+                    },
+                    "ques_mlp": mlp.summary(text_reference.mlp[i] if text_reference else None),
+                }
                 for i, mlp in sorted(self.mlp.items())
             ],
         }
@@ -446,18 +480,27 @@ def analyze_single_step(decoder, prefix, suffix, regions, accumulator, chunk_siz
         nonlocal parts
         _, parts = chunks[start]
 
-    def capture(layer, args, kwargs):
-        hidden = (args[0] if args else kwargs["hidden_states"])[0]
-        normed = layer.input_layernorm(hidden)
-        for name, pos, phases in parts:
-            accumulator.update(0, "raw", name, hidden.index_select(0, pos), phases)
-            accumulator.update(0, "normed", name, normed.index_select(0, pos), phases)
+    def capture(index):
+        def accumulate(_module, args, kwargs):
+            hidden = (args[0] if args else kwargs["hidden_states"])[0]
+            if index == 0:
+                normed = layers[0].input_layernorm(hidden)
+                for name, pos, phases in parts:
+                    accumulator.update(0, "raw", name, hidden.index_select(0, pos), phases)
+                    accumulator.update(0, "normed", name, normed.index_select(0, pos), phases)
+            norms = hidden.double().norm(dim=-1)
+            for name, pos, _ in parts:
+                accumulator.update_h_norm(index, name, norms.index_select(0, pos))
+        return accumulate
 
-    handle = layers[0].register_forward_pre_hook(capture, with_kwargs=True)
+    handles = []
     try:
+        for i, layer in enumerate(layers):
+            handles.append(layer.register_forward_pre_hook(capture(i), with_kwargs=True))
         cache = prefill(lm, prefix, chunk_size, before_chunk)
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
 
     positions = torch.arange(len(ids), device=device)
     rotary_query = lm.model.rotary_emb(suffix, positions[None, offset:])
@@ -477,6 +520,7 @@ def analyze_single_step(decoder, prefix, suffix, regions, accumulator, chunk_siz
 
         attn = layer.self_attn
         x = layer.input_layernorm(hidden)
+        accumulator.update_h_norm(i, "question_suffix", hidden.double().norm(dim=-1))
         if i == 0:
             accumulator.update(0, "raw", "question_suffix", hidden)
             accumulator.update(0, "normed", "question_suffix", x)
