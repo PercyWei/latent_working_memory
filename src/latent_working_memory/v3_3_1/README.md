@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261219 16:13:29 Asia/Shanghai
+最后修订时间：20261219 17:23:16 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -86,6 +86,11 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 训练记录 `train/ans_loss`、`train/r0_answer_loss`、`train/r0_gain` 和 `train/r0_positive_gain` 等分项。验证保留正常推理的 EM/F1、ECR、证据块召回率、完整证据覆盖率、`halt/r0_rate_<长度档>` 与平均展开次数。另用自主选块的完整训练轨迹统计各轮净收益及正收益比例。对所有可比较的决策，`halt/premature_stop_rate` 是预测停止中仍有正收益的比例，`halt/unprofitable_expand_rate` 是预测继续中净收益非正的比例。零展开 EM/F1 沿用独立评估的直接粗读方式，与带 latent 的 R0 区分。
 
 连续版另存 `train/gain_diagnostics.jsonl`。每步对同一批真实轨迹按成本 0.01、0.02、0.03、0.05、0.10 统计决策数、净收益均值、分位数、正收益率、正负权重总量，以及按轮次、题型、长度划分的正收益率。仅配置中的成本参与反传。`covered_count` 与 `covered_stop_rate` 单独统计收齐且仍能展开的终点。验证步的 `dev.by_group` 记录单跳、多跳和各长度档的 EM、F1、ECR、展开次数与停机指标。无有效决策的指标留空。
+
+**连续收益版 Stage B 的训练加速**
+
+- 启用解码器梯度检查点时，每个样本共享 48,000 个 token × 层的激活预算。粗块和新增原文块按填充后长度计算，每次预填最多用掉剩余预算的一半。系统提示和各轮后缀共用余量，后缀每读取 16 个上下文 token 额外计 1 个 token。预算内保留解码器上层激活，其余层在反传时重算。预算用于估算开销，实际峰值由输入和硬件决定。
+- 多卡训练每步汇集一次各卡已打包的样本，按编码长度、证据块数和当前自选概率估计工作量。只在同一微批内调换样本，且仅当最重卡的预计负载下降时采用。每步全局样本、任务顺序和每卡样本数保持不变。换卡可能改变单个样本的 dropout、自选随机结果和梯度求和顺序。
 
 ### Stage B / C 证据覆盖停机
 

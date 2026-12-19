@@ -55,6 +55,26 @@ from .training.samples import ntp_span_indices
 
 
 @dataclass
+class _StageBActivationBudget:
+    """同一样本的所有解码前向共享预算，按保留的 token × 层数计费。"""
+
+    layers: int
+    remaining: int = 48_000
+
+    def take(self, tokens: int, units=(), reserve_half=False) -> int:
+        # 后缀反传还要保留上下文 KV 和路由打分，按每 16 个上下文 token 折算 1 个完整激活。
+        context = sum(unit[0][0].size(2) for unit in units)
+        cost = tokens + math.ceil(context / 16)
+        if not cost:
+            return 0
+        # 大批粗块和新增原文块给后续多轮短前向留出空间。
+        available = self.remaining // 2 if reserve_half else self.remaining
+        keep = min(self.layers, available // cost)
+        self.remaining -= keep * cost
+        return keep
+
+
+@dataclass
 class ContextMemory:
     token_ids: tuple[Tensor, ...]
     system_kv: list[UnitKV]
@@ -63,6 +83,7 @@ class ContextMemory:
     id_lengths: tuple[int, ...]
     explicit: bool
     expanded_kv: OrderedDict[int, UnitKV] = field(default_factory=OrderedDict)
+    activation_budget: _StageBActivationBudget | None = None
 
 
 @dataclass
@@ -379,7 +400,14 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def _embed(self, ids):
         return self.decoder.embed_tokens(self._ids(ids))
 
-    def _checkpoint_keep_layers(self, total_tokens: int) -> int:
+    def _stage_b_activation_budget(self):
+        if self.training and self.config.stage == "stage_b" and self.config.training.continuous_gain:
+            return _StageBActivationBudget(len(self.decoder.layers))
+        return None
+
+    def _checkpoint_keep_layers(self, total_tokens: int, budget=None, units=(), reserve_half=False) -> int:
+        if budget is not None:
+            return budget.take(total_tokens, units, reserve_half) if torch.is_grad_enabled() else 0
         if self.config.stage != "stage_a" or total_tokens <= 0:
             return 0
         return min(len(self.decoder.layers), _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS // total_tokens)
@@ -500,6 +528,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             ]
         units = [self.m4.coarse(c) for c in slots]
         use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
+        budget = self._stage_b_activation_budget() if use_ckpt else None
         coarse_kv: Sequence[UnitKV | None] = []
         if units:
             coarse_kv = prefill_units(
@@ -507,7 +536,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 use_checkpoint=use_ckpt,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
                 checkpoint_keep_layers=(
-                    self._checkpoint_keep_layers(len(units) * max(len(u) for u in units))
+                    self._checkpoint_keep_layers(len(units) * max(map(len, units)), budget, reserve_half=True)
                     if use_ckpt else 0
                 ),
             )
@@ -524,11 +553,13 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             prefill_units(
                 self.decoder, [system] if len(system) else [], use_checkpoint=use_ckpt,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
+                checkpoint_keep_layers=budget.take(len(system)) if budget else 0,
             ),
             coarse_kv,
             coarse if similarity else None,
             tuple(map(len, labels)),
             explicit,
+            activation_budget=budget,
         )
 
     def _view(self, memory, expanded, gates=None):
@@ -546,7 +577,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 use_checkpoint=use_ckpt,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
                 checkpoint_keep_layers=(
-                    self._checkpoint_keep_layers(len(raw) * max(map(len, raw))) if use_ckpt else 0
+                    self._checkpoint_keep_layers(
+                        len(raw) * max(map(len, raw)), memory.activation_budget, reserve_half=True,
+                    ) if use_ckpt else 0
                 ),
             )
             memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
@@ -614,6 +647,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=lambda index=None: self._adapter_scope("decoder", index),
+            checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix), memory.activation_budget, view.units),
         )
         z = hidden[:, end - (k if use_latent else 1):end]
         if halt_only:
@@ -1111,7 +1145,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             "ecr": self._ecr(memory, expanded),
         }
 
-    def _predict(self, view, prefix, targets):
+    def _predict(self, view, prefix, targets, budget=None):
         if not len(targets):
             raise ValueError("a supervised answer/action must contain at least one token")
         suffix = torch.cat((prefix, self._embed(targets[:-1])))
@@ -1122,12 +1156,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=lambda index=None: self._adapter_scope("decoder", index),
-            checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix)),
+            checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix), budget, view.units),
         )
         return self.lm_head(h[0, -len(targets) :])
 
     def _answer(self, memory, expanded, prefix, targets, gates=None):
-        logits = self._predict(self._view(memory, expanded, gates), prefix, targets)
+        logits = self._predict(self._view(memory, expanded, gates), prefix, targets, memory.activation_budget)
         return answer_loss(logits, self._ids(targets))
 
     def _native(self, sample):
@@ -1142,7 +1176,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             h = forward_decoder_layers(
                 self.decoder, self._embed(ids)[None], use_checkpoint=True,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
-                checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids)),
+                checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids), self._stage_b_activation_budget()),
             )
         else:
             h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
