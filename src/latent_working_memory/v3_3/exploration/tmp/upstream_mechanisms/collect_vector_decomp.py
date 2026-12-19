@@ -174,6 +174,8 @@ class _Slots:
             "per_slot_variance_share": [None] * len(counts),
             "per_slot_shift_energy": [None] * len(counts),
             "per_slot_within_energy": [None] * len(counts),
+            "per_slot_mean_norm": [None] * len(counts),
+            "per_slot_rms_norm": [None] * len(counts),
             "per_slot_cos_vs_mean": [None] * len(counts),
             "per_slot_cos_vs_mean_concat": [None] * len(counts),
             "per_slot_cos_vs_text_mean": None,
@@ -199,6 +201,8 @@ class _Slots:
             result["per_slot_variance_share"] = exposed((contrib / centered).tolist())
         result["per_slot_shift_energy"] = exposed(shifts.tolist())
         result["per_slot_within_energy"] = exposed(within.clamp_min(0).tolist())
+        result["per_slot_mean_norm"] = exposed(means.flatten(1).norm(dim=1).tolist())
+        result["per_slot_rms_norm"] = exposed((self.sum_sq / divisor).clamp_min(0).sqrt().tolist())
 
         if n >= 2:
             # 先从未归一化的 Gram 扣除 Σ_s (Σ_{i∈s} x_i) μ_sᵀ，再统一除以 N。

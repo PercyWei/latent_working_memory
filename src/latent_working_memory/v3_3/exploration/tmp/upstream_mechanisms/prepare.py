@@ -56,7 +56,7 @@ _SLOT_FIELDS = (
     "between_energy", "within_energy", "between_share", "mean_shift_energy_vs_text",
     "total_mse_vs_text_mean", "erank_centered", "erank_within_slot",
     "per_slot_variance_share", "per_slot_shift_energy", "per_slot_cos_vs_mean",
-    "per_slot_cos_vs_text_mean",
+    "per_slot_cos_vs_text_mean", "per_slot_mean_norm", "per_slot_rms_norm",
 )
 _L0_TEXT_FIELDS = (
     "tokens", "total_energy", "mean_energy", "p_global", "centered_energy",
@@ -137,6 +137,14 @@ def _phase_summary(phase):
         i: max((v for v in row["phase_lift"] if v is not None), default=None)
         for i, row in layers.items()
     }
+    layers_attn_share = {}
+    for layer_key, row in sorted(layers.items(), key=lambda kv: int(kv[0])):
+        mass = row["phase_mass"]
+        total = sum(v for v in mass if v is not None)
+        if total > 0:
+            layers_attn_share[str(layer_key)] = [
+                v / total if v is not None else None for v in mass
+            ]
     return {
         "phase_kind": phase["phase_kind"],
         "phase_period": phase["phase_period"],
@@ -144,6 +152,7 @@ def _phase_summary(phase):
         "l0_max_lift": peaks.get("0"),
         "l0_min_lift": min((v for v in l0 if v is not None), default=None),
         "layer_max_lifts": peaks,
+        "layers_attn_share": layers_attn_share,
     }
 
 

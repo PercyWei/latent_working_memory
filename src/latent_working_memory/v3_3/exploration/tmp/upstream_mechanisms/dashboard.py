@@ -184,11 +184,10 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
             continue
         label = settings[key]["short_label"]
         left_labels.append(label)
-        residual = score - bias if score is not None and bias is not None else None
         points.extend(
             {
                 "面板": "left", "设置": label, "分量": field, "值": value,
-                "di_eff": score, "di_eff_bias_only": bias, "差值（残差贡献）": residual,
+                "di_eff": score, "di_eff_bias_only": bias,
             }
             for field, value in row.items() if value is not None
         )
@@ -204,7 +203,7 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
             {
                 "面板": "right", "设置": label, "分量": field, "值": ratio,
                 "di_eff 相对倍率": ratios["di_eff"],
-                "di_eff_bias_only 相对倍率": ratios["di_eff_bias_only"], "di_eff_text": base,
+                "di_eff_bias_only 相对倍率": ratios["di_eff_bias_only"],
             }
             for field, ratio in ratios.items() if ratio is not None
         )
@@ -276,7 +275,6 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
             {"field": "设置", "type": "nominal"},
             {"field": "di_eff", "type": "quantitative", "format": ".4g"},
             {"field": "di_eff_bias_only", "type": "quantitative", "format": ".4g"},
-            {"field": "差值（残差贡献）", "type": "quantitative", "format": "+.4g"},
         ],
     )
     if right_labels:
@@ -288,7 +286,6 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
                 {"field": "设置", "type": "nominal"},
                 {"field": "di_eff 相对倍率", "type": "quantitative", "format": ".4g"},
                 {"field": "di_eff_bias_only 相对倍率", "type": "quantitative", "format": ".4g"},
-                {"field": "di_eff_text", "type": "quantitative", "format": ".4g"},
             ],
         )
         body = {
@@ -315,21 +312,16 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
 def _l0_entry_bar_chart(
     entries, settings, field, title, value_label, fmt, reference=None, log=False,
 ) -> bool:
-    is_norm = field == "norm_ratio_vs_vocab"
     points = []
     for key, entry in entries.items():
         for region in REGIONS:
             row = entry["regions"][region]
             if row is None or row[field] is None or (log and row[field] <= 0):
                 continue
-            point = {
+            points.append({
                 "设置": settings[key]["short_label"], "区域": REGION_LABELS[region],
-                value_label: row[field], "token 数": row["tokens"],
-            }
-            if is_norm:
-                point["平均模长"] = row["mean_norm"]
-                point["词表均值"] = entry["vocab_mean_norm"]
-            points.append(point)
+                value_label: row[field],
+            })
     if not points:
         st.info(NO_POINTS)
         return False
@@ -339,12 +331,6 @@ def _l0_entry_bar_chart(
         {"field": "设置"}, {"field": "区域"},
         {"field": value_label, "type": "quantitative", "format": fmt},
     ]
-    if is_norm:
-        tooltip.extend(
-            {"field": label, "type": "quantitative", "format": ".4g"}
-            for label in ("平均模长", "词表均值")
-        )
-    tooltip.append({"field": "token 数", "type": "quantitative", "format": ",d"})
     spec = interactive_bar_chart_spec(
         x={
             "field": "区域", "type": "nominal", "sort": labels,
@@ -441,18 +427,11 @@ def _l0_head_mass_summary_chart(head_masses, settings):
                 points.append({
                     **base, "类型": "head", "x": slot_center + dx, "值": float(vals[h]),
                     "原始头号": f"H{h}（KV{h // 4}）",
-                    "干扰区总占比": di_mass[h], "Top-10 占比": top10[h],
-                    "区内 Top-10 占比": top10[h] / di_mass[h] if di_mass[h] > 0 else None,
                 })
-            p25, p50, p75 = np.percentile(vals, [25, 50, 75]).tolist()
-            max_y = float(vals.max())
-            ge50 = int((vals >= 0.5).sum())
             points.append({
                 **base, "类型": "median", "x": slot_center,
                 "x0": slot_center - tick_half, "x1": slot_center + tick_half,
-                "p50": p50, "max_y": max_y, "mean": float(vals.mean()),
-                "p25–p75": f"{p25:.1%} – {p75:.1%}", "min–max": f"{vals.min():.1%} – {max_y:.1%}",
-                "≥50% 头数": f"{ge50} / {len(vals)}", "样本题数": entry["questions"],
+                "p50": float(np.median(vals)), "max_y": float(vals.max()),
             })
 
     colors, groups = _palette(settings, points)
@@ -486,18 +465,11 @@ def _l0_head_mass_summary_chart(head_masses, settings):
     }
     head_tooltip = [
         {"field": "设置"}, {"field": "指标"}, {"field": "原始头号"},
-        {"field": "值", "title": "当前占比", "type": "quantitative", "format": ".1%"},
-        *(
-            {"field": field, "type": "quantitative", "format": ".1%"}
-            for field in ("干扰区总占比", "Top-10 占比", "区内 Top-10 占比")
-        ),
+        {"field": "值", "title": "占比", "type": "quantitative", "format": ".1%"},
     ]
     median_tooltip = [
         {"field": "设置"}, {"field": "指标"},
         {"field": "p50", "title": "中位数", "type": "quantitative", "format": ".1%"},
-        {"field": "p25–p75"},
-        {"field": "mean", "title": "均值", "type": "quantitative", "format": ".1%"},
-        {"field": "min–max"}, {"field": "≥50% 头数"}, {"field": "样本题数"},
     ]
     plot = [
         {
@@ -583,7 +555,6 @@ def _l0_head_mass_detail(head_masses, settings):
                 "头": f"H{i}", "原始头号": f"H{i}（KV{i // 4}）",
                 "干扰区总占比": di_mass[i], "Top-10 占比": top10[i],
                 "其余干扰占比": total - top10[i],
-                "区内 Top-10 占比": top10[i] / di_mass[i] if di_mass[i] > 0 else None,
             }
             rows.append({**base, "分段": "Top-10 干扰 token", "y0": 0.0, "y1": top10[i]})
             rows.append({**base, "分段": "其余干扰 token", "y0": top10[i], "y1": total})
@@ -606,7 +577,7 @@ def _l0_head_mass_detail(head_masses, settings):
                     {"field": "原始头号"}, {"field": "分段"},
                     *(
                         {"field": field, "type": "quantitative", "format": ".1%"}
-                        for field in ("干扰区总占比", "Top-10 占比", "其余干扰占比", "区内 Top-10 占比")
+                        for field in ("干扰区总占比", "Top-10 占比", "其余干扰占比")
                     ),
                 ],
             },
@@ -988,38 +959,6 @@ def _layer_curve(group, settings, metric, title, limits, windows=False):
     _line_chart(settings, points, metric, title, limits, windows=windows)
 
 
-def _phase_curve(group, settings):
-    phases = {
-        key: phase for key, phase in group.get("exp7p_phase_l0", {}).items()
-        if key in settings and phase["l0_max_lift"] is not None
-    }
-    if not phases:
-        return
-    with st.container(border=True):
-        periods = sorted({p["phase_period"] for p in phases.values()})
-        period = periods[0]
-        title = "L0 干扰区周期槽位相位比"
-        st.markdown(f"**{title}**")
-        if len(periods) > 1:
-            period = st.selectbox(
-                "相位周期", periods, index=periods.index(128) if 128 in periods else 0,
-                format_func=lambda p: f"P={p}",
-            )
-        points = [
-            {"设置": settings[key]["short_label"], "槽位": i, "di_phase_lift": lift}
-            for key, phase in phases.items() if phase["phase_period"] == period
-            for i, lift in enumerate(phase["di_phase_lift"]) if lift is not None
-        ]
-        _line_chart(
-            settings, points, "di_phase_lift", title, (0, period - 1),
-            phase=True, axis_titles={"x": "相位槽位"},
-        )
-        _render_caption(
-            f"按编码周期 P={period} 对齐干扰区槽位，计算各相位累计注意力质量与可见曝光比例之比（虚线为 1）。",
-            "`= 1` 与均匀曝光一致；`> 1` 该槽位获得的注意力高于其曝光比例；`< 1` 低于曝光比例。",
-        )
-
-
 def _render_caption(spec=None, read=None):
     lines = []
     if spec:
@@ -1329,7 +1268,7 @@ def _shallow(group, settings):
             with st.expander("各设置 32 头注意力占比堆叠明细", expanded=False):
                 _l0_head_mass_detail(head_masses, settings)
 
-    render_vector_slots(group, settings, _vector_ui(), extra=lambda: _phase_curve(group, settings))
+    render_vector_slots(group, settings, _vector_ui())
     _attn_hist_section(group, settings)
 
     with _section(

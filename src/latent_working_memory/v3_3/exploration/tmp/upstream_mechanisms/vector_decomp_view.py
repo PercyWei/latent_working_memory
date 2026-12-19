@@ -1,5 +1,6 @@
 """纯向量均值与方差分解，使用上游看板传入的分节、配色和绘图函数。"""
 
+import math
 from operator import itemgetter
 
 import streamlit as st
@@ -7,6 +8,7 @@ import streamlit as st
 from latent_working_memory.dashboard_charts import (
     interactive_bar_chart_spec,
     interactive_line_chart_spec,
+    render_vega_chart,
 )
 from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe.summarize import (
@@ -46,11 +48,10 @@ def _l0_bars(entries, settings, ui, space, field, title, definition, read, refer
     points = []
     for key, entry in entries.items():
         for region in REGIONS:
-            row = entry["l0_hidden"][space][region]
-            value = row[field]
+            value = entry["l0_hidden"][space][region][field]
             if value is None or (log and value <= 0):
                 continue
-            points.append({"设置": settings[key]["short_label"], "区域": REGION_PREFIX[region], **row})
+            points.append({"设置": settings[key]["short_label"], "区域": REGION_PREFIX[region], field: value})
     if not points:
         return
     colors, groups = ui.palette(settings, points)
@@ -58,15 +59,10 @@ def _l0_bars(entries, settings, ui, space, field, title, definition, read, refer
     y = {"field": field, "type": "quantitative", "scale": {"zero": True}}
     tooltip = [
         {"field": "设置"}, {"field": "区域"},
-        {"field": field, "type": "quantitative", "format": ".5g"},
+        {"field": field, "type": "quantitative", "format": ".2~%" if field == "p_global" else ".5g"},
     ]
     if field == "p_global":
         y["axis"] = {"format": ".1~%"}
-        tooltip.extend(
-            {"field": f, "type": "quantitative", "format": ".5g"}
-            for f in ("mean_energy", "centered_energy", "total_energy")
-        )
-    tooltip.append({"field": "tokens", "type": "quantitative", "format": ",d"})
     spec = interactive_bar_chart_spec(
         x={
             "field": "区域", "type": "nominal", "sort": labels,
@@ -86,9 +82,9 @@ def _l0_bars(entries, settings, ui, space, field, title, definition, read, refer
 def _l0_di_bars(entries, settings, ui, space, field, title, definition, read, reference):
     st.markdown(f"**{title}**")
     points = [
-        {"设置": settings[key]["short_label"], **row}
+        {"设置": settings[key]["short_label"], field: value}
         for key, entry in entries.items()
-        if (row := entry["l0_hidden"][space][_DI])[field] is not None
+        if (value := entry["l0_hidden"][space][_DI][field]) is not None
     ]
     if not points:
         return
@@ -105,7 +101,6 @@ def _l0_di_bars(entries, settings, ui, space, field, title, definition, read, re
         tooltip=[
             {"field": "设置"},
             {"field": field, "type": "quantitative", "format": ".5g"},
-            {"field": "tokens", "type": "quantitative", "format": ",d"},
         ],
         y_references=(reference,),
     )
@@ -235,45 +230,192 @@ def _kv(entries, settings, ui):
             )
 
 
-def _slot_charts(rows, period, setting, target, slot_path, ui):
+def _slot_heat_points(entry, proj):
+    points = []
+    for row in entry["layers"]:
+        layer = row["layer"]
+        slots = row[f"{proj}_slots"]
+        for i in range(entry["phase_period"]):
+            share = slots["per_slot_variance_share"][i]
+            if share is None:
+                continue
+            points.append({
+                "层号": f"L{layer}", "layer": layer, "槽位": i, "方差贡献占比": share,
+            })
+    return points
+
+
+def _slot_attn_points(phase):
+    points = []
+    for layer_key, shares in sorted(phase["layers_attn_share"].items(), key=lambda kv: int(kv[0])):
+        layer = int(layer_key)
+        for i, share in enumerate(shares):
+            if share is not None:
+                points.append({
+                    "层号": f"L{layer}", "layer": layer, "槽位": i, "注意力占比": share,
+                })
+    return points
+
+
+def _slot_heatmap_spec(period, layer_ids, value_field, fmt, vmax, scale_mode, description):
+    slots = list(range(period))
+    return {
+        "description": description,
+        "mark": {"type": "rect"},
+        "encoding": {
+            "x": {
+                "field": "槽位", "type": "ordinal", "sort": slots, "title": None,
+                "scale": {"domain": slots},
+                "axis": {
+                    "values": list(range(0, period, 32 if period >= 128 else 16)),
+                    "labelAngle": 0, "ticks": True,
+                },
+            },
+            "y": {
+                "field": "layer", "type": "ordinal", "sort": layer_ids, "title": None,
+                "scale": {"domain": layer_ids},
+                "axis": {
+                    "values": [i for i in layer_ids if i % 5 == 0 or i == layer_ids[-1]],
+                    "labelExpr": "'L' + datum.label",
+                },
+            },
+            "color": {
+                "field": value_field, "type": "quantitative",
+                "scale": {
+                    "type": "sqrt" if scale_mode == "平方根" else "linear",
+                    "domain": [0, vmax], "scheme": "orangered",
+                },
+                "legend": {
+                    "title": None, "format": fmt, "orient": "right",
+                    # 两图按 99.999% 预留等宽色标，末尾零宽空格防止 Vega 测宽时裁掉补白。
+                    "labelFont": "monospace",
+                    "labelExpr": r"pad(datum.label, 7, ' ', 'right') + '\u200b'",
+                },
+            },
+            "tooltip": [
+                {"field": "层号", "type": "nominal"},
+                {"field": "槽位", "type": "ordinal"},
+                {"field": value_field, "type": "quantitative", "format": fmt},
+            ],
+        },
+        "height": 260, "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
+        "background": "transparent", "config": {"view": {"stroke": None}},
+    }
+
+
+def _slot_heatmaps(periodic, phases, settings, proj, ui):
+    keys = list(periodic)
+    default_idx = max(
+        range(len(keys)),
+        key=lambda idx: max(
+            (row[f"{proj}_slots"]["between_share"] or 0.0 for row in periodic[keys[idx]]["layers"]),
+            default=0.0,
+        ),
+    )
+    c1, c2 = st.columns([1.6, 1.0])
+    key = c1.selectbox(
+        "设置", keys, index=default_idx,
+        format_func=lambda k: (
+            f"{settings[k]['short_label']}（P={periodic[k]['phase_period']}，"
+            f"均匀基线 {1 / periodic[k]['phase_period']:.2%}）"
+        ),
+        key="vd_slot_heat_setting",
+    )
+    scale_mode = c2.radio(
+        "色阶", ["平方根", "线性"], horizontal=True, key="vd_slot_heat_scale",
+    )
+    var_datasets = {k: _slot_heat_points(entry, proj) for k, entry in periodic.items()}
+    vmax_var = max((p["方差贡献占比"] for points in var_datasets.values() for p in points), default=0) or 1e-6
+    attn_datasets = {
+        k: _slot_attn_points(phase) for k, phase in phases.items()
+        if k in periodic and phase.get("layers_attn_share")
+    }
+    vmax_attn = max((p["注意力占比"] for points in attn_datasets.values() for p in points), default=0) or 1e-6
+    entry = periodic[key]
+    period = entry["phase_period"]
+    layer_ids = [row["layer"] for row in entry["layers"]]
+
+    st.markdown(f"**{_PROJECTIONS[proj]} 各槽位方差贡献占比**")
+    var_spec = _slot_heatmap_spec(
+        period, layer_ids, "方差贡献占比", ".3~%", vmax_var, scale_mode,
+        f"横轴为周期槽位，纵轴为层号，颜色为方差贡献占比（layers[i].{proj}_slots.per_slot_variance_share）",
+    )
+    render_vega_chart(var_datasets[key], var_spec)
+
+    st.markdown("**各槽位注意力占比**")
+    if key in attn_datasets and attn_datasets[key]:
+        attn_spec = _slot_heatmap_spec(
+            period, layer_ids, "注意力占比", ".2~%", vmax_attn, scale_mode,
+            "横轴为周期槽位，纵轴为层号，颜色为干扰区各槽位注意力占比（exp7p_phase_l0.layers_attn_share）",
+        )
+        render_vega_chart(attn_datasets[key], attn_spec)
+    else:
+        st.info("当前设置尚未接入 exp7p 的全层周期槽位注意力数据。")
+    ui.caption(
+        "两张热力图共用上方设置与色阶、各自独立色标（切换设置时分别共用已选周期设置的统一色标上限）。"
+        "横轴为周期槽位，纵轴为层号。上图每格为各槽曝光比例乘以槽均值与全局均值的平方距离"
+        "再除以干扰区中心化能量（同行之和等于该层槽间方差占比）；"
+        "下图每格为该槽位占该层干扰区总注意力的比例（同行之和为 100%，均匀基线为 1/P）。",
+        "颜色越深，该层该槽位的方差贡献或注意力占比越高；上下同列同时出现亮斑或竖向亮带，"
+        "表示该批固定槽位的向量偏离与注意力集中位置一致。",
+    )
+
+
+def _slot_charts(rows, source, setting, target, slot_path, ui):
+    period = len(rows)
     x = {
         "field": "槽位", "type": "quantitative", "axis": {"format": "d", "tickMinStep": 1},
         "scale": {"domain": [0, period - 1], "nice": False},
     }
     target_label = _SLOT_TARGETS[target]
-    left, right = st.columns(2)
+    left, right = st.columns(2, border=True)
     with left:
-        title = f"{target_label} 各槽位方差贡献占比"
+        title = f"{target_label} 各槽位均值模长"
         st.markdown(f"**{title}**")
-        label = setting["short_label"]
         points = [
-            {"设置": label, "槽位": r["槽位"], "方差贡献占比": r["方差贡献占比"], "曝光比例": r["曝光比例"]}
-            for r in rows if r["方差贡献占比"] is not None
+            {"槽位": r["槽位"], "指标": "槽均值模长", "模长": r["槽均值模长"]}
+            for r in rows if r["槽均值模长"] is not None
         ]
         if points:
+            colors = {"槽均值模长": setting["color"]}
+            rms = source[f"{target}_slots"]["per_slot_rms_norm"]
+            if any(value is not None for value in rms):
+                colors["槽内 RMS 模长"] = "#808894"
+                points.extend(
+                    {"槽位": i, "指标": "槽内 RMS 模长", "模长": value}
+                    for i, value in enumerate(rms) if value is not None
+                )
+            mean_energy = source[target][_DI]["mean_energy"]
+            global_norm = math.sqrt(mean_energy) if mean_energy is not None else None
             spec = interactive_line_chart_spec(
-                x=x, y={
-                    "field": "方差贡献占比", "type": "quantitative",
-                    "scale": {"zero": True}, "axis": {"format": ".3~p"},
-                },
-                series_field="设置", colors={label: setting["color"]}, height=300,
+                x=x, y={"field": "模长", "type": "quantitative", "scale": {"zero": True}},
+                colors=colors, series_field="指标",
+                dashes={"槽均值模长": [], "槽内 RMS 模长": [6, 4]}, height=300,
                 tooltip=[
-                    {"field": "槽位"},
-                    {"field": "方差贡献占比", "type": "quantitative", "format": ".4~p"},
-                    {"field": "曝光比例", "type": "quantitative", "format": ".4~p"},
+                    {"field": "槽位"}, {"field": "指标"},
+                    {"field": "模长", "type": "quantitative", "format": ".5g"},
                 ],
+                y_references=() if global_norm is None else (global_norm,),
             )
+            if global_norm is not None:
+                spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
             ui.render(
                 points, spec,
-                f"横轴为相位槽位，纵轴为{title}（{slot_path}.per_slot_variance_share）",
+                f"横轴为相位槽位，纵轴为{title}（{slot_path}.per_slot_mean_norm / per_slot_rms_norm）",
                 axis_titles={"x": "相位槽位"},
             )
             ui.caption(
-                "用槽位曝光比例乘以槽均值与干扰区全局均值的平方距离，再除以干扰区中心化能量。",
-                "各槽位的贡献之和等于槽间方差占比。曝光比例为该槽位在干扰区所有位置中的占比。",
+                "按周期槽位分组计算槽均值向量的 L2 模长（实线）与槽内 token 的 RMS 模长（虚线）；"
+                "水平虚线为干扰区全局均值模长 ||μ||。K/V 为跨头拼接后的 L2 模长。",
+                "槽均值模长高于水平虚线表示该槽均值幅值大于全局均值，低于水平虚线表示幅值更小或槽内方向相互抵消。",
+            )
+        else:
+            st.info(
+                "当前本地产物尚未采集各槽位均值模长（per_slot_mean_norm）；"
+                "重跑 collect_vector_decomp.py 与 prepare.py 后自动展示。"
             )
     with right:
-        title = f"{target_label} 槽均值方向余弦"
+        title = f"{target_label} 各槽位均值方向余弦"
         st.markdown(f"**{title}**")
         colors = {"与全局均值余弦": setting["color"], "与 text 均值余弦": "#808894"}
         points = [
@@ -305,15 +447,15 @@ def _slot_charts(rows, period, setting, target, slot_path, ui):
                 ui.caption(definition, _COS_READ)
 
 
-def _slot_profile(periodic, settings, ui):
-    st.markdown("**单层逐槽位剖面**")
+def _slot_profile(periodic, settings, proj, ui):
     choice, space, depth = st.columns(3)
     key = choice.selectbox(
         "设置", list(periodic), format_func=lambda k: settings[k]["short_label"], key="vd_slot_setting",
     )
     entry = periodic[key]
     target = space.selectbox(
-        "表示", list(_SLOT_TARGETS), index=2, format_func=_SLOT_TARGETS.__getitem__, key="vd_slot_target",
+        "表示", list(_SLOT_TARGETS), index=list(_SLOT_TARGETS).index(proj),
+        format_func=_SLOT_TARGETS.__getitem__, key="vd_slot_target",
     )
     if target in _PROJECTIONS:
         layers = {row["layer"]: row for row in entry["layers"]}
@@ -328,50 +470,48 @@ def _slot_profile(periodic, settings, ui):
         source = entry["l0_hidden"]
         slot_path = f"l0_hidden.{target}_slots"
     slots = source[f"{target}_slots"]
-    between = slots["between_share"]
     text_cos = slots["per_slot_cos_vs_text_mean"]
     rows = [
         {
             "槽位": i, "曝光比例": entry["slot_exposure"][i], "方差贡献占比": share,
-            "占槽间方差比": share / between if share is not None and between is not None and between > 0 else None,
+            "槽均值模长": slots["per_slot_mean_norm"][i],
             "与全局均值余弦": slots["per_slot_cos_vs_mean"][i],
             "与 text 均值余弦": text_cos[i] if text_cos is not None else None,
             "偏移能量": slots["per_slot_shift_energy"][i],
         }
         for i, share in enumerate(slots["per_slot_variance_share"])
     ]
-    _slot_charts(rows, entry["phase_period"], settings[key], target, slot_path, ui)
+    _slot_charts(rows, source, settings[key], target, slot_path, ui)
     ranked = sorted(
         (r for r in rows if r["方差贡献占比"] is not None), key=itemgetter("方差贡献占比"), reverse=True,
     )
-    with st.expander("Top-10 槽位明细", expanded=False):
-        st.dataframe(
-            ranked[:10], hide_index=True, width="stretch",
-            column_config={
-                "曝光比例": st.column_config.NumberColumn(
-                    format="%.6g", help="槽位曝光比例 · l0_hidden.raw_slots.exposure",
-                ),
-                "方差贡献占比": st.column_config.NumberColumn(
-                    format="%.6g", help=f"槽位方差贡献占比 · {slot_path}.per_slot_variance_share",
-                ),
-                "占槽间方差比": st.column_config.NumberColumn(
-                    format="%.6g",
-                    help=f"per_slot_variance_share / between_share · {slot_path}",
-                ),
-                "与全局均值余弦": st.column_config.NumberColumn(
-                    help=f"槽均值与 full 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_mean",
-                ),
-                "与 text 均值余弦": st.column_config.NumberColumn(
-                    help=f"槽均值与 text 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_text_mean",
-                ),
-                "偏移能量": st.column_config.NumberColumn(
-                    help=f"槽均值相对全局均值的平方距离 · {slot_path}.per_slot_shift_energy",
-                ),
-            },
-        )
+    st.markdown("**Top-10 槽位明细**")
+    st.dataframe(
+        ranked[:10], hide_index=True, width="stretch",
+        column_config={
+            "曝光比例": st.column_config.NumberColumn(
+                format="%.6g", help="槽位曝光比例 · l0_hidden.raw_slots.exposure",
+            ),
+            "方差贡献占比": st.column_config.NumberColumn(
+                format="%.6g", help=f"槽位方差贡献占比 · {slot_path}.per_slot_variance_share",
+            ),
+            "槽均值模长": st.column_config.NumberColumn(
+                help=f"槽均值向量 L2 模长 · {slot_path}.per_slot_mean_norm",
+            ),
+            "与全局均值余弦": st.column_config.NumberColumn(
+                help=f"槽均值与 full 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_mean",
+            ),
+            "与 text 均值余弦": st.column_config.NumberColumn(
+                help=f"槽均值与 text 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_text_mean",
+            ),
+            "偏移能量": st.column_config.NumberColumn(
+                help=f"槽均值相对全局均值的平方距离 · {slot_path}.per_slot_shift_energy",
+            ),
+        },
+    )
 
 
-def _slots(entries, settings, ui):
+def _slots(entries, phases, settings, ui):
     periodic = {key: entry for key, entry in entries.items() if entry["phase_period"] is not None}
     if not periodic:
         st.info("当前选中设置均无周期槽位结构。")
@@ -387,7 +527,7 @@ def _slots(entries, settings, ui):
     slot_path = f"layers[i].{proj}_slots"
     left, right = st.columns(2, border=True)
     with left:
-        title = f"{proj_label} 干扰区槽间方差占比"
+        title = f"{proj_label} 槽间方差占比"
         st.markdown(f"**{title}**")
         if ui.layer_chart(
             layers, settings, f"{title}（{slot_path}.between_share）",
@@ -398,7 +538,7 @@ def _slots(entries, settings, ui):
                 "该比例表示槽间均值差异占总方差的份额，其余部分为槽内方差。",
             )
     with right:
-        title = f"{proj_label} 干扰区去槽均值前后有效秩"
+        title = f"{proj_label} 去槽均值前后有效秩"
         st.markdown(f"**{title}**")
         metrics = {"erank_centered": "全局中心化", "erank_within_slot": "槽内中心化"}
         if ui.layer_chart(
@@ -411,7 +551,10 @@ def _slots(entries, settings, ui):
                 "两条曲线分别描述总方差和槽内方差在不同方向上的分布。有效秩越高，分布越分散。",
             )
     with st.container(border=True):
-        _slot_profile(periodic, settings, ui)
+        st.markdown("**全层逐槽位方差与注意力分布**")
+        _slot_heatmaps(periodic, phases, settings, proj, ui)
+    with st.expander("单层槽位明细（模长 · 方向 · Top-10）", expanded=False):
+        _slot_profile(periodic, settings, proj, ui)
 
 
 _ENERGY = {
@@ -470,11 +613,8 @@ def _mlp_energy(layers, settings, ui):
     log = field in ("m_energy", "m_energy_ratio_vs_text") and st.checkbox(
         "对数纵轴", value=True, key="vd_mlp_energy_log",
     )
-    fields = ["m_energy", "cross_term", "delta_energy", "x_energy"]
-    if field == "m_energy_ratio_vs_text":
-        fields.insert(0, field)
     points = [
-        {"设置": settings[key]["short_label"], "层号": row["layer"], **{f: row[f] for f in fields}}
+        {"设置": settings[key]["short_label"], "层号": row["layer"], field: row[field]}
         for key, rows in layers.items() for row in rows
         if row[field] is not None and (not log or row[field] > 0)
     ]
@@ -488,7 +628,7 @@ def _mlp_energy(layers, settings, ui):
         colors=colors, series_field="设置", legend_groups=groups, height=300,
         tooltip=[
             {"field": "设置"}, {"field": "层号"},
-            *({"field": f, "type": "quantitative", "format": ".5g"} for f in fields),
+            {"field": field, "title": label, "type": "quantitative", "format": ".5g"},
         ],
         y_references=() if reference is None else (reference,),
     )
@@ -600,22 +740,16 @@ def render_vector_l0(group, settings, ui):
     )
 
 
-def render_vector_slots(group, settings, ui, *, extra=None):
+def render_vector_slots(group, settings, ui):
     entries = ui.selected(group.get("vector_decomp", {}), settings)
-    has_phase = any(
-        key in settings and phase.get("l0_max_lift") is not None
-        for key, phase in group.get("exp7p_phase_l0", {}).items()
-    )
-    if not entries and not (extra is not None and has_phase):
+    if not entries:
         return
+    phases = ui.selected(group.get("exp7p_phase_l0", {}), settings)
     with ui.section(
-        "周期槽位方差分解（ANOVA） · 纯向量分解",
-        caption="按周期内的相位槽位对干扰区位置分组，对比槽间/槽内向量方差分解与 L0 注意力相位富集。",
+        "周期槽位分解",
+        caption="按周期内的相位槽位对干扰区位置分组，对比槽间/槽内向量方差分解与全层槽位注意力占比。",
     ):
-        if entries:
-            _slots(entries, settings, ui)
-        if extra is not None:
-            extra()
+        _slots(entries, phases, settings, ui)
 
 
 def render_vector_mlp(group, settings, ui):
