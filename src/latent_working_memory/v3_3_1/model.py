@@ -59,7 +59,7 @@ class _StageBActivationBudget:
     """同一样本的所有解码前向共享预算，按保留的 token × 层数计费。"""
 
     layers: int
-    remaining: int = 48_000
+    remaining: int = 80_000
 
     def take(self, tokens: int, units=(), reserve_half=False) -> int:
         # 后缀反传还要保留上下文 KV 和路由打分，按每 16 个上下文 token 折算 1 个完整激活。
@@ -562,13 +562,12 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             activation_budget=budget,
         )
 
-    def _view(self, memory, expanded, gates=None):
-        """图内 KV 仅在当前样本复用；推理按访问顺序保留展开块。"""
+    def _prefill_expanded(self, memory, indices):
+        """独立预填缺失的原文块，是否向当前轮暴露仍由 _view 的 expanded 决定。"""
         self._activate("decoder")
-        wanted = sorted(expanded)
-        if any(j < 0 or j >= len(memory.token_ids) for j in wanted):
+        if any(j < 0 or j >= len(memory.token_ids) for j in indices):
             raise ValueError("expanded chunk index out of range")
-        missing = [j for j in wanted if j not in memory.expanded_kv]
+        missing = [j for j in indices if j not in memory.expanded_kv]
         if missing:
             raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
             use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
@@ -583,6 +582,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 ),
             )
             memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
+
+    def _view(self, memory, expanded, gates=None):
+        """图内 KV 仅在当前样本复用；推理按访问顺序保留展开块。"""
+        self._prefill_expanded(memory, sorted(expanded))
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
         columns, remaining = [], []

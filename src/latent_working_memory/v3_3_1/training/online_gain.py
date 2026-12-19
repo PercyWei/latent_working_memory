@@ -10,6 +10,22 @@ from ..losses import answer_loss, expansion_gains, routing_kl, stage_b_loss
 from .continuous_gain import can_expand_after_coverage, saturated_quality
 
 
+def _prefill_teacher_evidence(model, memory, evidence, first):
+    """R0 后预填教师轨迹能用到的原文块，不推进实际展开状态。"""
+    cfg = model.config
+    limit = min(len(evidence), cfg.model.expansion.max_rounds - 1, cfg.compute.max_cached_expanded)
+    order = [first]
+    planned = {first}
+    while len(order) < limit:
+        j = next((j for j in evidence if model._permitted(memory, planned, j)), None)
+        if j is None:
+            break
+        order.append(j)
+        planned.add(j)
+    if len(order) > 1:
+        model._prefill_expanded(memory, order)
+
+
 def online_qa_loss(model, sample, coarse, memory, metrics):
     """用同一条硬展开轨迹监督路由、停机和作答。训练和验证均不以 M9 截断轨迹。"""
     cfg = model.config
@@ -64,6 +80,11 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
 
         if not added:
             break
+        if (
+            t == 0 and cfg.stage == "stage_b" and continuous and model.training
+            and torch.is_grad_enabled() and not p_self and not sample.get("self_expand")
+        ):
+            _prefill_teacher_evidence(model, memory, evidence, added[0])
         routes.append(routing_kl(scores, remaining, sample.get("loo_scores"), objective.loo_temperature))
         halts.append(model.m9(z)[0])
         expanded.update(added)
