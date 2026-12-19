@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from operator import itemgetter
 from pathlib import Path
 from shlex import quote
+from types import SimpleNamespace
 
 import numpy as np
 import streamlit as st
@@ -52,6 +53,12 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import 
     GEOMETRY_REGIONS,
     RETRIEVAL_LAYERS,
     SHALLOW_LAYERS,
+)
+from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.vector_decomp_view import (
+    render_vector_kv,
+    render_vector_l0,
+    render_vector_mlp,
+    render_vector_slots,
 )
 
 
@@ -893,6 +900,14 @@ def _render_caption(spec=None, read=None):
         st.caption("  \n".join(lines))
 
 
+def _vector_ui():
+    return SimpleNamespace(
+        section=_section, caption=_render_caption, palette=_palette, render=_render,
+        render_bars=_render_bars, layer_x=_layer_x, layer_chart=_exp7p_layer_chart,
+        selected=_selected_l0,
+    )
+
+
 def _l0_entry(group, settings):
     with _section(
         "L0 输入残差流（H）",
@@ -904,55 +919,56 @@ def _l0_entry(group, settings):
                 "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
                 "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
             )
-            return
-        left, right = st.columns(2, border=True)
-        with left:
-            title = "L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）"
-            st.markdown(f"**{title}**")
-            log = st.checkbox("对数纵轴", key="l0_entry_norm_log", help="仅显示正值。")
-            if _l0_entry_bar_chart(
-                entries, settings, "norm_ratio_vs_vocab", title, "模长比", ".4g", reference=1.0, log=log,
-            ):
-                _render_caption(
-                    "各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。",
-                    "`= 1`（虚线）与词表嵌入平均模长一致；`> 1` 高于词表基准；`< 1` 低于词表基准。",
-                )
-        with right:
-            title = "L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）"
-            st.markdown(f"**{title}**")
-            if _l0_entry_bar_chart(
-                entries, settings, "subspace_cos_vs_vocab", title, "主夹角余弦", ".4f",
-            ):
-                _render_caption(
-                    "分别对各区输入 H 与等权词表嵌入中心化，取前 16 主成分子空间的主夹角余弦均值。",
-                    "`→ 1` 主子空间重合；`→ 0` 近似正交（无负值）。",
-                )
-        with st.container(border=True):
-            st.markdown("**四区明细（sys / ev / di / ques）**")
-            rows = {
-                key: {
-                    "设置": s["short_label"],
-                    "词表均值": entries[key]["vocab_mean_norm"] if key in entries else None,
-                }
-                for key, s in settings.items()
-            }
-            column_config = {
-                "设置": st.column_config.TextColumn(pinned=True),
-                "词表均值": st.column_config.NumberColumn(help="等权词表嵌入平均 L2 模长 · vocab_baseline.mean_norm"),
-            }
-            for field, suffix, metric in (
-                ("norm_ratio_vs_vocab", "模长比", "输入 H 平均 L2 模长与词表均值之比"),
-                ("subspace_cos_vs_vocab", "余弦", "输入 H 与词表嵌入前 16 主成分子空间的主夹角余弦均值"),
-            ):
-                for region in REGIONS:
-                    label = f"{REGION_PREFIX[region]} {suffix}"
-                    column_config[label] = st.column_config.NumberColumn(
-                        help=f"{REGION_LABELS[region]} L0 {metric} · l0_h_{field}",
+        else:
+            left, right = st.columns(2, border=True)
+            with left:
+                title = "L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）"
+                st.markdown(f"**{title}**")
+                log = st.checkbox("对数纵轴", key="l0_entry_norm_log", help="仅显示正值。")
+                if _l0_entry_bar_chart(
+                    entries, settings, "norm_ratio_vs_vocab", title, "模长比", ".4g", reference=1.0, log=log,
+                ):
+                    _render_caption(
+                        "各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。",
+                        "`= 1`（虚线）与词表嵌入平均模长一致；`> 1` 高于词表基准；`< 1` 低于词表基准。",
                     )
-                    for key, row in rows.items():
-                        data = entries[key]["regions"][region] if key in entries else None
-                        row[label] = data[field] if data is not None else None
-            st.dataframe(list(rows.values()), hide_index=True, width="stretch", column_config=column_config)
+            with right:
+                title = "L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）"
+                st.markdown(f"**{title}**")
+                if _l0_entry_bar_chart(
+                    entries, settings, "subspace_cos_vs_vocab", title, "主夹角余弦", ".4f",
+                ):
+                    _render_caption(
+                        "分别对各区输入 H 与等权词表嵌入中心化，取前 16 主成分子空间的主夹角余弦均值。",
+                        "`→ 1` 主子空间重合；`→ 0` 近似正交（无负值）。",
+                    )
+            with st.expander("四区明细（sys / ev / di / ques）", expanded=False):
+                rows = {
+                    key: {
+                        "设置": s["short_label"],
+                        "词表均值": entries[key]["vocab_mean_norm"] if key in entries else None,
+                    }
+                    for key, s in settings.items()
+                }
+                column_config = {
+                    "设置": st.column_config.TextColumn(pinned=True),
+                    "词表均值": st.column_config.NumberColumn(help="等权词表嵌入平均 L2 模长 · vocab_baseline.mean_norm"),
+                }
+                for field, suffix, metric in (
+                    ("norm_ratio_vs_vocab", "模长比", "输入 H 平均 L2 模长与词表均值之比"),
+                    ("subspace_cos_vs_vocab", "余弦", "输入 H 与词表嵌入前 16 主成分子空间的主夹角余弦均值"),
+                ):
+                    for region in REGIONS:
+                        label = f"{REGION_PREFIX[region]} {suffix}"
+                        column_config[label] = st.column_config.NumberColumn(
+                            help=f"{REGION_LABELS[region]} L0 {metric} · l0_h_{field}",
+                        )
+                        for key, row in rows.items():
+                            data = entries[key]["regions"][region] if key in entries else None
+                            row[label] = data[field] if data is not None else None
+                st.dataframe(list(rows.values()), hide_index=True, width="stretch", column_config=column_config)
+
+    render_vector_l0(group, settings, _vector_ui())
 
 
 def _layer_x():
@@ -1133,6 +1149,7 @@ def _shallow(group, settings):
         _dist_profile_section(group, settings)
         _phase_curve(group, settings)
 
+    render_vector_slots(group, settings, _vector_ui())
     _attn_hist_section(group, settings)
 
     with _section(
@@ -1142,59 +1159,61 @@ def _shallow(group, settings):
     ):
         if not exp7p_layers:
             st.info(missing)
-            return
-        shallow = {
-            key: [row for row in rows if 0 <= row["layer"] <= 7]
-            for key, rows in exp7p_layers.items()
-        }
-        left, right = st.columns(2, border=True)
-        with left:
-            title = "干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）"
-            st.markdown(f"**{title}**")
-            if _exp7p_layer_chart(
-                shallow, settings, title, {"di_v_r_bias_raw": "raw", "di_v_r_bias_debias_mean": "debias"},
-                zero=True, pct=True,
-            ):
-                _render_caption(
-                    "逐 KV 头在干扰区全部位置计算 V 均值向量模长与 V 平均模长之比再跨头平均（raw）；"
-                    "debias 从本题 V 均值中扣除沿对侧折 V 均值方向的投影，分母沿用原始平均模长。",
-                    "`raw` `→ 1` 各位置 V 方向高度一致，`→ 0` 方向分散；"
-                    "`debias` 越低于 `raw`，跨题共享的 V 静态偏置越强。",
-                )
-        with right:
-            title = "干扰区 O 投影模长（di_post_o_norm）"
-            st.markdown(f"**{title}**")
-            if _exp7p_layer_chart(shallow, settings, title, {"di_post_o_norm": ""}, zero=True):
-                _render_caption(
-                    "使用全序列归一化注意力权重汇总干扰区 V，拼接各头并经无偏置 o_proj 投影后取 L2 模长。",
-                    "`↑` 干扰区经注意力输出投影写入问题区末位的幅值越大；`↓` 幅值越小。",
-                )
-        left, right = st.columns(2, border=True)
-        with left:
-            title = "问题区 Attn / MLP 写入方向余弦（相对 D=0）"
-            st.markdown(f"**{title}**")
-            if _exp7p_layer_chart(
-                shallow, settings, title,
-                {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
-                reference=1.0,
-            ):
-                _render_caption(
-                    "以同题同层 D=0 full 为基准，逐位置计算 ΔH_attn = H_mid − H_in 与 ΔH_mlp = H_out − H_mid "
-                    "的方向余弦（截断到 [−1, 1]）后取平均。虚线为 1。",
-                    "`→ 1` 写入方向与无干扰基准一致；`≈ 0` 近似正交；`< 0` 方向相反。",
-                )
-        with right:
-            title = "问题区 Attn / MLP 写入模长比（相对 D=0）"
-            st.markdown(f"**{title}**")
-            if _exp7p_layer_chart(
-                shallow, settings, title,
-                {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn", "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
-                reference=1.0,
-            ):
-                _render_caption(
-                    "当前条件与同题同层 D=0 full 各自的 ΔH_attn、ΔH_mlp 逐位置平均 L2 模长之比。虚线为 1。",
-                    "`= 1` 写入幅值与无干扰基准一致；`> 1` 写入幅值放大；`< 1` 写入幅值缩小。",
-                )
+        else:
+            shallow = {
+                key: [row for row in rows if 0 <= row["layer"] <= 7]
+                for key, rows in exp7p_layers.items()
+            }
+            left, right = st.columns(2, border=True)
+            with left:
+                title = "干扰区 V 偏置比（di_v_r_bias_raw vs di_v_r_bias_debias_mean）"
+                st.markdown(f"**{title}**")
+                if _exp7p_layer_chart(
+                    shallow, settings, title, {"di_v_r_bias_raw": "raw", "di_v_r_bias_debias_mean": "debias"},
+                    zero=True, pct=True,
+                ):
+                    _render_caption(
+                        "逐 KV 头在干扰区全部位置计算 V 均值向量模长与 V 平均模长之比再跨头平均（raw）；"
+                        "debias 从本题 V 均值中扣除沿对侧折 V 均值方向的投影，分母沿用原始平均模长。",
+                        "`raw` `→ 1` 各位置 V 方向高度一致，`→ 0` 方向分散；"
+                        "`debias` 越低于 `raw`，跨题共享的 V 静态偏置越强。",
+                    )
+            with right:
+                title = "干扰区 O 投影模长（di_post_o_norm）"
+                st.markdown(f"**{title}**")
+                if _exp7p_layer_chart(shallow, settings, title, {"di_post_o_norm": ""}, zero=True):
+                    _render_caption(
+                        "使用全序列归一化注意力权重汇总干扰区 V，拼接各头并经无偏置 o_proj 投影后取 L2 模长。",
+                        "`↑` 干扰区经注意力输出投影写入问题区末位的幅值越大；`↓` 幅值越小。",
+                    )
+            left, right = st.columns(2, border=True)
+            with left:
+                title = "问题区 Attn / MLP 写入方向余弦（相对 D=0）"
+                st.markdown(f"**{title}**")
+                if _exp7p_layer_chart(
+                    shallow, settings, title,
+                    {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
+                    reference=1.0,
+                ):
+                    _render_caption(
+                        "以同题同层 D=0 full 为基准，逐位置计算 ΔH_attn = H_mid − H_in 与 ΔH_mlp = H_out − H_mid "
+                        "的方向余弦（截断到 [−1, 1]）后取平均。虚线为 1。",
+                        "`→ 1` 写入方向与无干扰基准一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+                    )
+            with right:
+                title = "问题区 Attn / MLP 写入模长比（相对 D=0）"
+                st.markdown(f"**{title}**")
+                if _exp7p_layer_chart(
+                    shallow, settings, title,
+                    {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn", "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
+                    reference=1.0,
+                ):
+                    _render_caption(
+                        "当前条件与同题同层 D=0 full 各自的 ΔH_attn、ΔH_mlp 逐位置平均 L2 模长之比。虚线为 1。",
+                        "`= 1` 写入幅值与无干扰基准一致；`> 1` 写入幅值放大；`< 1` 写入幅值缩小。",
+                    )
+
+    render_vector_mlp(group, settings, _vector_ui())
 
 
 def _geometry(group, settings):
@@ -1232,6 +1251,8 @@ def _geometry(group, settings):
         with _section(title):
             _layer_curve(group, settings, metric, title, limits, windows=True)
             st.caption(caption + "浅橙色带标示 L1–L6，浅蓝色带标示 L22–L29。")
+
+    render_vector_kv(group, settings, _vector_ui())
 
 
 def _dumbbell(settings, metric, points):
@@ -1308,10 +1329,11 @@ def _counterfactual(group, settings):
         "反事实前后数值对照表",
         caption="表中保留全部设置，Δ = text − full；缺失值留空。",
     ):
-        st.dataframe(
-            list(rows.values()), hide_index=True, width="stretch",
-            column_config=column_config,
-        )
+        with st.expander("数值对照表", expanded=False):
+            st.dataframe(
+                list(rows.values()), hide_index=True, width="stretch",
+                column_config=column_config,
+            )
 
 
 @st.cache_data(show_spinner="正在渲染静态预览图…", max_entries=4)

@@ -26,6 +26,7 @@ from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval.data import LongMemEvalInput, Session, Turn
 from latent_working_memory.dashboard_charts import PIN_ICON_PATH
+from latent_working_memory.v3_3.exploration import REGIONS
 from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.run import _session_hash
 from latent_working_memory.v3_3.exploration.soft_inputs import SoftHistory
 from latent_working_memory.v3_3.exploration.tmp.downstream_dynamics import spec as downstream
@@ -35,12 +36,14 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms import (
     DEFAULT_FIGURES_DIR,
     DEFAULT_L0_HIST_ROOT,
     DEFAULT_SUMMARY_PATH,
+    DEFAULT_VECTOR_DECOMP_ROOT,
     TOPIC_ARTIFACT_ROOT,
     collect_l0_hist,
     dashboard,
     figures,
     prepare,
     spec,
+    vector_decomp_view,
 )
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.collect_l0_hist import (
     compute_l0_attention_hist,
@@ -244,6 +247,7 @@ def test_partial_windows_missing_settings_and_nonfinite_values(tmp_path):
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
         "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
+        "--vector-decomp-root", str(tmp_path),
     ])
     data = json.loads(path.read_text())
     json.dumps(data, allow_nan=False)
@@ -517,7 +521,7 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
     }}))
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
-        "--exp7p-summary-path", str(exp7p),
+        "--exp7p-summary-path", str(exp7p), "--vector-decomp-root", str(tmp_path),
     ])
     assert " / l0_entry 2 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -538,7 +542,6 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
     assert [m.value for m in section.markdown] == [
         "**L0 输入 H 的模长比（l0_h_norm_ratio_vs_vocab）**",
         "**L0 输入 H 的子空间主夹角余弦（l0_h_subspace_cos_vs_vocab）**",
-        "**四区明细（sys / ev / di / ques）**",
     ]
     assert _chart_captions(app) == [
         "**定义**　各区 L0 输入 H 平均 L2 模长除以等权词表嵌入平均模长。  \n"
@@ -576,8 +579,8 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
             assert len(rows) == 6 and values[native.short_label, "干扰区"] == 0.3
             assert not rules and (lclm.short_label, "干扰区") not in values
 
-    detail, = section.container
-    assert detail.proto.flex_container.border
+    detail, = section.expander
+    assert detail.label == "四区明细（sys / ev / di / ques）" and not detail.proto.expanded
     table = detail.dataframe[0].value
     assert table.columns.tolist() == [
         "设置", "词表均值", "sys 模长比", "ev 模长比", "di 模长比", "ques 模长比",
@@ -616,6 +619,275 @@ def test_l0_entry_exp7p_prepare_and_dashboard(tmp_path, capsys):
         "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据（l0_h_norm_ratio_vs_vocab / "
         "l0_h_subspace_cos_vs_vocab）；运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
     )
+
+
+def _vector_cohort(paired=False, period=None):
+    cos = 0.6 if paired else None
+    energy = 2 if paired else 1
+    region = {
+        "tokens": 256, "total_energy": 4, "mean_energy": energy, "p_global": energy / 4,
+        "centered_energy": 4 - energy, "erank_centered": 5, "mean_cos_vs_text": cos,
+        "mean_shift_energy_vs_text": 1 if paired else None,
+        "total_mse_vs_text_mean": 3 if paired else None,
+    }
+
+    def hidden(norm):
+        return {r: {**region, "mean_norm": norm, "r_perp": 0.8 if paired else None} for r in REGIONS}
+
+    def projection(rank):
+        kv = {
+            **region, "erank_centered": rank, "mean_cos_vs_text_concat": 0.9 if paired else None,
+            "r_perp_concat": 0.4 if paired else None, "r_perp_head_mean": 0.7 if paired else None,
+        }
+        rows = {r: kv.copy() for r in REGIONS}
+        rows["distractor_soft"].update(
+            per_head_p_global=[0.4, 0.6], per_head_erank_centered=[rank, rank],
+            per_head_mean_cos_vs_text=[cos, cos], per_head_r_perp=[kv["r_perp_head_mean"]] * 2,
+        )
+        return rows
+
+    def slots(offset):
+        if not period:
+            return None
+        shares = [((i + offset) % period + 1) / (period * (period + 1)) for i in range(period)]
+        return {
+            "phase_kind": "icae_segment", "phase_period": period, "tokens": 256,
+            "counts": [2] * period, "exposure": [1 / period] * period,
+            "between_energy": 1, "within_energy": 1, "between_share": 0.5,
+            "mean_shift_energy_vs_text": 1, "total_mse_vs_text_mean": 3,
+            "erank_centered": 5, "erank_within_slot": 3,
+            "per_slot_variance_share": shares, "per_slot_shift_energy": [2 * period * s for s in shares],
+            "per_slot_within_energy": [1] * period, "per_slot_cos_vs_mean": [0.5] * period,
+            "per_slot_cos_vs_mean_concat": [0.7] * period,
+            "per_slot_cos_vs_text_mean": [None] + [cos] * (period - 1),
+        }
+
+    def mlp(i):
+        return {
+            "m_within_q_p_global": 0.2, "m_norm_max_to_mean": 2,
+            "m_last_top10_channel_energy_share": 0.3, "m_all_pos_cos_vs_text_mean": cos,
+            "m_last_pos_cos_vs_text_mean": cos, "m_energy_ratio_vs_text": 1 if paired else None,
+            "delta_energy_diff_vs_text": 0 if paired else None,
+            "x_energy": 10, "m_energy": i + 1, "cross_term": -2, "delta_energy": i - 1,
+            "m_norm_mean": 1, "m_norm_max": 2, "m_last_energy": 2,
+            "m_last_cross_term": -1, "m_last_delta_energy": 1,
+            "m_qmean_pair_cos": 0.3, "m_qmean_erank_centered": 4, "m_qmean_p_global": 0.4,
+            "m_qmean_cos_vs_text": cos, "m_last_pair_cos": 0.5, "m_last_erank_centered": 3,
+            "m_last_p_global": 0.7, "m_last_cos_vs_text": cos,
+        }
+
+    return {
+        "questions": 8,
+        "l0_hidden": {
+            "raw": hidden(1.5), "normed": hidden(2), "raw_slots": slots(1), "normed_slots": slots(2),
+        },
+        "layers": [
+            {"layer": i, "k": projection(i + 2), "v": projection(i + 3),
+             "k_slots": slots(i), "v_slots": slots(i + 1), "ques_mlp": mlp(i)}
+            for i in range(7)
+        ],
+    }
+
+
+def test_vector_decomp_prepare_and_dashboard(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    native, missing, periodic = DEFAULT_SETTINGS[0], DEFAULT_SETTINGS[1], DEFAULT_SETTINGS[-1]
+    source, path = tmp_path / "summary.json", tmp_path / "dashboard_data.json"
+    write_json(source, _summary((native, missing, periodic), depth=7))
+    root = tmp_path / DEFAULT_VECTOR_DECOMP_ROOT
+    period = PERIODS[periodic.key]
+    full, text = _vector_cohort(paired=True, period=period), _vector_cohort()
+    full["layers"].reverse()
+    for setting, cohort in ((native, _vector_cohort()), (periodic, full)):
+        directory = root / setting.run_relpath
+        directory.mkdir(parents=True)
+        conditions = {"s_dall_full": {"answerable": cohort}}
+        if setting == periodic:
+            conditions["s_dall_text"] = {"answerable": text}
+        else:
+            cohort["l0_hidden"]["raw"]["distractor_soft"]["r_perp"] = float("nan")
+        (directory / "vector_decomp.json").write_text(json.dumps({"conditions": conditions}))
+
+    default = prepare.build_dashboard_data(source, path)
+    assert all(not group["vector_decomp"] for group in default["cohorts"].values())
+    data = prepare.build_dashboard_data(source, path, vector_decomp_root=root)
+    assert not data["cohorts"]["guard"]["vector_decomp"]
+    records = data["cohorts"]["answerable"]["vector_decomp"]
+    assert set(records) == {native.key, periodic.key}
+    base, record = records[native.key], records[periodic.key]
+    assert not base["has_text"] and base["phase_period"] is base["slot_exposure"] is None
+    assert "raw_text" not in base["l0_hidden"] and "v_text" not in base["layers"][0]
+    assert base["l0_hidden"]["raw"]["distractor_soft"]["r_perp"] is None
+    assert base["l0_hidden"]["normed_slots"] is base["layers"][0]["k_slots"] is None
+    assert record["questions"] == 8 and record["has_text"]
+    assert (record["phase_kind"], record["phase_period"]) == ("icae_segment", period)
+    assert record["slot_exposure"] == [1 / period] * period
+    hidden, layers = record["l0_hidden"], record["layers"]
+    slot_fields = {
+        "between_energy", "within_energy", "between_share", "mean_shift_energy_vs_text",
+        "total_mse_vs_text_mean", "erank_centered", "erank_within_slot",
+        "per_slot_variance_share", "per_slot_shift_energy", "per_slot_cos_vs_mean",
+        "per_slot_cos_vs_text_mean",
+    }
+    text_fields = (
+        "tokens", "total_energy", "mean_energy", "p_global", "centered_energy",
+        "erank_centered", "mean_norm",
+    )
+    for space in ("raw", "normed"):
+        assert hidden[space] == full["l0_hidden"][space]
+        assert set(hidden[f"{space}_slots"]) == slot_fields
+        assert hidden[f"{space}_text"] == {
+            region: {f: values[f] for f in text_fields}
+            for region, values in text["l0_hidden"][space].items()
+        }
+    assert [row["layer"] for row in layers] == list(range(7))
+    for row, original in zip(layers, reversed(full["layers"]), strict=True):
+        assert row["ques_mlp"] == original["ques_mlp"]
+        for proj in ("k", "v"):
+            assert row[proj] == original[proj]
+            assert set(row[f"{proj}_slots"]) == slot_fields
+            assert row[f"{proj}_text"] == {
+                region: {"p_global": values["p_global"], "erank_centered": values["erank_centered"]}
+                for region, values in text["layers"][row["layer"]][proj].items()
+            }
+    prepare.main(["--summary-path", str(source), "--output-path", str(path)])
+    assert "vector_decomp 2 个设置" in capsys.readouterr().out
+    assert json.loads(path.read_text()) == data
+
+    app = _app(path)
+
+    def vector_sections():
+        return [
+            card for card in app.main.container
+            if card.subheader and card.subheader[0].value.endswith(" · 纯向量分解")
+        ]
+
+    _assert_view_outline(app, 0, [
+        "L0 输入残差流（H）", "L0 输入残差流分解（H / RMSNorm(H)） · 纯向量分解",
+    ])
+    assert not data["cohorts"]["answerable"]["l0_entry"]
+    captions = _chart_captions(app, extra_captions=2)
+    l0_section, = vector_sections()
+    assert l0_section.expander[0].label == "干扰区（di）L0 明细表"
+    assert not l0_section.expander[0].proto.expanded
+    l0, = l0_section.dataframe
+    assert l0.value["设置"].tolist() == [native.short_label, periodic.short_label]
+    assert l0.value["between_share"].isna().tolist() == [True, False]
+    assert l0.value["mean_norm"].tolist() == [1.5, 1.5]
+    assert json.loads(l0.proto.columns)["设置"]["pinned"]
+    charts = l0_section.get("vega_lite_chart")
+    assert len(charts) == 4
+    bars, _ = _chart(charts[0])
+    bar = next(layer["encoding"] for layer in bars if layer["mark"]["type"] == "bar")
+    assert bar["y"]["scale"]["zero"]
+    assert {"mean_energy", "centered_energy", "total_energy", "tokens"} <= {
+        item["field"] for item in bar["tooltip"]
+    }
+    _, rows = _chart(charts[2])
+    assert len(rows) == 4 and {row["设置"] for row in rows} == {periodic.short_label}
+    app.main.radio(key="vd_l0_space").set_value("normed")
+    app.main.checkbox(key="vd_l0_erank_log").check().run()
+    assert not app.exception and app.dataframe[0].value["mean_norm"].tolist() == [2, 2]
+
+    _select_view(app, 1).run()
+    shallow_titles = [
+        "层残差流（H）演化", "L0 干扰区打分与注意力分布", "周期槽位方差分解（ANOVA） · 纯向量分解",
+        "L0–L7 V / O 注入与问题区写入", "问题区 MLP 写入分解（ques_mlp） · 纯向量分解",
+    ]
+    _assert_view_outline(app, 1, shallow_titles)
+    assert not data["cohorts"]["answerable"]["exp7p_layers"]
+    captions += _chart_captions(app, extra_captions=5)
+    slots_section, mlp_section = vector_sections()
+    assert slots_section.expander[0].label == "Top-10 槽位明细"
+    assert not slots_section.expander[0].proto.expanded
+    assert mlp_section.expander[0].label == "单层 MLP 写入明细表"
+    assert not mlp_section.expander[0].proto.expanded
+    top, = slots_section.dataframe
+    mlp, = mlp_section.dataframe
+    assert top.value["槽位"].tolist() == list(range(period - 1, period - 11, -1))
+    assert top.value["占槽间方差比"].tolist() == pytest.approx((top.value["方差贡献占比"] / 0.5).tolist())
+    assert mlp.value["m_energy"].tolist() == [7, 7]
+    assert json.loads(mlp.proto.columns)["设置"]["pinned"]
+    charts = slots_section.get("vega_lite_chart")
+    assert len(charts) == 4 and len(mlp_section.get("vega_lite_chart")) == 6
+    lines, _ = _chart(charts[2], {"x": "相位槽位"})
+    assert {"槽位", "方差贡献占比", "曝光比例"} <= {
+        item["field"] for item in lines[-1]["encoding"]["tooltip"]
+    }
+    _, rows = _chart(charts[3], {"x": "相位槽位"})
+    assert len(rows) == 2 * period - 1
+    lines, _ = _chart(mlp_section.get("vega_lite_chart")[0])
+    energy = lines[-1]["encoding"]
+    assert energy["y"]["scale"]["type"] == "log"
+    assert {"m_energy", "cross_term", "delta_energy", "x_energy"} <= {
+        item["field"] for item in energy["tooltip"]
+    }
+    assert app.main.selectbox(key="vd_slot_setting").options == [periodic.short_label]
+    assert app.main.selectbox(key="vd_slot_target").value == "k"
+    assert app.main.checkbox(key="vd_mlp_energy_log").value
+    app.main.checkbox(key="vd_mlp_maxratio_log").check()
+    app.main.radio(key="vd_slot_proj").set_value("v")
+    app.main.selectbox(key="vd_slot_target").select("v")
+    app.main.slider(key="vd_slot_layer").set_value(3)
+    app.main.radio(key="vd_mlp_energy_field").set_value("m_energy_ratio_vs_text")
+    app.main.radio(key="vd_mlp_cross_metric").set_value("pair_cos")
+    app.main.selectbox(key="vd_mlp_table_layer").select(2).run()
+    assert not app.exception
+    slots_section, mlp_section = vector_sections()
+    assert slots_section.dataframe[0].value["槽位"].iloc[0] == period - 5
+    assert mlp_section.dataframe[0].value["m_energy"].tolist() == [3, 3]
+    lines, rows = _chart(mlp_section.get("vega_lite_chart")[0])
+    assert lines[0]["encoding"]["y"]["datum"] == 1.0
+    assert {row["设置"] for row in rows} == {periodic.short_label}
+    for target, field in (("raw", "delta_energy"), ("normed", "cross_term")):
+        app.main.selectbox(key="vd_slot_target").select(target)
+        app.main.radio(key="vd_mlp_energy_field").set_value(field)
+        app.main.radio(key="vd_mlp_cross_metric").set_value("erank_centered").run()
+        assert not app.exception and not app.main.slider
+        assert "vd_mlp_energy_log" not in {cb.key for cb in app.main.checkbox}
+        lines, _ = _chart(vector_sections()[1].get("vega_lite_chart")[0])
+        assert lines[0]["encoding"]["y"]["datum"] == 0.0
+
+    app.sidebar.checkbox(key=f"setting:{missing.key}").uncheck()
+    app.sidebar.checkbox(key=f"setting:{periodic.key}").uncheck().run()
+    _assert_view_outline(app, 1, shallow_titles)
+    assert [info.value for info in vector_sections()[0].info] == ["当前选中设置均无周期槽位结构。"]
+
+    app.sidebar.checkbox(key=f"setting:{periodic.key}").check()
+    app.sidebar.checkbox(key=f"setting:{missing.key}").check()
+    _select_view(app, 2).run()
+    _assert_view_outline(app, 2, [
+        "Key 分布几何 · 区域与层号", "干扰区 RoPE 前 Key 有效秩 di_k_erank",
+        "干扰区 RoPE 前 Key 均值与 text 余弦 di_k_cos", "干扰区 RoPE 前 Key 均值能量比 di_k_p_global",
+        "全层 K / V 均值与方差分解 · 纯向量分解",
+    ])
+    captions += _chart_captions(app, extra_captions=2)[3:]
+    assert len(captions) == 18 and all(c.startswith("**定义**") and "**解读**" in c for c in captions)
+    app.main.radio(key="vd_kv_proj").set_value("v")
+    app.main.selectbox(key="vd_kv_region").select("evidence_soft")
+    for key in ("vd_kv_p_text", "vd_kv_erank_text", "vd_kv_concat", "vd_kv_rperp_log"):
+        app.main.checkbox(key=key).check()
+    app.run()
+    assert not app.exception
+    kv_section, = vector_sections()
+    charts = kv_section.get("vega_lite_chart")
+    assert len(charts) == 4
+    for chart in charts[:2]:
+        layers, rows = _chart(chart)
+        assert len(rows) == 3 * 7
+        assert layers[-2]["encoding"]["strokeDash"]["scale"]["range"] == [[], [], [6, 4]]
+    for chart, value in zip(charts[2:], (0.9, 0.4), strict=True):
+        _, rows = _chart(chart)
+        assert {r["值"] for r in rows} == {value}
+
+    app.sidebar.checkbox(key=f"setting:{native.key}").uncheck()
+    app.sidebar.checkbox(key=f"setting:{periodic.key}").uncheck()
+    for index in range(3):
+        _select_view(app, index).run()
+        assert not app.exception and not app.dataframe
+        assert all("· 纯向量分解" not in h.value for h in app.main.subheader)
+        assert len(app.get("vega_lite_chart")) == (3 if index == 2 else 0)
+        assert all("纯向量" not in info.value for info in app.main.info)
 
 
 def _exp7p_layer(i, score):
@@ -666,6 +938,7 @@ def test_shallow_charts_and_phase(tmp_path, capsys):
     prepare.main([
         "--summary-path", str(source), "--exp7p-summary-path", str(exp7p),
         "--output-path", str(path), "--l0-hist-root", str(tmp_path),
+        "--vector-decomp-root", str(tmp_path),
     ])
     assert " / l0_entry 0 个设置 / exp7p_layers 3 个设置 / exp7p_phase_l0 3 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -989,6 +1262,7 @@ def test_l0_attn_hist_prepare_and_dashboard(tmp_path):
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(hist_root),
         "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
+        "--vector-decomp-root", str(tmp_path),
     ])
     groups = json.loads(path.read_text())["cohorts"]
     hist = groups["answerable"]["attn_hist_l0"]
@@ -1171,6 +1445,7 @@ def test_l0_attn_attr_prepare_and_dashboard(tmp_path, capsys):
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
         "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
+        "--vector-decomp-root", str(tmp_path),
     ])
     assert "attn_attr_l0 3 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -1408,6 +1683,7 @@ def test_l0_dist_profile_prepare_and_dashboard(tmp_path, capsys):
     prepare.main([
         "--summary-path", str(source), "--output-path", str(path), "--l0-hist-root", str(tmp_path),
         "--exp7p-summary-path", str(tmp_path / "missing_exp7p.json"),
+        "--vector-decomp-root", str(tmp_path),
     ])
     assert " / dist_profile_l0 2 个设置" in capsys.readouterr().out
     groups = json.loads(path.read_text())["cohorts"]
@@ -1990,6 +2266,8 @@ def test_counterfactual_dumbbells_and_table(report):
         }
         for point in points:
             assert {"full", "text", "差值"} <= {t["field"] for t in point["encoding"]["tooltip"]}
+    detail, = app.main.expander
+    assert detail.label == "数值对照表" and not detail.proto.expanded
     table = app.dataframe[0].value.set_index("设置")
     columns = json.loads(app.dataframe[0].proto.columns)
     for metric in spec.COUNTERFACTUAL_SPECS:
@@ -2139,7 +2417,7 @@ def test_collect_l0_hist_imports_without_dashboard_deps():
     subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
-@pytest.mark.parametrize("module", [dashboard, spec, figures, prepare])
+@pytest.mark.parametrize("module", [dashboard, vector_decomp_view, spec, figures, prepare])
 def test_no_prepare_pyplot_or_streamlit_magic(module):
     tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     docs = {
@@ -2149,7 +2427,7 @@ def test_no_prepare_pyplot_or_streamlit_magic(module):
     }
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for forbidden in ("prepare", "pyplot", "collect_l0_hist"):
+            for forbidden in ("prepare", "pyplot", "collect_l0_hist", "collect_vector_decomp"):
                 assert forbidden not in ast.unparse(node)
         if module is not prepare and isinstance(node, ast.Call):
             assert "build_dashboard_data" not in ast.unparse(node.func)

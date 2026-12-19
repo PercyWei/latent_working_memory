@@ -1,4 +1,4 @@
-"""从本地 exp7、exp7p 产物和补采记录提取上游指标、L0 注意力分布、距离剖面与同题反事实对照。"""
+"""从本地 exp7、exp7p 产物和补采记录提取上游指标、L0 注意力分布、距离剖面、向量分解与同题反事实对照。"""
 
 import argparse
 from dataclasses import asdict
@@ -16,6 +16,7 @@ from . import (
     DEFAULT_EXP7P_SUMMARY_PATH,
     DEFAULT_L0_HIST_ROOT,
     DEFAULT_SUMMARY_PATH,
+    DEFAULT_VECTOR_DECOMP_ROOT,
 )
 from .spec import (
     ATTN_HIST_SCHEMES,
@@ -50,6 +51,16 @@ _EXP7P_LAYER_FIELDS = (
     "di_v_r_bias_raw", "di_v_r_bias_debias_mean", "di_post_o_norm",
     "ques_h_attn_delta_cos_vs_d0", "ques_h_mlp_delta_cos_vs_d0",
     "ques_h_attn_delta_norm_ratio_vs_d0", "ques_h_mlp_delta_norm_ratio_vs_d0",
+)
+_SLOT_FIELDS = (
+    "between_energy", "within_energy", "between_share", "mean_shift_energy_vs_text",
+    "total_mse_vs_text_mean", "erank_centered", "erank_within_slot",
+    "per_slot_variance_share", "per_slot_shift_energy", "per_slot_cos_vs_mean",
+    "per_slot_cos_vs_text_mean",
+)
+_L0_TEXT_FIELDS = (
+    "tokens", "total_energy", "mean_energy", "p_global", "centered_energy",
+    "erank_centered", "mean_norm",
 )
 
 
@@ -350,6 +361,71 @@ def _load_l0_dist_profile(path, plan_path=None) -> dict[str, dict]:
     return {name: _summarize_l0_dist_profile(rows) for name, rows in groups.items() if rows}
 
 
+def _vector_spaces(row, text, spaces, text_fields):
+    result = {}
+    for space in spaces:
+        result[space] = {region: row[space][region] for region in REGIONS}
+        slots = row[f"{space}_slots"]
+        result[f"{space}_slots"] = (
+            {field: slots[field] for field in _SLOT_FIELDS} if slots is not None else None
+        )
+        if text is not None:
+            result[f"{space}_text"] = {
+                region: {field: text[space][region][field] for field in text_fields}
+                for region in REGIONS
+            }
+    return result
+
+
+def _load_vector_decomp(path):
+    with path.open(encoding="utf-8") as stream:
+        conditions = json.load(stream, parse_constant=lambda _: None)["conditions"]
+    full = conditions.get("s_dall_full")
+    text = conditions.get("s_dall_text", {})
+    if not isinstance(full, dict) or not isinstance(text, dict):
+        raise ValueError(f"{path}: expected vector decomposition by cohort")
+
+    groups = {}
+    for name in COHORTS:
+        if name not in full:
+            continue
+        cohort, control = full[name], text.get(name)
+        rows = cohort["layers"]
+        hidden = cohort["l0_hidden"]
+        if (
+            type(cohort["questions"]) is not int or not isinstance(hidden, dict)
+            or not isinstance(rows, list) or not rows
+        ):
+            raise ValueError(f"{path}: invalid vector decomposition for {name}")
+        # 同一题群的各层与表示共享干扰区槽位曝光，统一取自原始输入。
+        slots = hidden["raw_slots"]
+        if slots is not None and len(slots["exposure"]) != slots["phase_period"]:
+            raise ValueError(f"{path}: inconsistent slot exposure for {name}")
+        text_layers = {r["layer"]: r for r in control["layers"]} if control is not None else {}
+        layers = []
+        for row in sorted(rows, key=lambda r: r["layer"]):
+            index = row["layer"]
+            reference = text_layers[index] if control is not None else None
+            layers.append({
+                "layer": index,
+                **_vector_spaces(row, reference, ("k", "v"), ("p_global", "erank_centered")),
+                "ques_mlp": row["ques_mlp"],
+            })
+        groups[name] = {
+            "questions": cohort["questions"],
+            "phase_kind": slots["phase_kind"] if slots is not None else None,
+            "phase_period": slots["phase_period"] if slots is not None else None,
+            "slot_exposure": slots["exposure"] if slots is not None else None,
+            "has_text": control is not None,
+            "l0_hidden": _vector_spaces(
+                hidden, control["l0_hidden"] if control is not None else None,
+                ("raw", "normed"), _L0_TEXT_FIELDS,
+            ),
+            "layers": layers,
+        }
+    return groups
+
+
 def build_dashboard_data(
     summary_path=DEFAULT_SUMMARY_PATH,
     output_path=DEFAULT_DASHBOARD_DATA_PATH,
@@ -357,6 +433,7 @@ def build_dashboard_data(
     exp7_root=None,
     l0_hist_root=DEFAULT_L0_HIST_ROOT,
     exp7p_summary_path=None,
+    vector_decomp_root=None,
 ) -> dict:
     with Path(summary_path).open(encoding="utf-8") as stream:
         summary = json.load(stream, parse_constant=lambda _: None)
@@ -374,7 +451,7 @@ def build_dashboard_data(
             "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
             "exp7p_layers": {}, "exp7p_phase_l0": {}, "exp7p_l0_text_di_eff": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
-            "counterfactual": {},
+            "counterfactual": {}, "vector_decomp": {},
         }
         for name in COHORTS
     }
@@ -394,6 +471,11 @@ def build_dashboard_data(
         attrs = _load_l0_attn_attr(attr_path, plan_path) if attr_path.is_file() else {}
         dist_path = hist_path.with_name("l0_dist_profile.jsonl")
         profiles = _load_l0_dist_profile(dist_path, plan_path) if dist_path.is_file() else {}
+        vectors = {}
+        if vector_decomp_root is not None:
+            vector_path = Path(vector_decomp_root) / run / "vector_decomp.json"
+            if vector_path.is_file():
+                vectors = _load_vector_decomp(vector_path)
         text = conditions.get(f"{run}/s_dall_text", {}).get("cohorts", {})
         run_geometry = summary.get("geometry", {}).get(run, {})
         geometry = run_geometry.get("conditions", {}).get("s_dall_full", {})
@@ -468,6 +550,8 @@ def build_dashboard_data(
                 group["attn_attr_l0"][key] = attrs[name]
             if name in profiles:
                 group["dist_profile_l0"][key] = profiles[name]
+            if name in vectors:
+                group["vector_decomp"][key] = vectors[name]
             group["counterfactual"][key] = {"has_text": name in text}
             for metric in COUNTERFACTUAL_SPECS:
                 field = metric["key"]
@@ -500,11 +584,12 @@ def main(argv=None):
     parser.add_argument("--output-path", type=Path, default=DEFAULT_DASHBOARD_DATA_PATH)
     parser.add_argument("--exp7-root", type=Path, default=None)
     parser.add_argument("--l0-hist-root", type=Path, default=DEFAULT_L0_HIST_ROOT)
+    parser.add_argument("--vector-decomp-root", type=Path, default=DEFAULT_VECTOR_DECOMP_ROOT)
     args = parser.parse_args(argv)
     started = perf_counter()
     data = build_dashboard_data(
         args.summary_path, args.output_path, exp7_root=args.exp7_root, l0_hist_root=args.l0_hist_root,
-        exp7p_summary_path=args.exp7p_summary_path,
+        exp7p_summary_path=args.exp7p_summary_path, vector_decomp_root=args.vector_decomp_root,
     )
     spike_settings = {key for group in data["cohorts"].values() for key in group["spike_l0"]}
     hist_settings = {key for group in data["cohorts"].values() for key in group["attn_hist_l0"]}
@@ -513,13 +598,14 @@ def main(argv=None):
     entry_settings = {key for group in data["cohorts"].values() for key in group["l0_entry"]}
     layer_settings = {key for group in data["cohorts"].values() for key in group["exp7p_layers"]}
     phase_settings = {key for group in data["cohorts"].values() for key in group["exp7p_phase_l0"]}
+    vd_settings = {key for group in data["cohorts"].values() for key in group["vector_decomp"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
         f"{len(data['settings'])} 个设置 / {len(data['cohorts'])} 个题群  "
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
         f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置 / "
         f"l0_entry {len(entry_settings)} 个设置 / exp7p_layers {len(layer_settings)} 个设置 / "
-        f"exp7p_phase_l0 {len(phase_settings)} 个设置  "
+        f"exp7p_phase_l0 {len(phase_settings)} 个设置 / vector_decomp {len(vd_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 
