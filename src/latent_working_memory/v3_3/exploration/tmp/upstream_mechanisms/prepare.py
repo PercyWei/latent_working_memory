@@ -161,6 +161,48 @@ def _cohort_records(stream, plan_path):
         yield qid, cohort, row
 
 
+def _load_exp7p_l0_head_mass(records_path, plan_path=None) -> dict[str, dict]:
+    stats = {}
+    with Path(records_path).open(encoding="utf-8") as stream:
+        for qid, cohort, row in _cohort_records(stream, plan_path):
+            l0 = next(layer for layer in row["layers"] if int(layer["layer"]) == 0)
+            regs = l0["regions"]
+            di = regs["distractor_soft"]
+            if di["head_lse"] is None or di["head_c10"] is None:
+                continue
+            lses = np.stack(
+                [
+                    np.asarray(reg["head_lse"], dtype=float)
+                    for reg in regs.values() if reg["head_lse"] is not None
+                ],
+                axis=0,
+            )
+            c10 = np.asarray(di["head_c10"], dtype=float)
+            if lses.ndim != 2 or not c10.size or c10.shape != lses.shape[1:]:
+                raise ValueError(f"{records_path}: inconsistent L0 head arrays for {qid}")
+            if not np.isfinite(lses).all() or not np.isfinite(c10).all():
+                raise ValueError(f"{records_path}: non-finite L0 head values for {qid}")
+            mx = lses.max(axis=0)
+            lse_all = mx + np.log(np.exp(lses - mx).sum(axis=0))
+            di_mass = np.exp(np.asarray(di["head_lse"], dtype=float) - lse_all)
+            top10_full = di_mass * c10
+            for name in (cohort, "all"):
+                if name not in stats:
+                    stats[name] = di_mass, top10_full, 1
+                    continue
+                sum_di, sum_top10, count = stats[name]
+                if sum_di.shape != di_mass.shape:
+                    raise ValueError(f"{records_path}: inconsistent L0 head count for {qid}")
+                stats[name] = sum_di + di_mass, sum_top10 + top10_full, count + 1
+    return {
+        name: {
+            "questions": count, "di_mass": (sum_di / count).tolist(),
+            "top10_full": (sum_top10 / count).tolist(),
+        }
+        for name, (sum_di, sum_top10, count) in stats.items()
+    }
+
+
 def _extract_l0_spikes(records_path, plan_path=None) -> dict[str, dict]:
     stats = {
         name: (
@@ -439,7 +481,9 @@ def build_dashboard_data(
     with Path(summary_path).open(encoding="utf-8") as stream:
         summary = json.load(stream, parse_constant=lambda _: None)
     exp7p_summary = {}
+    exp7p_root = None
     if exp7p_summary_path is not None and Path(exp7p_summary_path).is_file():
+        exp7p_root = Path(exp7p_summary_path).resolve().parent.parent
         with Path(exp7p_summary_path).open(encoding="utf-8") as stream:
             exp7p_summary = json.load(stream, parse_constant=lambda _: None)
     records_root = (
@@ -451,6 +495,7 @@ def build_dashboard_data(
         name: {
             "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
             "exp7p_layers": {}, "exp7p_phase_l0": {}, "exp7p_l0_text_di_eff": {},
+            "exp7p_l0_head_mass": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
             "counterfactual": {}, "vector_decomp": {},
         }
@@ -466,6 +511,13 @@ def build_dashboard_data(
         plan_path = directory / "plan.json"
         records_path = directory / "s_dall_full/records.jsonl"
         spikes = _extract_l0_spikes(records_path, plan_path) if records_path.is_file() else {}
+        head_masses = {}
+        if exp7p_root is not None:
+            exp7p_records_path = exp7p_root / run / "s_dall_full/records.jsonl"
+            if exp7p_records_path.is_file():
+                head_masses = _load_exp7p_l0_head_mass(
+                    exp7p_records_path, exp7p_root / run / "plan.json",
+                )
         hist_path = Path(l0_hist_root) / run / "l0_attn_hist.jsonl"
         hists = _load_l0_attn_hist(hist_path, plan_path) if hist_path.is_file() else {}
         attr_path = hist_path.with_name("l0_attn_attr.jsonl")
@@ -503,6 +555,8 @@ def build_dashboard_data(
             control = _contrast_metrics({row["layer"]: row for row in text_layers})
             group["samples"][key] = cohort["samples"]
             group["overview"][key] = _overview(cohort["samples"], vocab, geo, layers, values)
+            if name in head_masses:
+                group["exp7p_l0_head_mass"][key] = head_masses[name]
             exp7p_rows = exp7p_cohorts.get(name, {}).get("layers", [])
             if exp7p_rows:
                 group["exp7p_layers"][key] = [
@@ -599,6 +653,9 @@ def main(argv=None):
     entry_settings = {key for group in data["cohorts"].values() for key in group["l0_entry"]}
     layer_settings = {key for group in data["cohorts"].values() for key in group["exp7p_layers"]}
     phase_settings = {key for group in data["cohorts"].values() for key in group["exp7p_phase_l0"]}
+    head_mass_settings = {
+        key for group in data["cohorts"].values() for key in group["exp7p_l0_head_mass"]
+    }
     vd_settings = {key for group in data["cohorts"].values() for key in group["vector_decomp"]}
     print(
         f"{args.summary_path} → {args.output_path}  "
@@ -606,7 +663,9 @@ def main(argv=None):
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
         f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置 / "
         f"l0_entry {len(entry_settings)} 个设置 / exp7p_layers {len(layer_settings)} 个设置 / "
-        f"exp7p_phase_l0 {len(phase_settings)} 个设置 / vector_decomp {len(vd_settings)} 个设置  "
+        f"exp7p_phase_l0 {len(phase_settings)} 个设置 / "
+        f"exp7p_l0_head_mass {len(head_mass_settings)} 个设置 / "
+        f"vector_decomp {len(vd_settings)} 个设置  "
         f"{perf_counter() - started:.2f}s"
     )
 

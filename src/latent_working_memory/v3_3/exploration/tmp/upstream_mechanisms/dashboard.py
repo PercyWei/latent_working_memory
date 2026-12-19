@@ -14,6 +14,7 @@ import numpy as np
 import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
+    GROUPED_BAR_CONFIG,
     _interactive_legend_group,
     _series_opacity_expr,
     _visible_pin_transforms,
@@ -174,33 +175,140 @@ def _render_bars(points, spec, description, reference, log):
     _render(points, spec, description)
 
 
-def _bar_chart(group, settings, metrics, title, reference=None, log=False, values_by_key=None) -> bool:
-    source = group["overview"] if values_by_key is None else values_by_key
-    labels = [s["short_label"] for key, s in settings.items() if key in source]
-    points = [
-        {"设置": s["short_label"], "指标": label, "值": value}
-        for key, s in settings.items() if key in source
-        for metric, label in metrics.items()
-        if (value := source[key][metric]) is not None and (not log or value > 0)
-    ]
-    if not points:
+def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_width=None) -> bool:
+    points = []
+    left_labels, right_labels = [], []
+    for key, row in l0_scores.items():
+        score, bias = row["di_eff"], row["di_eff_bias_only"]
+        if score is None and bias is None:
+            continue
+        label = settings[key]["short_label"]
+        left_labels.append(label)
+        residual = score - bias if score is not None and bias is not None else None
+        points.extend(
+            {
+                "面板": "left", "设置": label, "分量": field, "值": value,
+                "di_eff": score, "di_eff_bias_only": bias, "差值（残差贡献）": residual,
+            }
+            for field, value in row.items() if value is not None
+        )
+        base = text_base.get(key)
+        if base is None:
+            continue
+        right_labels.append(label)
+        ratios = {
+            field: math.exp(value - base) if value is not None else None
+            for field, value in row.items()
+        }
+        points.extend(
+            {
+                "面板": "right", "设置": label, "分量": field, "值": ratio,
+                "di_eff 相对倍率": ratios["di_eff"],
+                "di_eff_bias_only 相对倍率": ratios["di_eff_bias_only"], "di_eff_text": base,
+            }
+            for field, ratio in ratios.items() if ratio is not None
+        )
+    if not left_labels:
         st.info(NO_POINTS)
         return False
-    x = {
-        "field": "设置", "type": "nominal", "sort": labels,
-        "axis": {"labelAngle": -35 if len(labels) > 4 else 0},
+
+    colors, groups = _palette(settings, points)
+    domain = list(colors)
+    color_enc = {
+        "field": "设置", "type": "nominal", "legend": None,
+        "scale": {"domain": domain, "range": list(colors.values())},
     }
-    y = {"field": "值", "type": "quantitative", "scale": {"zero": True}}
-    spec = interactive_bar_chart_spec(
-        x=x, y=y, colors=dict(zip(metrics.values(), ("#3168a0", "#d88439"), strict=True)),
-        series_field="指标", height=280,
-        tooltip=[
-            {"field": "设置"}, {"field": "指标"},
-            {"field": "值", "type": "quantitative", "format": ".5g"},
-        ],
-        y_references=() if reference is None else (reference,),
+    width = (
+        measure_container_width("upstream-l0-eff-score")
+        if container_width is None else container_width
     )
-    _render_bars(points, spec, f"横轴为设置，纵轴为{title}", reference, log)
+    columns = 2 if right_labels else 1
+    spacing = 24 if columns == 2 else 0
+    avail = max(320, int(width) - 24)
+    panel_width = max(140, (avail - (columns - 1) * spacing - columns * 44) // columns)
+    panel_height = 280
+    legend_width = columns * (panel_width + 44) + (columns - 1) * spacing
+    legend = _interactive_legend_group(
+        domain, 4, "设置", {"color": color_enc}, {"shape": "square", "size": 70},
+        legend_groups=groups, linked_width=legend_width,
+    )
+
+    def _bullet_panel(panel_id, title, labels, ref_value, y_scale, y2_datum, tooltip):
+        encoding = {
+            "x": {
+                "field": "设置", "type": "nominal", "sort": labels,
+                "scale": {"domain": labels, "paddingInner": 0.28, "paddingOuter": 0.2},
+                "axis": {"title": None, "labelAngle": -25 if len(labels) > 4 or panel_width < 260 else 0},
+            },
+            "y": {"field": "值", "type": "quantitative", "title": None, "scale": y_scale},
+            "y2": {"datum": y2_datum}, "color": color_enc,
+            "opacity": _series_opacity_expr("设置", 0.12), "tooltip": tooltip,
+        }
+        visible = [
+            {"filter": f"datum['面板'] === '{panel_id}'"},
+            {"filter": {"not": {"param": "legend_hidden", "empty": False}}},
+        ]
+        return {
+            "title": {"text": title, "fontSize": 13, "fontWeight": "bold", "anchor": "middle", "offset": 8},
+            "width": panel_width, "height": panel_height,
+            # 先在全部设置中判断锁定状态，确保缺少 text 对照的设置也能联动两图。
+            "transform": _visible_pin_transforms("设置"),
+            "layer": [
+                {**reference_rule_layer("y", ref_value), "data": {"values": [{}]}},
+                {
+                    "transform": [*visible, {"filter": "datum['分量'] === 'di_eff'"}],
+                    "mark": {
+                        "type": "bar", "width": {"band": 0.78}, "fillOpacity": 0.24, "strokeWidth": 1.6,
+                    },
+                    "encoding": {**encoding, "stroke": color_enc},
+                },
+                {
+                    "transform": [*visible, {"filter": "datum['分量'] === 'di_eff_bias_only'"}],
+                    "mark": {"type": "bar", "width": {"band": 0.40}, "fillOpacity": 0.88},
+                    "encoding": encoding,
+                },
+            ],
+        }
+
+    left_panel = _bullet_panel(
+        "left", "原始有效打分（logit）", left_labels, 0, {"zero": True}, 0,
+        [
+            {"field": "设置", "type": "nominal"},
+            {"field": "di_eff", "type": "quantitative", "format": ".4g"},
+            {"field": "di_eff_bias_only", "type": "quantitative", "format": ".4g"},
+            {"field": "差值（残差贡献）", "type": "quantitative", "format": "+.4g"},
+        ],
+    )
+    if right_labels:
+        right_panel = _bullet_panel(
+            "right", "相对 text 倍率", right_labels, 1.0,
+            {"type": "log", "zero": False, "nice": True} if log else {"zero": True},
+            1.0 if log else 0,
+            [
+                {"field": "设置", "type": "nominal"},
+                {"field": "di_eff 相对倍率", "type": "quantitative", "format": ".4g"},
+                {"field": "di_eff_bias_only 相对倍率", "type": "quantitative", "format": ".4g"},
+                {"field": "di_eff_text", "type": "quantitative", "format": ".4g"},
+            ],
+        )
+        body = {
+            "hconcat": [left_panel, right_panel], "spacing": spacing,
+            "resolve": {"scale": {"x": "independent", "y": "independent"}},
+        }
+    else:
+        body = left_panel
+    spec = {
+        "vconcat": [legend, body],
+        "params": [{"name": "width", "value": legend_width}],
+        "spacing": 12, "autosize": {"type": "pad", "contains": "padding"},
+        "resolve": {"scale": {"color": "shared"}},
+        "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
+        "background": "transparent",
+        "description": "横轴为设置，纵轴为 L0 干扰区原始有效打分（logit）" + ("及相对 text 倍率" if right_labels else ""),
+    }
+    render_vega_chart(points, spec, width="content")
+    if not right_labels:
+        st.caption("当前选中设置没有对应的 exp7p D=all text 对照，右侧相对 text 倍率暂不展示。")
     return True
 
 
@@ -280,85 +388,253 @@ def _point_chart(
     }, description, axis_titles=axis_titles)
 
 
-def _attribution(settings, summary):
-    x, y, size = "di_all_bias_lift", "di_all_res_lift", "di_mass"
-    metrics = {
-        x: "L0 干扰区全量偏置增量", y: "L0 干扰区全量残差增量",
-        "di_all_total_lift": "L0 干扰区全量总增量", size: "L0 干扰区注意力质量",
-    }
-    description = (
-        "横轴为全量偏置增量（di_all_bias_lift），纵轴为全量残差增量（di_all_res_lift）。"
-        "气泡面积表示 L0 干扰区注意力质量 di_mass。"
-    )
-    points = [
-        {"设置": settings[key]["short_label"], **values}
-        for key, values in summary.items() if None not in values.values()
-    ]
-    if not points:
-        st.info(NO_POINTS)
-        return
-    bubble = {
-        "mark": {"type": "circle", "fillOpacity": 0.8, "stroke": "white", "strokeWidth": 1},
-        "encoding": {
-            "x": {"field": x, "type": "quantitative"},
-            "y": {"field": y, "type": "quantitative"},
-            "size": {
-                "field": size, "type": "quantitative", "legend": None,
-                "scale": {"range": [60, 1400], "zero": True},
-            },
-            "tooltip": [{"field": "设置"}] + [
-                {"field": field, "title": f"{title} {field}", "type": "quantitative", "format": ".4f"}
-                for field, title in metrics.items()
-            ],
-        },
-    }
-    _point_chart(
-        settings, points, [bubble], description, 320, references=("x", "y"),
-        axis_titles={"x": f"全量偏置增量 {x}", "y": f"全量残差增量 {y}"},
-    )
-    _render_caption(
-        description + "偏置为对侧折均值 Key 在各位置旋转后的打分，残差为原始打分减去偏置。",
-        "越向右偏置增量越大，越向上残差增量越大。两轴之和为注意力加权打分相对区内平均 logit 的增量。",
-    )
-
-
 def _selected_l0(records, settings):
     return {key: records[key] for key in settings if key in records}
 
 
-def _all_lifts(attr):
-    return {
-        f"di_{field}": float(np.mean(attr[field]))
-        for field in ("all_bias_lift", "all_res_lift", "all_total_lift")
-    }
+def _beeswarm_offsets(values, max_offset, dy_thresh=0.032):
+    # 横向以 dx_step 为单位计算椭圆距离，避免相邻列因浮点误差被判为碰撞。
+    dx_step = max_offset / 4.0
+    candidates = (0, 1, -1, 2, -2, 3, -3, 4, -4)
+    offsets = [0.0] * len(values)
+    placed = []
+    for h in sorted(range(len(values)), key=values.__getitem__):
+        y = float(values[h])
+        neighbors = [
+            (px, ((y - py) / dy_thresh) ** 2) for px, py in placed if y - py < dy_thresh
+        ]
+        scores = {}
+        for dx in candidates:
+            nearest = min(((dx - px) ** 2 + dy2 for px, dy2 in neighbors), default=math.inf)
+            if nearest >= 1.0:
+                break
+            # 极密时优先最大化最近距离，等距时选重叠头数更少的位置。
+            scores[dx] = (nearest, -placed.count((dx, y)))
+        else:
+            dx = max(scores, key=scores.get)
+        placed.append((dx, y))
+        offsets[h] = dx * dx_step
+    return offsets
 
 
-def _all_attribution(group, settings):
-    attrs = _selected_l0(group.get("attn_attr_l0", {}), settings)
-    if not attrs:
-        st.info("尚未补采全量偏置与残差拆解（l0_attn_attr.jsonl），运行 collect_l0_hist.py 并重跑 prepare.py 后自动展示。")
-        return
-    mode = st.radio(
-        "全量归因展示形式", ["柱状拆解", "二维象限"], horizontal=True,
-        label_visibility="collapsed", key="l0_all_attr_mode",
-    )
-    summary = {
-        key: {**_all_lifts(attr), "di_mass": group["overview"][key]["l0_di_mass"]}
-        for key, attr in attrs.items()
-    }
-    if mode == "二维象限":
-        _attribution(settings, summary)
-    elif _bar_chart(
-        group, settings,
-        {"di_all_bias_lift": "偏置增量 di_all_bias_lift", "di_all_res_lift": "残差增量 di_all_res_lift"},
-        "L0 干扰区全量偏置与残差贡献拆解", reference=0, values_by_key=summary,
-    ):
-        _render_caption(
-            "各头对全部可见干扰 token 按注意力加权，计算相对区内平均 logit 的增量。"
-            "头间按干扰注意力质量加权，跨题取均值。偏置增量（di_all_bias_lift）使用双折样本外"
-            "估计的公共均值 Key 旋转打分，残差增量（di_all_res_lift）使用剩余的 Key 分量。",
-            "正值高于区内均值，负值低于区内均值。两者之和为总增量（di_all_total_lift）。",
+def _l0_head_mass_summary_chart(head_masses, settings):
+    if not head_masses:
+        st.info(
+            "当前选中设置尚未接入 exp7p 的 L0 逐头注意力分布；运行 exp7p 并重跑 prepare.py 后自动展示。"
         )
+        return
+
+    count = len(head_masses)
+    slot_width = 0.36 if count == 1 else 0.76 / count
+    max_jitter = min(0.30 * slot_width, 0.068)
+    tick_half = min(0.36 * slot_width, 0.085)
+    points = []
+    for idx, (key, entry) in enumerate(head_masses.items()):
+        di_mass, top10 = entry["di_mass"], entry["top10_full"]
+        metrics = (("干扰区总占比", di_mass), ("干扰区 Top-10 占比", top10))
+        for g, (label, values) in enumerate(metrics):
+            slot_center = float(g) if count == 1 else g - 0.38 + (idx + 0.5) * slot_width
+            base = {"设置": settings[key]["short_label"], "指标": label}
+            vals = np.asarray(values, dtype=float)
+            offsets = _beeswarm_offsets(vals, max_jitter)
+            for h, dx in enumerate(offsets):
+                points.append({
+                    **base, "类型": "head", "x": slot_center + dx, "值": float(vals[h]),
+                    "原始头号": f"H{h}（KV{h // 4}）",
+                    "干扰区总占比": di_mass[h], "Top-10 占比": top10[h],
+                    "区内 Top-10 占比": top10[h] / di_mass[h] if di_mass[h] > 0 else None,
+                })
+            p25, p50, p75 = np.percentile(vals, [25, 50, 75]).tolist()
+            max_y = float(vals.max())
+            ge50 = int((vals >= 0.5).sum())
+            points.append({
+                **base, "类型": "median", "x": slot_center,
+                "x0": slot_center - tick_half, "x1": slot_center + tick_half,
+                "p50": p50, "max_y": max_y, "mean": float(vals.mean()),
+                "p25–p75": f"{p25:.1%} – {p75:.1%}", "min–max": f"{vals.min():.1%} – {max_y:.1%}",
+                "≥50% 头数": f"{ge50} / {len(vals)}", "样本题数": entry["questions"],
+            })
+
+    colors, groups = _palette(settings, points)
+    color = {
+        "field": "设置", "type": "nominal", "legend": None,
+        "scale": {"domain": list(colors), "range": list(colors.values())},
+    }
+    opacity = _series_opacity_expr("设置", 0.1)
+    visible = {"filter": {"not": {"param": "legend_hidden", "empty": False}}}
+    medians = [visible, {"filter": "datum['类型'] === 'median'"}]
+    active = {"or": [
+        {"param": name, "empty": False}
+        for name in ("legend_hover", "legend_pin_hover", "legend_pinned")
+    ]}
+    x_axis = {
+        "values": [0, 1], "ticks": False, "domain": False, "grid": False,
+        "labelAngle": 0, "labelFontSize": 12,
+        "labelExpr": "datum.value === 0 ? '干扰区总占比' : '干扰区 Top-10 占比'",
+    }
+    x = {
+        "field": "x", "type": "quantitative", "axis": x_axis,
+        "scale": {"domain": [-0.5, 1.5], "nice": False},
+    }
+    y = {
+        "field": "值", "type": "quantitative", "scale": {"domain": [0, 1]},
+        "axis": {"format": ".0%"},
+    }
+    tick = {
+        "x": {**x, "field": "x0"}, "x2": {"field": "x1"},
+        "y": {**y, "field": "p50"}, "opacity": opacity,
+    }
+    head_tooltip = [
+        {"field": "设置"}, {"field": "指标"}, {"field": "原始头号"},
+        {"field": "值", "title": "当前占比", "type": "quantitative", "format": ".1%"},
+        *(
+            {"field": field, "type": "quantitative", "format": ".1%"}
+            for field in ("干扰区总占比", "Top-10 占比", "区内 Top-10 占比")
+        ),
+    ]
+    median_tooltip = [
+        {"field": "设置"}, {"field": "指标"},
+        {"field": "p50", "title": "中位数", "type": "quantitative", "format": ".1%"},
+        {"field": "p25–p75"},
+        {"field": "mean", "title": "均值", "type": "quantitative", "format": ".1%"},
+        {"field": "min–max"}, {"field": "≥50% 头数"}, {"field": "样本题数"},
+    ]
+    plot = [
+        {
+            "data": {"values": [{}]},
+            "mark": {"type": "rule", "strokeDash": [4, 4], "color": "#cbd5e1", "strokeWidth": 1},
+            "encoding": {"x": {"datum": 0.5, "type": "quantitative"}},
+        },
+        {
+            "transform": [visible, {"filter": "datum['类型'] === 'head'"}],
+            "mark": {
+                "type": "circle", "size": 28 if count <= 5 else 18,
+                "fillOpacity": 0.58, "stroke": "white", "strokeWidth": 0.5,
+            },
+            "encoding": {
+                "x": x, "y": y, "color": color, "opacity": opacity, "tooltip": head_tooltip,
+            },
+        },
+        {
+            "transform": medians,
+            "mark": {"type": "rule", "stroke": "white", "strokeWidth": 4.6, "tooltip": None},
+            "encoding": tick,
+        },
+        {
+            "transform": medians,
+            "mark": {"type": "rule", "strokeWidth": 2.6},
+            "encoding": {**tick, "color": color, "tooltip": median_tooltip},
+        },
+        {
+            "transform": [
+                *medians, {"filter": active},
+                {"calculate": "min(0.97, datum.max_y)", "as": "label_y"},
+            ],
+            "mark": {
+                "type": "text", "dy": -6, "fontSize": 9.5, "fontWeight": 600,
+                "baseline": "bottom", "align": "center", "color": "#1f2937", "tooltip": None,
+            },
+            "encoding": {
+                "x": x, "y": {**y, "field": "label_y"},
+                "text": {"field": "p50", "type": "quantitative", "format": ".1%"},
+            },
+        },
+    ]
+    legend = _interactive_legend_group(
+        list(colors), 4, "设置", {"color": color}, {"size": 64}, legend_groups=groups,
+    )
+    _render(points, {
+        "height": 280,
+        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
+        "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
+        "layer": [{"transform": _visible_pin_transforms("设置"), "layer": plot}, legend],
+        "config": {"view": {"stroke": None}},
+    }, (
+        "横轴为指标（干扰区总占比 / 干扰区 Top-10 占比），纵轴为 L0 各头全序列注意力占比"
+        "（32 头窄蜂群散点与中位数横线，exp7p_l0_head_mass.di_mass / top10_full）。"
+    ))
+    _render_caption(
+        "逐头计算 L0 干扰区全部可见位置及该头干扰区前 10 个位置占全序列注意力的比例（跨题平均）。"
+        "每个圆点对应 1 个注意力头（共 32 头，在所属设置列内窄幅横向错开防重叠），粗横线为 32 头中位数。",
+        "点云整体越高，说明越多头把全序列注意力投向干扰区（或集中于前 10 个干扰位置）；"
+        "点云贴底而上方仅有少数孤立点，表示仅个别头偏高。",
+    )
+
+
+def _l0_head_mass_detail(head_masses, settings):
+    order = st.radio(
+        "头排序方式", ["按 Top-10 占比", "按干扰区总占比", "按原始头号（H0–H31）"],
+        horizontal=True, key="l0_head_mass_sort",
+    )
+    for index, (key, entry) in enumerate(head_masses.items()):
+        setting = settings[key]
+        color = setting["color"]
+        di_mass, top10 = entry["di_mass"], entry["top10_full"]
+        heads = list(range(len(di_mass)))
+        if order == "按 Top-10 占比":
+            heads.sort(key=top10.__getitem__, reverse=True)
+        elif order == "按干扰区总占比":
+            heads.sort(key=di_mass.__getitem__, reverse=True)
+        labels = [f"H{i}" for i in heads]
+        rows = []
+        for i in heads:
+            total = max(di_mass[i], top10[i])
+            base = {
+                "头": f"H{i}", "原始头号": f"H{i}（KV{i // 4}）",
+                "干扰区总占比": di_mass[i], "Top-10 占比": top10[i],
+                "其余干扰占比": total - top10[i],
+                "区内 Top-10 占比": top10[i] / di_mass[i] if di_mass[i] > 0 else None,
+            }
+            rows.append({**base, "分段": "Top-10 干扰 token", "y0": 0.0, "y1": top10[i]})
+            rows.append({**base, "分段": "其余干扰 token", "y0": top10[i], "y1": total})
+
+        spec = {
+            "height": 220, "background": "transparent",
+            "description": "横轴为 L0 注意力头，纵轴为干扰区注意力占比（exp7p_l0_head_mass.di_mass / top10_full）。",
+            "config": {"view": {"stroke": None}},
+            "encoding": {
+                "x": {
+                    "field": "头", "type": "nominal", "sort": labels, "title": None,
+                    "scale": {"domain": labels}, "axis": {"labelAngle": -90, "labelFontSize": 10},
+                },
+                "y": {
+                    "field": "y0", "type": "quantitative", "title": None,
+                    "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"},
+                },
+                "y2": {"field": "y1"},
+                "tooltip": [
+                    {"field": "原始头号"}, {"field": "分段"},
+                    *(
+                        {"field": field, "type": "quantitative", "format": ".1%"}
+                        for field in ("干扰区总占比", "Top-10 占比", "其余干扰占比", "区内 Top-10 占比")
+                    ),
+                ],
+            },
+            "layer": [
+                {
+                    "transform": [{"filter": {"field": "分段", "equal": "Top-10 干扰 token"}}],
+                    "mark": {"type": "bar", "color": color, "fillOpacity": 0.88},
+                },
+                {
+                    "transform": [{"filter": {"field": "分段", "equal": "其余干扰 token"}}],
+                    "mark": {
+                        "type": "bar", "color": color, "fillOpacity": 0.28,
+                        "stroke": color, "strokeWidth": 0.6,
+                    },
+                },
+            ],
+        }
+        if index % 2 == 0:
+            cols = st.columns(2)
+        with cols[index % 2], st.container(border=True):
+            st.markdown(f"**{setting['short_label']}**")
+            render_vega_chart(rows, spec)
+    _render_caption(
+        "每根柱对应 1 个注意力头（共 32 头），深色底段为该头干扰区 Top-10 位置占全序列注意力的比例，"
+        "同色浅色顶段为其余干扰位置占比，柱总高等于该头干扰区总占比。",
+        "深色段高说明该头注意力高度集中于前 10 个干扰位置；柱总高大而深色段低说明该头将注意力分散投向大量干扰位置。"
+        "按原始头号排列时每 4 个相邻头共享 1 个 KV 头。",
+    )
 
 
 def _attn_bins(records, mode, fields, coarse):
@@ -655,152 +931,6 @@ def _attn_hist_section(group, settings):
                     "0 落在基线，高数量级保持对数间隔。",
                 )
         _attn_attr_section(attrs, settings, labels, mode, coarse, x_title)
-
-
-def _dist_profile_rows(profiles, settings, merge, x_max_k, mass_mode):
-    mass_rows, score_rows = [], []
-    ratio = mass_mode == "相对均匀倍率"
-    for key, profile in profiles.items():
-        questions = profile["questions"]
-        size = profile["bin_size"]
-        stride = 1000 // size if merge else 1
-        step_k = stride * size / 1000
-        coverage = profile["coverage"]
-        min_coverage = math.ceil(questions / 2)
-        for m, start in enumerate(range(0, len(coverage), stride)):
-            center = (m + 0.5) * step_k
-            if center > x_max_k:
-                break
-            sl = slice(start, start + stride)
-            cov = max(coverage[sl])
-            if cov < min_coverage:
-                continue
-            interval = (
-                f"{m}–{m + 1}k" if step_k == 1
-                else f"{start * size / 1000}–{(start + stride) * size / 1000}k"
-            )
-            base = {
-                "设置": settings[key]["short_label"], "距离k": center, "距离区间": interval,
-                "覆盖题数": f"{cov} / {questions}",
-            }
-            counts = sum(profile["counts_sum"][sl])
-            mass = sum(profile["masses_sum"][sl])
-            if not ratio or counts > 0:
-                value = mass / questions
-                if ratio:
-                    value = (mass / counts) * (profile["total_distractor_tokens"] / questions)
-                mass_rows.append({
-                    **base, mass_mode: value, "平均暴露 token": counts / questions,
-                    "最远距离中位数": f"{profile['max_dist_median'] / 1000:.1f}k",
-                })
-
-            # 对侧折均值可用的题才计入偏置的分子和分母。
-            bias_counts = sum(profile["bias_counts_sum"][sl])
-            if bias_counts > 0:
-                score_rows.append({**base, "偏置": sum(profile["bias_sum"][sl]) / bias_counts})
-    return mass_rows, score_rows
-
-
-def _dist_profile_chart(settings, rows, metric, x_max_k, cutoffs, reference, tooltip):
-    if not rows:
-        st.info(NO_POINTS)
-        return
-    colors, groups = _palette(settings, rows)
-    x = {
-        "field": "距离k", "type": "quantitative", "axis": {"labelExpr": "datum.value + 'k'"},
-        "scale": {"domain": [0, x_max_k], "nice": False},
-    }
-    y = {"field": metric, "type": "quantitative", "scale": {"zero": True}}
-    if metric == "桶内注意力占比":
-        y["axis"] = {"format": ".1%"}
-    spec = interactive_line_chart_spec(
-        x=x, y=y, series_field="设置", colors=colors, legend_groups=groups, height=300,
-        tooltip=[{"field": "设置"}, {"field": "距离区间"}, *tooltip],
-        y_references=() if reference is None else (reference,),
-    )
-    layers = spec["layer"][0]["layer"]
-    line = layers[-1]
-    line["mark"].update(clip=True, point={"size": 8})
-    if reference is not None:
-        layers[0]["data"] = {"values": [{}]}
-    cutoffs = [row for row in cutoffs if row["设置"] in colors]
-    if any(row["距离k"] <= x_max_k for row in cutoffs):
-        # 先让所有曲线参与图钉联动，再裁掉视窗外的截断线。
-        layers.insert(-1, {
-            "data": {"values": cutoffs},
-            "transform": [
-                *_visible_pin_transforms("设置"), *line["transform"],
-                {"filter": {"field": "距离k", "lte": x_max_k}},
-            ],
-            "mark": {"type": "rule", "strokeDash": [4, 3], "strokeOpacity": 0.4},
-            "encoding": {
-                "x": x, "color": line["encoding"]["color"],
-                "opacity": _series_opacity_expr("设置", 0.12),
-            },
-        })
-    _render(
-        rows, spec, f"横轴为距问题末位的距离 T−j（千 token），纵轴为{metric}。",
-        axis_titles={"x": "距问题区末位距离 T−j（token）"},
-    )
-
-
-def _dist_profile_section(group, settings):
-    profiles = _selected_l0(group.get("dist_profile_l0", {}), settings)
-    if not profiles:
-        return
-    with st.container(border=True):
-        st.markdown("**L0 干扰区全量 token 相对距离剖面**")
-        left, middle, right = st.columns([1.6, 1, 1], vertical_alignment="bottom")
-        span = left.radio(
-            "距离范围", ["0–60k", "0–30k", "全范围"], horizontal=True, key="l0_dist_x_range",
-        )
-        width = middle.radio("桶宽", ["1k", "0.5k"], horizontal=True, key="l0_dist_bin_width")
-        show_cutoff = right.checkbox("显示截断线", value=True, key="l0_dist_show_cutoff")
-        merge = width == "1k" and all(1000 % p["bin_size"] == 0 for p in profiles.values())
-        if span == "全范围":
-            farthest = max(p["max_dist_max"] for p in profiles.values())
-            x_max_k = max(1, math.ceil(farthest / 5000) * 5)
-        else:
-            x_max_k = 60 if span == "0–60k" else 30
-        cutoffs = [
-            {"设置": settings[key]["short_label"], "距离k": p["max_dist_median"] / 1000}
-            for key, p in profiles.items() if show_cutoff
-        ]
-
-        with st.container(border=True):
-            st.markdown("**注意力占比剖面**")
-            mode = st.radio(
-                "注意力口径", ["桶内注意力占比", "相对均匀倍率"], horizontal=True,
-                label_visibility="collapsed", key="l0_dist_mass_mode",
-            )
-            mass_rows, score_rows = _dist_profile_rows(profiles, settings, merge, x_max_k, mode)
-            ratio = mode == "相对均匀倍率"
-            _dist_profile_chart(settings, mass_rows, mode, x_max_k, cutoffs, 1 if ratio else None, [
-                {"field": mode, "type": "quantitative", "format": ".4g" if ratio else ".3%"},
-                {"field": "平均暴露 token", "type": "quantitative", "format": ".2f"},
-                {"field": "覆盖题数"}, {"field": "最远距离中位数"},
-            ])
-            if mass_rows:
-                _render_caption(
-                    "横轴为干扰位置 j 距问题末位 T 的距离 T−j；仅展示至少半数有效题覆盖的桶，"
-                    "合并时取子桶覆盖题数的最大值，同色竖虚线为各设置最远可见干扰距离中位数。"
-                    "占比为桶内注意力占干扰区总注意力的比例（跨题均值）；"
-                    "相对均匀倍率为桶内单 token 平均占比乘以题均可见干扰 token 数。",
-                    "`↑` 注意力更集中在该距离区间；相对均匀倍率 `> 1` 高于均匀分配，"
-                    "`< 1` 低于均匀分配（水平虚线为 1）。",
-                )
-        with st.container(border=True):
-            st.markdown("**打分波形剖面（偏置 b(Δ)，桶内均匀均值）**")
-            _dist_profile_chart(settings, score_rows, "偏置", x_max_k, cutoffs, 0, [
-                {"field": "偏置", "type": "quantitative", "format": "+.5g"},
-                {"field": "覆盖题数"},
-            ])
-            if score_rows:
-                _render_caption(
-                    "使用原始未中心化 logit，将双折样本外估计的公共均值 Key 在各位置旋转打分后，"
-                    "在每个距离桶内按可见 token 数均匀求平均（仅计有对侧折均值的题）。",
-                    "`↑` 该距离段相位对齐更强，`↓` 对齐更弱；水平虚线为 0。",
-                )
 
 
 def _line_chart(
@@ -1134,61 +1264,72 @@ def _shallow(group, settings):
 
     with _section(
         "L0 干扰区打分与注意力分布",
-        caption="本节展示 D=all full 下 L0 层干扰区的有效打分、全量偏置与残差拆解、相对距离剖面及周期槽位相位比。",
+        caption="本节展示 D=all full 下 L0 层干扰区的有效打分与各头全序列注意力占比分布。",
     ):
-        left, right = st.columns(2, border=True)
-        with left:
+        l0_scores = {
+            key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
+            for key, rows in exp7p_layers.items() for row in rows if row["layer"] == 0
+        }
+        text_base = group.get("exp7p_l0_text_di_eff", {})
+        head_masses = _selected_l0(group.get("exp7p_l0_head_mass", {}), settings)
+        section_width = measure_container_width("upstream-l0-score-layout")
+        half_card = (section_width - 16) // 2
+        left_panels = 2 if any(key in text_base for key in l0_scores) else 1
+        left_slot_px = (
+            (half_card - 24 - (left_panels - 1) * 24 - left_panels * 44)
+            / left_panels / max(1, len(l0_scores))
+        )
+        right_slot_px = (half_card - 72) / 2 / max(1, len(head_masses))
+        side_by_side = (
+            bool(l0_scores)
+            and bool(head_masses)
+            and left_slot_px >= 36
+            and right_slot_px >= 36
+        )
+
+        def _render_scores(card_width):
             st.markdown("**L0 干扰区有效打分**")
-            l0_scores = {
-                key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
-                for key, rows in exp7p_layers.items() for row in rows if row["layer"] == 0
-            }
             if not l0_scores:
                 st.info("当前选中设置尚未接入 exp7p 的 L0 逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。")
             else:
-                mode = st.radio(
-                    "L0 有效打分口径", ["原始有效打分（logit）", "相对 di_eff(text) 倍率"],
-                    horizontal=True, label_visibility="collapsed", key="l0_eff_mode",
-                )
-                metrics = {"di_eff": "di_eff", "di_eff_bias_only": "di_eff_bias_only"}
-                if mode == "相对 di_eff(text) 倍率":
-                    log = st.checkbox("对数纵轴", key="l0_eff_ratio_log", help="仅显示正值。")
-                    text_base = group.get("exp7p_l0_text_di_eff", {})
-                    ratios = {
-                        key: {
-                            field: math.exp(row[field] - base) if row[field] is not None else None
-                            for field in metrics
-                        }
-                        for key, row in l0_scores.items()
-                        if (base := text_base.get(key)) is not None
-                    }
-                    if not ratios:
-                        st.info("当前选中设置没有对应的 exp7p `D=all text` 对照，无法计算相对 `di_eff(text)` 倍率。")
-                    elif _bar_chart(
-                        group, settings, metrics, "L0 干扰区相对 di_eff(text) 倍率",
-                        reference=1.0, log=log, values_by_key=ratios,
-                    ):
-                        _render_caption(
-                            "计算 `exp(di_eff − di_eff_text)` 与 `exp(di_eff_bias_only − di_eff_text)`，"
-                            "其中 `di_eff_text` 为同设置同题在 `D=all text`（等长同位纯文本干扰）下的 `L0` 有效打分。"
-                            "仅展示有 `D=all text` 对照的设置；虚线为 `1`。",
-                            "表示相对等长纯文本干扰的单 token 注意力倍率（跨头跨题几何平均）。"
-                            "`= 1` 与纯文本一致；`> 1` 高于纯文本；`< 1` 低于纯文本。",
-                        )
-                elif _bar_chart(group, settings, metrics, "L0 干扰区有效打分", reference=0, values_by_key=l0_scores):
-                    _render_caption(
-                        "`di_eff` 为干扰区头均 LSE 减去区域总位置数的自然对数 `ln(N_di)`；"
-                        "`di_eff_bias_only` 仅保留双折样本外估计的 RoPE 前干扰区均值 Key，按各位置旋转后计算。虚线为 0。",
-                        "`↑` 扣除长度后的单 token 等效打分越高；两者越接近，打分越贴近公共均值 Key；"
-                        "差值越大，个体残差贡献越大。",
+                log = False
+                if any(key in text_base for key in l0_scores):
+                    log = st.checkbox(
+                        "右图对数纵轴", key="l0_eff_ratio_log", help="仅作用于右侧相对 text 倍率面板。",
                     )
-        with right:
-            st.markdown("**全量偏置与残差增量拆解（注意力加权）**")
-            _all_attribution(group, settings)
-        _dist_profile_section(group, settings)
-        _phase_curve(group, settings)
+                if _l0_eff_score_chart(
+                    l0_scores, text_base, settings, log=log, container_width=card_width,
+                ):
+                    _render_caption(
+                        "浅色带框宽柱为 di_eff，同色深色实心窄柱为 di_eff_bias_only。"
+                        "左图：di_eff 为干扰区头均 LSE 减去区域总位置数的自然对数 ln(N_di)，"
+                        "di_eff_bias_only 仅保留双折样本外估计的 RoPE 前干扰区均值 Key 旋转打分（虚线为 0）。"
+                        "右图：相对同设置同题 D=all text 的倍率 exp(di_eff − di_eff_text) 与 "
+                        "exp(di_eff_bias_only − di_eff_text)（虚线为 1；对数纵轴以 1 为基线双向展开）。",
+                        "左图数值越高，扣除长度后的单 token 等效打分越高；右图 > 1 高于等长纯文本干扰、< 1 低于纯文本。"
+                        "宽外柱与深窄内柱越齐平，打分越贴近公共均值 Key；两者差值越大，个体残差贡献越大。",
+                    )
 
-    render_vector_slots(group, settings, _vector_ui())
+        def _render_head_mass():
+            st.markdown("**L0 干扰区注意力占比**")
+            _l0_head_mass_summary_chart(head_masses, settings)
+
+        if side_by_side:
+            left, right = st.columns(2, border=True)
+            with left:
+                _render_scores(half_card)
+            with right:
+                _render_head_mass()
+        else:
+            with st.container(border=True):
+                _render_scores(section_width)
+            with st.container(border=True):
+                _render_head_mass()
+        if head_masses:
+            with st.expander("各设置 32 头注意力占比堆叠明细", expanded=False):
+                _l0_head_mass_detail(head_masses, settings)
+
+    render_vector_slots(group, settings, _vector_ui(), extra=lambda: _phase_curve(group, settings))
     _attn_hist_section(group, settings)
 
     with _section(

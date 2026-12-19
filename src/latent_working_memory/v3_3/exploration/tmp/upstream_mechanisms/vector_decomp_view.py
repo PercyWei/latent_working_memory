@@ -600,11 +600,22 @@ def render_vector_l0(group, settings, ui):
     )
 
 
-def render_vector_slots(group, settings, ui):
-    _render_section(
-        group, settings, ui, _slots, "周期槽位方差分解（ANOVA）",
-        caption="按周期内的相位槽位对干扰区位置分组，将总方差分解为槽间方差与槽内方差。",
+def render_vector_slots(group, settings, ui, *, extra=None):
+    entries = ui.selected(group.get("vector_decomp", {}), settings)
+    has_phase = any(
+        key in settings and phase.get("l0_max_lift") is not None
+        for key, phase in group.get("exp7p_phase_l0", {}).items()
     )
+    if not entries and not (extra is not None and has_phase):
+        return
+    with ui.section(
+        "周期槽位方差分解（ANOVA） · 纯向量分解",
+        caption="按周期内的相位槽位对干扰区位置分组，对比槽间/槽内向量方差分解与 L0 注意力相位富集。",
+    ):
+        if entries:
+            _slots(entries, settings, ui)
+        if extra is not None:
+            extra()
 
 
 def render_vector_mlp(group, settings, ui):
