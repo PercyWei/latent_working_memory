@@ -44,6 +44,7 @@ from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_l
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
+from latent_working_memory.v3_3_1.training.balancing import sample_work
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
@@ -303,16 +304,17 @@ def test_stage0_work_counts_spans_and_wrappers(mask_type, encoder_tokens):
         ),
         compute=ComputeConfig(gradient_checkpointing=False),
     )
-    model = SimpleNamespace(stage0_phase=1, stage0_token_count=MemoryCoupledLatentLoopModel.stage0_token_count)
-    engine = SimpleNamespace(config=config, model=model)
+    model = SimpleNamespace(
+        config=config, stage0_phase=1, stage0_token_count=MemoryCoupledLatentLoopModel.stage0_token_count,
+    )
     chunks = [Chunk((3,) * count) for count in (2, 5, 7, 4, 9)]
     ntp = {"kind": "ntp", "chunks": chunks, "spans": ((2, 1), (1, 1))}
     # The encoder reads three compressed chunks and, with context, also the first raw span.
-    assert TrainingEngine._sample_work(engine, ntp) == 2 * (encoder_tokens + 3 * 4 + 2 * 2 + 16)
+    assert sample_work(model, ntp) == 2 * (encoder_tokens + 3 * 4 + 2 * 2 + 16)
     ae = {"kind": "ae", "chunks": chunks[:1], "system_ids": [1, 2], "question_ids": [3], "answer_ids": [4, 5]}
-    assert TrainingEngine._sample_work(engine, ae) == 2 * (4 + 4 + 2 + 2 + 1 + 2)
-    engine.config = ExperimentConfig(stage="stage_a")
-    assert TrainingEngine._sample_work(engine, ae) == 2 + 2 + 1 + 2
+    assert sample_work(model, ae) == 2 * (4 + 4 + 2 + 2 + 1 + 2)
+    model.config = ExperimentConfig(stage="stage_a")
+    assert sample_work(model, ae) == 2 + 2 + 1 + 2
 
 
 def test_stage0_split_loss_metrics():
@@ -337,7 +339,6 @@ def test_stage0_split_loss_metrics():
         rank=0,
         completed_steps=0,
         model=_MockModel(),
-        _local_samples=lambda batches: [s for batch in batches for s in batch],
     )
     mixed = TensorDict({}, batch_size=[])
     mixed.set_non_tensor("microbatches", [[ntp1], [ntp2], [ae1]])

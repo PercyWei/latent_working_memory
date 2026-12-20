@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261220 16:29:35 Asia/Shanghai
+最后修订时间：20261220 23:08:00 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -15,7 +15,8 @@
 | [adapters.py](adapters.py) | PEFT 的编码与解码 LoRA、混合精度计算、切换时的梯度和 dropout 状态，以及梯度检查点重算时的逐层切换。 |
 | [model.py](model.py) | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
 | [losses.py](losses.py) | 监督损失、展开收益、粗向量有效秩与块间相似度。 |
-| [engine.py](engine.py) | 继承 verl 的 `BaseEngine`，按样本分配多卡负载，执行反向传播、梯度归约、优化器更新和 checkpoint 保存恢复。 |
+| [engine.py](engine.py) | 继承 verl 的 `BaseEngine`，执行反向传播、梯度归约、优化器更新和 checkpoint 保存恢复。多卡每步将 FP32 梯度和参数使用标记一起归约，全局未使用的参数保留 `None` 梯度。 |
+| [training/balancing.py](training/balancing.py) | 估计样本计算量并分配多卡负载。Stage 0 按成本稳定降序调用 verl 的 `greedy_partition`，再恢复卡内原始顺序。连续收益版 Stage B/C 只在同一微批的对应位置换卡。 |
 | [training/coverage.py](training/coverage.py)、[training/online_gain.py](training/online_gain.py) | Stage B/C 主 QA 分别按证据覆盖和在线收益监督。在线二值与连续收益共用展开轨迹，连续质量函数和多成本统计见 [continuous_gain.py](training/continuous_gain.py)。 |
 | [training/grad_cache.py](training/grad_cache.py)、[training/writer_grad.py](training/writer_grad.py) | Stage C 的选块重算与独立写入端梯度诊断共用选块规则。Dense 训练在首次编码图上直接反传。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |

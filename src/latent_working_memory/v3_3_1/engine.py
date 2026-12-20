@@ -18,28 +18,9 @@ from verl.workers.engine import BaseEngine
 from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
 
 from .config import config_from_dict, config_to_dict
+from .training.balancing import local_samples
 from .training.continuous_gain import gain_diagnostics
 from .training.grad_cache import backward_with_replay
-from .training.samples import ntp_span_indices
-
-
-def _balanced_shard(shards, rank, sample_work):
-    """只在微批的同一槽位交换各卡样本，优先分配卡间差距最大的槽位。"""
-    rows = list(zip(*shards, strict=True))
-    costs = [[sample_work(sample) for sample in row] for row in rows]
-    ranks = range(len(shards))
-    loads = [0] * len(shards)
-    local = list(shards[rank])
-    for i in sorted(range(len(rows)), key=lambda i: max(costs[i]) - min(costs[i]), reverse=True):
-        targets = sorted(ranks, key=loads.__getitem__)
-        # 等成本样本沿用目标卡顺序，避免在同质微批内做无效交换。
-        sources = sorted(targets, key=costs[i].__getitem__, reverse=True)
-        for target, source in zip(targets, sources, strict=True):
-            loads[target] += costs[i][source]
-            if target == rank:
-                local[i] = rows[i][source]
-    original_peak = max(map(sum, zip(*costs, strict=True)))
-    return local if max(loads) < original_peak else shards[rank]
 
 
 class TrainingEngine(BaseEngine):
@@ -107,6 +88,8 @@ class TrainingEngine(BaseEngine):
         self.parameters = [p for group in groups for p in group["params"]]
         if any(p.dtype != torch.float32 for p in self.parameters):
             raise ValueError("trainable method parameters must use FP32")
+        self._grad_sizes = tuple(p.numel() for p in self.parameters)
+        self._grad_numel = sum(self._grad_sizes)
         self.optimizer = build_optimizer(
             groups,
             FSDPOptimizerConfig(
@@ -189,107 +172,6 @@ class TrainingEngine(BaseEngine):
         fraction = (progress - objective.b1_ratio) / (1 - objective.b1_ratio)
         return objective.max_self_prob * min(1.0, max(0.0, fraction))
 
-    def _continuous_work(self, sample) -> int:
-        """估计连续收益版每道题的编码、预填和多轮读取工作量。"""
-        model, compute = self.config.model, self.config.compute
-        stage_c = self.config.stage == "stage_c"
-        lengths = [len(c.token_ids) for c in sample.get("chunks", ())]
-        n = len(lengths)
-        width = compute.encode_batch_size
-        encoder = sum(
-            min(width, n - i) * max(lengths[i:i + width]) for i in range(0, n, width)
-        )
-        if stage_c:
-            # Dense Hard 对所有块反传，开启检查点时还需重算编码器。
-            encoder *= 3 if compute.checkpoint_encoder else 2
-        coarse = n * model.coarse_unit_tokens
-        suffix = len(sample["question_ids"]) + len(sample["answer_ids"])
-        decoder = len(sample.get("system_ids", ())) + coarse + suffix
-        if sample["kind"] == "qa_collab":
-            expansion = model.expansion
-            limit = expansion.max_total_expanded
-            blocks = min(n, limit) if limit is not None else n
-            rounds = min(expansion.max_rounds - 1, blocks)
-            gold = sample["evidence"][:rounds]
-            # 教师每轮只展开一个证据块。自主轨迹用轮次和每轮选块上限近似。
-            if stage_c:
-                # C 的整条轨迹已由采样器决定，教师预填按批内最长证据块计。
-                p = float(sample["self_expand"])
-                teacher_tokens = len(gold) * max((lengths[j] for j in gold), default=0)
-            else:
-                p = sample.get("self_probability", self._stage_b_self_probability())
-                teacher_tokens = sum(lengths[j] for j in gold)
-            reads = (1 - p) * len(gold) + p * rounds
-            selected = min(blocks, rounds * self.model._round_expand_cap(n))
-            fine = (1 - p) * teacher_tokens + p * selected * max(lengths)
-            # 每轮还要读取可见 KV，短后缀按至少一次单块前向估算调度开销。
-            decoder += fine + reads * (max(suffix, model.encoding.max_chunk_tokens) + coarse / 16)
-        return encoder + round((3 if compute.checkpoint_decoder else 2) * decoder)
-
-    def _sample_work(self, sample) -> int:
-        if self.config.stage != "stage0":
-            return (
-                sum(len(c.token_ids) for c in sample.get("chunks", ()))
-                + len(sample.get("system_ids", ()))
-                + len(sample.get("question_ids", ()))
-                + len(sample.get("answer_ids", ()))
-            )
-        chunks = sample["chunks"]
-        enc = self.config.model.encoding
-        compute = self.config.compute
-        gist = enc.num_coarse_tokens if enc.pooling_type == "gist" else 0
-        is_ntp = sample["kind"] == "ntp"
-        comp_indices = ntp_span_indices(chunks, sample["spans"])[0] if is_ntp else range(len(chunks))
-        enc_chunks = [chunks[i] for i in comp_indices]
-        if enc.mask_type == "chunk_contextualized" and enc_chunks:
-            enc_tokens = sum(len(c.token_ids) for c in chunks[: comp_indices[-1] + 1]) + len(enc_chunks) * gist
-        else:
-            enc_tokens = len(enc_chunks) * (max((len(c.token_ids) for c in enc_chunks), default=0) + gist)
-        wrap_mem = 2 * int(self.config.model.wrapping.wrap_memory)
-        dec_tokens = len(enc_chunks) * self.config.model.coarse_unit_tokens
-        if is_ntp:
-            dec_tokens += len(sample["spans"]) * wrap_mem + self.model.stage0_token_count(sample)
-        else:
-            dec_tokens += (
-                wrap_mem * bool(enc_chunks) + len(sample.get("system_ids", ()))
-                + len(sample["question_ids"]) + len(sample["answer_ids"])
-            )
-        enc_mult = (3 if compute.checkpoint_encoder else 2) if (self.model.stage0_phase == 2 or gist) else 1
-        dec_mult = 3 if compute.checkpoint_decoder else 2
-        return enc_mult * enc_tokens + dec_mult * dec_tokens
-
-    def _local_samples(self, batches):
-        if self.world_size == 1:
-            return [s for batch in batches for s in batch]
-        sharded = any(s is None for batch in batches for s in batch)
-        if (
-            self.config.training.continuous_gain
-            and all(len(batch) % self.world_size == 0 for batch in batches)
-        ):
-            # 游标仍然只在所属 rank 分词和打包一次，每个优化步只汇集一次 CPU 样本。
-            if sharded:
-                local = [s for batch in batches for s in batch[self.rank::self.world_size]]
-                shards = [None] * self.world_size
-                dist.all_gather_object(shards, local)
-            else:
-                shards = [
-                    [s for batch in batches for s in batch[r::self.world_size]]
-                    for r in range(self.world_size)
-                ]
-            return _balanced_shard(shards, self.rank, self._continuous_work)
-        if sharded:
-            return [s for batch in batches for s in batch[self.rank::self.world_size]]
-        samples = [s for batch in batches for s in batch]
-        costs = [self._sample_work(s) for s in samples]
-        order = sorted(range(len(samples)), key=lambda i: (-costs[i], i))
-        loads = [0] * self.world_size
-        assigned = [[] for _ in range(self.world_size)]
-        for idx in order:
-            target = min(range(self.world_size), key=lambda r: (loads[r], r))
-            assigned[target].append(idx)
-            loads[target] += costs[idx]
-        return [samples[i] for i in sorted(assigned[self.rank])]
-
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         batches = data.get_non_tensor("microbatches")
         stage = self.config.stage
@@ -303,10 +185,13 @@ class TrainingEngine(BaseEngine):
             keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         trajectories = []
-        for sample in self._local_samples(batches):
+        self_probability = (
+            self._stage_b_self_probability() if stage in {"stage_b", "stage_b_explicit"} else None
+        )
+        for sample in local_samples(self.model, batches, self.rank, self.world_size, self_probability):
             assert sample is not None
-            if stage in {"stage_b", "stage_b_explicit"} and "self_probability" not in sample:
-                sample = {**sample, "self_probability": self._stage_b_self_probability()}
+            if self_probability is not None and "self_probability" not in sample:
+                sample = {**sample, "self_probability": self_probability}
             weight = self.model.stage0_token_count(sample) if stage == "stage0" else 1
             components = {}
             if stage == "stage_c" and not forward_only:
@@ -389,20 +274,21 @@ class TrainingEngine(BaseEngine):
                 if p.grad is not None:
                     p.grad.div_(self._normalizer)
             return
-        size = sum(p.numel() for p in self.parameters)
-        flat = torch.zeros(size + len(self.parameters), device=self.device)
-        offset = 0
-        for i, p in enumerate(self.parameters):
-            if p.grad is not None:
-                flat[offset : offset + p.numel()].copy_(p.grad.reshape(-1))
-                flat[size + i] = 1
-            offset += p.numel()
+        # 梯度和参与标记共用一次归约。缺失梯度用零的展开视图占位，避免单独分配整块张量。
+        flags = torch.tensor(
+            [p.grad is not None for p in self.parameters], device=self.device, dtype=torch.float32,
+        )
+        zero = flags.new_zeros(())
+        parts = [
+            p.grad.reshape(-1) if p.grad is not None else zero.expand(size)
+            for p, size in zip(self.parameters, self._grad_sizes, strict=True)
+        ]
+        flat = torch.cat([*parts, flags])
         dist.all_reduce(flat)
-        flat[:size].div_(self._normalizer)
-        offset = 0
-        for p, used in zip(self.parameters, flat[size:].tolist(), strict=True):
-            p.grad = flat[offset : offset + p.numel()].view_as(p) if used else None
-            offset += p.numel()
+        grads = flat[:self._grad_numel].div_(self._normalizer).split(self._grad_sizes)
+        used = flat[self._grad_numel:].tolist()
+        for p, grad, active in zip(self.parameters, grads, used, strict=True):
+            p.grad = grad.view_as(p) if active else None
 
     def optimizer_step(self):
         self._synchronize_gradients()

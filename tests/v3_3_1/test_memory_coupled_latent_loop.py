@@ -35,6 +35,7 @@ from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
+from latent_working_memory.v3_3_1.training.balancing import local_samples, sample_work
 from latent_working_memory.v3_3_1.training.data import context_cap
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import (
@@ -791,10 +792,10 @@ def test_stage0_rank_load_balancing(monkeypatch):
         for i, length in enumerate((35, 5, 6, 7, 35, 8, 9, 10))
     ]
     batches = [samples[:4], samples[4:]]
-    costs = {id(sample): engine._sample_work(sample) for sample in samples}
+    costs = {id(sample): sample_work(model, sample) for sample in samples}
     assert (costs[id(samples[0])], costs[id(samples[1])]) == (260, 115)
     order = {id(sample): i for i, sample in enumerate(samples)}
-    assert [id(s) for s in engine._local_samples(batches)] == list(order)
+    assert [id(s) for s in local_samples(model, batches, 0, 1)] == list(order)
 
     # Integer-valued gradients allow exact comparison across different reduction orders.
     parameter = engine.parameters[0]
@@ -807,15 +808,20 @@ def test_stage0_rank_load_balancing(monkeypatch):
     engine.forward_backward_batch(data)
     single_grad, single_count = parameter.grad.clone(), engine._normalizer
 
-    for world_size in (2, 4):
+    # 保留原贪心分配的同成本优先级和每卡反传顺序。
+    expected = {
+        2: [[0, 1, 6, 7], [2, 3, 4, 5]],
+        4: [[0, 6], [2, 4], [1, 7], [3, 5]],
+    }
+    for world_size, partitions in expected.items():
         engine.world_size = world_size
         assigned, loads, baseline_loads, partial_grads = [], [], [], []
         count = 0
         for rank in range(world_size):
             engine.rank = rank
-            local = engine._local_samples(batches)
+            local = local_samples(model, batches, rank, world_size)
             indices = [order[id(sample)] for sample in local]
-            assert indices == sorted(indices)
+            assert indices == partitions[rank]
             assigned.extend(indices)
             loads.append(sum(costs[id(sample)] for sample in local))
             strided = [sample for batch in batches for sample in batch[rank::world_size]]
@@ -824,7 +830,7 @@ def test_stage0_rank_load_balancing(monkeypatch):
                 [sample if i % world_size == rank else None for i, sample in enumerate(batch)]
                 for batch in batches
             ]
-            assert engine._local_samples(partial) == strided
+            assert local_samples(model, partial, rank, world_size) == strided
             engine.optimizer_zero_grad()
             engine.forward_backward_batch(data)
             partial_grads.append(parameter.grad.clone())
