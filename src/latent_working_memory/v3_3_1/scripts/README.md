@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261220 01:35:12 Asia/Shanghai
+最后修订时间：20261220 16:29:35 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -279,6 +279,10 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
 ---
 
 ## 4. 分阶段训练与恢复
+
+在 Linux x86_64 的默认 CUDA 依赖组中，`uv sync --locked` 会安装 Liger Kernel 0.8.4。新训练在 `train.sh` 后追加 `--use-liger` 或设置 `compute.use_liger=true`，即可同时启用 RMSNorm 和 SwiGLU。模板默认关闭，开关写入训练计划和 checkpoint，`--resume` 沿用计划，不重复传入。比较性能时可对同一份配置使用不同的 `--run-id`，只在其中一组添加该开关。
+
+Stage 0、A、B（含显式动作）及 Stage C 的 `dense`、`dense_hard` 支持此开关。Liger SwiGLU 反传会复用输入张量存储梯度。Stage C 的 GradCache 归因实验和 `--writer-grad-every` 分项梯度诊断使用原生算子，启动时会拒绝与该开关组合。
 
 - 拷贝 [`configs/v3_3_1/`](../../../../configs/v3_3_1/) 模板后填入 `data/v3-3-1/...` 路径，默认上报至 SwanLab 项目 `latent-working-memory-v3.3`。
 - 各 Stage A checkpoint 的展开增益旁表按模型变体与压缩倍率分别保存。

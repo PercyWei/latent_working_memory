@@ -18,6 +18,8 @@ def validate_writer_probe(config, writer_grad_every):
         raise ValueError("--writer-grad-every must be positive")
     if config.training.online_gain:
         raise ValueError("--writer-grad-every uses the offline Stage C attribution probe")
+    if config.compute.use_liger:
+        raise ValueError("--writer-grad-every needs native SwiGLU for repeated backward passes")
     model = config.model
     if (
         config.stage != "stage_c"

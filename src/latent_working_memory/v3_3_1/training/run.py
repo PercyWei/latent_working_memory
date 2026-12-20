@@ -26,6 +26,9 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--init-checkpoint")
+    parser.add_argument(
+        "--use-liger", action="store_true", help="新训练在 CUDA 上启用 Liger RMSNorm 和 SwiGLU",
+    )
     parser.add_argument("--swanlab-group")
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--resume", action="store_true")
@@ -36,6 +39,7 @@ def main(argv=None):
         parser.error("--resume and --checkpoint must be used together")
     if args.resume and (
         args.config
+        or args.use_liger
         or args.init_checkpoint
         or args.run_id
         or args.swanlab_group is not None
@@ -60,6 +64,8 @@ def main(argv=None):
         run_dir = checkpoint.parents[3]
     else:
         config = load_config(args.config or "configs/v3_3_1/stage0.json")
+        if args.use_liger:
+            config = replace(config, compute=replace(config.compute, use_liger=True))
         run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
         variant = "_continuous-gain" if config.training.continuous_gain else ""

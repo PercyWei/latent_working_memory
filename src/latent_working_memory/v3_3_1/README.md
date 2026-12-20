@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261220 16:12:53 Asia/Shanghai
+最后修订时间：20261220 16:29:35 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -43,6 +43,7 @@
 | `stage`、`seed`、`model_name_or_path` | 阶段、随机种子与本地基座路径。模板用 `~/` 表示当前用户的主目录，加载时展开。 |
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
 | `compute` | 权重精度、attention 实现、逐层梯度检查点、编码批大小和展开 KV 缓存容量。`compute.gradient_checkpointing` 设为 `true` 时两端均启用，设为 `false` 时两端均关闭，设为 `"encoder"` 或 `"decoder"` 时只启用对应端。Stage 0 模板使用 `"encoder"`。 |
+| `compute.use_liger` | 默认 `false`。在 CUDA 训练中为当前 Qwen3 实例启用 [Liger RMSNorm 和 SwiGLU](training/kernels.py)。RMSNorm 覆盖层输入、注意力后、Q/K 和最终归一化，沿用各层 epsilon，反传不覆写上游梯度。SwiGLU 复用现有 LoRA 投影。验证与独立评估使用原生算子。 |
 | `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证数据路径与阶段的上下文预算。启动前填写本地数据路径。 |
 | `training.objective`、`training.loop` | 阶段目标、混合比例、训练步数、梯度累积与保存频率。 |
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |

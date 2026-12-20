@@ -46,6 +46,7 @@ macos = ["flashinfer-python==0.2.5; sys_platform == 'darwin'"]
     "torch==2.6.0",
     "flashinfer-python==0.2.5+cu124torch2.6; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "flash-attn==2.7.4.post1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "liger-kernel==0.8.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 "torch2.14" = ["torch==2.14.0"]
 

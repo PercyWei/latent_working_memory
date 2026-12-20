@@ -991,6 +991,7 @@ torch2-14 = [
 torch2-6-cuda12-4 = [
     { name = "flash-attn", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "flashinfer-python", version = "0.2.5+cu124torch2.6", source = { path = ".wheels/flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "liger-kernel", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "torch", version = "2.6.0", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" } },
 ]
 
@@ -1033,7 +1034,21 @@ torch2-14 = [{ name = "torch", specifier = "==2.14.0" }]
 torch2-6-cuda12-4 = [
     { name = "flash-attn", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", path = ".wheels/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl" },
     { name = "flashinfer-python", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", path = ".wheels/flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl" },
+    { name = "liger-kernel", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==0.8.4" },
     { name = "torch", specifier = "==2.6.0" },
+]
+
+[[package]]
+name = "liger-kernel"
+version = "0.8.4"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
+dependencies = [
+    { name = "torch", version = "2.6.0", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "sys_platform == 'linux'" },
+    { name = "triton", version = "3.2.0", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "sys_platform == 'linux'" },
+]
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/c2/a9/6689c0790bc680fac910d6203246f9f7fb382a7614424eef9080cc5025f4/liger_kernel-0.8.4.tar.gz", hash = "sha256:e4ef9b7a30c69f207ffbe37fdf95e391ba72ac5b4ee0a333f55732c47e661750" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/58/9f/c54c1285491e530c898de7be389368265660a2292afc18777f5d6c37f0ad/liger_kernel-0.8.4-py3-none-any.whl", hash = "sha256:9a5f184020080917111aba265ccf260547d7d93274829d6f02196d387a6a4111" },
 ]
 
 [[package]]

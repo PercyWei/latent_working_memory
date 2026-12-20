@@ -40,7 +40,8 @@
     "attention_implementation": "flash_attention_2",
     "gradient_checkpointing": "encoder",
     "encode_batch_size": 4,
-    "max_cached_expanded": 12
+    "max_cached_expanded": 12,
+    "use_liger": false
   },
   "training": {
     "run": {

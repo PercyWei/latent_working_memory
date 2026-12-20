@@ -287,6 +287,7 @@ class ComputeConfig:
     gradient_checkpointing: bool | str = True
     encode_batch_size: int = 4
     max_cached_expanded: int = 12
+    use_liger: bool = False
 
     def __post_init__(self):
         _choice("dtype", self.dtype, ("bfloat16", "float32"))
@@ -304,6 +305,8 @@ class ComputeConfig:
             raise ValueError("gradient_checkpointing must be a boolean, 'encoder', or 'decoder'")
         _integer("encode_batch_size", self.encode_batch_size)
         _integer("max_cached_expanded", self.max_cached_expanded, 0)
+        if type(self.use_liger) is not bool:
+            raise ValueError("compute.use_liger must be a boolean")
 
     @property
     def checkpoint_encoder(self) -> bool:
@@ -871,6 +874,10 @@ class ExperimentConfig:
         else:
             _validate_groups(self, {"training": TrainingConfig})
             self.training._validate_stage(self.stage)
+        if self.compute.use_liger and self.stage == "stage_c":
+            # Liger SwiGLU 反传会覆写保存的门控与上投影，不能重复取同一张图的梯度。
+            if self.training.objective.attribution_control not in {"dense", "dense_hard"}:
+                raise ValueError("Stage C with Liger requires dense or dense_hard")
 
 
 def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):
