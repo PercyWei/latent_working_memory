@@ -17,6 +17,7 @@ GROUP_GAP = 6
 GROUP_TITLE_GAP_PX = 14.0
 LEGEND_GAP = 10
 ITEM_OVERHEAD_PX = 34.0
+LEGEND_CELL_PAD_PX = 24.0
 PIN_ICON_PATH = (
     "M -0.45,-0.80 L 0.45,-0.80 L 0.35,-0.55 L 0.35,-0.10 L 0.65,0.20 L 0.65,0.32 "
     "L 0.12,0.32 L 0.0,0.88 L -0.12,0.32 L -0.65,0.32 L -0.65,0.20 "
@@ -153,6 +154,15 @@ def reference_rule_layer(
 def _est_text_px(text: str) -> float:
     return sum(
         11.0 if unicodedata.east_asian_width(ch) in ("W", "F") else 4.95 for ch in text
+    )
+
+
+def _visual_text_px(text: str) -> float:
+    return sum(
+        11.2 if unicodedata.east_asian_width(ch) in ("W", "F")
+        else 7.4 if ch.isupper()
+        else 6.0
+        for ch in text
     )
 
 
@@ -297,12 +307,24 @@ def _compute_legend_layout(
                         slot_cols = prev_cols
                 rows.append((row, slot_cols, None))
 
-        cursor = 0
-        for row_idx, (row, slot_cols, group_start) in enumerate(rows):
-            if row_idx:
-                cursor += GROUP_GAP if group_start is not None else ROW_GAP
+        wrapped_rows = []
+        cap_by_cols: dict[int, float] = {}
+        for row, slot_cols, group_start in rows:
             max_text_px = max(items_budget / slot_cols - item_overhead_px, 80.0)
             row_lines = [_wrap_label(display[label], max_text_px) for label in row]
+            wrapped_rows.append((row, slot_cols, group_start, row_lines))
+            row_cap = (
+                max((_visual_text_px(line) for lines in row_lines for line in lines), default=0.0)
+                + item_overhead_px
+                + LEGEND_CELL_PAD_PX
+            )
+            cap_by_cols[slot_cols] = max(cap_by_cols.get(slot_cols, 0.0), row_cap)
+
+        cursor = 0
+        for row_idx, (row, slot_cols, group_start, row_lines) in enumerate(wrapped_rows):
+            if row_idx:
+                cursor += GROUP_GAP if group_start is not None else ROW_GAP
+            slot_frac = min((1 - header_frac) / slot_cols, cap_by_cols[slot_cols] / budget_px)
             max_lines = max(len(lines) for lines in row_lines)
             if titles and group_start is not None:
                 header_lines = _wrap_label(
@@ -320,8 +342,8 @@ def _compute_legend_layout(
                 per_tier_infos[label].append(
                     {
                         "lines": lines,
-                        "x0": header_frac + (1 - header_frac) * (col / slot_cols),
-                        "x1": header_frac + (1 - header_frac) * ((col + 1) / slot_cols),
+                        "x0": header_frac + col * slot_frac,
+                        "x1": header_frac + (col + 1) * slot_frac,
                         "y0": y0,
                         "y1": y1,
                         "ys": ys,

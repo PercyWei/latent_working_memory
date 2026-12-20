@@ -16,6 +16,7 @@ from latent_working_memory.dashboard_charts import (
     ROW_GAP,
     _est_text_px,
     _legend_layout,
+    _visual_text_px,
     _wrap_label,
     dashboard_section,
     grouped_bar_x_encoding,
@@ -70,6 +71,15 @@ def test_render_vega_chart_forwards_width(monkeypatch):
     assert calls == [(stamped, "stretch"), (stamped, "content")]
 
 
+def _assert_legend_columns(cells, cols):
+    w = cells[0]["x1"] - cells[0]["x0"]
+    assert 0 < w <= 1 / cols
+    for i, cell in enumerate(cells):
+        col = i % cols
+        assert (cell["x0"], cell["x1"]) == pytest.approx((col * w, (col + 1) * w))
+    return w
+
+
 def test_interactive_line_chart_legend_layout(vega_lite_schema):
     colors = {"A": "#228833", "B": "#4477AA"}
     spec = interactive_line_chart_spec(x=X, y=Y, colors=colors)
@@ -83,11 +93,16 @@ def test_interactive_line_chart_legend_layout(vega_lite_schema):
     assert spec["resolve"]["scale"] == {"x": "independent", "y": "independent", "color": "shared"}
     rows = legend["data"]["values"]
     assert [row["序列"] for row in rows] == list(colors)
-    for row, x0 in zip(rows, (0, 0.5), strict=True):
-        cell = {
-            "lines": [row["序列"]], "x0": x0, "x1": x0 + 0.5, "y0": -32, "y1": -10, "ys": -21,
-        }
-        assert row["_legend_tiers"] == [cell] * 5
+    cap_px = 7.4 + 52 + 24
+    for col, row in enumerate(rows):
+        for cell, (_, budget_px) in zip(row["_legend_tiers"], LEGEND_TIERS, strict=True):
+            w = min(0.5, cap_px / budget_px)
+            assert cell == {
+                "lines": [row["序列"]],
+                "x0": pytest.approx(col * w), "x1": pytest.approx((col + 1) * w),
+                "y0": -32, "y1": -10, "ys": -21,
+            }
+    assert rows[0]["_legend_tiers"][4]["x1"] < 0.5
     hitbox = legend["layer"][-2]["encoding"]
     assert hitbox["x"]["scale"]["domain"] == [0, 1]
     assert hitbox["y"]["scale"] == {"domain": [-32, 0], "range": [-32, 0], "nice": False}
@@ -137,7 +152,8 @@ def test_wide_legend_packs_six_outcomes_in_one_row(vega_lite_schema):
     wide = [row["_legend_tiers"][4] for row in rows]
     assert [cell["lines"] for cell in wide] == [[label] for label in labels]
     assert len({cell["y0"] for cell in wide}) == 1
-    assert [(cell["x0"], cell["x1"]) for cell in wide] == [(i / 6, (i + 1) / 6) for i in range(6)]
+    w = _assert_legend_columns(wide, 6)
+    assert w < 1 / 6
 
 
 def test_interactive_line_chart_selection_and_references(vega_lite_schema):
@@ -427,6 +443,47 @@ def test_linked_line_grid_wide_legend_packs_three_columns_without_dead_gap(
     assert max(cell["y1"] for cell in narrow_cells) - legend["height"] >= 200
 
 
+def test_wide_legend_caps_short_cell_width_by_text(vega_lite_schema):
+    groups = (["原生基线"], ["LCLM 4×", "LCLM 8×", "LCLM 16×"], ["SDCC 4×"], ["ICAE 4×"])
+    colors = {label: "#4477AA" for group in groups for label in group}
+    for panel_width in (540, 900):
+        spec = interactive_linked_line_grid_spec(
+            x=X, y=Y, colors=colors, legend_groups=groups, panel_width=panel_width,
+        )
+        jsonschema.validate(spec, vega_lite_schema)
+        legend = spec["vconcat"][0]
+        cells = [row["_legend_tiers"][4] for row in legend["data"]["values"]]
+        w = cells[0]["x1"] - cells[0]["x0"]
+        for cell in cells:
+            width = cell["x1"] - cell["x0"]
+            assert width == pytest.approx(w)
+            cell_px = width * legend["width"]
+            assert cell_px < 160
+            assert cell_px - 52 >= _visual_text_px("LCLM 16×")
+
+    titles = ["原生基线", "LCLM 4×"]
+    groups = [[f"{title} · {label}" for label in ("题内均值", "末位")] for title in titles]
+    colors = {key: "#4477AA" for group in groups for key in group}
+    spec = interactive_linked_line_grid_spec(
+        x=X, y=Y, colors=colors, panel_width=540, legend_groups=groups, legend_group_titles=titles,
+        legend_display_labels={key: key.rsplit(" · ", 1)[1] for key in colors},
+    )
+    jsonschema.validate(spec, vega_lite_schema)
+    legend = spec["vconcat"][0]
+    cells = [row["_legend_tiers"][4] for row in legend["data"]["values"]]
+    headers = legend["layer"][-4]["data"]["values"]
+    assert [cell["x0"] for cell in cells[::2]] == [head["_legend_tiers"][4]["x1"] for head in headers]
+    w = cells[0]["x1"] - cells[0]["x0"]
+    assert [cell["x1"] - cell["x0"] for cell in cells] == pytest.approx([w] * len(cells))
+    assert 0 < w * legend["width"] < 150
+
+    spec = interactive_line_chart_spec(x=X, y=Y, colors={"原生基线": "#111111", "LCLM 4×": "#222222"})
+    jsonschema.validate(spec, vega_lite_schema)
+    cells = [row["_legend_tiers"][4] for row in spec["layer"][1]["data"]["values"]]
+    w = _assert_legend_columns(cells, 2)
+    assert w < 0.2
+
+
 def test_interactive_bar_chart_grouping_and_legend(vega_lite_schema):
     x = {**X, "type": "ordinal", "sort": ["all", "8"]}
     series_field = 'series "name"'
@@ -651,13 +708,13 @@ def test_wrap_label_avoids_empty_continuation_lines():
     assert _est_text_px("a·中") == pytest.approx(20.9)
 
 
-@pytest.mark.parametrize("count, bounds", [(9, [(0, 0.25)]), (10, [(0, 0.25), (0.25, 0.5)])])
-def test_partial_last_legend_row_keeps_column_width(count, bounds):
+@pytest.mark.parametrize("count", [9, 10])
+def test_partial_last_legend_row_keeps_column_width(count):
     _, rows = _legend_layout([f"R{i}" for i in range(count)], max_cols=4, series_field="run")
     for tier in range(len(rows[0]["_legend_tiers"])):
         cells = [row["_legend_tiers"][tier] for row in rows]
         assert [cell["y0"] for cell in cells] == [-80] * 4 + [-56] * 4 + [-32] * (count - 8)
-        assert [(cell["x0"], cell["x1"]) for cell in cells[8:]] == bounds
+        _assert_legend_columns(cells, 4)
 
 
 def test_partial_last_legend_row_expands_for_long_label():
@@ -665,8 +722,11 @@ def test_partial_last_legend_row_expands_for_long_label():
     _, rows = _legend_layout(["A", "B", "C", "D", long_label], max_cols=4, series_field="run")
     for tier in range(len(rows[0]["_legend_tiers"])):
         cells = [row["_legend_tiers"][tier] for row in rows]
-        assert cells[3]["x1"] - cells[3]["x0"] == 0.25
-        assert (cells[4]["x0"], cells[4]["x1"]) == (0, 1)
+        w = _assert_legend_columns(cells[:4], 4)
+        assert cells[4]["x0"] == 0
+        assert w < cells[4]["x1"] <= 1.0
+        if len(cells[4]["lines"]) > 1:
+            assert cells[4]["x1"] == 1.0
     assert len(rows[-1]["_legend_tiers"][0]["lines"]) > 1
     assert rows[-1]["_legend_tiers"][-1]["lines"] == [long_label]
 
@@ -710,10 +770,12 @@ def test_interactive_chart_reflows_overview_labels_by_width(chart_spec, vega_lit
         cell["y1"] + 2 == next_cell["y0"]
         for cell, next_cell in zip(narrow[:-1], narrow[1:], strict=True)
     )
-    for layout in (medium, wide):
-        assert [(cell["x0"], cell["x1"]) for cell in layout] == [
-            (0, 0.5), (0.5, 1), (0, 0.5), (0.5, 1), (0, 1), (0, 1),
-        ]
+    assert [(cell["x0"], cell["x1"]) for cell in medium] == [
+        (0, 0.5), (0.5, 1), (0, 0.5), (0.5, 1), (0, 1), (0, 1),
+    ]
+    w = _assert_legend_columns(wide[:4], 2)
+    single_width = _assert_legend_columns(wide[4:], 1)
+    assert single_width > w
     assert (medium[0]["y0"], wide[0]["y0"]) == (-132, -104)
     assert medium[0]["y0"] - narrow[0]["y0"] >= 100
     y_scale = legend["layer"][-1]["encoding"]["y"]["scale"]
@@ -731,11 +793,13 @@ def test_interactive_line_chart_balances_stage_one_rows(vega_lite_schema):
     jsonschema.validate(spec, vega_lite_schema)
     rows = spec["layer"][1]["data"]["values"]
     narrow = [row["_legend_tiers"][0] for row in rows]
-    assert [cell["x0"] for cell in narrow] == [0, 0.5, 0, 0.5]
+    _assert_legend_columns(narrow, 2)
     assert [cell["y0"] for cell in narrow] == [-56, -56, -32, -32]
     for tier in (3, 4):
         wide = [row["_legend_tiers"][tier] for row in rows]
-        assert [cell["x0"] for cell in wide] == [0, 0.25, 0.5, 0.75]
+        w = _assert_legend_columns(wide, 4)
+        if tier == 4:
+            assert w < 0.25
         assert all(cell["y0"] == -32 for cell in wide)
 
 
@@ -750,8 +814,11 @@ def test_interactive_line_chart_packs_three_medium_labels_in_a_wide_row(vega_lit
     rows = spec["layer"][1]["data"]["values"]
     for tier in (3, 4):
         wide = [row["_legend_tiers"][tier] for row in rows]
-        assert [cell["x0"] for cell in wide] == pytest.approx([0, 1 / 3, 2 / 3])
-        assert [cell["x1"] for cell in wide] == pytest.approx([1 / 3, 2 / 3, 1])
+        w = _assert_legend_columns(wide, 3)
+        if tier == 3:
+            assert w == pytest.approx(1 / 3)
+        else:
+            assert w < 1 / 3
         assert [cell["lines"] for cell in wide] == [[label] for label in colors]
         assert all(cell["y0"] == -32 for cell in wide)
 
@@ -777,9 +844,12 @@ def test_interactive_chart_legend_groups_share_column_width(chart_spec, vega_lit
         second = cells[len(short_labels) :]
         assert min(cell["y0"] for cell in second) - max(cell["y1"] for cell in first) == GROUP_GAP
         assert max(cell["y1"] for cell in cells) == -10
-        assert [cell["x1"] - cell["x0"] for cell in cells] == pytest.approx([1 / cols] * len(cells))
+        w = cells[0]["x1"] - cells[0]["x0"]
+        assert 0 < w <= 1 / cols
+        assert [cell["x1"] - cell["x0"] for cell in cells] == pytest.approx([w] * len(cells))
         for group in (first, second):
-            assert [cell["x0"] for cell in group] == [i % cols / cols for i in range(len(group))]
+            for i, cell in enumerate(group):
+                assert cell["x0"] == pytest.approx((i % cols) * w)
             for start in range(0, len(group), cols):
                 row = group[start : start + cols]
                 assert all(cell["y0"] == row[0]["y0"] for cell in row)
