@@ -195,33 +195,32 @@ def _kv(entries, settings, ui):
             })
         layers[key] = rows
 
+    paired = {key: rows for key, rows in layers.items() if entries[key]["has_text"]}
     proj_label, region_label = _PROJECTIONS[proj], REGION_LABELS[region]
     base_path = f"layers[i].{proj}.{region}"
     left, right = st.columns(2, border=True)
     with left:
         title = f"{region_label} {proj_label} 的全局均值能量比"
         st.markdown(f"**{title}**")
-        metrics = {"p_global": "di=orig"}
-        if st.checkbox("叠加 di=text（虚线）", key="vd_kv_p_text"):
-            metrics["p_global_text"] = "di=text"
+        metrics = {"p_global": "di=orig", "p_global_text": "di=text"} if paired else {"p_global": ""}
         if ui.layer_chart(
             layers, settings, f"{title}（{base_path}.p_global）", metrics,
-            zero=True, pct=True, limits=(lo, hi), windows=True,
+            zero=True, pct=True, limits=(lo, hi),
         ):
             ui.caption(_P_DEF + "分子和分母分别跨头求和后再相除。", _P_READ)
     with right:
         title = f"{region_label} {proj_label} 的中心化有效秩"
         st.markdown(f"**{title}**")
-        metrics = {"erank_centered": "di=orig"}
-        if st.checkbox("叠加 di=text（虚线）", key="vd_kv_erank_text"):
-            metrics["erank_centered_text"] = "di=text"
+        metrics = (
+            {"erank_centered": "di=orig", "erank_centered_text": "di=text"}
+            if paired else {"erank_centered": ""}
+        )
         if ui.layer_chart(
             layers, settings, f"{title}（{base_path}.erank_centered）", metrics,
-            limits=(lo, hi), windows=True,
+            limits=(lo, hi),
         ):
             ui.caption(_RANK_DEF + "逐头计算后对有效头取平均。", _RANK_READ)
 
-    paired = {key: rows for key, rows in layers.items() if entries[key]["has_text"]}
     if not paired:
         return
     ctrl_concat, ctrl_log = st.columns(2)
@@ -235,7 +234,7 @@ def _kv(entries, settings, ui):
         field = "mean_cos_vs_text_concat" if concat else "mean_cos_vs_text"
         if ui.layer_chart(
             paired, settings, f"{title}（{base_path}.{field}）", {field: ""},
-            reference=0.0, limits=(lo, hi), windows=True,
+            reference=0.0, limits=(lo, hi),
         ):
             ui.caption(_COS_DEF + mode, _COS_READ if concat else _MEAN_COS_READ)
     with right:
@@ -244,7 +243,7 @@ def _kv(entries, settings, ui):
         field = "r_perp_concat" if concat else "r_perp_head_mean"
         if ui.layer_chart(
             paired, settings, f"{title}（{base_path}.{field}）", {field: ""},
-            reference=1.0, log=log, limits=(lo, hi), windows=True,
+            reference=1.0, log=log, limits=(lo, hi),
         ):
             ui.caption(
                 _PERP_DEF + mode,
@@ -852,7 +851,6 @@ def render_vector_mlp(group, settings, ui):
 def render_vector_kv(group, settings, ui):
     _render_section(
         group, settings, ui, _kv, "全层 K / V 几何与对齐",
-        caption="本节在 D=all、di=orig 下按层展示所选区域的 K（RoPE 前）与 V 表示，分别刻画分布几何与相对 di=text 的对齐程度。"
-                "浅橙色底纹标示 L1–L6，浅蓝色底纹标示 L22–L29。",
+        caption="本节在 D=all 下按层展示所选区域的 K（RoPE 前）与 V 表示，分别刻画分布几何（实线 di=orig、虚线同题 di=text）与相对 di=text 的对齐程度。",
         suffix="",
     )

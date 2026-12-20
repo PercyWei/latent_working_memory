@@ -469,6 +469,10 @@ def _load_vector_decomp(path):
                 "layer": index,
                 **_vector_spaces(row, reference, ("k", "v"), ("p_global", "erank_centered")),
                 "h_norm": {region: row["h_norm"][region] for region in REGIONS},
+                "h_norm_text": (
+                    {region: reference["h_norm"][region] for region in REGIONS}
+                    if reference is not None else None
+                ),
                 "ques_mlp": mlp,
             })
         groups[name] = {
@@ -511,7 +515,8 @@ def build_dashboard_data(
     groups = {
         name: {
             "samples": {}, "overview": {}, "l0_entry": {}, "layers_full": {}, "phase_l0": {},
-            "exp7p_layers": {}, "exp7p_phase_l0": {}, "exp7p_l0_text_di_eff": {},
+            "exp7p_layers": {}, "exp7p_layers_text": {},
+            "exp7p_phase_l0": {}, "exp7p_l0_text_di_eff": {},
             "exp7p_l0_head_mass": {},
             "spike_l0": {}, "attn_hist_l0": {}, "attn_attr_l0": {}, "dist_profile_l0": {},
             "counterfactual": {}, "vector_decomp": {},
@@ -575,17 +580,19 @@ def build_dashboard_data(
             if name in head_masses:
                 group["exp7p_l0_head_mass"][key] = head_masses[name]
             exp7p_rows = exp7p_cohorts.get(name, {}).get("layers", [])
+            exp7p_text_rows = exp7p_text_cohorts.get(name, {}).get("layers", [])
+            if exp7p_text_rows:
+                group["exp7p_layers_text"][key] = [
+                    {"layer": int(row["layer"]), **{f: row.get(f) for f in _EXP7P_LAYER_FIELDS}}
+                    for row in sorted(exp7p_text_rows, key=lambda r: int(r["layer"]))
+                ]
             if exp7p_rows:
                 group["exp7p_layers"][key] = [
                     {"layer": int(row["layer"]), **{f: row.get(f) for f in _EXP7P_LAYER_FIELDS}}
                     for row in sorted(exp7p_rows, key=lambda r: int(r["layer"]))
                 ]
                 text_l0 = next(
-                    (
-                        row.get("di_eff")
-                        for row in exp7p_text_cohorts.get(name, {}).get("layers", [])
-                        if int(row["layer"]) == 0
-                    ),
+                    (row.get("di_eff") for row in exp7p_text_rows if int(row["layer"]) == 0),
                     None,
                 )
                 if text_l0 is not None:
@@ -669,6 +676,9 @@ def main(argv=None):
     dist_settings = {key for group in data["cohorts"].values() for key in group["dist_profile_l0"]}
     entry_settings = {key for group in data["cohorts"].values() for key in group["l0_entry"]}
     layer_settings = {key for group in data["cohorts"].values() for key in group["exp7p_layers"]}
+    text_layer_settings = {
+        key for group in data["cohorts"].values() for key in group["exp7p_layers_text"]
+    }
     phase_settings = {key for group in data["cohorts"].values() for key in group["exp7p_phase_l0"]}
     head_mass_settings = {
         key for group in data["cohorts"].values() for key in group["exp7p_l0_head_mass"]
@@ -680,6 +690,7 @@ def main(argv=None):
         f"spike_l0 {len(spike_settings)} 个设置 / attn_hist_l0 {len(hist_settings)} 个设置 / "
         f"attn_attr_l0 {len(attr_settings)} 个设置 / dist_profile_l0 {len(dist_settings)} 个设置 / "
         f"l0_entry {len(entry_settings)} 个设置 / exp7p_layers {len(layer_settings)} 个设置 / "
+        f"exp7p_layers_text {len(text_layer_settings)} 个设置 / "
         f"exp7p_phase_l0 {len(phase_settings)} 个设置 / "
         f"exp7p_l0_head_mass {len(head_mass_settings)} 个设置 / "
         f"vector_decomp {len(vd_settings)} 个设置  "

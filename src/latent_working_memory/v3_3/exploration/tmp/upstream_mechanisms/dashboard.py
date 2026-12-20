@@ -46,12 +46,7 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.figures impo
     render_figure_bundle,
     write_figure_bundle,
 )
-from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import (
-    COHORTS,
-    COUNTERFACTUAL_SPECS,
-    RETRIEVAL_LAYERS,
-    SHALLOW_LAYERS,
-)
+from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import COHORTS
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.vector_decomp_view import (
     render_vector_kv,
     render_vector_l0,
@@ -64,7 +59,6 @@ VIEWS = (
     "入口表示 · L0 输入 H",
     "浅层触发 · Attn 注入与 MLP 写入",
     "全层演化 · K / V 几何与对齐",
-    "因果验证 · 同题反事实对照",
     "静态展示图预览（论文 / 报告用图）",
 )
 NO_POINTS = "当前筛选下没有该指标的有效数据。"
@@ -339,36 +333,6 @@ def _l0_entry_bar_chart(
     )
     _render_bars(points, spec, f"横轴为区域，纵轴为{title}", reference, log)
     return True
-
-
-def _point_chart(
-    settings, points, layers, description, height, references=(), axis_titles=None,
-):
-    """气泡和哑铃的各标记共享同一组设置、可见性和锁定状态。"""
-    colors, groups = _palette(settings, points)
-    color = {
-        "field": "设置", "type": "nominal", "legend": None,
-        "scale": {"domain": list(colors), "range": list(colors.values())},
-    }
-    plot = []
-    for axis in references:
-        rule = reference_rule_layer(axis, 0)
-        rule["data"] = {"values": [{}]}
-        plot.append(rule)
-    for layer in layers:
-        layer["transform"] = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
-        layer["encoding"].update(color=color, opacity=_series_opacity_expr("设置", 0.1))
-        plot.append(layer)
-    legend = _interactive_legend_group(
-        list(colors), 4, "设置", {"color": color}, {"size": 64}, legend_groups=groups,
-    )
-    _render(points, {
-        "height": height,
-        "autosize": {"type": "fit-x", "contains": "padding", "resize": True},
-        "resolve": {"scale": {"x": "independent", "y": "independent", "color": "shared"}},
-        "layer": [{"transform": _visible_pin_transforms("设置"), "layer": plot}, legend],
-        "config": {"view": {"stroke": None}},
-    }, description, axis_titles=axis_titles)
 
 
 def _selected_l0(records, settings):
@@ -694,16 +658,34 @@ def _layer_x():
     }
 
 
-def _region_grid(
-    layers, settings, field_fn, grid_key, description, definition, read,
-    *, reference=None, zero=False, log=False,
+def _linked_grid(
+    layers, settings, panels, field_fn, grid_key, description, definition, read,
+    *, panel_field="区域", reference=None, zero=False, log=False,
+    text_layers=None, text_field_fn=None, limits=None, shared_y=False,
 ):
-    panels = {r: REGION_LABELS[r] for r in REGIONS}
-    points = [
-        {"区域": panels[r], "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
-        for r in REGIONS for key, rows in layers.items() for row in rows
-        if (value := field_fn(row, r)) is not None
-    ]
+    series_field = "序列" if text_layers else "设置"
+    if text_layers:
+        points, styles = [], {}
+        for key, rows in layers.items():
+            label = settings[key]["short_label"]
+            color = settings[key]["color"]
+            sources = [("di=orig", rows, field_fn, [])]
+            if key in text_layers:
+                sources.append(("di=text", text_layers[key], text_field_fn or field_fn, [6, 4]))
+            for suffix, source, get_value, dash in sources:
+                series = f"{label} · {suffix}"
+                points.extend(
+                    {panel_field: title, series_field: series, "层号": row["layer"], "值": value}
+                    for panel, title in panels.items() for row in source
+                    if (value := get_value(row, panel)) is not None
+                )
+                styles[series] = (label, color, dash, suffix)
+    else:
+        points = [
+            {panel_field: title, "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
+            for panel, title in panels.items() for key, rows in layers.items() for row in rows
+            if (value := field_fn(row, panel)) is not None
+        ]
     if not points:
         st.info(NO_POINTS)
         return
@@ -715,52 +697,98 @@ def _region_grid(
         elif len(positive) < len(points):
             points = positive
             st.caption("对数纵轴仅显示正值。")
-    colors, groups = _palette(settings, points)
+    if text_layers:
+        present = {p[series_field] for p in points}
+        colors, dashes, legend_display_labels, groups = {}, {}, {}, {}
+        for series, (label, color, dash, suffix) in styles.items():
+            if series not in present:
+                continue
+            colors[series] = color
+            dashes[series] = dash
+            legend_display_labels[series] = suffix
+            groups.setdefault(label, []).append(series)
+        legend_groups = list(groups.values())
+        legend_group_titles = list(groups)
+    else:
+        colors, legend_groups = _palette(settings, points)
+        dashes = legend_group_titles = legend_display_labels = None
     width = measure_container_width(grid_key)
     panel_width, panel_height = linked_grid_panel_size(width, columns=2)
+    x = _layer_x()
+    if limits is not None:
+        lo, hi = limits
+        x["scale"]["domain"] = [lo - 0.5, hi + 0.5]
     spec = interactive_linked_line_grid_spec(
-        x=_layer_x(),
+        x=x,
         y={"field": "值", "type": "quantitative", "title": None,
            "scale": {"type": "log"} if log else {"zero": zero}},
-        series_field="设置", colors=colors, legend_groups=groups,
+        series_field=series_field, colors=colors, dashes=dashes, legend_groups=legend_groups,
+        legend_group_titles=legend_group_titles, legend_display_labels=legend_display_labels,
         y_references=() if reference is None else (reference,),
-        panel_order=list(panels.values()), panel_width=panel_width, panel_height=panel_height,
+        panel_field=panel_field, panel_order=list(panels.values()),
+        panel_width=panel_width, panel_height=panel_height,
         tooltip=[
-            {"field": "区域"}, {"field": "设置"}, {"field": "层号"},
+            {"field": panel_field}, {"field": series_field}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".4g"},
         ],
         description=description,
     )
+    if shared_y:
+        spec["vconcat"][1]["resolve"]["scale"]["y"] = "shared"
     spec["background"] = "transparent"
     render_vega_chart(points, spec, width="content")
     _render_caption(definition, read)
 
 
-def _h_cos_grid(layers, settings):
+def _region_grid(
+    layers, settings, field_fn, grid_key, description, definition, read,
+    *, reference=None, zero=False, log=False, text_layers=None, text_field_fn=None,
+):
+    _linked_grid(
+        layers, settings, {r: REGION_LABELS[r] for r in REGIONS}, field_fn,
+        grid_key, description, definition, read,
+        reference=reference, zero=zero, log=log,
+        text_layers=text_layers, text_field_fn=text_field_fn,
+    )
+
+
+def _h_cos_grid(layers, settings, text_layers=None):
     _region_grid(
         layers, settings, lambda row, r: row[f"{REGION_PREFIX[r]}_h_cos_vs_l0"],
         "upstream-grid-h-cos-vs-l0",
         "横轴为层号，纵轴为各区输入 H 与 L0 输入 H 的余弦相似度。",
         "逐位置计算当前层输入 H 与 L0 输入 H 的余弦相似度（不去均值），再对位置和题目取平均。",
         "`→ 1` 与 L0 输入方向一致；`≈ 0` 近似正交；`< 0` 方向相反。",
-        reference=0,
+        reference=0, text_layers=text_layers,
     )
 
 
-def _h_norm_grid(layers, settings, log=False):
+def _h_norm_grid(layers, settings, log=False, text_layers=None):
     _region_grid(
         layers, settings, lambda row, r: row["h_norm"][r],
         "upstream-grid-h-norm",
         "横轴为层号，纵轴为各区输入 H 的平均 L2 模长（layers[i].h_norm.<region>）。",
         "各层输入 H 在区域内各位置的平均 L2 模长，按区域内全部 token 等权累计。",
         "`↑` 该区输入 H 整体幅值更大；`↓` 整体幅值更小。",
-        log=log,
+        log=log, text_layers=text_layers,
+        text_field_fn=lambda row, r: row["h_norm_text"][r] if row["h_norm_text"] is not None else None,
     )
+
+
+def _merge_exp7p_text(scoped, text_layers, field):
+    if not text_layers:
+        return scoped, {field: ""}
+    text_field = f"{field}_text"
+    merged = {}
+    for key, rows in scoped.items():
+        text_vals = {row["layer"]: row[field] for row in text_layers.get(key, [])}
+        merged[key] = [{**row, text_field: text_vals.get(row["layer"])} for row in rows]
+    return merged, {field: "di=orig", text_field: "di=text"}
 
 
 def _exp7p_layer_chart(
     layers, settings, title, metrics, zero=False, pct=False, reference=None, log=False,
-    limits=None, windows=False,
+    limits=None,
 ) -> bool:
     paired = len(metrics) == 2
     series_field = "序列" if paired else "设置"
@@ -805,7 +833,7 @@ def _exp7p_layer_chart(
     x = _layer_x()
     if limits is not None:
         lo, hi = limits
-        x["scale"]["domain"] = [lo - 0.5, hi + 0.5] if (lo == hi or windows) else [lo, hi]
+        x["scale"]["domain"] = [lo - 0.5, hi + 0.5] if lo == hi else [lo, hi]
     y = {"field": "值", "type": "quantitative", "scale": {"type": "log"} if log else {"zero": zero}}
     if pct:
         y["axis"] = {"format": ".1~%"}
@@ -819,23 +847,6 @@ def _exp7p_layer_chart(
     )
     if reference is not None:
         spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
-    if windows:
-        start, end = (
-            limits if limits is not None
-            else (min(p["层号"] for p in points), max(p["层号"] for p in points))
-        )
-        plot_layers = spec["layer"][0]["layer"]
-        for window, color in ((SHALLOW_LAYERS[1:], "#dfaa58"), (RETRIEVAL_LAYERS, "#558dcd")):
-            left, right = max(start, window[0]), min(end, window[-1])
-            if left <= right:
-                plot_layers.insert(0, {
-                    "data": {"values": [{}]},
-                    "mark": {"type": "rect", "color": color, "opacity": 0.12, "tooltip": None},
-                    "encoding": {
-                        "x": {"datum": left - 0.5, "type": "quantitative"},
-                        "x2": {"datum": right + 0.5},
-                    },
-                })
     fields = " / ".join(metrics)
     _render(points, spec, f"横轴为层号，纵轴为{title}（exp7p_layers.{fields}）")
     return True
@@ -843,14 +854,14 @@ def _exp7p_layer_chart(
 
 def _shallow(group, settings):
     exp7p_layers = _selected_l0(group.get("exp7p_layers", {}), settings)
-    vector_layers = {
-        key: entry["layers"]
-        for key, entry in _selected_l0(group.get("vector_decomp", {}), settings).items()
-    }
+    exp7p_layers_text = _selected_l0(group.get("exp7p_layers_text", {}), settings)
+    vector_entries = _selected_l0(group.get("vector_decomp", {}), settings)
+    vector_layers = {k: e["layers"] for k, e in vector_entries.items()}
+    vector_layers_text = {k: e["layers"] for k, e in vector_entries.items() if e["has_text"]}
     missing = "当前选中设置尚未接入 exp7p 的逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。"
     with _section(
         "各层 H 演化",
-        caption="本节展示 D=all、di=orig 下的全层 H 演化（方向来自 exp7p，四区模长来自 vector_decomp）。",
+        caption="本节展示 D=all 下的全层 H 演化（方向来自 exp7p，四区模长来自 vector_decomp），实线为 di=orig，虚线为同题 di=text 对照。",
     ):
         if not exp7p_layers and not vector_layers:
             st.info(missing)
@@ -858,7 +869,7 @@ def _shallow(group, settings):
             if exp7p_layers:
                 with st.container(border=True):
                     st.markdown("**各层输入 H 的余弦相似度**")
-                    _h_cos_grid(exp7p_layers, settings)
+                    _h_cos_grid(exp7p_layers, settings, text_layers=exp7p_layers_text or None)
             with st.container(border=True):
                 st.markdown("**各层输入 H 的平均模长**")
                 if not vector_layers:
@@ -868,7 +879,9 @@ def _shallow(group, settings):
                     )
                 else:
                     log = st.checkbox("对数纵轴", key="shallow_h_norm_log", help="仅显示正值。")
-                    _h_norm_grid(vector_layers, settings, log=log)
+                    _h_norm_grid(
+                        vector_layers, settings, log=log, text_layers=vector_layers_text or None,
+                    )
 
     with _section(
         "L0 干扰区打分与注意力分布",
@@ -941,8 +954,8 @@ def _shallow(group, settings):
 
     with _section(
         "干扰区 V / O 注入与问题区 Attn / MLP 写入",
-        caption="本节展示 D=all、di=orig 下的干扰区 V 偏置比、O 写入模长，"
-                "以及问题区 Attn / MLP 相对同题 D=0 对 H 的写入变化（默认展示 L0–L7，可通过下方滑块调整层号范围）。",
+        caption="本节展示 D=all 下的干扰区 V 偏置比、O 写入模长，以及问题区 Attn / MLP 相对同题 D=0 对 H 的写入变化"
+                "（默认展示 L0–L7，实线为 di=orig，虚线为同题 di=text 对照）。",
     ):
         if not exp7p_layers:
             st.info(missing)
@@ -961,63 +974,84 @@ def _shallow(group, settings):
                 key: [row for row in rows if lo <= row["layer"] <= hi]
                 for key, rows in exp7p_layers.items()
             }
+            scoped_text = {
+                key: [row for row in rows if lo <= row["layer"] <= hi]
+                for key, rows in exp7p_layers_text.items()
+            }
             left, right = st.columns(2, border=True)
             with left:
                 title = "干扰区 V 偏置比"
                 st.markdown(f"**{title}**")
+                merged, metrics = _merge_exp7p_text(scoped, scoped_text, "di_v_r_bias_raw")
                 if _exp7p_layer_chart(
-                    scoped, settings, title,
-                    {"di_v_r_bias_raw": "原始", "di_v_r_bias_debias_mean": "去偏"},
-                    zero=True, pct=True, limits=(lo, hi),
+                    merged, settings, title, metrics, zero=True, pct=True, limits=(lo, hi),
                 ):
                     _render_caption(
-                        "实线（原始）逐 KV 头计算干扰区 V 均值向量模长与平均模长之比再跨头平均（||E[V]|| / E[||V||]）；"
-                        "虚线（去偏）先从本题 V 均值中扣除沿对侧折跨题 V 均值方向的投影，分母沿用原始平均模长。",
-                        "实线越接近 100%，干扰区各位置 V 方向越一致（注意力加权后不易相互抵消）；越接近 0%，方向越分散。"
-                        "虚线越低于实线，说明该一致方向越属于跨题共享的静态 V 偏置，而非仅在单题内成立。",
+                        "逐 KV 头计算单题干扰区 V 均值向量模长与平均模长之比再跨头、跨题平均"
+                        "（||E[V]|| / E[||V||]）；实线为 di=orig，虚线为同题 di=text。",
+                        "越接近 100%，干扰区各位置 V 方向越一致（注意力加权后不易相互抵消）；越接近 0%，方向越分散。"
+                        "对照实线与虚线可看清软压缩带来的 V 方向一致性抬升。",
                     )
             with right:
                 title = "干扰区 O 写入模长"
                 st.markdown(f"**{title}**")
+                merged, metrics = _merge_exp7p_text(scoped, scoped_text, "di_post_o_norm")
                 if _exp7p_layer_chart(
-                    scoped, settings, title, {"di_post_o_norm": ""},
-                    zero=True, limits=(lo, hi),
+                    merged, settings, title, metrics, zero=True, limits=(lo, hi),
                 ):
                     _render_caption(
                         "用问题区末位对全序列归一化后的注意力权重汇总干扰区 V，"
-                        "拼接各头并经无偏置注意力输出映射得到 O 后取 L2 模长，再跨题平均。",
+                        "拼接各头并经无偏置注意力输出映射得到 O 后取 L2 模长，再跨题平均；实线为 di=orig，虚线为同题 di=text。",
                         "数值越大，干扰区经注意力实际写入问题区末位 H 的幅值越强"
                         "（同时受注意力占比、V 方向一致性与 V 模长影响）；数值越小，干扰区对该层问题区的注入越弱。",
                     )
-            left, right = st.columns(2, border=True)
-            with left:
-                title = "问题区 Attn / MLP 写入方向余弦（相对 D=0）"
-                st.markdown(f"**{title}**")
-                if _exp7p_layer_chart(
-                    scoped, settings, title,
-                    {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
-                    reference=1.0, limits=(lo, hi),
-                ):
-                    _render_caption(
-                        "以同题同层 D=0 为基准，逐位置计算问题区 Attn 写入（实线）"
-                        "与 MLP 写入（虚线）的方向余弦后取平均（水平虚线为 1）。",
-                        "接近 1 表示存在干扰时该子层写入方向基本未偏离无干扰轨迹；"
-                        "跌向 0 表示近似正交，为负表示方向相反。曲线越早下跌，说明问题区 H 越早偏航。",
-                    )
-            with right:
-                title = "问题区 Attn / MLP 写入模长比（相对 D=0）"
-                st.markdown(f"**{title}**")
-                if _exp7p_layer_chart(
-                    scoped, settings, title,
-                    {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn", "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
-                    reference=1.0, limits=(lo, hi),
-                ):
-                    _render_caption(
-                        "将当前条件与同题同层 D=0 下问题区 Attn 写入（实线）、MLP 写入（虚线）"
-                        "的逐位置平均 L2 模长相除（水平虚线为 1）。",
+            with st.container(border=True):
+                st.markdown("**问题区写入方向余弦（相对 D=0）**")
+                _linked_grid(
+                    scoped, settings,
+                    panels={"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
+                    field_fn=lambda row, field: row[field],
+                    grid_key="upstream-grid-ques-write-cos",
+                    description=(
+                        "横轴为层号，纵轴为问题区 Attn（左）与 MLP（右）相对 D=0 的写入方向余弦"
+                        "（exp7p_layers.ques_h_attn_delta_cos_vs_d0 / ques_h_mlp_delta_cos_vs_d0）。"
+                    ),
+                    definition=(
+                        "以同题同层 D=0 为基准，逐位置计算问题区 Attn（左）与 MLP（右）对 H 写入向量的方向余弦后取平均"
+                        "（水平虚线为 1）；实线为 di=orig，虚线为同题 di=text。"
+                    ),
+                    read=(
+                        "接近 1 表示存在干扰时该子层写入方向基本未偏离无干扰轨迹；跌向 0 表示近似正交，为负表示方向相反。"
+                        "左右同轴对照可直接区分偏航由 Attn 还是 MLP 先触发，实虚线对照可验证换为纯文本干扰后方向是否回正。"
+                    ),
+                    panel_field="子层", reference=1.0, limits=(lo, hi), shared_y=True,
+                    text_layers=scoped_text or None,
+                )
+            with st.container(border=True):
+                st.markdown("**问题区写入模长比（相对 D=0）**")
+                _linked_grid(
+                    scoped, settings,
+                    panels={
+                        "ques_h_attn_delta_norm_ratio_vs_d0": "Attn",
+                        "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP",
+                    },
+                    field_fn=lambda row, field: row[field],
+                    grid_key="upstream-grid-ques-write-norm-ratio",
+                    description=(
+                        "横轴为层号，纵轴为问题区 Attn（左）与 MLP（右）相对 D=0 的写入模长比"
+                        "（exp7p_layers.ques_h_attn_delta_norm_ratio_vs_d0 / ques_h_mlp_delta_norm_ratio_vs_d0）。"
+                    ),
+                    definition=(
+                        "将当前条件与同题同层 D=0 下问题区 Attn（左）、MLP（右）对 H 写入向量的逐位置平均 L2 模长相除"
+                        "（水平虚线为 1；两子图独立纵轴）；实线为 di=orig，虚线为同题 di=text。"
+                    ),
+                    read=(
                         "接近 1 表示写入幅值与无干扰基准一致；显著大于 1 表示异常放大，小于 1 表示幅值被压低。"
-                        "对比实线与虚线可直接区分异常增幅主要由 Attn 还是 MLP 触发。",
-                    )
+                        "左右联动对照可区分异常放大由 Attn 还是 MLP 主导，实虚线对照可验证异常放大是否由软干扰触发。"
+                    ),
+                    panel_field="子层", reference=1.0, limits=(lo, hi), shared_y=False,
+                    text_layers=scoped_text or None,
+                )
 
     render_vector_mlp(group, settings, _vector_ui())
 
@@ -1029,97 +1063,6 @@ def _geometry(group, settings):
             st.info("当前选中设置尚未接入全层 K / V 向量分解数据；运行 collect_vector_decomp.py 与 prepare.py 后自动展示。")
         return
     render_vector_kv(group, settings, ui)
-
-
-def _dumbbell(settings, metric, points):
-    if not points:
-        st.info("当前设置没有该指标的 di=orig / di=text 配对值。")
-        return
-    number = {"type": "quantitative", "scale": {"zero": False, "padding": 12}}
-    encoding = {
-        "y": {"field": "设置", "type": "nominal", "sort": [p["设置"] for p in points]},
-        "tooltip": [
-            {"field": "设置"},
-            {"field": "full", "title": "di=orig", "type": "quantitative", "format": metric["format"]},
-            {"field": "text", "title": "di=text", "type": "quantitative", "format": metric["format"]},
-            {"field": "差值", "type": "quantitative", "format": metric["format"]},
-        ],
-    }
-    full = {**encoding, "x": {**number, "field": "full"}}
-    text = {**encoding, "x": {**number, "field": "text"}}
-    layers = [
-        {
-            "mark": {"type": "rule", "strokeWidth": 2},
-            "encoding": {**full, "x2": {"field": "text"}},
-        },
-        {"mark": {"type": "point", "filled": True, "size": 70}, "encoding": full},
-        {
-            "mark": {"type": "point", "filled": False, "size": 140, "strokeWidth": 2},
-            "encoding": text,
-        },
-    ]
-    _point_chart(
-        settings, points, layers,
-        f"横轴为{metric['title']}（实心 di=orig、空心 di=text），纵轴为设置",
-        max(145, 32 * len(points)),
-    )
-
-
-_CF_TITLES = {
-    "l0_di_eff": "L0 干扰区有效打分",
-    "l06_di_v_raw": "L0–L6 干扰区 V 偏置比（原始）",
-    "l1_q_cos": "L1 问题区方向余弦",
-    "l7_q_norm_ratio": "L7 问题区模长比",
-}
-
-
-def _counterfactual(group, settings):
-    rows = {}
-    column_config = {
-        "设置": st.column_config.TextColumn(pinned=True),
-        "题数": st.column_config.NumberColumn(help="题数 · samples"),
-    }
-    for key, s in settings.items():
-        rows[key] = {"设置": s["short_label"], "题数": group["samples"][key]}
-    with _section(
-        VIEWS[3],
-        caption="固定同题证据区，仅将干扰区替换为等长纯文本；实心圆为 di=orig，空心圈为 di=text，"
-                "仅绘制有配对的设置。对照上排上游与下排下游的同步回落，可验证异常由软压缩干扰表示触发。",
-    ):
-        for i, metric in enumerate(COUNTERFACTUAL_SPECS):
-            if i % 2 == 0:
-                columns = st.columns(2, border=True)
-            field = metric["key"]
-            label = metric["short_title"]
-            for suffix in ("di=orig", "di=text", "Δ"):
-                column_config[f"{label} · {suffix}"] = st.column_config.NumberColumn(
-                    help=f"{metric['title']} · {metric['full_name']} · {suffix}",
-                )
-            points = []
-            for key, row in rows.items():
-                pair = group["counterfactual"][key][field]
-                full, text = pair["full"], pair["text"]
-                delta = None
-                if full is not None and text is not None:
-                    delta = text - full
-                    points.append({"设置": row["设置"], "full": full, "text": text, "差值": delta})
-                row[f"{label} · di=orig"] = full
-                row[f"{label} · di=text"] = text
-                row[f"{label} · Δ"] = delta
-            with columns[i % 2]:
-                st.markdown(f"**{metric['group_role']} · {_CF_TITLES[field]}**")
-                _dumbbell(settings, metric, points)
-                if points:
-                    st.caption(metric["caption"])
-    with _section(
-        "反事实前后数值对照表",
-        caption="表中保留全部设置，Δ = (di=text) − (di=orig)；缺失值留空。",
-    ):
-        with st.expander("数值对照表", expanded=False):
-            st.dataframe(
-                list(rows.values()), hide_index=True, width="stretch",
-                column_config=column_config,
-            )
 
 
 @st.cache_data(show_spinner="正在渲染静态预览图…", max_entries=4)
@@ -1221,8 +1164,6 @@ def main(argv=None):
             _shallow(group, settings)
         elif view == VIEWS[2]:
             _geometry(group, settings)
-        elif view == VIEWS[3]:
-            _counterfactual(group, settings)
         else:
             _static_preview(data, cohort, settings)
     finally:
