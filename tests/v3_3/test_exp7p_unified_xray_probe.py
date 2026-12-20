@@ -537,7 +537,7 @@ def test_dashboard_views(artifacts):
             assert " vs " not in spec["description"]
             assert "）（" not in spec["description"]
             if "di_r_eff" in spec["description"] or "di_v_r_bias_raw" in spec["description"]:
-                scale = spec["layer"][0]["layer"][0]["encoding"]["y"]["scale"]
+                scale = spec["layer"][0]["layer"][-2]["encoding"]["y"]["scale"]
                 assert scale == {"zero": True}
             if "Attn / MLP" in spec["description"]:
                 plot_layers = spec["layer"][0]["layer"]

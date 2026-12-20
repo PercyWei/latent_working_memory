@@ -336,8 +336,8 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert [spec["description"] for spec in lm_charts] == [
         title for _, title, _, _ in dashboard.LM_TRENDS
     ]
-    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in lm_charts)
-    lm_scale = lm_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"]
+    assert all(spec["layer"][0]["layer"][-2]["mark"]["type"] == "line" for spec in lm_charts)
+    lm_scale = lm_charts[0]["layer"][0]["layer"][-2]["encoding"]["color"]["scale"]
     lm_headings = ["质量与损失", "写入几何", "汇总统计", "逐样本 AE 重构与指标对照"]
     assert [h.value for h in app.subheader] == lm_headings
     assert len(_bordered_containers(app)) == 4
@@ -434,7 +434,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert [spec["description"] for spec in qa_charts] == [
         "零展开 EM", "零展开 F1", "零展开 Confidence", "零展开 Margin",
     ]
-    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in qa_charts)
+    assert all(spec["layer"][0]["layer"][-2]["mark"]["type"] == "line" for spec in qa_charts)
     assert [h.value for h in app.subheader] == ["问答质量与诊断", "汇总统计", "逐题回答合并对照"]
     assert len(_bordered_containers(app)) == 3
     assert len(app.sidebar.selectbox) == 1
@@ -447,7 +447,7 @@ def test_dashboard_renders_lm_and_switches_qa_outputs(artifacts):
     assert [{row["source"] for row in _chart_data(spec)} for spec in _chart_specs(app)] == [{"musique"}] * 4
     app.selectbox(qa_source).select(None).run()
     assert not app.exception
-    assert qa_charts[0]["layer"][0]["layer"][-1]["encoding"]["color"]["scale"] == lm_scale
+    assert qa_charts[0]["layer"][0]["layer"][-2]["encoding"]["color"]["scale"] == lm_scale
 
     qa_run2 = "run:qa:multihop-gold-qa:run2"
     app.sidebar.checkbox(qa_run2).uncheck().run()
@@ -571,7 +571,7 @@ def test_dashboard_renders_stage_a_qa_views(tmp_path):
         "真值展开 Confidence", "真值展开 Margin", "零展开 Confidence", "零展开 Margin",
         "零展开 ECR", "真值展开 ECR",
     ]
-    assert all(spec["layer"][0]["layer"][-1]["mark"]["type"] == "line" for spec in charts)
+    assert all(spec["layer"][0]["layer"][-2]["mark"]["type"] == "line" for spec in charts)
 
     status = app.selectbox("qa-sample-status:qa_test")
     for option in ("仅看答错", "仅看分歧"):
@@ -673,7 +673,7 @@ def test_dashboard_renders_qa_judge_trends_for_scored_steps(tmp_path):
     charts = {chart["description"]: chart for chart in _chart_specs(app)}
     for view in ("真值展开", "零展开"):
         judge_chart = charts[f"{view} Judge Acc"]
-        assert judge_chart["layer"][0]["layer"][-1]["mark"]["type"] == "line"
+        assert judge_chart["layer"][0]["layer"][-2]["mark"]["type"] == "line"
         assert [row["step"] for row in _chart_data(judge_chart)] == [100, 300]
         for metric in ("EM", "F1"):
             assert [row["step"] for row in _chart_data(charts[f"{view} {metric}"])] == [100, 200, 300]

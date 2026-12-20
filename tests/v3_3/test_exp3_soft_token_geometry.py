@@ -646,8 +646,9 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
                 assert zero_label["mark"]["text"] == "0"
                 continue
             plot, legend = layers
-            encoding = plot["layer"][-1]["encoding"]
-            assert plot["layer"][-1]["mark"]["type"] == "line"
+            line, point = plot["layer"][-2:]
+            assert line["mark"]["type"] == "line" and point["mark"]["type"] == "point"
+            encoding = line["encoding"]
             series = encoding["color"]["scale"]["domain"]
             assert len(series) == len(set(series))
             assert [row["序列"] for row in legend["data"]["values"]] == series
@@ -700,7 +701,7 @@ def test_dashboard_renders_all_views_without_forbidden_text(exp3_artifacts, raw)
     variants.set_value(["text"])
     app.sidebar.radio[0].set_value(dashboard.VIEWS[0]).run()
     assert not app.exception
-    encodings = [json.loads(chart.proto.spec)["layer"][0]["layer"][-1]["encoding"]
+    encodings = [json.loads(chart.proto.spec)["layer"][0]["layer"][-2]["encoding"]
                  for chart in app.get("vega_lite_chart")]
     snr, = (item for item in encodings if item["y"]["title"] == "内容信噪比 SNR")
     assert snr["color"]["scale"]["domain"] == ["D=all · text"]

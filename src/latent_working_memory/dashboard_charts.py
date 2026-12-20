@@ -658,6 +658,55 @@ def _interactive_legend_group(
     }
 
 
+def _x_hover_band(
+    x: dict, *, band_name: str, point_name: str, param_name: str,
+) -> tuple[dict, dict, str]:
+    """让高亮带和同列数据点共用悬停状态，限定事件来源以隔离图例和其他子图。"""
+    x_field = x["field"]
+    xf = json.dumps(x_field, ensure_ascii=False)
+    x_type = x.get("type", "quantitative")
+    hover_param = {
+        "name": param_name,
+        "select": {
+            "type": "point",
+            "fields": [x_field],
+            "on": f"@{band_name}_marks:pointerover, @{point_name}_marks:pointerover",
+            "clear": "pointerout",
+            "toggle": False,
+        },
+    }
+    hover_test = _selection_contains(param_name, xf, f"datum[{xf}]")
+    opacity = {"condition": {"test": hover_test, "value": 0.14}, "value": 0}
+    transform = [{"aggregate": [], "groupby": [x_field]}]
+    x_out = x
+    if x_type in ("ordinal", "nominal"):
+        mark = {"type": "rect", "fill": "#64748b", "tooltip": None}
+        encoding = {"x": x_out, "fillOpacity": opacity}
+    elif x_type == "quantitative" and x.get("axis", {}).get("tickMinStep") == 1:
+        x_out = {**x, "scale": {**x.get("scale", {}), "nice": False}}
+        transform.extend([
+            {"calculate": f"datum[{xf}] - 0.5", "as": "_hx0"},
+            {"calculate": f"datum[{xf}] + 0.5", "as": "_hx1"},
+        ])
+        mark = {"type": "rect", "fill": "#64748b", "clip": True, "tooltip": None}
+        encoding = {
+            "x": {**x_out, "field": "_hx0"},
+            "x2": {"field": "_hx1"},
+            "fillOpacity": opacity,
+        }
+    else:
+        mark = {"type": "rule", "stroke": "#64748b", "strokeWidth": 18, "tooltip": None}
+        encoding = {"x": x_out, "opacity": opacity}
+    band = {
+        "name": band_name,
+        "transform": transform,
+        "params": [hover_param],
+        "mark": mark,
+        "encoding": encoding,
+    }
+    return x_out, band, hover_test
+
+
 def interactive_line_chart_spec(
     *,
     x: dict,
@@ -727,18 +776,19 @@ def interactive_line_chart_spec(
         legend_group_titles=legend_group_titles,
         legend_display_labels=legend_display_labels,
     )
-    line_encoding = {
-        "x": x,
-        "y": y,
-        **{k: v for k, v in series_enc.items() if k != "shape"},
-        "opacity": _series_opacity_expr(series_field, dim_opacity),
-    }
-    if tooltip is not None:
-        line_encoding["tooltip"] = tooltip
+    x_enc, hover_band, hover_test = _x_hover_band(
+        x, band_name="x_hover_band", point_name="x_hover_point", param_name="x_hover",
+    )
+    visible = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
+    opacity = _series_opacity_expr(series_field, dim_opacity)
+    line_encoding = {"y": y, "color": color_enc, "opacity": opacity}
+    if dashes is not None:
+        line_encoding["strokeDash"] = series_enc["strokeDash"]
     line_layer = {
-        "transform": [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}],
-        "mark": {"type": "line", "point": shapes is None},
+        "transform": visible,
+        "mark": {"type": "line", "tooltip": None},
         "encoding": {
+            "x": x_enc,
             **line_encoding,
             "strokeWidth": {
                 "condition": {
@@ -749,28 +799,46 @@ def interactive_line_chart_spec(
             },
         },
     }
-    plot_layers = (
-        [reference_rule_layer("y", value) for value in y_references]
-        + [reference_rule_layer("x", value) for value in x_references]
-        + [line_layer]
-    )
+    point_layer = {
+        "name": "x_hover_point",
+        "transform": visible,
+        "mark": {"type": "point", "filled": True},
+        "encoding": {
+            "x": x_enc,
+            "y": y,
+            "color": color_enc,
+            "opacity": opacity,
+            "size": {
+                "condition": {"test": hover_test, "value": 64 if shapes is None else 80},
+                "value": 24 if shapes is None else 42,
+            },
+        },
+    }
     if shapes is not None:
-        plot_layers.append({
-            "transform": list(line_layer["transform"]),
-            "mark": {"type": "point", "filled": True, "size": 42},
-            "encoding": {**line_encoding, "shape": series_enc["shape"]},
-        })
+        point_layer["encoding"]["shape"] = series_enc["shape"]
+    if tooltip is not None:
+        point_layer["encoding"]["tooltip"] = tooltip
+
+    baseline_layers = []
     if y_reference_rows:
         # 无横坐标的基线与折线共用颜色、悬停和图例显隐。
-        rule_encoding = {k: v for k, v in line_encoding.items() if k != "x"}
+        rule_encoding = dict(line_encoding)
         if tooltip is not None:
-            rule_encoding["tooltip"] = [t for t in tooltip if t.get("field") != x.get("field")]
-        plot_layers.insert(-1, {
+            rule_encoding["tooltip"] = [t for t in tooltip if t.get("field") != x["field"]]
+        baseline_layers.append({
             "data": {"values": list(y_reference_rows)},
-            "transform": [*_visible_pin_transforms(series_field), *line_layer["transform"]],
+            "transform": [*_visible_pin_transforms(series_field), *visible],
             "mark": {"type": "rule", "strokeDash": [4, 4], "strokeWidth": 2},
             "encoding": rule_encoding,
         })
+    plot_layers = [
+        *(reference_rule_layer("y", value) for value in y_references),
+        *(reference_rule_layer("x", value) for value in x_references),
+        *baseline_layers,
+        hover_band,
+        line_layer,
+        point_layer,
+    ]
     plot_group = {"transform": _visible_pin_transforms(series_field), "layer": plot_layers}
     return {
         "height": height,
@@ -910,6 +978,198 @@ def interactive_linked_line_grid_spec(
         "spacing": 12,
         "autosize": {"type": "pad", "contains": "padding"},
         "resolve": {"scale": scales},
+        "config": {"view": {"stroke": None}},
+    }
+    if description is not None:
+        spec["description"] = description
+    return spec
+
+
+def interactive_layer_drilldown_spec(
+    *,
+    overview_x: dict,
+    overview_y: dict,
+    colors: dict[str, str],
+    details: Sequence[dict],
+    select_field: str,
+    default_select: int | float,
+    series_field: str = "序列",
+    overview_title: str | None = None,
+    overview_tooltip: list[dict] | None = None,
+    panel_width: int = 540,
+    panel_height: int = 260,
+    overview_height: int = 240,
+    stroke_width: float = 2.4,
+    dim_opacity: float = 0.12,
+    legend_max_cols: int = 4,
+    legend_min_cols: int = 1,
+    legend_groups: Sequence[Sequence[str]] | None = None,
+    legend_group_titles: Sequence[str] | None = None,
+    legend_display_labels: Mapping[str, str] | None = None,
+    description: str | None = None,
+) -> dict:
+    """单击全层折线图选定层号，在共享图例下联动各单层分布。"""
+    if not colors:
+        raise ValueError("colors must be non-empty")
+    if not details:
+        raise ValueError("details must be non-empty")
+
+    domain = list(colors)
+    color = {
+        "field": series_field, "type": "nominal", "legend": None,
+        "scale": {"domain": domain, "range": list(colors.values())},
+    }
+    series_enc = {"color": color}
+    columns = len(details)
+    legend_width = columns * (panel_width + 44) + (columns - 1) * 24
+    overview_width = max(280, legend_width - 44)
+    legend = _interactive_legend_group(
+        domain, legend_max_cols, series_field, series_enc, {"size": 30},
+        legend_groups=legend_groups, legend_min_cols=legend_min_cols, linked_width=legend_width,
+        legend_group_titles=legend_group_titles, legend_display_labels=legend_display_labels,
+    )
+
+    sf = json.dumps(select_field, ensure_ascii=False)
+    ox = {**overview_x, "scale": {**overview_x.get("scale", {}), "nice": False}}
+    selected_test = _selection_contains("selected_layer", sf, f"datum[{sf}]")
+    hover_test = _selection_contains("layer_hover", sf, f"datum[{sf}]")
+    pinned = _linked_pinned_test(series_field)
+    visible = [{"filter": {"not": {"param": "legend_hidden", "empty": False}}}]
+    opacity = _series_opacity_expr(series_field, dim_opacity)
+    title_style = {"anchor": "start", "fontSize": 13, "fontWeight": "bold"}
+
+    def series_layers(x, y, tooltip):
+        encoding = {"x": x, "y": y, **series_enc, "opacity": opacity}
+        line = {
+            "transform": visible,
+            "mark": {"type": "line", "tooltip": None},
+            "encoding": {
+                **encoding,
+                "strokeWidth": {
+                    "condition": {"test": pinned, "value": stroke_width + 0.8},
+                    "value": stroke_width,
+                },
+            },
+        }
+        point = {
+            "transform": visible,
+            "mark": {"type": "point", "filled": True},
+            "encoding": encoding,
+        }
+        if tooltip is not None:
+            point["encoding"]["tooltip"] = tooltip
+        return line, point
+
+    # 只接受总览色带和数据点上的事件，图例和下方分布的单击不改变层号。
+    band = {
+        "name": "overview_band",
+        "transform": [
+            {"aggregate": [], "groupby": [select_field]},
+            {"calculate": f"datum[{sf}] - 0.5", "as": "_lx0"},
+            {"calculate": f"datum[{sf}] + 0.5", "as": "_lx1"},
+        ],
+        "params": [
+            {
+                "name": "selected_layer",
+                "value": [{select_field: default_select}],
+                "select": {
+                    "type": "point", "fields": [select_field],
+                    "on": "@overview_band_marks:click, @overview_point_marks:click",
+                    "clear": False, "toggle": False,
+                },
+            },
+            {
+                "name": "layer_hover",
+                "select": {
+                    "type": "point", "fields": [select_field],
+                    "on": "@overview_band_marks:pointerover, @overview_point_marks:pointerover",
+                    "clear": "pointerout", "toggle": False,
+                },
+            },
+        ],
+        "mark": {"type": "rect", "fill": "#64748b", "cursor": "pointer", "tooltip": None},
+        "encoding": {
+            "x": {**ox, "field": "_lx0"},
+            "x2": {"field": "_lx1"},
+            "fillOpacity": {
+                "condition": [
+                    {"test": selected_test, "value": 0.18},
+                    {"test": hover_test, "value": 0.14},
+                ],
+                "value": 0,
+            },
+        },
+    }
+    guide = {
+        "transform": [
+            {"filter": {"param": "selected_layer"}},
+            {"aggregate": [], "groupby": [select_field]},
+        ],
+        "mark": {
+            "type": "rule", "strokeDash": [4, 4], "strokeWidth": 1.3,
+            "color": "#475569", "tooltip": None,
+        },
+        "encoding": {"x": ox},
+    }
+    line, point = series_layers(ox, overview_y, overview_tooltip)
+    line["name"] = "overview_line"
+    point["name"] = "overview_point"
+    point["mark"]["cursor"] = "pointer"
+    point["encoding"]["size"] = {
+        "condition": [
+            {"test": selected_test, "value": 72},
+            {"test": hover_test, "value": 64},
+        ],
+        "value": 24,
+    }
+    overview_view = {
+        "width": overview_width, "height": overview_height,
+        "transform": _visible_pin_transforms(series_field),
+        "layer": [band, guide, line, point],
+    }
+    if overview_title is not None:
+        overview_view["title"] = {"text": overview_title, **title_style}
+
+    datasets = {}
+    detail_views = []
+    for idx, detail in enumerate(details):
+        datasets[detail["dataset"]] = detail["values"]
+        detail_x, detail_band, detail_hover_test = _x_hover_band(
+            detail["x"], band_name=f"detail_band_{idx}", point_name=f"detail_point_{idx}",
+            param_name=f"detail_hover_{idx}",
+        )
+        detail_line, detail_point = series_layers(detail_x, detail["y"], detail.get("tooltip"))
+        detail_point["name"] = f"detail_point_{idx}"
+        detail_point["encoding"]["size"] = {
+            "condition": {"test": detail_hover_test, "value": 64}, "value": 24,
+        }
+        detail_view = {
+            "data": {"name": detail["dataset"]},
+            "width": panel_width, "height": panel_height,
+            "transform": [
+                {"filter": {"param": "selected_layer"}},
+                *_visible_pin_transforms(series_field),
+            ],
+            "layer": [detail_band, detail_line, detail_point],
+        }
+        if detail.get("title_expr"):
+            detail_view["title"] = {"text": {"expr": detail["title_expr"]}, **title_style}
+        elif detail.get("title"):
+            detail_view["title"] = {"text": detail["title"], **title_style}
+        detail_views.append(detail_view)
+
+    detail_row = {
+        "hconcat": detail_views,
+        "spacing": 24,
+        "resolve": {"scale": {"x": "independent", "y": "independent"}},
+    } if len(detail_views) > 1 else detail_views[0]
+    spec = {
+        "datasets": datasets,
+        "vconcat": [legend, overview_view, detail_row],
+        "params": [{"name": "width", "value": legend_width}],
+        "spacing": 14,
+        "autosize": {"type": "pad", "contains": "padding"},
+        "resolve": {"scale": {"color": "shared"}},
         "config": {"view": {"stroke": None}},
     }
     if description is not None:

@@ -443,7 +443,7 @@ def test_dashboard_styles_and_layer_range(artifacts):
         chart = app.get("vega_lite_chart")[-1]
         spec = json.loads(chart.proto.spec)
         assert "q_norm" in spec["description"]
-        enc = spec["layer"][0]["layer"][-1]["encoding"]
+        enc = spec["layer"][0]["layer"][-2]["encoding"]
         return (enc["strokeDash"]["scale"]["range"], enc["color"]["scale"]["range"],
                 {row["层号"] for row in _chart_rows(chart, spec)})
 

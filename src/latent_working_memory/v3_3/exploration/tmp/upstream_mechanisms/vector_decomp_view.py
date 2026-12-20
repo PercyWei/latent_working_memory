@@ -7,6 +7,7 @@ import streamlit as st
 
 from latent_working_memory.dashboard_charts import (
     interactive_bar_chart_spec,
+    interactive_layer_drilldown_spec,
     interactive_line_chart_spec,
     interactive_linked_line_grid_spec,
     linked_grid_panel_size,
@@ -589,66 +590,168 @@ _MLP_COLUMNS = (
 )
 
 
-def _mlp_energy(layers, settings, ui, limits):
-    st.markdown("**MLP 写入能量**")
-    log = st.checkbox("对数纵轴", value=True, key="vd_mlp_energy_log")
-    panels = {"写入能量": "m_energy", "相对 di=text 能量比": "m_energy_ratio_vs_text"}
-    points = [
-        {"指标": panel, "设置": settings[key]["short_label"], "层号": row["layer"], "值": value}
-        for panel, field in panels.items() for key, rows in layers.items() for row in rows
-        if (value := row[field]) is not None
-    ]
-    present = {p["指标"] for p in points}
-    if "写入能量" not in present:
+def _mlp_axis_points(points, field, use_log, title):
+    if not use_log:
+        return points, False
+    positive = [p for p in points if p[field] > 0]
+    if not positive:
+        st.caption(f"{title}没有正值，使用线性纵轴。")
+        return points, False
+    if len(positive) < len(points):
+        st.caption(f"{title}的对数纵轴仅显示正值。")
+    return positive, True
+
+
+def _mlp_strength(layers, settings, ui, limits):
+    st.markdown("**MLP 写入强度与分布**")
+    overview_points, energy_rank_points, norm_rank_points = [], [], []
+    for key, rows in layers.items():
+        label = settings[key]["short_label"]
+        for row in rows:
+            layer = row["layer"]
+            if row["m_energy"] is not None:
+                overview_points.append({"层号": layer, "设置": label, "写入能量": row["m_energy"]})
+            energy_rank_points.extend(
+                {"层号": layer, "题序": rank, "设置": label, "写入能量": value}
+                for rank, value in enumerate(row["m_question_energies_sorted"], start=1)
+                if value is not None
+            )
+            means = row["m_within_q_ranked_norm_mean"]
+            counts = row["m_within_q_ranked_norm_counts"]
+            full_count = max(counts, default=0)
+            norm_rank_points.extend(
+                {"层号": layer, "位次": rank, "设置": label, "写入模长": value}
+                for rank, (value, count) in enumerate(zip(means, counts, strict=True), start=1)
+                if count == full_count and full_count > 0 and value is not None
+            )
+
+    if not overview_points:
         st.info("当前筛选下没有该指标的有效数据。")
         return
-    panel_order = tuple(panel for panel in panels if panel in present)
-    columns = len(panel_order)
-    if log:
-        positive = [p for p in points if p["值"] > 0]
-        if {p["指标"] for p in positive} != present:
-            log = False
-            st.caption("当前范围内有指标没有正值，使用线性纵轴。")
-        else:
-            points = positive
-    colors, groups = ui.palette(settings, points)
-    width = measure_container_width("vd-mlp-energy-grid")
-    panel_width, panel_height = linked_grid_panel_size(width, columns=columns)
+    definition = "逐位置计算问题区 MLP 写入向量的平方模长，题内取均值后再跨题等权平均。"
+    has_energy_rank, has_norm_rank = bool(energy_rank_points), bool(norm_rank_points)
+    if not has_energy_rank and not has_norm_rank:
+        st.markdown("**全层写入能量**")
+        log = st.checkbox("对数纵轴", value=True, key="vd_mlp_energy_log")
+        desc = "全层写入能量（layers[i].ques_mlp.m_energy）"
+        if ui.layer_chart(layers, settings, desc, {"m_energy": ""}, zero=True, log=log, limits=limits):
+            ui.caption(definition, "曲线越高，该层的平均写入能量越大。可对照相邻层定位能量突增的位置。")
+        st.info(
+            "当前本地产物尚未采集跨题写入能量排序与题内 token 模长排序（m_question_energies_sorted / "
+            "m_within_q_ranked_norm_mean）；重跑 collect_vector_decomp.py 与 prepare.py 后自动启用单击全层图联动的双排序曲线。"
+        )
+        return
+
+    ctrl_top, ctrl_bot = st.columns(2)
+    overview_log = ctrl_top.checkbox("全层写入能量使用对数纵轴", value=True, key="vd_mlp_energy_log")
+    dist_log = ctrl_bot.checkbox("单层排序分布使用对数纵轴", value=True, key="vd_mlp_dist_log")
+    overview_points, overview_log = _mlp_axis_points(overview_points, "写入能量", overview_log, "全层写入能量")
+    indices = sorted({p["层号"] for p in overview_points})
+    default_layer = 6 if 6 in indices else indices[0]
+    width = measure_container_width("vd-mlp-strength-drilldown")
+    panel_width, panel_height = linked_grid_panel_size(width, columns=2 if has_energy_rank and has_norm_rank else 1)
+    colors, groups = ui.palette(settings, overview_points)
     lo, hi = limits
-    x = ui.layer_x()
-    x["scale"]["domain"] = [lo - 0.5, hi + 0.5]
-    y = {
-        "field": "值", "type": "quantitative", "title": None,
-        "scale": {"type": "log"} if log else {"zero": True},
+    overview_x = ui.layer_x()
+    overview_x["scale"]["domain"] = [lo - 0.5, hi + 0.5]
+    overview_y = {
+        "field": "写入能量", "type": "quantitative", "title": None,
+        "scale": {"type": "log"} if overview_log else {"zero": True},
     }
-    spec = interactive_linked_line_grid_spec(
-        x=x, y=y, colors=colors, panel_field="指标", panel_order=panel_order, series_field="设置",
-        tooltip=[
-            {"field": "指标"}, {"field": "设置"}, {"field": "层号"},
-            {"field": "值", "type": "quantitative", "format": ".5g"},
+    layer_expr = (
+        "(isDefined(selected_layer) && isDefined(selected_layer['层号']) && "
+        f"length(selected_layer['层号']) > 0 ? selected_layer['层号'][0] : {default_layer})"
+    )
+    details = []
+    for dataset, points, title, x_field, y_field, x_title in (
+        ("mlp_q_energy_rank", energy_rank_points, "跨题写入能量排序", "题序", "写入能量", "题序（按写入能量降序）"),
+        ("mlp_t_norm_rank", norm_rank_points, "题内 token 模长排序", "位次", "写入模长", "位次（按题内模长降序）"),
+    ):
+        if not points:
+            continue
+        values, use_log = _mlp_axis_points(points, y_field, dist_log, title)
+        max_rank = max(p[x_field] for p in values)
+        details.append({
+            "dataset": dataset, "values": values,
+            "title_expr": f"'{title}（L' + {layer_expr} + '）'",
+            "x": {
+                "field": x_field, "type": "quantitative", "title": x_title, "axis": {"tickMinStep": 1},
+                "scale": {"domain": [0.5, 1.5] if max_rank == 1 else [1, max_rank], "nice": False},
+            },
+            "y": {
+                "field": y_field, "type": "quantitative", "title": None,
+                "scale": {"type": "log"} if use_log else {"zero": True},
+            },
+            "tooltip": [
+                {"field": "设置"}, {"field": "层号"}, {"field": x_field, "type": "quantitative"},
+                {"field": y_field, "type": "quantitative", "format": ".5g"},
+            ],
+        })
+    spec = interactive_layer_drilldown_spec(
+        overview_x=overview_x, overview_y=overview_y, colors=colors, details=details,
+        overview_title="全层写入能量（单击任意层联动下方分布）",
+        overview_tooltip=[
+            {"field": "设置"}, {"field": "层号"}, {"field": "写入能量", "type": "quantitative", "format": ".5g"},
         ],
-        columns=columns, panel_width=panel_width, panel_height=panel_height, legend_groups=groups,
-        description="横轴为层号，左图为 MLP 写入能量、右图为相对 di=text 能量比（layers[i].ques_mlp.m_energy / m_energy_ratio_vs_text）",
+        select_field="层号", default_select=default_layer, series_field="设置", legend_groups=groups,
+        panel_width=panel_width, panel_height=panel_height,
+        description="上方为全层 MLP 写入能量（单击选定层号），下方联动展示该层的跨题写入能量排序与题内 token 模长排序"
+                    "（layers[i].ques_mlp.m_energy / m_question_energies_sorted / m_within_q_ranked_norm_mean）",
     )
     spec["background"] = "transparent"
-    if columns == 2:
-        spec["vconcat"][1]["spec"]["layer"].insert(1, {
-            "transform": [
-                {"filter": "datum['指标'] === '相对 di=text 能量比'"},
-                {"aggregate": [], "groupby": ["指标"]},
-            ],
-            "mark": {"type": "rule", "strokeDash": [6, 4], "strokeWidth": 1.2, "color": "#94a3b8", "tooltip": None},
-            "encoding": {"y": {"datum": 1.0, "type": "quantitative"}},
-        })
-    render_vega_chart(points, spec, width="content")
-    if columns == 1:
-        st.caption("当前选中设置没有 di=text 对照，右侧相对 di=text 能量比暂不展示。")
+    render_vega_chart(overview_points, spec, width="content")
     ui.caption(
-        "左图逐位置计算问题区 MLP 写入向量的平方模长，题内均值后再跨题等权平均；"
-        "右图为 di=orig 平均写入能量除以同设置同题 di=text 平均写入能量（水平虚线为 1）。左右两图共用交互图例并按层号联动高亮。",
-        "左图越高，该层写入整体能量越强；右图接近 1 表示与等长纯文本干扰一致，远大于 1 表示软干扰触发异常能量放大。"
-        "单层同时出现绝对能量跃升与高倍率尖峰，说明触发了异常巨脉冲。",
+        definition,
+        "单击全层曲线上的点或所在层的色带，查看该层的排序分布。竖直虚线标出选中层，顶部图例控制所有曲线。",
     )
+    left_cap, right_cap = st.columns(2)
+    with left_cap:
+        if has_energy_rank:
+            ui.caption(
+                "跨题写入能量排序按每题的平均写入能量降序排列。各设置独立排序，题序 1 对应能量最高的题。",
+                "若曲线在大部分题序上都处于高位，说明多数题的写入能量都较高。若只有最左端明显升高，少数题就可能拉高均值。",
+            )
+        else:
+            st.caption("当前筛选下没有跨题写入能量排序数据。")
+    with right_cap:
+        if has_norm_rank:
+            ui.caption(
+                "题内 token 模长排序先将每题问题区各 token 的写入模长降序排列，再对所有题共同覆盖的位次取平均。"
+                "位次 1 为各题最大模长的均值。",
+                "若前一两个位次后模长迅速回落，说明强写入集中在少数 token。曲线越平缓，各位置的模长越接近。",
+            )
+        else:
+            st.caption("当前筛选下没有题内 token 模长排序数据。")
+
+
+def _mlp_vs_text(layers, settings, ui, limits):
+    st.markdown("**相对 di=text 写入偏离**")
+    fields = ("m_energy_ratio_vs_text", "m_all_pos_cos_vs_text_mean", "m_last_pos_cos_vs_text_mean")
+    if not any(row[field] is not None for rows in layers.values() for row in rows for field in fields):
+        st.info("当前选中设置没有 di=text 对照，暂不展示相对 di=text 写入偏离。")
+        return
+    log = st.checkbox("能量比使用对数纵轴", value=True, key="vd_mlp_ratio_log")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**能量比**")
+        desc = "相对 di=text 能量比（layers[i].ques_mlp.m_energy_ratio_vs_text）"
+        if ui.layer_chart(
+            layers, settings, desc, {"m_energy_ratio_vs_text": ""}, zero=True, reference=1.0, log=log, limits=limits,
+        ):
+            ui.caption(
+                "di=orig 平均 MLP 写入能量除以同设置同题 di=text 平均写入能量（水平虚线为 1）。",
+                "接近 1 表示写入幅值与等长纯文本干扰一致；远大于 1 表示软干扰触发异常能量放大。",
+            )
+    with right:
+        st.markdown("**写入方向余弦**")
+        metrics = {"m_all_pos_cos_vs_text_mean": "全部位置", "m_last_pos_cos_vs_text_mean": "末位"}
+        desc = "相对 di=text 写入方向余弦（layers[i].ques_mlp.m_all_pos_cos_vs_text_mean / m_last_pos_cos_vs_text_mean）"
+        if ui.layer_chart(layers, settings, desc, metrics, reference=0.0, limits=limits):
+            ui.caption(
+                "以同题 di=text 为对照，逐位置计算问题区 MLP 写入向量的方向余弦；实线为全部位置平均，虚线为末位位置（水平虚线为 0）。",
+                "接近 1 表示写入方向与等长纯文本干扰一致；跌向 0 表示近似正交，为负表示方向相反。"
+                "与左图对照可区分“方向早崩+脉冲失控”和“偶发高能量但方向仍稳”。",
+            )
 
 
 def _mlp_cross(layers, settings, ui, limits):
@@ -719,33 +822,9 @@ def _mlp(entries, settings, ui):
         for key, rows in layers.items()
     }
     with st.container(border=True):
-        _mlp_energy(scoped, settings, ui, limits=(lo, hi))
-
-    left, right = st.columns(2, border=True)
-    with left:
-        title = "相对 di=text 写入方向余弦"
-        st.markdown(f"**{title}**")
-        metrics = {"m_all_pos_cos_vs_text_mean": "全部位置", "m_last_pos_cos_vs_text_mean": "末位"}
-        desc = f"{title}（layers[i].ques_mlp.m_all_pos_cos_vs_text_mean / m_last_pos_cos_vs_text_mean）"
-        if ui.layer_chart(scoped, settings, desc, metrics, reference=0.0, limits=(lo, hi)):
-            ui.caption(
-                "以同题 di=text 为对照，逐位置计算问题区 MLP 写入向量的方向余弦；实线为全部位置平均，虚线为末位位置（水平虚线为 0）。",
-                "接近 1 表示 MLP 写入方向与等长纯文本干扰一致；跌向 0 表示近似正交，为负表示方向相反。曲线早跌说明软干扰已改写 MLP 写入方向。",
-            )
-
-    with right:
-        title = "题内模长极值比"
-        st.markdown(f"**{title}**")
-        log = st.checkbox("对数纵轴", key="vd_mlp_maxratio_log")
-        desc = f"{title}（layers[i].ques_mlp.m_norm_max_to_mean）"
-        if ui.layer_chart(
-            scoped, settings, desc, {"m_norm_max_to_mean": ""}, reference=1.0, log=log, limits=(lo, hi),
-        ):
-            ui.caption(
-                "每题用问题区最大 MLP 写入模长除以该题平均写入模长，再跨题平均（水平虚线为 1）。",
-                "接近 1 表示问题区各位置的写入模长接近均匀；数值越大，说明高能量写入越集中在题内极个别 token 位置，而非全区均匀放大。",
-            )
-
+        _mlp_strength(scoped, settings, ui, limits=(lo, hi))
+    with st.container(border=True):
+        _mlp_vs_text(scoped, settings, ui, limits=(lo, hi))
     with st.container(border=True):
         _mlp_cross(scoped, settings, ui, limits=(lo, hi))
 
@@ -799,8 +878,8 @@ def render_vector_slots(group, settings, ui):
 def render_vector_mlp(group, settings, ui):
     _render_section(
         group, settings, ui, _mlp, "问题区 MLP 写入分解",
-        caption="本节在 D=all、di=orig 下拆解问题区 MLP 对 H 的写入向量：从能量量级、相对 di=text 的方向偏航、"
-                "题内位置集中度与跨题秩塌缩四个角度刻画异常脉冲（默认展示全层，可通过下方滑块调整层号范围）。",
+        caption="本节在 D=all、di=orig 下拆解问题区 MLP 对 H 的写入向量，依次从写入强度与分布、"
+                "相对 di=text 的幅度与方向偏离、跨题写入一致性三个维度刻画异常脉冲（默认展示全层，可通过下方滑块调整层号范围）。",
         suffix="",
     )
 

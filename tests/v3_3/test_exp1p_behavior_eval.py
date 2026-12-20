@@ -309,7 +309,8 @@ def test_dashboard_lines_and_disagreement(tmp_path, monkeypatch):
             assert plot["layer"][0]["mark"]["type"] == "bar"
             assert plot["layer"][0]["encoding"]["y2"]["field"] == "y0"
         else:
-            assert plot["layer"][-1]["mark"]["type"] == "line"
+            assert plot["layer"][-2]["mark"]["type"] == "line"
+            assert plot["layer"][-1]["mark"]["type"] == "point"
         assert [c["序列"] for c in legend["data"]["values"]] == ["LCLM cr8 · oracle", "LCLM cr8 · s"]
     app.sidebar.radio[0].set_value("逐题回答对照").run()
     app.main.selectbox[1].set_value("判错").run()

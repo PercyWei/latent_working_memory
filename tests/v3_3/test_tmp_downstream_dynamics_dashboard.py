@@ -642,16 +642,25 @@ def test_layer_curve_shared_legend_and_controls(report):
     assert not app.exception
     (chart,) = app.get("vega_lite_chart")
     layers, rows = _chart(chart)
-    window, band, mean, median = layers
-    assert [layer["mark"]["type"] for layer in layers] == ["rect", "area", "line", "line"]
+    window, band, mean, hover_band, median, point = layers
+    assert [layer["mark"]["type"] for layer in layers] == [
+        "rect", "area", "line", "rect", "line", "point",
+    ]
     assert window["encoding"]["x"]["datum"] == 21.5
     assert window["encoding"]["x2"]["datum"] == 29.5
     assert band["encoding"]["y"]["field"] == "p10" and band["encoding"]["y2"]["field"] == "p90"
     assert mean["mark"]["strokeDash"] and "strokeDash" not in median["mark"]
     assert mean["encoding"]["y"]["field"] == "均值"
     assert median["encoding"]["y"]["field"] == "中位数"
+    assert hover_band["mark"]["fill"] == "#64748b"
+    hover = hover_band["encoding"]["fillOpacity"]["condition"]
+    assert hover["value"] == 0.14 and "x_hover" in hover["test"]
+    assert point["encoding"]["y"] == median["encoding"]["y"]
+    assert point["encoding"]["size"] == {
+        "condition": {"test": hover["test"], "value": 64}, "value": 18,
+    }
     assert band["mark"]["fillOpacity"] == 0.12
-    for layer in (band, mean):
+    for layer in (band, mean, point):
         assert layer["transform"] == median["transform"]
         assert layer["encoding"]["opacity"] == median["encoding"]["opacity"]
         assert "strokeWidth" not in layer["encoding"]
@@ -662,7 +671,7 @@ def test_layer_curve_shared_legend_and_controls(report):
     app.main.checkbox[1].uncheck()
     app.main.slider[0].set_range(1, 7).run()
     layers, _ = _chart(app.get("vega_lite_chart")[0])
-    assert [layer["mark"]["type"] for layer in layers] == ["line", "line"]
+    assert [layer["mark"]["type"] for layer in layers] == ["line", "rect", "line", "point"]
 
 
 def test_deep_view_sqrt_zero_coverage_and_detail_filter(report):
@@ -683,7 +692,8 @@ def test_deep_view_sqrt_zero_coverage_and_detail_filter(report):
     assert {r["短标注"] for r in summaries if r["结局"] == "空串"} == {"n=1 · 中位 0.00%"}
     assert sum(p["值"] == 0 for p in points) == 9
     curve, rows = _chart(coverage)
-    assert curve[-1]["mark"]["interpolate"] == "step-after"
+    assert curve[-2]["mark"]["interpolate"] == "step-after"
+    assert curve[-1]["encoding"]["size"]["value"] == 12
     assert {(r["阈值"], r["覆盖率"]) for r in rows} == {(0, 0.75), (0.09375, 0.5), (0.375, 0)}
     app.main.selectbox[0].select("L24")
     app.main.radio[0].set_value("E/H")

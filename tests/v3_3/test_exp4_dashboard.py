@@ -473,8 +473,9 @@ def _lines(app):
         if not layers or "layer" not in layers[0]:
             continue
         plot, legend = layers
-        line = plot["layer"][-1]
+        line, point = plot["layer"][-2:]
         assert line["mark"]["type"] == "line"
+        assert point["mark"]["type"] == "point"
         encoding = line["encoding"]
         color = encoding["color"]["scale"]
         dash = encoding["strokeDash"]["scale"]

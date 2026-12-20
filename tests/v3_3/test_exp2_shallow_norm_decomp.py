@@ -665,7 +665,8 @@ def test_dashboard_app_renders_all_views(dashboard_artifacts, raw):
                 main, pin = legend_group["layer"][-2:]
                 assert [p["name"] for p in main["params"]] == ["legend_hover", "legend_hidden"]
                 assert [p["name"] for p in pin["params"]] == ["legend_pin_hover", "legend_pinned"]
-                assert plot_group["layer"][-1]["mark"]["type"] == "line"
+                assert plot_group["layer"][-2]["mark"]["type"] == "line"
+                assert plot_group["layer"][-1]["mark"]["type"] == "point"
                 assert chart.proto.datasets[0].name == name
         assert line_specs
         text = _rendered_text(app, specs)

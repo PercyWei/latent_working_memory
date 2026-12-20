@@ -460,18 +460,19 @@ def _layer_curve(group, settings, label, limits, mean, band):
     ]
     spec = _line_spec(settings, points, x, y, tooltip, f"横轴为层号，纵轴为逐题 {label} 的分布")
     layers = spec["layer"][0]["layer"]
-    median = layers[-1]
-    median["mark"]["point"] = {"size": 18}
+    line = layers[-2]
+    point = layers[-1]
+    point["encoding"]["size"]["value"] = 18
     # 分位带和均值线沿用图例的显隐、凸显编码，保留各自的线宽与填充透明度。
-    enc = {k: v for k, v in median["encoding"].items() if k not in ("tooltip", "strokeWidth")}
+    enc = {k: v for k, v in line["encoding"].items() if k != "strokeWidth"}
     if mean:
         layers.insert(0, {
-            **median, "mark": {"type": "line", "strokeWidth": 1.6, "strokeDash": [6, 4]},
+            **line, "mark": {"type": "line", "strokeWidth": 1.6, "strokeDash": [6, 4]},
             "encoding": {**enc, "y": {**y, "field": "均值"}},
         })
     if band:
         layers.insert(0, {
-            **median, "mark": {"type": "area", "fillOpacity": 0.12},
+            **line, "mark": {"type": "area", "fillOpacity": 0.12},
             "encoding": {
                 **enc, "y": {**y, "field": "p10", "stack": None}, "y2": {"field": "p90"},
             },
@@ -533,7 +534,9 @@ def _coverage(group, settings, view, label):
         [{"field": field, "type": "quantitative", "format": ".4%"} for field in ("阈值", "覆盖率")],
         f"横轴为 {view} {label} 阈值，纵轴为严格超过阈值的题目占比",
     )
-    spec["layer"][0]["layer"][-1]["mark"].update(interpolate="step-after", point={"size": 12})
+    layers = spec["layer"][0]["layer"]
+    layers[-2]["mark"]["interpolate"] = "step-after"
+    layers[-1]["encoding"]["size"]["value"] = 12
     render_vega_chart(points, spec)
 
 

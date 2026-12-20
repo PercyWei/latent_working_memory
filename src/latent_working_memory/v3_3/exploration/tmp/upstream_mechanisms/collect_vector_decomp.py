@@ -229,10 +229,19 @@ class _MLP:
         self.counts = defaultdict(int)
         self.qmean = _LastHiddenAccumulator()
         self.last = _LastHiddenAccumulator()
+        self.question_energies: list[float] = []
+        self.rank_norm_sums: list[float] = []
+        self.rank_norm_counts: list[int] = []
 
     def _add(self, name, value):
         self.sums[name] += value
         self.counts[name] += 1
+
+    def _extend_ranks(self, size):
+        extra = size - len(self.rank_norm_sums)
+        if extra > 0:
+            self.rank_norm_sums.extend([0.0] * extra)
+            self.rank_norm_counts.extend([0] * extra)
 
     def update(self, mid, out):
         x, y = mid.double(), out.double()
@@ -250,6 +259,12 @@ class _MLP:
             "m_last_delta_energy": delta[-1],
         }
         scalars = dict(zip(values, torch.stack(list(values.values())).tolist(), strict=True))
+        self.question_energies.append(scalars["m_energy"])
+        ranked_norms = torch.sort(norms, descending=True).values.tolist()
+        self._extend_ranks(len(ranked_norms))
+        for rank, norm in enumerate(ranked_norms):
+            self.rank_norm_sums[rank] += norm
+            self.rank_norm_counts[rank] += 1
         avg, last = torch.stack((avg, m[-1])).cpu()
         if scalars["m_energy"] > 0:
             scalars["m_within_q_p_global"] = float(avg.square().sum()) / scalars["m_energy"]
@@ -270,6 +285,9 @@ class _MLP:
         return {
             "sums": dict(self.sums), "counts": dict(self.counts),
             "qmean": self.qmean.state_dict(), "last": self.last.state_dict(),
+            "question_energies": list(self.question_energies),
+            "rank_norm_sums": list(self.rank_norm_sums),
+            "rank_norm_counts": list(self.rank_norm_counts),
         }
 
     def merge_state_(self, state):
@@ -278,6 +296,13 @@ class _MLP:
             self.counts[name] += state["counts"][name]
         self.qmean.merge_state_(state["qmean"])
         self.last.merge_state_(state["last"])
+        self.question_energies.extend(state["question_energies"])
+        self._extend_ranks(len(state["rank_norm_sums"]))
+        for rank, (total, count) in enumerate(
+            zip(state["rank_norm_sums"], state["rank_norm_counts"], strict=True)
+        ):
+            self.rank_norm_sums[rank] += total
+            self.rank_norm_counts[rank] += count
 
     def _avg(self, name):
         return self.sums[name] / self.counts[name] if self.counts.get(name) else None
@@ -289,6 +314,12 @@ class _MLP:
             "m_energy_ratio_vs_text", "delta_energy_diff_vs_text",
         ))
         result.update({name: self._avg(name) for name in self.sums})
+        result["m_question_energies_sorted"] = sorted(self.question_energies, reverse=True)
+        result["m_within_q_ranked_norm_mean"] = [
+            total / count
+            for total, count in zip(self.rank_norm_sums, self.rank_norm_counts, strict=True)
+        ]
+        result["m_within_q_ranked_norm_counts"] = list(self.rank_norm_counts)
         for name in ("qmean", "last"):
             acc = getattr(self, name)
             result[f"m_{name}_pair_cos"] = acc.cosine()

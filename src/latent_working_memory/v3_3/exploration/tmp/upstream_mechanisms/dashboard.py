@@ -631,7 +631,7 @@ def _line_chart(
         ],
     )
     layers = spec["layer"][0]["layer"]
-    layers[-1]["mark"]["point"] = {"size": 14 if phase else 24}
+    layers[-1]["encoding"]["size"]["value"] = 14 if phase else 24
     if phase:
         rule = reference_rule_layer("y", 1)
         rule["data"] = {"values": [{}]}
@@ -640,7 +640,7 @@ def _line_chart(
         for window, color in ((SHALLOW_LAYERS[1:], "#dfaa58"), (RETRIEVAL_LAYERS, "#558dcd")):
             left, right = max(start, window[0]), min(end, window[-1])
             if left <= right:
-                layers.insert(-1, {
+                layers.insert(0, {
                     "data": {"values": [{}]},
                     "mark": {"type": "rect", "color": color, "opacity": 0.12},
                     "encoding": {

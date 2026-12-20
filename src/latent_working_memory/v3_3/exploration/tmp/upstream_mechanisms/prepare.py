@@ -457,11 +457,19 @@ def _load_vector_decomp(path):
         for row in sorted(rows, key=lambda r: r["layer"]):
             index = row["layer"]
             reference = text_layers[index] if control is not None else None
+            mlp = row["ques_mlp"]
+            if (
+                not isinstance(mlp["m_question_energies_sorted"], list)
+                or not isinstance(mlp["m_within_q_ranked_norm_mean"], list)
+                or not isinstance(mlp["m_within_q_ranked_norm_counts"], list)
+                or len(mlp["m_within_q_ranked_norm_mean"]) != len(mlp["m_within_q_ranked_norm_counts"])
+            ):
+                raise ValueError(f"{path}: invalid ques_mlp rank distribution for {name} layer {index}")
             layers.append({
                 "layer": index,
                 **_vector_spaces(row, reference, ("k", "v"), ("p_global", "erank_centered")),
                 "h_norm": {region: row["h_norm"][region] for region in REGIONS},
-                "ques_mlp": row["ques_mlp"],
+                "ques_mlp": mlp,
             })
         groups[name] = {
             "questions": cohort["questions"],
