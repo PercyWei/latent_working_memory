@@ -9,7 +9,6 @@ from latent_working_memory.dashboard_charts import (
     interactive_bar_chart_spec,
     interactive_layer_drilldown_spec,
     interactive_line_chart_spec,
-    interactive_linked_line_grid_spec,
     linked_grid_panel_size,
     measure_container_width,
     render_vega_chart,
@@ -754,57 +753,6 @@ def _mlp_vs_text(layers, settings, ui, limits):
             )
 
 
-def _mlp_cross(layers, settings, ui, limits):
-    st.markdown("**跨题写入一致性**")
-    panels = {"中心化有效秩": "erank_centered", "异题余弦": "pair_cos"}
-    panel_order = tuple(panels)
-    points = []
-    colors, dashes, groups, labels = {}, {}, {}, {}
-    for key, rows in layers.items():
-        label = settings[key]["short_label"]
-        for name, suffix, dash in (("qmean", "题内均值", []), ("last", "末位", [6, 4])):
-            series = f"{label} · {suffix}"
-            values = [
-                {"指标": panel, "序列": series, "层号": row["layer"], "值": value}
-                for panel, metric in panels.items() for row in rows
-                if (value := row[f"m_{name}_{metric}"]) is not None
-            ]
-            if not values:
-                continue
-            points.extend(values)
-            colors[series] = settings[key]["color"]
-            dashes[series] = dash
-            groups.setdefault(label, []).append(series)
-            labels[series] = suffix
-    if not points:
-        st.info("当前筛选下没有该指标的有效数据。")
-        return
-    width = measure_container_width("vd-mlp-cross-grid")
-    panel_width, panel_height = linked_grid_panel_size(width, columns=len(panel_order))
-    lo, hi = limits
-    x = ui.layer_x()
-    x["scale"]["domain"] = [lo - 0.5, hi + 0.5]
-    y = {"field": "值", "type": "quantitative", "title": None, "scale": {"zero": False}}
-    spec = interactive_linked_line_grid_spec(
-        x=x, y=y, colors=colors, panel_field="指标", panel_order=panel_order, series_field="序列",
-        dashes=dashes, legend_groups=list(groups.values()), legend_group_titles=list(groups),
-        legend_display_labels=labels, columns=len(panel_order), panel_width=panel_width, panel_height=panel_height,
-        tooltip=[
-            {"field": "指标"}, {"field": "序列"}, {"field": "层号"},
-            {"field": "值", "type": "quantitative", "format": ".4g"},
-        ],
-        description="横轴为层号，左图为跨题中心化有效秩、右图为异题余弦（layers[i].ques_mlp.m_qmean_* / m_last_*）",
-    )
-    spec["background"] = "transparent"
-    render_vega_chart(points, spec, width="content")
-    ui.caption(
-        "实线取每题问题区平均 MLP 写入向量，虚线取每题末位写入向量；左图扣除跨题均值后计算协方差有效秩，"
-        "右图对不同题的非零向量两两计算方向余弦后取平均。左右两图共用交互图例并按层号联动高亮。",
-        "左图越高，跨题差异分布在越多正交方向上；骤降至接近 1 说明方差被单一方向主导。"
-        "结合右图可区分两类成因：左图跌向 1 且右图接近 1 为全题锁死同一方向，左图跌向 1 但右图骤降为少数极端题的大模长脉冲主导协方差。",
-    )
-
-
 def _mlp(entries, settings, ui):
     layers = {
         key: [{"layer": row["layer"], **row["ques_mlp"]} for row in entry["layers"]]
@@ -825,8 +773,6 @@ def _mlp(entries, settings, ui):
         _mlp_strength(scoped, settings, ui, limits=(lo, hi))
     with st.container(border=True):
         _mlp_vs_text(scoped, settings, ui, limits=(lo, hi))
-    with st.container(border=True):
-        _mlp_cross(scoped, settings, ui, limits=(lo, hi))
 
     with st.expander("单层 MLP 写入明细表", expanded=False):
         indices = sorted({row["layer"] for rows in layers.values() for row in rows})
@@ -879,7 +825,7 @@ def render_vector_mlp(group, settings, ui):
     _render_section(
         group, settings, ui, _mlp, "问题区 MLP 写入分解",
         caption="本节在 D=all、di=orig 下拆解问题区 MLP 对 H 的写入向量，依次从写入强度与分布、"
-                "相对 di=text 的幅度与方向偏离、跨题写入一致性三个维度刻画异常脉冲（默认展示全层，可通过下方滑块调整层号范围）。",
+                "相对 di=text 的幅度与方向偏离两个维度刻画异常脉冲（默认展示全层，可通过下方滑块调整层号范围）。",
         suffix="",
     )
 
