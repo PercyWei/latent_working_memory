@@ -42,7 +42,7 @@ from .modules import (
 )
 from .training.coverage import coverage_qa_loss
 from .training.online_gain import online_qa_loss
-from .training.samples import ntp_span_indices
+from .training.samples import ntp_layout
 
 
 @dataclass
@@ -264,6 +264,16 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
     def _embed(self, ids):
         return self.decoder.embed_tokens(self._ids(ids))
 
+    def _embed_blocks(self, blocks):
+        """同一编码批次的 token 一次查表，按原块长拆分后再作包装、填充。"""
+        ids = list(chain.from_iterable(blocks))
+        return self._embed(ids).split(list(map(len, blocks)))
+
+    def _fine_units(self, blocks):
+        # ContextMemory 的原文块已是 CPU Tensor，直接拼接，避免逐个 token 转回 Python。
+        embedded = self._embed(torch.cat(blocks)).split(list(map(len, blocks)))
+        return [self.m4.fine(block) for block in embedded]
+
     def _activation_budget(self):
         if self.training and torch.is_grad_enabled() and self.config.training.continuous_gain:
             limit = 40_000 if self.config.stage == "stage_c" else 80_000
@@ -307,7 +317,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             width = max(width, 64)
         with nullcontext() if encoder_trainable else torch.no_grad():
             if encoding.mask_type == "chunk_contextualized":
-                raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
+                raw = self._embed_blocks([c.token_ids for c in chunks[: indices[-1] + 1]])
                 encoded = contextualized_encode(
                     self.decoder, raw, indices, gist, use_ckpt,
                     step_context=partial(self._adapter_scope, "encoder"),
@@ -319,7 +329,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             selected = [chunks[j] for j in indices]
             result = []
             for start in range(0, len(selected), width):
-                inputs = [self._embed(c.token_ids) for c in selected[start : start + width]]
+                inputs = self._embed_blocks([c.token_ids for c in selected[start : start + width]])
                 if gist is not None:
                     inputs = [torch.cat((x, gist.to(x.dtype))) for x in inputs]
                 padded = pad_sequence(inputs, batch_first=True)
@@ -392,8 +402,8 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
                 for j in range(len(chunks))
             ]
             slots = [
-                torch.cat((self._embed(label), c)) if label else c
-                for c, label in zip(slots, labels, strict=True)
+                torch.cat((label, c)) if len(label) else c
+                for c, label in zip(slots, self._embed_blocks(labels), strict=True)
             ]
         units = [self.m4.coarse(c) for c in slots]
         use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
@@ -439,7 +449,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             raise ValueError("expanded chunk index out of range")
         missing = [j for j in indices if j not in memory.expanded_kv]
         if missing:
-            raw = [self.m4.fine(self._embed(memory.token_ids[j])) for j in missing]
+            raw = self._fine_units([memory.token_ids[j] for j in missing])
             use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
             fine_kv = prefill_units(
                 self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
@@ -554,6 +564,13 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             and (not expansion.min_ecr or self._ecr(memory, expanded | {j}) >= expansion.min_ecr)
         )
 
+    def _teacher_step(self, memory, expanded, candidates):
+        """按原证据顺序选首个允许展开的块，返回与自主展开相同的索引元组。"""
+        for j in candidates:
+            if self._permitted(memory, expanded, j):
+                return (j,)
+        return ()
+
     def _round_expand_cap(self, num_chunks: int) -> int:
         expansion = self.config.model.expansion
         cap = expansion.max_expand_per_round
@@ -565,13 +582,14 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
     def _select(self, memory, expanded, scores):
         expansion = self.config.model.expansion
         round_cap = self._round_expand_cap(len(memory.token_ids))
-        probs = scores.detach().softmax(0)
+        probs, order = scores.detach().softmax(0).sort(descending=True, stable=True)
         selected, mass = set(), 0.0
-        for j in probs.argsort(descending=True, stable=True).tolist():
+        # 分别批量取回索引和概率，保留原顺序和 Python 浮点累加精度。
+        for j, prob in zip(order.tolist(), probs.tolist(), strict=True):
             if not self._permitted(memory, expanded | selected, j):
                 continue
             selected.add(j)
-            mass += float(probs[j])
+            mass += prob
             if mass >= expansion.cum_prob_threshold or len(selected) >= round_cap:
                 break
         return tuple(sorted(selected))
@@ -777,10 +795,8 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             for j in sorted(expanded) if j not in memory.expanded_kv
         )
         while batch := list(islice(missing, 32)):
-            ids = [m.token_ids[j] for m, j in batch]
-            embedded = self._embed(torch.cat(ids)).split(list(map(len, ids)))
             caches = prefill_units(
-                self.decoder, [self.m4.fine(block) for block in embedded],
+                self.decoder, self._fine_units([m.token_ids[j] for m, j in batch]),
                 [self.m4.fine_drop_prefix] * len(batch),
             )
             for (memory, j), cache in zip(batch, caches, strict=True):
@@ -1073,9 +1089,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         if sample["kind"] == "ae":
             return len(sample["answer_ids"])
         if sample["kind"] == "ntp":
-            chunks = sample["chunks"]
-            _, raw_spans = ntp_span_indices(chunks, sample["spans"])
-            return sum(len(c.token_ids) for start, end in raw_spans for c in chunks[start:end])
+            return ntp_layout(sample).token_count
         raise ValueError("stage 0 requires ntp or ae")
 
     def _stage0_inputs(self, sample, coarse, expanded=()):
@@ -1106,11 +1120,11 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         if sample["kind"] == "ntp":
             if sample.get("system_ids"):
                 raise ValueError("Stage 0 interleaved NTP does not accept system_ids")
-            compressed, raw_spans = ntp_span_indices(chunks, sample["spans"])
-            if len(coarse) != len(compressed):
+            layout = ntp_layout(sample)
+            if len(coarse) != len(layout.compressed):
                 raise ValueError("coarse length does not match compressed Stage 0 spans")
             offset = 0
-            for (comp_len, _), (raw_start, raw_end) in zip(sample["spans"], raw_spans, strict=True):
+            for (comp_len, _), (raw_start, raw_end) in zip(sample["spans"], layout.raw_spans, strict=True):
                 append_coarse_span(coarse[offset : offset + comp_len])
                 offset += comp_len
                 raw = [token for chunk in chunks[raw_start:raw_end] for token in chunk.token_ids]
@@ -1138,7 +1152,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         chunks = sample["chunks"]
         if self.stage0_token_count(sample) < 1:
             raise ValueError("stage 0 requires supervised tokens")
-        indices = ntp_span_indices(chunks, sample["spans"])[0] if sample["kind"] == "ntp" else None
+        indices = ntp_layout(sample).compressed if sample["kind"] == "ntp" else None
         if coarse is None:
             coarse = self.encode_chunks(chunks, indices)
         if coarse.shape != (
@@ -1245,17 +1259,15 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         prefix = self._question(sample["question_ids"])
         expanded, logits, labels = set(), [], []
         scripted = sample.get("actions")
+        evidence = sample.get("evidence", ())
         max_rounds = self.config.model.expansion.max_rounds
         if scripted is not None and (not scripted or len(scripted) > max_rounds):
             raise ValueError("explicit trajectory must fit the round budget")
         for r in range(max_rounds):
-            remaining = [
-                j for j in sample.get("evidence", ()) if self._permitted(memory, expanded, j)
-            ]
             if scripted is not None:
                 text = scripted[r]
-            elif remaining and r + 1 < max_rounds:
-                text = f"<expand>{remaining[0] + 1}</expand>"
+            elif r + 1 < max_rounds and (step := self._teacher_step(memory, expanded, evidence)):
+                text = f"<expand>{step[0] + 1}</expand>"
             else:
                 answer = self.tokenizer.decode(sample["answer_ids"], skip_special_tokens=True)
                 text = f"<answer>{answer}</answer>"

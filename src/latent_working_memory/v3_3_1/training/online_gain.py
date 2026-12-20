@@ -16,11 +16,11 @@ def _prefill_teacher_evidence(model, memory, evidence, first):
     order = [first]
     planned = {first}
     while len(order) < limit:
-        j = next((j for j in evidence if model._permitted(memory, planned, j)), None)
-        if j is None:
+        added = model._teacher_step(memory, planned, evidence)
+        if not added:
             break
-        order.append(j)
-        planned.add(j)
+        order.extend(added)
+        planned.update(added)
     if len(order) > 1:
         model._prefill_expanded(memory, order)
 
@@ -58,7 +58,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
             if sample.get("self_expand") or (p_self and random.random() < p_self):
                 added = model._select(memory, expanded, scores)
             else:
-                added = [j for j in remaining if model._permitted(memory, expanded, j)][:1]
+                added = model._teacher_step(memory, expanded, remaining)
 
         # 两版共享同一条硬轨迹。中间轮的质量不回传，R0 和终轮复用答案 NLL。
         supervised = t == 0 or not added

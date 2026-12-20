@@ -3,7 +3,7 @@
 import torch.distributed as dist
 from verl.utils.seqlen_balancing import greedy_partition
 
-from .samples import ntp_span_indices
+from .samples import ntp_layout
 
 
 def sample_work(model, sample) -> int:
@@ -20,8 +20,8 @@ def sample_work(model, sample) -> int:
     enc = cfg.model.encoding
     compute = cfg.compute
     gist = enc.num_coarse_tokens if enc.pooling_type == "gist" else 0
-    is_ntp = sample["kind"] == "ntp"
-    comp_indices = ntp_span_indices(chunks, sample["spans"])[0] if is_ntp else range(len(chunks))
+    layout = ntp_layout(sample) if sample["kind"] == "ntp" else None
+    comp_indices = layout.compressed if layout else range(len(chunks))
     enc_chunks = [chunks[i] for i in comp_indices]
     if enc.mask_type == "chunk_contextualized" and enc_chunks:
         enc_tokens = sum(len(c.token_ids) for c in chunks[: comp_indices[-1] + 1]) + len(enc_chunks) * gist
@@ -29,8 +29,8 @@ def sample_work(model, sample) -> int:
         enc_tokens = len(enc_chunks) * (max((len(c.token_ids) for c in enc_chunks), default=0) + gist)
     wrap_mem = 2 * int(cfg.model.wrapping.wrap_memory)
     dec_tokens = len(enc_chunks) * cfg.model.coarse_unit_tokens
-    if is_ntp:
-        dec_tokens += len(sample["spans"]) * wrap_mem + model.stage0_token_count(sample)
+    if layout:
+        dec_tokens += len(layout.raw_spans) * wrap_mem + layout.token_count
     else:
         dec_tokens += (
             wrap_mem * bool(enc_chunks) + len(sample.get("system_ids", ()))

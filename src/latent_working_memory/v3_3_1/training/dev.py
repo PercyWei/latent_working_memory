@@ -14,7 +14,7 @@ from ..scoring import score_answer
 from .continuous_gain import gain_diagnostics
 from .data import context_cap, load_pools
 from .samples import (
-    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_span_indices, pack_qa,
+    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_layout, pack_qa,
     reconstruction_sample,
 )
 
@@ -215,7 +215,7 @@ def validate(model, completed_steps, pools=None):
                         sample_rng = random.Random(cfg.seed + i)
                         ae = reconstruction_sample(chunks, tok, sample_rng)
                         ntp = interleaved_lm_sample(chunks, sample_rng)
-                        comp_indices, _ = ntp_span_indices(chunks, ntp["spans"])
+                        comp_indices = ntp_layout(ntp).compressed
                         start = next(j for j, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
                         # 独立重构的首块在 contextualized 模式下没有文档前缀。
                         ae_coarse = (

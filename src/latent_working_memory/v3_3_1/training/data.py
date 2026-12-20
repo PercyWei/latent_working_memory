@@ -11,11 +11,10 @@ from pathlib import Path
 import random
 
 from ..config import MULTIHOP_SOURCES, QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
-from ..model import MemoryCoupledLatentLoopModel
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
-    continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, pack_qa, qa_length_orders,
-    reconstruction_sample,
+    continuation_sample, draw_reconstruction, instruct_ids, interleaved_lm_sample, lm_chunks,
+    ntp_layout, pack_qa, pack_reconstruction, qa_length_orders,
 )
 
 
@@ -483,14 +482,16 @@ class MixedSampleCursor:
         objective = cfg.training.objective
         if stage == "stage0":
             chunks = lm_chunks(self._take("lm"), tok, cfg, cap)
-            sample = reconstruction_sample(chunks, tok, rng)
-            count = len(sample["answer_ids"])
+            segment, prompt = draw_reconstruction(chunks, rng)
+            count = sum(len(c.token_ids) for c in segment) + int(tok.eos_token_id is not None)
             # 每次分配后保证 AE 占累计监督 token 的比例不超过设定值。
             if (self.tokens["ae"] + count) > (1 - objective.ntp_token_share) * (
                 self.tokens.total() + count
             ):
                 sample = interleaved_lm_sample(chunks, rng)
-                count = MemoryCoupledLatentLoopModel.stage0_token_count(sample)
+                count = ntp_layout(sample).token_count
+            else:
+                sample = pack_reconstruction(tok, segment, prompt)
             self.tokens[sample["kind"]] += count
             return sample
         if kind == "general_instruct":

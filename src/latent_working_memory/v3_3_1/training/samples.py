@@ -6,6 +6,7 @@ from itertools import combinations
 import math
 import random
 import re
+from typing import NamedTuple
 
 from ..chunking import Chunk, chunk_text
 from ..preparation.records import paragraph_text
@@ -384,20 +385,29 @@ def lm_chunks(row, tokenizer, config, cap):
     return result
 
 
-def reconstruction_sample(chunks, tokenizer, rng):
+def draw_reconstruction(chunks, rng):
+    """先确定重构片段与提示。即使随后改用 NTP，也保留相同的随机数消耗。"""
     n = rng.randint(1, min(2, len(chunks)))
     start = rng.randrange(len(chunks) - n + 1)
-    segment = chunks[start : start + n]
+    return chunks[start : start + n], rng.choice(AE_PROMPTS)
+
+
+def pack_reconstruction(tokenizer, segment, prompt):
     answer = [token for c in segment for token in c.token_ids]
     if tokenizer.eos_token_id is not None:
         answer.append(tokenizer.eos_token_id)
-    prompt = rng.choice(AE_PROMPTS)
     return {
         "kind": "ae",
         "chunks": segment,
         **memory_prompt(tokenizer, prompt),
         "answer_ids": answer,
     }
+
+
+def reconstruction_sample(chunks, tokenizer, rng):
+    """验证和独立评估每篇文档都要重构，按与训练相同的顺序抽样。"""
+    segment, prompt = draw_reconstruction(chunks, rng)
+    return pack_reconstruction(tokenizer, segment, prompt)
 
 
 def _split_positive(total, parts, rng):
@@ -416,6 +426,22 @@ def interleaved_lm_sample(chunks, rng):
     comp_runs = _split_positive(comp_total, pairs, rng)
     raw_runs = _split_positive(m - comp_total, pairs, rng)
     return {"kind": "ntp", "chunks": chunks, "spans": tuple(zip(comp_runs, raw_runs, strict=True))}
+
+
+class NTPLayout(NamedTuple):
+    compressed: tuple[int, ...]
+    raw_spans: tuple[tuple[int, int], ...]
+    token_count: int
+
+
+def ntp_layout(sample):
+    """NTP 样本构造后分块和跨度固定，采样、分卡、前向和评估共用一次解析。"""
+    if "_ntp_layout" not in sample:
+        chunks = sample["chunks"]
+        compressed, raw_spans = ntp_span_indices(chunks, sample["spans"])
+        count = sum(len(chunks[i].token_ids) for start, end in raw_spans for i in range(start, end))
+        sample["_ntp_layout"] = NTPLayout(compressed, raw_spans, count)
+    return sample["_ntp_layout"]
 
 
 def ntp_span_indices(chunks, spans):

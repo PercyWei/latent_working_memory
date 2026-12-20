@@ -92,7 +92,7 @@ def coverage_qa_loss(
         if self_expand or (p_self and random.random() < p_self):
             added = model._select(decision, expanded, scores)
         else:
-            added = [j for j in remaining if model._permitted(decision, expanded, j)][:1]
+            added = model._teacher_step(decision, expanded, remaining)
         if not added:
             break
         if use_pool and (

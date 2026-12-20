@@ -12,7 +12,7 @@ from transformers import DynamicCache
 from ..attention import forward_decoder_layers
 from ..losses import chunked_cross_entropy, coarse_effective_rank, inter_chunk_cosine_similarity
 from ..scoring import score_answer
-from ..training.samples import interleaved_lm_sample, lm_chunks, ntp_span_indices, reconstruction_sample
+from ..training.samples import interleaved_lm_sample, lm_chunks, ntp_layout, reconstruction_sample
 
 
 def loss_metrics(ntp_loss, ntp_raw_loss, ntp_no_ctx_loss, ae_loss, ntp_share):
@@ -44,8 +44,9 @@ def _intra_chunk_cosine(coarse):
 
 def _ntp_losses(model, sample, coarse, tokenizer, ntp_tokens):
     chunks = sample["chunks"]
-    comp_indices, raw_spans = ntp_span_indices(chunks, sample["spans"])
-    x, labels = model._stage0_inputs(sample, coarse[list(comp_indices)])
+    layout = ntp_layout(sample)
+    raw_spans = layout.raw_spans
+    x, labels = model._stage0_inputs(sample, coarse[list(layout.compressed)])
     target = labels[1:]
     valid = target != -100
     h = forward_decoder_layers(model.decoder, x[None, :-1])

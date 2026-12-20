@@ -301,7 +301,9 @@ def test_select_respects_optional_total_cap_and_round_ratio():
     for num_chunks, expected in ((5, 1), (6, 2), (25, 3)):
         sample = tiny_sample(num_chunks)
         memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
-        assert len(model._select(memory, set(), torch.zeros(num_chunks))) == expected
+        assert model._select(memory, set(), torch.zeros(num_chunks)) == tuple(range(expected))
+        assert model._teacher_step(memory, {0}, (0, 2, 1)) == (2,)
+        assert model._teacher_step(memory, {0, 1}, (1, 0)) == ()
 
 
 @pytest.mark.parametrize("m2_type", ("mean_pool", "gist"))
