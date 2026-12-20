@@ -136,7 +136,8 @@ def train(
         print(
             f"[train] stage={config.stage} run={plan_dir.parent.name} pooling={enc.pooling_type} "
             f"m={enc.num_coarse_tokens} world={world_size} eff_batch={eff_batch} "
-            f"use_liger={config.compute.use_liger} "
+            f"use_liger_rmsnorm={config.compute.use_liger_rmsnorm} "
+            f"use_liger_swiglu={config.compute.use_liger_swiglu} "
             f"steps={loop.total_steps} end_step={end_step} out={output_dir}",
             flush=True,
         )

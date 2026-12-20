@@ -58,7 +58,8 @@
     "gradient_checkpointing": true,
     "encode_batch_size": 32,
     "max_cached_expanded": 12,
-    "use_liger": false
+    "use_liger_rmsnorm": false,
+    "use_liger_swiglu": false
   },
   "training": {
     "run": {

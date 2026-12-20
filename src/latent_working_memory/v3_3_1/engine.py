@@ -51,13 +51,14 @@ class TrainingEngine(BaseEngine):
         self.model = model
         model.place_on_device(self.device)
         self.config = model.config
-        if self.config.compute.use_liger:
+        compute = self.config.compute
+        if compute.use_liger_rmsnorm or compute.use_liger_swiglu:
             if self.device.type != "cuda":
-                raise ValueError("compute.use_liger requires CUDA training")
+                raise ValueError("Liger kernels require CUDA training")
             # Liger 导入时注册 Triton autotuner，须在本进程绑定对应 GPU 后再加载。
             from .training.kernels import enable_liger  # noqa: PLC0415
 
-            enable_liger(model.decoder)
+            enable_liger(model.decoder, compute)
         self.completed_steps = 0
         self.cursor_state = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0

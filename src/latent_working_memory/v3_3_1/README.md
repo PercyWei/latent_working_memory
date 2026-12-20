@@ -43,11 +43,14 @@
 | `stage`、`seed`、`model_name_or_path` | 阶段、随机种子与本地基座路径。模板用 `~/` 表示当前用户的主目录，加载时展开。 |
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
 | `compute` | 权重精度、attention 实现、逐层梯度检查点、编码批大小和展开 KV 缓存容量。`compute.gradient_checkpointing` 设为 `true` 时两端均启用，设为 `false` 时两端均关闭，设为 `"encoder"` 或 `"decoder"` 时只启用对应端。Stage 0 模板使用 `"encoder"`。 |
-| `compute.use_liger` | 默认 `false`。在 CUDA 训练中为当前 Qwen3 实例启用 [Liger RMSNorm 和 SwiGLU](training/kernels.py)。RMSNorm 覆盖层输入、注意力后、Q/K 和最终归一化，沿用各层 epsilon，反传不覆写上游梯度。SwiGLU 复用现有 LoRA 投影。验证与独立评估使用原生算子。 |
+| `compute.use_liger_rmsnorm` | 默认 `false`。启用 [Liger RMSNorm](training/kernels.py)，覆盖层输入、注意力后、Q/K 和最终归一化，沿用各层 epsilon，反传不覆写上游梯度。 |
+| `compute.use_liger_swiglu` | 默认 `false`。启用 [Liger SwiGLU](training/kernels.py)，复用现有 LoRA 投影。Stage C 仅支持 `dense` 和 `dense_hard`，分项梯度诊断需关闭此项。 |
 | `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证数据路径与阶段的上下文预算。启动前填写本地数据路径。 |
 | `training.objective`、`training.loop` | 阶段目标、混合比例、训练步数、梯度累积与保存频率。 |
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |
 | `training.dev`、`training.swanlab` | Stage A 至 C 的验证生成长度，以及实验跟踪。Stage 0 只验证 LM，省略 `training.dev`。 |
+
+两个 Liger 开关可以独立启用或同时启用，仅作用于当前 Qwen3 实例的 CUDA 训练。验证与独立评估使用原生算子。
 
 Stage 0 按 `model.wrapping.wrap_coarse` 和 `wrap_memory` 启用 M4 的粗块和记忆标记，`wrap_fine`、`num_sink_tokens` 和 `model.lora.decoder` 均为 `null`。Stage A 起配置这三个字段，并按需创建细块标记和 `ephemeral sink`。Block Attention 中，已包裹块的起始标记兼作局部 sink，未包裹块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。模板默认使用 `wrap_coarse=false` 和 `wrap_memory=true`，Stage A 起默认使用 `wrap_fine=true` 和 `num_sink_tokens=1`。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
 

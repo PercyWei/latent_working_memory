@@ -27,7 +27,10 @@ def main(argv=None):
     parser.add_argument("--run-id")
     parser.add_argument("--init-checkpoint")
     parser.add_argument(
-        "--use-liger", action="store_true", help="新训练在 CUDA 上启用 Liger RMSNorm 和 SwiGLU",
+        "--use-liger-rmsnorm", action="store_true", help="新训练在 CUDA 上启用 Liger RMSNorm",
+    )
+    parser.add_argument(
+        "--use-liger-swiglu", action="store_true", help="新训练在 CUDA 上启用 Liger SwiGLU",
     )
     parser.add_argument("--swanlab-group")
     parser.add_argument("--swanlab-tag", action="append", default=[])
@@ -39,7 +42,8 @@ def main(argv=None):
         parser.error("--resume and --checkpoint must be used together")
     if args.resume and (
         args.config
-        or args.use_liger
+        or args.use_liger_rmsnorm
+        or args.use_liger_swiglu
         or args.init_checkpoint
         or args.run_id
         or args.swanlab_group is not None
@@ -64,8 +68,11 @@ def main(argv=None):
         run_dir = checkpoint.parents[3]
     else:
         config = load_config(args.config or "configs/v3_3_1/stage0.json")
-        if args.use_liger:
-            config = replace(config, compute=replace(config.compute, use_liger=True))
+        compute = replace(
+            config.compute,
+            use_liger_rmsnorm=config.compute.use_liger_rmsnorm or args.use_liger_rmsnorm,
+            use_liger_swiglu=config.compute.use_liger_swiglu or args.use_liger_swiglu,
+        )
         run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
         variant = "_continuous-gain" if config.training.continuous_gain else ""
@@ -87,7 +94,9 @@ def main(argv=None):
                 group=args.swanlab_group if args.swanlab_group is not None else swanlab.group,
                 tags=tuple(dict.fromkeys((*swanlab.tags, *args.swanlab_tag))),
             )
-        config = replace(config, training=replace(config.training, run=run, swanlab=swanlab))
+        config = replace(
+            config, compute=compute, training=replace(config.training, run=run, swanlab=swanlab),
+        )
         run_dir = Path(run.output_root).expanduser().resolve() / run_id
     plan = run_dir / "plan"
     output = run_dir / "train"

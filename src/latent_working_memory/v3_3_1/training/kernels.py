@@ -21,12 +21,12 @@ def _swiglu(self, x):
     return self.down_proj(liger_swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
-def enable_liger(decoder):
-    """覆盖逐层读取与基座原生前向共用的 RMSNorm（含 Q/K）和 MLP。"""
-    if decoder.config.hidden_act != "silu":
+def enable_liger(decoder, compute):
+    """只替换配置选中的 RMSNorm（含 Q/K）或 MLP 中的 SwiGLU。"""
+    if compute.use_liger_swiglu and decoder.config.hidden_act != "silu":
         raise ValueError("Liger SwiGLU requires a SiLU backbone")
     for module in decoder.modules():
-        if isinstance(module, Qwen3RMSNorm):
+        if compute.use_liger_rmsnorm and isinstance(module, Qwen3RMSNorm):
             module.forward = MethodType(_rms_norm, module)
-        elif isinstance(module, Qwen3MLP):
+        elif compute.use_liger_swiglu and isinstance(module, Qwen3MLP):
             module.forward = MethodType(_swiglu, module)
