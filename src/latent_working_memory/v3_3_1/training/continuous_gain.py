@@ -24,7 +24,7 @@ def can_expand_after_coverage(model, memory, expanded, t):
 
 @torch.no_grad()
 def gain_diagnostics(trajectories, capacity, max_rounds, device):
-    """跨 rank 合并真实轨迹后统计分位数。虚拟终点仅用于训练，单独计数。"""
+    """各 rank 参与轨迹收集，仅由记录结果的 rank 0 计算多成本统计。"""
     # 每行存放类型、长度、收齐时的停机判断（-1 表示无监督）及实际各轮质量。
     local = torch.full((capacity, 3 + max_rounds), -1.0, device=device)
     for i, (kind, length, quality, covered_stop) in enumerate(trajectories):
@@ -36,6 +36,8 @@ def gain_diagnostics(trajectories, capacity, max_rounds, device):
     if dist.is_initialized() and dist.get_world_size() > 1:
         gathered = local.new_empty((len(local) * dist.get_world_size(), local.size(1)))
         dist.all_gather_into_tensor(gathered, local)
+        if dist.get_rank() != 0:
+            return {}
         local = gathered
     rows = local.cpu()
     rows = rows[rows[:, 0] >= 0]

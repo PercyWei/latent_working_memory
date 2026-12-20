@@ -240,7 +240,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         return {k: p for k, p in self.named_parameters() if id(p) in method}
 
     def trainable_state_dict(self):
-        return {k: p.detach().cpu().clone() for k, p in self._method_parameters().items()}
+        return {k: p.detach().to("cpu", copy=True) for k, p in self._method_parameters().items()}
 
     @torch.no_grad()
     def load_trainable_state_dict(self, state, allowed_missing_keys=()):
@@ -585,10 +585,10 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         }
 
     def _generate(self, view, prefix, max_new_tokens, action=False) -> list[int]:
-        return self._generate_with_scores(view, prefix, max_new_tokens, action)[0]
+        return self._generate_with_scores(view, prefix, max_new_tokens, action, score=False)[0]
 
     def _generate_with_scores(
-        self, view, prefix, max_new_tokens, action=False
+        self, view, prefix, max_new_tokens, action=False, score=True,
     ) -> tuple[list[int], list[float], list[float]]:
         self._activate("decoder")
         if torch.is_grad_enabled():
@@ -601,7 +601,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         ctx_len = rotated_kv[0][0].size(2) if rotated_kv else 0
         return self._greedy_decode_batch(
             [prefix], max_new_tokens, self._stop_token_ids(), cache, [ctx_len],
-            score=True, action=action,
+            score=score, action=action,
         )[0]
 
     def _pad_prompts(self, prompts, ctx_lens):
@@ -962,11 +962,14 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             raise ValueError(
                 "implicit reading requires ordinary memory and a positive token budget"
             )
-        prefix, z = self._question(question_ids), None
+        first = self._decision(memory, set(), self._question(question_ids), None)
+        return self._read_from_decision(memory, first, max_new_tokens)
+
+    def _read_from_decision(self, memory, first, max_new_tokens):
+        prefix, z, scores, halt = first
         expanded, trace = set(), []
         expansion = self.config.model.expansion
         for r in range(expansion.max_rounds):
-            prefix, z, scores, halt = self._decision(memory, expanded, prefix, z)
             if (
                 halt.sigmoid() >= expansion.halt_threshold
                 or r + 1 == expansion.max_rounds
@@ -978,6 +981,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
                 break
             trace.append(added)
             expanded.update(added)
+            prefix, z, scores, halt = self._decision(memory, expanded, prefix, z)
         ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens)
         return {"token_ids": ids, "expansions": tuple(trace), "ecr": self._ecr(memory, expanded)}
 
@@ -990,12 +994,15 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             raise ValueError(
                 "explicit reading requires numbered memory and a positive token budget"
             )
-        expanded, trace = set(), []
         prefix = self._question(question_ids)
+        ids = self._generate(self._view(memory, set()), prefix, max_new_tokens, action=True)
+        return self._read_from_action(memory, prefix, ids, max_new_tokens)
+
+    def _read_from_action(self, memory, prefix, ids, max_new_tokens):
+        expanded, trace = set(), []
         answer, status = None, "round_limit"
-        max_rounds = expansion.max_rounds
+        max_rounds = self.config.model.expansion.max_rounds
         for r in range(max_rounds):
-            ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
             action = _ACTION.fullmatch(self.tokenizer.decode(ids, skip_special_tokens=False))
             if action is None:
                 status = "invalid_action"
@@ -1012,6 +1019,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             expanded.add(j)
             trace.append((j,))
             prefix = torch.cat((prefix, self._embed(ids)))
+            ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
         return {
             "answer": answer,
             "status": status,

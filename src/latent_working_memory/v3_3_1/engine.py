@@ -44,12 +44,16 @@ def _balanced_shard(shards, rank, sample_work):
 
 class TrainingEngine(BaseEngine):
     def __init__(self, model, device=None):
-        self.device = initialize_device(device or next(model.parameters()).device)
+        # 模型构造时已绑定 CUDA，单独使用 CPU 引擎时仍需初始化进程组。
+        self.device = model.device
+        if device is not None or self.device.type == "cpu":
+            self.device = initialize_device(device or self.device)
+        if self.device != model.device:
+            model.place_on_device(self.device)
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         self.model = model
-        model.place_on_device(self.device)
         self.config = model.config
         compute = self.config.compute
         if compute.use_liger_rmsnorm or compute.use_liger_swiglu:
@@ -71,7 +75,9 @@ class TrainingEngine(BaseEngine):
         self._configure_optimizer()
 
     def _configure_optimizer(self, stage0_phase=None):
-        self.model.configure_stage(stage0_phase)
+        # 初始冻结范围由模型设置，只有 Stage 0 切换阶段时才需要重新配置。
+        if stage0_phase is not None:
+            self.model.configure_stage(stage0_phase)
         training = self.config.training
         opt = training.optimizer
         steps = training.loop.total_steps
@@ -135,12 +141,14 @@ class TrainingEngine(BaseEngine):
     @contextmanager
     def _model_mode(self, training):
         previous = self.model.training
-        self.model.train(training)
+        if previous != training:
+            self.model.train(training)
         try:
             with torch.set_grad_enabled(training):
                 yield
         finally:
-            self.model.train(previous)
+            if self.model.training != previous:
+                self.model.train(previous)
 
     def train_mode(self, **kwargs):
         return self._model_mode(True)
@@ -159,7 +167,8 @@ class TrainingEngine(BaseEngine):
 
     def backward_stage_c(self, sample, metrics=None):
         """累积单样本梯度，按全局样本数归一化由 optimizer_step 完成。"""
-        self.model.train()
+        if not self.model.training:
+            self.model.train()
         kind = sample["kind"]
         objective = self.config.training.objective
         if objective.attribution_control == "c3_single_step_q" and (

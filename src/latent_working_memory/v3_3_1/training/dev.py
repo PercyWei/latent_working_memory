@@ -25,16 +25,17 @@ def _write_metrics(coarse, add):
         add("write/inter_chunk_cos", inter_chunk_cosine_similarity(coarse))
 
 
-def _route_metrics(model, memory, sample, ordered, add):
+def _route_metrics(model, memory, sample, first, ordered, add):
     # 教师展开先前真值跳，分别测量首跳与读后桥接能力，避免 M9 提前停机删去难跳。
-    prefix, z = model._question(sample["question_ids"]), None
+    prefix, z, scores, _ = first
     expanded = set()
     hops = sample["evidence_hops"]
     for hop, target in enumerate(hops[: model.config.model.expansion.max_rounds]):
         remaining = set(target) - expanded
         if not remaining:
             continue
-        prefix, z, scores, _ = model._decision(memory, expanded, prefix, z)
+        if expanded:
+            prefix, z, scores, _ = model._decision(memory, expanded, prefix, z)
         top = scores.argsort(descending=True, stable=True)[: min(4, len(scores) - len(expanded))]
         positives = remaining if ordered else set(sample["evidence"]) - expanded
         hit = len(positives.intersection(top.tolist())) / len(positives)
@@ -53,16 +54,13 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     coarse = model.encode_chunks(chunks)
     _write_metrics(coarse, add)
     memory = model.prefill_memory(chunks, sample["system_ids"], coarse=coarse, explicit=explicit)
-    question = sample["question_ids"]
-    prefix = model._question(question)
+    prefix = model._question(sample["question_ids"])
     references = [row["answer"], *row.get("answer_aliases", [])]
-    view = model._view(memory, set())
+    direct = model._generate(model._view(memory, set()), prefix, max_new_tokens, action=explicit)
     if explicit:
-        direct = model._generate(view, prefix, max_new_tokens, action=True)
         action = _ACTION.fullmatch(tok.decode(direct, skip_special_tokens=False))
         coarse_text = action[2] if action else None
     else:
-        direct = model._generate(view, prefix, max_new_tokens)
         coarse_text = tok.decode(direct, skip_special_tokens=True)
     coarse_f1, coarse_em = score_answer(coarse_text, references) if coarse_text is not None else (0.0, 0)
     add("read/zero_expand_coarse_acc", coarse_em)
@@ -70,11 +68,13 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
         add("read/zero_expand_f1", coarse_f1)
 
     if stage in {"stage_b", "stage_c"}:
-        _route_metrics(model, memory, sample, bool(row.get("hop_order")), add)
-        result = model.read_loop(memory, question, max_new_tokens=max_new_tokens)
+        # 教师探针与自主展开只共享尚未展开任何块的首轮决策。
+        first = model._decision(memory, set(), prefix, None)
+        _route_metrics(model, memory, sample, first, bool(row.get("hop_order")), add)
+        result = model._read_from_decision(memory, first, max_new_tokens)
         prediction = tok.decode(result["token_ids"], skip_special_tokens=True)
     elif explicit:
-        result = model.explicit_read_loop(memory, question, max_new_tokens=max_new_tokens)
+        result = model._read_from_action(memory, prefix, direct, max_new_tokens)
         prediction = result["answer"]
     else:
         expanded = set(sample["evidence"]) if stage == "stage_a" else set()
@@ -107,7 +107,7 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
     add("dev/em", em)
     add("dev/f1", f1)
-    return coarse, memory
+    return memory
 
 
 @torch.no_grad()
@@ -136,6 +136,7 @@ def validate(model, completed_steps, pools=None):
         totals[key][1] += weight
 
     def add_qa(key, value, weight=1):
+        value = float(value)
         add(key, value, weight)
         if not cfg.training.continuous_gain or key not in {
             "dev/em", "dev/f1", "read/ecr", "halt/avg_rounds", "halt/r0_rate", "halt/r0_quality",
@@ -157,7 +158,7 @@ def validate(model, completed_steps, pools=None):
                     qa_type = "singlehop" if name == "qa_singlehop" else "multihop"
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
                     is_no_expand = i in pool.no_expand_indices
-                    _, memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
+                    memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
                     if cfg.training.online_gain:
                         # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
                         sample["self_expand"] = True
@@ -258,20 +259,24 @@ def validate(model, completed_steps, pools=None):
     elif error is not None:
         raise error
 
-    result = {name: total / count for name, (total, count) in totals.items()}
+    result = {}
+    grouped = defaultdict(dict)
+    for name, (total, count) in totals.items():
+        if name.startswith("qa_group/"):
+            if rank == 0:
+                _, group, metric = name.split("/")
+                grouped[group][metric] = total / count
+        else:
+            result[name] = total / count
     if cfg.training.continuous_gain:
         capacity = sum(len(p.offsets) for k, p in pools.items() if k in ("qa", "qa_singlehop"))
         if capacity:
             diagnostics = gain_diagnostics(
                 trajectories, capacity, cfg.model.expansion.max_rounds, model.device,
             )
-            grouped = defaultdict(dict)
-            for key in list(result):
-                if key.startswith("qa_group/"):
-                    _, group, metric = key.split("/")
-                    grouped[group][metric] = result.pop(key)
-            diagnostics["by_group"] = dict(grouped)
-            result["gain_diagnostics"] = diagnostics
+            if rank == 0:
+                diagnostics["by_group"] = dict(grouped)
+                result["gain_diagnostics"] = diagnostics
     if "ntp" in result:
         ntp_share = cfg.training.objective.ntp_token_share
         result["dev/loss"] = ntp_share * result.pop("ntp") + (1 - ntp_share) * result.pop("ae")

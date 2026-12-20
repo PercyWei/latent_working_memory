@@ -147,7 +147,7 @@ def train(
     )
     cursor = MixedSampleCursor(config, tokenizer)
     model = MemoryCoupledLatentLoopModel(config, tokenizer=tokenizer, device=device)
-    engine = TrainingEngine(model, device)
+    engine = TrainingEngine(model)
     set_seed((config.seed + engine.rank) % 2**32)
     if resume:
         engine.load_checkpoint(checkpoint, resume=True)
@@ -226,7 +226,6 @@ def train(
             writer_metrics = None
             if writer_grad_every is not None and step % writer_grad_every == 0:
                 writer_metrics = writer_gradients(engine, writer_samples)
-            values = {f"train/{name}": value for name, value in scalars.items()}
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             resources = torch.tensor(
@@ -241,25 +240,19 @@ def train(
             )
             if engine.world_size > 1:
                 dist.all_reduce(resources, op=dist.ReduceOp.MAX)
-            step_s = resources[0].item()
-            values["resources/step_seconds"] = step_s
-            mem_gib = resources[1].item() if device.type == "cuda" else None
-            if mem_gib is not None:
-                values["resources/peak_memory_gib"] = mem_gib
-            step_time_total += step_s
-            avg_step = step_time_total / (step - start_step)
-            rem_steps = end_step - step
-            rem_devs = (
-                sum(
-                    1
-                    for s in range(step + 1, end_step + 1)
-                    if s % loop.dev_every == 0 or s == end_step
-                )
-                if cursor.dev_pools
-                else 0
-            )
-            eta = avg_step * rem_steps + (dev_time_total / dev_runs * rem_devs if dev_runs else 0.0)
             if is_primary:
+                step_s, mem_gib = resources.tolist()
+                values = {f"train/{name}": value for name, value in scalars.items()}
+                values["resources/step_seconds"] = step_s
+                if device.type == "cuda":
+                    values["resources/peak_memory_gib"] = mem_gib
+                step_time_total += step_s
+                rem_steps = end_step - step
+                eta = step_time_total / (step - start_step) * rem_steps
+                if dev_runs and rem_steps:
+                    # 本段最后一步必定验证，整除 dev_every 时只计一次。
+                    rem_devs = (end_step - 1) // loop.dev_every - step // loop.dev_every + 1
+                    eta += dev_time_total / dev_runs * rem_devs
                 if config.stage == "stage0" and prev_phase == 1 and scalars.get("stage0_phase") == 2:
                     print(
                         f"[train] stage0 phase 1 -> 2 (unfroze encoder LoRA, "
@@ -274,7 +267,7 @@ def train(
                     for key, label in (("ntp_loss", "ntp"), ("ae_loss", "ae"))
                     if key in scalars
                 )
-                mem_part = f" mem={mem_gib:.2f}GiB" if mem_gib is not None else ""
+                mem_part = f" mem={mem_gib:.2f}GiB" if device.type == "cuda" else ""
                 print(
                     f"[train] step {step}/{loop.total_steps} ({100 * step / loop.total_steps:.1f}%)"
                     f"{phase_part} loss={scalars['loss']:.5f}{split_part} step={step_s:.1f}s{mem_part} "
@@ -294,11 +287,11 @@ def train(
                 dev_metrics = validate(model, step, cursor.dev_pools)
                 if "gain_diagnostics" in dev_metrics:
                     diagnostics["dev"] = dev_metrics.pop("gain_diagnostics")
-                dev_elapsed = time.perf_counter() - dev_started
-                values.update(dev_metrics)
-                dev_time_total += dev_elapsed
-                dev_runs += 1
                 if is_primary:
+                    dev_elapsed = time.perf_counter() - dev_started
+                    values.update(dev_metrics)
+                    dev_time_total += dev_elapsed
+                    dev_runs += 1
                     summary_parts = [
                         f"{label}={dev_metrics[key]:.4f}"
                         for key, label in (
@@ -321,7 +314,7 @@ def train(
                     record(step, values, writer_metrics, diagnostics)
             if final or step % loop.save_every == 0:
                 ckpt_started = time.perf_counter()
-                checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict())
+                checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict() if is_primary else None)
                 if is_primary:
                     print(
                         f"[ckpt] step {step}/{loop.total_steps} saved={checkpoint} "
