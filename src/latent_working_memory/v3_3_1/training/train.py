@@ -126,6 +126,7 @@ def _initialize(config, output_dir, device, checkpoint, end_step, stack):
         if engine.cursor_state is None or engine.cursor_state["step"] != engine.completed_steps:
             raise ValueError("checkpoint cursor does not match completed optimizer steps")
         cursor.load_state_dict(engine.cursor_state)
+        engine.cursor_state = None
     elif inherited is not None:
         engine.load_checkpoint(checkpoint_file(inherited), resume=False)
     if is_primary:

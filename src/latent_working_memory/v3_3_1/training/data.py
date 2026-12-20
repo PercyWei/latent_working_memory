@@ -68,11 +68,13 @@ class MixedSampleCursor:
         self.offsets[name] += 1
         return index
 
-    def _take(self, name):
-        pool = self.train_pools[
-            "qa" if name in {"no_expand", "need_expand"} else ("instruct" if name == "instruct_ctx" else name)
-        ]
-        return pool[self._take_index(name)]
+    def _take(self, name, materialize=True):
+        # 各卡同步推进游标和洗牌随机流，只在负责该样本的卡上读取原始行。
+        index = self._take_index(name)
+        if not materialize:
+            return None
+        pool = self.train_pools["instruct" if name == "instruct_ctx" else name]
+        return pool[index]
 
     def qa_counts(self):
         """已取主 QA 的全局样本数。直接从可恢复的分组游标读取，不计正则。"""
@@ -100,16 +102,15 @@ class MixedSampleCursor:
         if cfg.stage == "stage0":
             return sampling.sample_stage0(self, cap)
         if kind == "general_instruct":
-            row = self._take("instruct")
+            row = self._take("instruct", materialize)
             return {"kind": kind, **instruct_ids(row, tok)} if materialize else None
         if not cfg.training.online_gain:
             return sampling.sample_coverage(self, kind, cap, materialize)
         if kind != "zero_expand_reg":
             return sampling.sample_online_qa(self, materialize)
-        index = self._take_index("lm")
+        row = self._take("lm", materialize)
         if not materialize:
             return None
-        row = self.train_pools["lm"][index]
         return continuation_sample(lm_chunks(row, tok, cfg, min(cap, 8192)), tok)
 
     def next_step(self, world_size=1, rank: int | None = None):

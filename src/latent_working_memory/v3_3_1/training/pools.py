@@ -93,6 +93,8 @@ class SamplePool:
         self.groups = {} if online_config else {"no_expand": [], "need_expand": []}
         self.contextual = []
         self.views = []
+        self.multihop = bytearray()
+        index_hops = name == "qa" and not dev and not multi_length and online_config is None
         if multi_length and not gain_path:
             raise ValueError(f"multi-length QA requires a gain sidecar for {self.path}")
         digest = blake2b(digest_size=16)
@@ -150,6 +152,9 @@ class SamplePool:
                     continue
                 offset = stream.tell() - len(line)
                 source = self._record_source(row, name, dev, stratify)
+                if index_hops:
+                    # 单长度 QA 用多跳题序号控制证据分散，其他卡只需知道是否推进序号。
+                    self.multihop.append(len(set(row.get("supporting_indices", ()))) > 1)
                 contextual = name == "instruct" and bool((row.get("context") or "").strip())
                 for group, view in views:
                     if mixed:

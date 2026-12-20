@@ -179,7 +179,7 @@ def sample_coverage(cursor, kind, cap, materialize):
         has_no_expand = "no_expand" in cursor.order
         has_zero_qa = has_instruct_ctx or has_no_expand
         if "lm" in cursor.order and (not has_zero_qa or rng.random() < 0.5):
-            row = cursor._take("lm")
+            row = cursor._take("lm", materialize)
             if materialize:
                 sample = continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
                 if stage == "stage_c":
@@ -187,7 +187,7 @@ def sample_coverage(cursor, kind, cap, materialize):
                 return sample
             return None
         if has_instruct_ctx and (not has_no_expand or rng.random() < 0.5):
-            row = cursor._take("instruct_ctx")
+            row = cursor._take("instruct_ctx", materialize)
             if materialize:
                 return compressed_instruct_sample(row, tok, cfg, cap)
             return None
@@ -233,25 +233,29 @@ def _sample_qa(cursor, kind, cap, materialize):
     # 当前轮剩余部分和一次完整重排覆盖组内每个样本，允许超窗证据递延到下一档课程。
     size = len(cursor.order[group])
     defer = stage == "stage_a" and cap < cfg.training.data.length_curriculum[-1]
+    pool = cursor.train_pools["qa"]
     for _ in range(2 * size - cursor.offsets[group]):
-        row = cursor._take(group)
+        index = cursor._take_index(group)
         sample_seed = rng.getrandbits(63)
+        # 短窗口课程需要所有卡判定同一题是否递延，其余情况只读本卡样本。
+        if not materialize and not defer:
+            break
+        row = pool[index]
         try:
             if materialize:
                 sample = pack_qa(row, tok, cfg, cap, cursor.multihop_index, sample_seed)
-            elif defer:
-                if row["supporting_indices"]:
-                    _supporting_lengths(row, tok, cap)
-                else:
-                    # 无支撑标注时，至少一个完整段落能否放入决定是否递延。
-                    _select_qa_paragraphs(row, tok, cap, sample_seed + cursor.multihop_index)
+            elif row["supporting_indices"]:
+                _supporting_lengths(row, tok, cap)
+            else:
+                # 无支撑标注时，至少一个完整段落能否放入决定是否递延。
+                _select_qa_paragraphs(row, tok, cap, sample_seed + cursor.multihop_index)
             break
         except ContextBudgetError:
             if not defer:
                 raise
     else:
         raise ValueError(f"no eligible {group} QA sample fits the {cap}-token curriculum")
-    cursor.multihop_index += len(set(row["supporting_indices"])) > 1
+    cursor.multihop_index += pool.multihop[index]
     if not materialize:
         return None
     sample["kind"] = kind
