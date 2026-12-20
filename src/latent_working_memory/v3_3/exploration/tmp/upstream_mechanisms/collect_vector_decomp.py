@@ -30,7 +30,6 @@ from ...exp7p_unified_xray_probe.probe import (
     L0HiddenAccumulator,
     PREFIX_REGIONS,
     _KeyEnergy,
-    _LastHiddenAccumulator,
     _advance,
     distractor_phase_indices,
     mean_cosine,
@@ -219,6 +218,60 @@ class _Slots:
             ref = ref.cpu()
             result["per_slot_cos_vs_text_mean"] = exposed([cosine(x, ref) for x in means])
         return result
+
+
+class _LastHiddenAccumulator:
+    """在 CPU 上以 FP64 保存非零末位隐态，合并后计算异题余弦和中心化有效秩。"""
+
+    def __init__(self):
+        self.vectors = []
+        self.zero_count = 0
+
+    @property
+    def count(self):
+        return len(self.vectors)
+
+    def update(self, vector):
+        norm = vector.norm()
+        if norm:
+            self.vectors.append(vector.detach().to("cpu", torch.float64).clone())
+        else:
+            self.zero_count += 1
+
+    def state_dict(self):
+        return {
+            "vectors": torch.stack(self.vectors) if self.vectors else None,
+            "zero_count": self.zero_count,
+        }
+
+    def merge_state_(self, state):
+        if state["vectors"] is not None:
+            self.vectors.extend(state["vectors"].to("cpu", torch.float64).clone().unbind(0))
+        self.zero_count += state["zero_count"]
+
+    def cosine(self):
+        n = self.count
+        if n < 2:
+            return None
+        x = torch.stack(self.vectors)
+        u = x / x.norm(dim=-1, keepdim=True)
+        s = u.sum(dim=0)
+        # 单位向量和的平方模扣除自配对，即所有有序异题对的余弦之和。
+        return float(((s.square().sum() - n) / (n * (n - 1))).clamp(-1, 1))
+
+    def erank_centered(self):
+        n = self.count
+        if n < 2:
+            return None
+        x = torch.stack(self.vectors)
+        centered = x - x.mean(dim=0, keepdim=True)
+        scale = float(x.square().sum() / n)
+        eigenvalues = torch.linalg.svdvals(centered).square() / n
+        total = float(eigenvalues.sum())
+        if total <= scale * 1e-12:
+            return None
+        probs = eigenvalues / total
+        return float((-torch.special.xlogy(probs, probs).sum()).exp())
 
 
 class _MLP:

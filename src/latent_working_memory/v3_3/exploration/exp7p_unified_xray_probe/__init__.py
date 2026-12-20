@@ -1,4 +1,4 @@
-"""LongMemEval 四区统一探针与末层异题诊断。"""
+"""LongMemEval 上游表示机理统一探针。"""
 
 from .. import experiment_artifact_root
 

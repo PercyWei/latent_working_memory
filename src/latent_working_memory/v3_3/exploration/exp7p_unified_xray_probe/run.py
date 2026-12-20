@@ -1,4 +1,4 @@
-"""逐题采集 LongMemEval 统一诊断指标，并用对侧折的干扰 K/V 均值离线回填。"""
+"""逐题采集 LongMemEval 上游表示机理，用对侧折的 L0 干扰 K 均值离线回填。"""
 
 import argparse
 from dataclasses import replace
@@ -28,7 +28,6 @@ from ..exp3_soft_token_geometry.run import _session_hash
 from ..runtime import (
     backend_info,
     context_metadata,
-    intervals,
     longmemeval_assembler,
     resolve_devices,
     save_state,
@@ -50,8 +49,9 @@ def _with_all_geometry(geometry):
     enriched = {}
     for name, groups in geometry.items():
         merged = GeometryAccumulator(None, None)
-        for acc in groups.values():
-            merged.merge_state_(acc.state_dict())
+        for cohort in ("answerable", "guard"):
+            if cohort in groups:
+                merged.merge_state_(groups[cohort].state_dict())
         enriched[name] = {"all": merged, **groups}
     return enriched
 
@@ -85,14 +85,12 @@ def run(args):
         answerable_ids, guard_ids, {qid: set(row.values()) for qid, row in hashes.items()},
     )
     fold_by_id = {qid: fold for fold, ids in enumerate(folds) for qid in ids}
-    levels = [level if level == "all" else int(level) for level in args.levels]
     conditions = {
-        (d, variant): f"{args.source}_d{d}_{variant}"
-        for d in levels for variant in diagnostic_variants(settings, d)
+        variant: f"{args.source}_dall_{variant}" for variant in diagnostic_variants(settings, "all")
     }
     metadata = {
-        name: {**settings, "distractors": d, "variant": variant}
-        for (d, variant), name in conditions.items()
+        name: {**settings, "distractors": "all", "variant": variant}
+        for variant, name in conditions.items()
     }
     directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
     directory.mkdir(parents=True, exist_ok=False)
@@ -117,10 +115,9 @@ def run(args):
         "checkpoint": str(args.checkpoint) if args.checkpoint is not None else None,
         "lclm_mode": settings.get("lclm_mode", "compressed"),
         "enc_window": settings.get("enc_window"),
-        "ratio": args.ratio, "chunk_size": args.chunk_size, "settings": settings,
-        "conditions": [(d, variant, name) for (d, variant), name in conditions.items()],
-        "metadata": metadata, "questions": questions, "cohorts": cohorts, "fold_by_id": fold_by_id,
-        "overlap": plan["overlap_hashes"], "hashes": hashes, "levels": levels,
+        "ratio": args.ratio, "chunk_size": args.chunk_size, "source": args.source,
+        "conditions": conditions, "questions": questions, "cohorts": cohorts, "fold_by_id": fold_by_id,
+        "overlap": plan["overlap_hashes"], "hashes": hashes,
     }
     parallel = len(devices) >= 2 and len(question_ids) >= 2
     if parallel:
@@ -146,18 +143,14 @@ def run(args):
         records, oos, geometry = _scan_shard(backend, question_ids, assemble, job, started)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        means = {name: [acc.means() for acc in pair] for name, pair in oos.items()}
-        _write_records(directory, backend.decoder, records, means, args.chunk_size)
+        means = [acc.mean() for acc in oos]
+        _write_records(directory, backend.decoder, records, conditions["full"], means, args.chunk_size)
         print("汇总词表基线与分题群几何", flush=True)
         weight = backend.decoder.get_input_embeddings().weight
         baseline, vocab = vocab_baseline(weight, backend.vocab_size)
         summary_device = backend.decoder.device
-    text_by_name = {
-        conditions[(d, "full")]: conditions[(d, "text")]
-        for d, variant in conditions
-        if variant == "full" and (d, "text") in conditions
-    }
     enriched = _with_all_geometry(geometry)
+    text_name = conditions.get("text")
     write_json(directory / "geometry.json", {
         "vocab_baseline": baseline,
         "conditions": {
@@ -165,7 +158,7 @@ def run(args):
                 cohort: acc.summary(
                     vocab,
                     text_reference=(
-                        enriched[ref][cohort] if (ref := text_by_name.get(name)) else None
+                        enriched[text_name][cohort] if name == conditions["full"] and text_name else None
                     ),
                     device=summary_device,
                 )
@@ -189,25 +182,22 @@ def run(args):
 def _scan_shard(backend, question_ids, assemble, job, started, device=None):
     decoder = backend.decoder
     embed = decoder.get_input_embeddings()
-    settings, metadata, levels = job["settings"], job["metadata"], job["levels"]
-    conditions = {(d, variant): name for d, variant, name in job["conditions"]}
+    conditions = job["conditions"]
+    full_name, text_name = conditions["full"], conditions.get("text")
     fold_by_id, cohorts = job["fold_by_id"], job["cohorts"]
     hashes, overlap = job["hashes"], set(job["overlap"])
     label = f"GPU {device} | " if device is not None else ""
 
-    # D=0 始终先行，每题的基准隐态只保留到该题结束。
-    run_levels = [0, *(d for d in levels if d != 0)]
-    geometry = {name: {} for name in metadata}
-    records = {name: [] for name in metadata}
-    oos = {name: [OOSAccumulator(), OOSAccumulator()]
-           for (d, _), name in conditions.items() if d == "all"}
+    geometry = {name: {} for name in conditions.values()}
+    records = {name: [] for name in conditions.values()}
+    oos = [OOSAccumulator(), OOSAccumulator()]
 
     def scan(qid):
         fold, cohort = fold_by_id[qid], cohorts[qid]
         core = set(job["questions"][qid]["core"])
         blocks = {}
-        baseline_in = baseline_mid = None
-        for d in run_levels:
+        # 先跑 D=0，仅复用同题的各层基准隐态和已编码会话。
+        for d in (0, "all"):
             item, order = assemble(qid, d)
             texts = {
                 idx: format_history(replace(item, sessions=(session,)))
@@ -216,42 +206,55 @@ def _scan_shard(backend, question_ids, assemble, job, started, device=None):
             history = backend.encode(texts, order, core, blocks, job["ratio"])
             history = replace(history, slots=history.slots.to(embed.weight))
             prefix, suffix, regions = backend.prepare(history, format_question(item), 0)
-            spans = assign_disjoint_session_spans(history, order, core, regions)
-            kind, period, phase = distractor_phase_indices(history, spans, regions)
-            excluded = [idx for idx in order if d == "all" and idx not in core
-                        and hashes[qid][str(idx)] in overlap]
-            region_tokens = {key: sum(b - a for a, b in spans_r)
-                             for key, spans_r in regions.items()}
-            session_spans = {idx: intervals(span.positions) for idx, span in spans.items()}
-            for variant in diagnostic_variants(settings, d):
-                name = conditions.get((d, variant))
-                if name is not None and cohort not in geometry[name]:
-                    geometry[name][cohort] = GeometryAccumulator(kind, period)
-                if variant == "text":
-                    prefix, _, _ = prepare_session_aligned_text_control(
-                        history, texts, order, core, backend.tokenizer, backend.special_ids,
-                        embed, prefix[:regions["sink_or_system"][0][1]], suffix, spans,
-                        vocab_size=backend.vocab_size if job["method"] == "lclm" else None,
-                    )
+            if d == 0:
                 with backend.read_mode():
-                    result = analyze_single_step(
-                        decoder, prefix, suffix, regions, spans, baseline_in, baseline_mid,
-                        accumulator=geometry[name][cohort] if name is not None else None,
-                        oos_accumulator=oos[name][fold] if d == "all" else None,
-                        excluded_sessions=excluded, chunk_size=job["chunk_size"], phase_by_pos=phase,
+                    baseline = analyze_single_step(
+                        decoder, prefix, suffix, regions, {}, chunk_size=job["chunk_size"],
                     )
-                if d == 0:
-                    baseline_in, baseline_mid = result["baseline_in"], result["baseline_mid"]
-                if name is not None:
-                    row = {
-                        "question_id": qid, "cohort": cohort, "fold": fold,
-                        "session_order": order, "session_spans": session_spans,
-                        "core_sessions": [idx for idx in order if idx in core],
-                        "oos_excluded_sessions": excluded,
-                        "context": context_metadata(history, variant, region_tokens),
-                        "regions": regions, "region_tokens": region_tokens, "layers": result["layers"],
-                    }
-                    records[name].append((row, result["oos_cache"]))
+        del blocks
+
+        spans = assign_disjoint_session_spans(history, order, core, regions)
+        kind, period, phase = distractor_phase_indices(history, spans, regions)
+        excluded = [idx for idx in order if idx not in core and hashes[qid][str(idx)] in overlap]
+        region_tokens = {key: sum(b - a for a, b in ranges) for key, ranges in regions.items()}
+        if cohort not in geometry[full_name]:
+            geometry[full_name][cohort] = GeometryAccumulator(kind, period)
+            if text_name:
+                geometry[text_name][cohort] = GeometryAccumulator()
+        full = geometry[full_name][cohort]
+        full.check_phase(kind, period)
+
+        def collect(variant, inputs, excluded_sessions, **kwargs):
+            name = conditions[variant]
+            with backend.read_mode():
+                result = analyze_single_step(
+                    decoder, *inputs, spans, **baseline, accumulator=geometry[name][cohort],
+                    excluded_sessions=excluded_sessions, chunk_size=job["chunk_size"], **kwargs,
+                )
+            q_last = result.pop("l0_q_last")
+            writes = result.pop("mlp_writes")
+            row = {
+                "question_id": qid, "cohort": cohort, "fold": fold,
+                "oos_excluded_sessions": excluded_sessions,
+                "context": context_metadata(history, variant, region_tokens),
+                "regions": regions, "region_tokens": region_tokens, **result,
+            }
+            records[name].append((row, q_last))
+            return writes
+
+        mlp_writes = collect(
+            "full", (prefix, suffix, regions), excluded, oos_accumulator=oos[fold],
+            phase_by_pos=phase, capture_mlp_writes=text_name is not None,
+        )
+        if text_name:
+            control = prepare_session_aligned_text_control(
+                history, texts, order, core, backend.tokenizer, backend.special_ids,
+                embed, prefix[:regions["sink_or_system"][0][1]], suffix, spans,
+                vocab_size=backend.vocab_size if job["method"] == "lclm" else None,
+            )
+            del prefix
+            collect("text", control, [], paired_full=(full, mlp_writes))
+            del mlp_writes
 
     for n, qid in enumerate(question_ids, 1):
         scan(qid)
@@ -259,13 +262,13 @@ def _scan_shard(backend, question_ids, assemble, job, started, device=None):
     return records, oos, geometry
 
 
-def _write_records(directory, decoder, records, means, chunk_size, rank=None):
+def _write_records(directory, decoder, records, full_name, means, chunk_size, rank=None):
     for name, entries in records.items():
-        if name in means:
+        if name == full_name:
             if rank is None:
                 print(f"离线回填 {name} | {len(entries)} 题", flush=True)
-            for row, cache in entries:
-                backfill_oos(decoder, row, cache, means[name][1 - row["fold"]], chunk_size=chunk_size)
+            for row, q_last in entries:
+                backfill_oos(decoder, row, q_last, means[1 - row["fold"]], chunk_size=chunk_size)
         path = (directory / name / "records.jsonl" if rank is None
                 else directory / f"records_{rank}_{name}.jsonl")
         write_jsonl(path, (row for row, _ in entries))
@@ -281,13 +284,13 @@ def _run_worker(directory, rank):
     shard = job["shards"][rank]
     device = job["active_devices"][rank]
     questions = {qid: job["questions"][qid] for qid in shard}
-    assemble = longmemeval_assembler(job["benchmark_data"], questions, job["settings"]["source"])
+    assemble = longmemeval_assembler(job["benchmark_data"], questions, job["source"])
     backend = load_backend(job["method"], job["model_path"], job["checkpoint"],
                            job["lclm_mode"], job["enc_window"])
     records, oos, geometry = _scan_shard(backend, shard, assemble, job, started, device)
 
     partial = {
-        "oos": {name: [acc.state_dict() for acc in pair] for name, pair in oos.items()},
+        "oos": [acc.state_dict() for acc in oos],
         "geometry": {
             name: {cohort: acc.state_dict() for cohort, acc in groups.items()}
             for name, groups in geometry.items()
@@ -311,7 +314,8 @@ def _run_worker(directory, rank):
             break
         sleep(0.2)
     means = torch.load(means_path, map_location="cpu", weights_only=True)
-    _write_records(shards_dir, backend.decoder, records, means, job["chunk_size"], rank)
+    _write_records(shards_dir, backend.decoder, records, job["conditions"]["full"],
+                   means, job["chunk_size"], rank)
 
 
 def _wait_workers(workers, partials=None):
@@ -340,13 +344,11 @@ def _reduce_partials(partials, plan, shards_dir):
               for path in partials]
     first = states[0]
     plan.update(dtype=first["dtype"], prefix_attention=first["prefix_attention"])
-    oos = {name: [OOSAccumulator(), OOSAccumulator()] for name in first["oos"]}
+    oos = [OOSAccumulator(), OOSAccumulator()]
     for partial in states:
-        for name, pair in partial["oos"].items():
-            for acc, state in zip(oos[name], pair, strict=True):
-                acc.merge_state_(state)
-    means = {name: [acc.means() for acc in pair] for name, pair in oos.items()}
-    save_state(shards_dir / "oos_means.pt", means)
+        for acc, state in zip(oos, partial["oos"], strict=True):
+            acc.merge_state_(state)
+    save_state(shards_dir / "oos_means.pt", [acc.mean() for acc in oos])
 
     geometry = {name: {} for name in first["geometry"]}
     for partial in states:
@@ -418,14 +420,11 @@ def main(argv=None):
     parser = DiagnosticParser(__doc__)
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
-    parser.add_argument("--levels", nargs="+", choices=["0", "8", "all"], default=["0", "all"])
     parser.add_argument("--source", choices=["s", "oracle"], default="s")
     parser.add_argument("--chunk-size", type=int, default=8192)
     parser.add_argument("--max-questions", type=int, help="仅取题池中的前 N 道可答题")
     parser.add_argument("--max-guards", type=int, help="取前 N 道不可答题，默认全部，0 表示不取")
     args = parser.parse_args(argv)
-    if len(set(args.levels)) != len(args.levels):
-        parser.error("--levels must be distinct")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
     if args.max_questions is not None and args.max_questions < 1:

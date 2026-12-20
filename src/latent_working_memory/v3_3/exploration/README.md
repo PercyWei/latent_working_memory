@@ -14,7 +14,7 @@
 | `exp3_soft_token_geometry` | 软上下文压缩几何特征与模态偏置解剖 | 全层解剖 soft token 多阶能量、低秩谱、残差惯性与 2-Fold K/V 静态偏置 | [README](exp3_soft_token_geometry/README.md) | `artifacts/v3-3/exploration/exp3_soft_token_geometry/` |
 | `exp4_causal_intervention` | 软压缩在线因果干预 | 用对侧折静态基干预 L0 输入与逐层 K/V，比较核心和完整软前缀的表征及生成 | [README](exp4_causal_intervention/README.md) | `artifacts/v3-3/exploration/exp4_causal_intervention/` |
 | `exp7_unified_xray_probe` | 软上下文统一诊断 | 分开统计可答题与不可答题，联合分析问题漂移、干扰注意力集中度、槽位相位和跨折 K/V 静态偏置 | [README](exp7_unified_xray_probe/README.md) | `artifacts/v3-3/exploration/exp7_unified_xray_probe/` |
-| `exp7p_unified_xray_probe` | 四区统一探针与末层异题坍缩 | 比较四区 H、K、V/O 几何与注意力分配，分解问题区层内 Attn 和 MLP 放大比，测量末层异题余弦 | [README](exp7p_unified_xray_probe/README.md) | `artifacts/v3-3/exploration/exp7p_unified_xray_probe/` |
+| `exp7p_unified_xray_probe` | 上游表示机理统一探针 | 分析四区 L0 输入、干扰区周期槽位与注意力注入、问题区 Attn / MLP 写入及全层 K/V 几何与文本对齐 | [README](exp7p_unified_xray_probe/README.md) | `artifacts/v3-3/exploration/exp7p_unified_xray_probe/` |
 
 ## 共用模块
 

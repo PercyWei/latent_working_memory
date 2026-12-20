@@ -1,106 +1,104 @@
-# 20261216_exp7p_四区统一探针与末层异题坍缩
+# 20261216_exp7p_上游表示机理统一探针
 
 创建时间：20261216 16:38:51 Asia/Shanghai
 
-最后修订时间：20261217 21:28:35 Asia/Shanghai
+最后修订时间：20261220 23:54:48 Asia/Shanghai
 
-exp7p 在 LongMemEval 的同一批题上做单步前向，观察干扰会话如何改变问题表征和末位注意力。采集、汇总、看板都使用本实验的产物，无需生成回答或运行行为评测。
-
-相对 [exp7](../exp7_unified_xray_probe/README.md)，exp7p 将残差流隐态 H、键 K、值 V 与投影输出 O 的统计扩展到系统区、证据区、干扰区和问题区。在问题区，逐层比较层输入、注意力（Attn）写入和前馈网络（MLP）写入相对同题 D=0 的方向与模长，并追踪不同题目的末位 H 从各层输入到最终输出的相似度。
+exp7p 对 LongMemEval 做单步前向，追踪干扰会话从入口表示、注意力注入到问题区写入的变化，并比较各层键（K）和值（V）的几何与方向。实验按系统区 `sys`、证据区 `ev`、干扰区 `di` 和问题区 `ques` 统计，无需生成回答。
 
 ## 运行
 
-从仓库根目录执行。先按[共用说明](../README.md)准备 Oracle、S、对齐文件和可答题池。模型复用各方法的推理环境，使用 BF16、FlashAttention 2，关闭全局 autocast。下面以 LCLM 压缩模式为例。
+从仓库根目录执行。先按[共用说明](../README.md)准备 Oracle、S、对齐文件和题池。以下示例使用 LCLM 的推理环境，按题分配到两张卡。单卡时设 `CUDA_VISIBLE_DEVICES=0`。
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES=0,1 TOKENIZERS_PARALLELISM=false
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 pkg=latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe
 out=artifacts/v3-3/exploration/exp7p_unified_xray_probe
 
 ~/envs/lclm/bin/python -u -m "$pkg.run" \
   --method lclm --checkpoint ~/models/reproductions/lclm/0.6b-4b-LCLM-8x \
-  --source s --levels 0 all --chunk-size 8192 --output-root "$out"
+  --source s --chunk-size 8192 --output-root "$out"
 
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dashboard.sh --input-root "$out"
 ```
 
-- 单卡设 `CUDA_VISIBLE_DEVICES=0`。双卡直接运行同一命令，进程按题轮转分片，主进程合并各卡的几何统计和分折 K/V 均值所需的和与计数。各卡使用全局对侧折均值离线回填，最终按题池顺序写出。
-- 未显式设置 `PYTORCH_CUDA_ALLOC_CONF` 时，`run.py` 默认启用 `expandable_segments:True`，以减少不同长度输入造成的显存碎片。
-- `--source` 可选 `s` 或 `oracle`，分别使用 S 或 Oracle 的核心会话与提问日期，干扰均来自 S。默认从 `data/benchmarks/longmemeval` 读数据。可用 `--pool-checkpoint` 指定共用题池，`--max-questions` 和 `--max-guards` 分别限制可答题和不可答题数。
-- `--levels` 可选干扰会话数 D 为 `0`、`8`、`all` 的任意不重复组合，默认 `0 all`。每题先计算 D=0 基准，只有选中 0 才写出该条件。每条件预填一次前缀，逐层处理问题区。`--chunk-size` 控制预填、逆旋转、分区统计、问题区注意力的 KV 扫描和离线偏置打分的块长。
-- `full` 沿用方法原始输入。非零 D 的压缩条件另测 `text`，将各干扰会话的槽位等长替换为对应正文的普通词嵌入，共用边界优先归入证据区。原生 `--method full_context` 与 LCLM 的 `--lclm-mode full_context` 只测 `full`。ICAE、SDCC、LatentPress 的模型参数见[共用说明](../README.md)。
+`--source s` 或 `--source oracle` 指定核心会话与提问日期的来源，干扰会话均取自 S。跨模型比较可用 `--pool-checkpoint` 复用同一可答题池。`--max-questions` 和 `--max-guards` 分别限制可答题与不可答题数量。模型默认使用 BF16，前缀预填使用 FlashAttention 2，关闭全局 autocast。`--chunk-size` 控制预填、分区统计和注意力打分的块长。
 
-## 符号约定
+每题先计算无干扰基准 `D=0`，仅在内存中保留问题区各层的基准隐态。正式采集使用全部干扰会话（`D=all`），每个条件各做一次前缀预填和问题区前向。
 
-下表中，`x` 为层输入经 `input_layernorm` 归一化后的隐态。区域缩写用于字段名和公式下标。
-
-| 符号 | 含义 |
-|---|---|
-| `H` | 残差流隐态，包括层输入 `H_in`、注意力写入后隐态 `H_mid` 和层输出 `H_out` |
-| `Q` | 注意力 Query（`W_Q x`），末位记作 `Q_T`。exp7p 未单独统计 Q 向量几何 |
-| `K` | 注意力 Key（`W_K x`） |
-| `V` | 注意力 Value（`W_V x`） |
-| `O` | 注意力经 `W_O` 投影后的输出 |
-| `A` | 注意力打分或归一化后的权重分布 |
-| `sys`、`ev`、`di`、`ques` | 依次表示系统区、证据区、干扰区、问题区 |
-| `ctx` | 历史区 |
-| `T` | 问题区末位 token 的位置 |
+| 条件 | 看板标记 | 输入 |
+|---|---|---|
+| `full` | `di=orig` | 保留方法的原始输入。原生 `--method full_context` 和 LCLM 的 `--lclm-mode full_context` 只运行此条件 |
+| `text` | `di=text` | 压缩运行按会话将干扰槽等长替换为对应正文的词嵌入。保留证据与问题，共用边界槽归证据区 |
 
 ## 指标口径
 
-四区的共享标识 `sink_or_system`、`evidence_soft`、`distractor_soft`、`question_suffix` 分别对应 `sys`、`ev`、`di`、`ques`。下表省略四区通用指标的区域前缀，汇总时写作 `di_mass`、`ev_k_pre_rope_erank_centered` 等。
+逐题指标在题内归约，再对有效题等权平均。四区向量几何与平均模长按题群合并所有位置后计算。注意力打分以问题区末位为查询，仅计可见位置。向量几何保留遮蔽位置。未定义的指标记为 `null`。
 
-以问题区末位的 `Q_T` 为查询，滑窗仅限制可见位置。空区或完全遮蔽区的注意力质量和投影模长为 0，未定义的打分和几何量记为 `null`。
+### L0 词表基准与纯向量分解
 
-| 对象 | 指标与计算方式 |
+残差流隐态 H 在首层入口分为原始输入 `raw` 和经过输入 RMSNorm 的 `normed`。仅 `raw` 与等权词表嵌入比较。`norm_ratio_vs_vocab` 为区域平均 L2 模长与词表平均模长之比。`subspace_cos_vs_vocab` 为各自中心化后前 16 个主成分子空间的主夹角余弦均值，维数上限为隐层宽度。任一侧不足两个向量或中心化能量不超过总能量的 `1e-12` 时留空。
+
+两种表示均记录位置数、平均模长和以下分解。令 μ 为区域向量 x 的均值，中心化能量为 E‖x − μ‖²。
+
+| 字段 | 定义 |
 |---|---|
-| H | L0 统计各区 token 数、平均模长、`norm_ratio_vs_vocab` 与中心化主子空间平均主夹角余弦 `subspace_cos_vs_vocab`（前 16 个主夹角余弦均值，无符号 `[0, 1]`，0 表示正交，1 表示重合；因词表为等权均匀采样，读数应横向对比 `full` 与 `text` / `full_context`）。子空间维数取 16 与隐层宽度的较小值，样本不足两个或中心能量不超过原能量的 1e-12 时余弦留空。逐层 `h_cos_vs_l0` 逐位置直接计算当前层输入与 L0 的方向余弦（不去均值，值域 `[-1, 1]`）后取均值。 |
-| K 几何 | 在旋转位置编码（RoPE）之前统计各区均值能量占比 `k_pre_rope_p_global` 和中心协方差谱熵的指数 `k_pre_rope_erank_centered`。Qwen3 在 K 归一化后取值。`di_k_pre_rope_mean_cos_vs_text` 比较同 D 的 full 与 text 干扰区 K 均值方向。 |
-| A | `mass` 为各头分给该区的注意力质量均值。`eff` 为头均 log-sum-exp（LSE）减区域总长度的自然对数。`mean_logit` 只计可见位置。`jensen_gap` 为头均 LSE 减可见长度的自然对数，再减可见平均 logit。`ev_minus_di_eff` 为证据区减干扰区的 eff。 |
-| V/O | `v_r_bias_raw` 在区域全部位置上逐 KV 头计算均值向量模长与平均模长之比，再对头平均。`post_o_norm` 使用全序列归一化的权重对该区 V 加权，拼接各头后经去偏置的 `o_proj` 取 L2 模长。`post_o_norm_all` 先求四区向量和，再与四区向量一同批量投影。 |
+| `p_global` | 均值能量占比 ‖μ‖² / E‖x‖² |
+| `erank_centered` | 中心化协方差特征值归一化后，取其信息熵的指数 |
+| `mean_cos_vs_text` | 原条件与同运行文本对照的区域均值向量余弦 |
+| `r_perp` | 原条件均值中与文本均值正交的分量模长，除以原条件中心化能量的平方根 |
 
-### 干扰区归因
+全层另记各区层输入的平均模长 `h_norm`，以及同题同位置层输入与 L0 原始输入的平均余弦 `<区域>_h_cos_vs_l0`。
 
-D=all 使用双折样本外估计（OOS）。同源题及其 `_abs` 题进入同一折，分题群平衡其余题。拟合时排除与对侧折任一会话内容相同的干扰会话，读出时保留全部位置。full 与 text 分别拟合。对侧折无有效样本时 OOS 项留空。
+### L0 有效打分与逐头注意力占比
 
-- 用对侧折的 RoPE 前 K 均值在各可见位置重新旋转打分，得到 `di_eff_bias_only`、`di_mean_logit_bias_only` 和原 Top-10 位置的偏置分数。`di_v_r_bias_debias_mean` 从本题 V 均值中扣除沿对侧折均值方向的投影，分母沿用原始平均模长。
-- 七项微观指标为 Top-10 质量占比 `di_c10`、有效位置占比 `di_r_eff`、头间集合交并比 `di_top10_head_jaccard`、相对可见均值的偏置和残差增量 `di_top10_bias_lift`、`di_top10_residual_lift`、会话首末位置命中率 `di_top10_session_boundary_rate` 和平均距离 T−j（token）`di_top10_mean_rel_distance`。各头按干扰区质量加权，头对按质量乘积加权。
-- 对有固定周期的槽位，`distractor_phase_lift` 记录各相位的累计注意力质量与可见曝光之比，均匀分布基准为 1。
+- `l0_di_eff` 为干扰区可见位置打分的逐头 log-sum-exp（LSE）均值减去干扰区**总位置数**的自然对数。
+- `l0_di_eff_bias_only` 仅在 `full` 的 L0 做双折样本外估计（OOS）。原题和对应的 `_abs` 题进入同一折。用对侧折的干扰区 K 均值替换本题各可见干扰位置的 K，按原位置施加旋转位置编码（RoPE），再计算有效打分。拟合均值时排除跨折共享会话，回填时保留本题全部可见干扰位置。对侧折无可用位置时留空。
+- `l0_di_head_c10` 仅在 L0 逐题、逐查询头计算。对可见干扰位置的打分做区内 softmax，取打分最高的 10 个位置的概率之和。可见位置有 1–10 个时各头均为 1，无可见位置时记为 `null`。
+- `l0_head_mass` 的两项均按全序列归一化。每题逐头取干扰区的 `lse_di`，合并四区 LSE 得到 `lse_all`，计算干扰区总占比 `di_mass = exp(lse_di − lse_all)` 和干扰区 Top-10 占比 `top10_full = di_mass × l0_di_head_c10`，再逐头对有效题等权平均。干扰区不可见或 `l0_di_head_c10` 为 `null` 的题不参与这两项统计，无有效题时 `l0_head_mass` 为 `null`。
 
-### 问题区 H 动力学与末层坍缩
+看板「L0 干扰区注意力占比」蜂群图用圆点显示各头的两项占比，粗横线表示头间中位数。展开「各设置 32 头注意力占比堆叠明细」可按 Top-10 占比、干扰区总占比或原始头号排序。深色底段表示 Top-10 干扰 token，浅色带框顶段表示其余干扰 token。
 
-问题区的 Attn 和 MLP 写入量分别为 `ΔH_attn = H_mid − H_in` 和 `ΔH_mlp = H_out − H_mid`，均在 FP32 下相减。
+### 干扰区周期槽位 ANOVA 与注意力分布
 
-| 逐层字段 | 逐题定义 |
+对有固定编码周期的 `full` 运行，按周期内的槽位分组，对 L0 两种 H 及逐层 K、V 做方差分析（ANOVA）。每槽的方差贡献为该槽位置占比乘以槽均值与全局均值的平方距离，再除以全区中心化能量。各槽贡献 `per_slot_variance_share` 之和为槽间方差占比 `between_share`。扣除各槽均值后计算 `erank_within_slot`。明细另列槽均值模长、槽内均方根模长及槽均值与原始、文本干扰区均值的余弦。
+
+`phase_attn_share` 按层记录干扰区内部的槽位注意力占比。先按各头分给干扰区的注意力质量加权合并槽位分布，再对有效题等权平均。无可见曝光的槽位留空。
+
+### V/O 注入与问题区写入
+
+`di_v_r_bias_raw` 在每题干扰区的全部位置上逐 KV 头计算 ‖E[V]‖ / E‖V‖，再对头求平均。`di_post_o_norm` 使用末位对全序列归一化的注意力权重汇总干扰区 V，拼接各头并经无偏置输出投影得到 O，取其 L2 模长。
+
+记层输入、注意力后和层输出隐态为 `H_in`、`H_mid`、`H_out`。问题区注意力（Attn）写入为 `H_mid − H_in`，前馈网络（MLP）写入为 `H_out − H_mid`。两者均与同题同层 `D=0` 的对应写入比较，方向取逐位置余弦的均值，模长比取两条件各自的逐位置平均模长之比。
+
+### 问题区 MLP 写入分解
+
+令 m 为 MLP 写入向量。逐位置计算写入能量 ‖m‖²（`m_energy`）和交叉项 2⟨H_mid, m⟩（`cross_term`），两者之和为隐态能量增量 `delta_energy`。
+
+- 跨题按每题平均写入能量降序排列。题内按 token 写入模长降序排列，记录各位次的跨题均值和覆盖题数。看板只画所有题均覆盖的位次。
+- 题内记录均值能量占比、最大与平均模长之比。跨题分别对每题平均写入和末位写入计算均值能量占比，并统计末位写入能量最高的 10 个通道的合计占比。
+- 与 `di=text` 比较时，`m_energy_ratio_vs_text` 为两条件平均写入能量之比。方向余弦按同题同位置计算，分别报告全部位置均值和末位值的跨题平均。
+
+### 全层 K/V 几何与对齐
+
+四区按层统计 RoPE 前的 K（Qwen3 已做 K 归一化）和 V。`p_global` 的分子与分母各自跨头求和后相除，`erank_centered` 逐头计算后对有效头平均。相对 `di=text` 的均值余弦与正交分量比同时保留逐头平均（`mean_cos_vs_text`、`r_perp_head_mean`）和跨头拼接（`mean_cos_vs_text_concat`、`r_perp_concat`）两种口径。
+
+## 产物与三视图
+
+运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`，已有目录拒绝覆盖。条件目录为 `<source>_dall_full` 和可选的 `<source>_dall_text`。
+
+| 运行目录内路径 | 内容 |
 |---|---|
-| `ques_h_norm` | `H_in` 在问题区各位置的平均 L2 模长 |
-| `ques_h_cosine_vs_d0`、`ques_h_norm_ratio_vs_d0` | `H_in` 相对基准的方向余弦、模长比 |
-| `ques_h_attn_delta_cos_vs_d0`、`ques_h_attn_delta_norm_ratio_vs_d0` | `ΔH_attn` 相对基准的方向余弦、模长比 |
-| `ques_h_mlp_delta_cos_vs_d0`、`ques_h_mlp_delta_norm_ratio_vs_d0` | `ΔH_mlp` 相对基准的方向余弦、模长比 |
+| `plan.json`、`done.json` | 运行配置、题群、折分配、重合会话及完成统计 |
+| `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置及逐题的区域、跨折排除会话、L0 逐头 LSE 和 `l0_di_head_c10`、逐层 H 余弦与注入和写入指标 |
+| `geometry.json` | 词表基线以及各条件、题群的 L0 向量分解、周期槽位、逐层 H 模长、K/V 和问题区 MLP 统计 |
 
-相对指标以同题同层 D=0 full 的对应向量为基准。方向余弦按位置对齐，逐位置截到 [−1, 1] 后求平均。模长比为当前条件与基准各自的逐位置平均 L2 模长之比，分母为 0 时留空。D=0 自身的六项相对指标均留空。先逐题计算，再跨题平均。`max_ques_h_norm_ratio` 记录各层平均 `ques_h_norm_ratio_vs_d0` 的最大值及其层号，包含 L0。无有效值或做同题配对差分时留空。
+汇总在 `<output-root>/report/` 生成 `summary.json` 与 `report.md`。`summary.json` 的 `conditions` 按条件和题群聚合逐题指标，其中 `l0_head_mass: {di_mass, top10_full}` 按原始头号保存两组均值。`geometry` 按运行保留几何统计，`incomplete_runs` 列出未完成运行。
 
-对深度为 L 的模型，第 0 至 L−1 层取问题区末位输入 H 经 `input_layernorm` 后的向量，最终输出取末层末位 H 经模型最终 `norm` 后的向量。各层和最终输出分别在 CPU 上以 FP64 直接保存非零向量，合并分片或题群后再计算以下两项指标。两项均排除零向量，有效题数 n 少于 2 时均留空。
+看板直接读取 `summary.json`，`--input-root` 可传实验根目录或该文件。侧边栏默认选择可答题，也可查看不可答题或全部题，按方法多选运行。对照曲线默认用实线表示 `di=orig`、虚线表示 `di=text`。仅选 `full_context` 时显示原条件曲线。
 
-- 异题平均余弦（逐层 `ques_last_ln_h_pair_cos`，最终 `final_last_ln_h_pair_cos`）对所有有效异题对等权平均。记各向量单位化后的和为 s，平均余弦为 (‖s‖² − n) / (n(n − 1))。
-- 中心化有效秩（逐层 `ques_last_ln_h_erank_centered`，最终 `final_last_ln_h_erank_centered`）保留归一化层输出的原始模长，跨题去均值后，将奇异值平方归一化为概率分布。有效秩为该分布的熵的指数，理论上限为 `n − 1`。中心化后的能量不超过原能量的 `1e-12` 时，有效秩留空。
-
-## 产物与看板
-
-运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。已有目录拒绝覆盖。条件目录名为 `<source>_d<D>_<variant>`。
-
-| 路径 | 内容 |
-|---|---|
-| `plan.json`、`done.json` | 配置、题号、题群、折分配与重合会话，完成后的题数、条件数、记录数和耗时 |
-| `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置与逐题记录。区域、会话使用绝对位置的左闭右开区间。四区统计按共享标识嵌套在 `layers[i].regions[name]` 下。各层另存问题区 H 平均模长、层输入与 Attn/MLP 写入的方向余弦和模长比、全序列投影模长。基准隐态和末位向量不写入逐题记录 |
-| `geometry.json` | 词表基线、分条件与题群的 L0 和 K 几何、相位。末位归一化输入 H 的中心化有效秩 `ques_last_ln_h_erank_centered` 与异题余弦 `ques_last_ln_h_pair_cos` 按层号索引。最终归一化输出记录 `final_last_ln_h_erank_centered`、`final_last_ln_h_pair_cos`、有效题对数 `final_hidden_pairs` 与零向量数 `zero_final_hidden_states` |
-| `<output-root>/report/summary.json`、`report/report.md` | 已完成运行的逐层汇总、层切片和同题差值，另列未完成运行 |
-
-`report/summary.json` 在 `geometry[run]` 下原样保留 `geometry.json` 的嵌套结构。`conditions` 和 `paired` 中各题群的逐层结果 `layers` 与层切片 `slices` 使用扁平字段，区域指标统一为 `<区域缩写>_<精确指标>`。例如几何统计中的 `k_pre_rope_mean_cos_vs_text` 在条件汇总中写作 `di_k_pre_rope_mean_cos_vs_text`，`records.jsonl` 中的原始 `cos_to_l0` 在汇总层写作 `<区域缩写>_h_cos_vs_l0`。指标命名与看板短名遵循 [诊断指标命名与看板展示约定](../../../../../notes/v3-3/exploration/20261217_diagnostic_metric_naming_and_dashboard_conventions.md)。
-
-汇总分全部题、可答题、不可答题。逐题指标按有效题等权，L0 和 K 几何合并 token 统计后计算。配对按同一运行和题号计算 D=all 的 `full_minus_text` 与 full 的 `dall_minus_d0`，只有双方均有定义的值参与差分。
-
-看板可传实验根目录或直接传 `report/summary.json`。顶部的「实验摘要」默认折叠，供五个视图共用。视图依次为「残差流（H）」「键（K）与打分偏置」「注意力（A）」「值（V）与输出投影（O）」「同题配对」。四区网格共用图例并联动高亮层号。「问题区 H 演化」中，末位归一化输入 H 的中心化有效秩在左，异题余弦在右。所选范围包含该运行的最后一层且最终输出至少有一项指标有效时，在层号 L 处追加最终归一化输出的有效读数。
+1. **入口表示 · L0 输入 H**　比较四区与词表的模长和子空间，切换原始与归一化输入查看均值、方差及干扰区文本对齐。
+2. **浅层触发 · Attn 注入与 MLP 写入**　联看四区 H 演化、L0 干扰区打分与逐头注意力占比、逐槽位方差与注意力热力图、V/O 注入及问题区写入。单击全层 MLP 能量图可联动查看该层的跨题和题内排序。
+3. **全层演化 · K / V 几何与对齐**　选择向量、区域和层号范围，比较分布几何和文本对齐，可切换逐头平均与跨头拼接。
