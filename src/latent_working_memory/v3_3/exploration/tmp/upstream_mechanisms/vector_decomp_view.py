@@ -170,18 +170,24 @@ def _l0(entries, settings, ui):
 
 
 def _kv(entries, settings, ui):
-    left, right = st.columns(2)
-    proj = left.radio(
-        "投影", ("k", "v"), format_func=_PROJECTIONS.__getitem__, horizontal=True, key="vd_kv_proj",
+    col_proj, col_region, col_range = st.columns([1, 1, 2])
+    proj = col_proj.radio(
+        "向量", ("k", "v"), format_func=_PROJECTIONS.__getitem__, horizontal=True, key="vd_kv_proj",
     )
-    region = right.selectbox(
+    region = col_region.selectbox(
         "区域", REGIONS, index=REGIONS.index(_DI), format_func=REGION_LABELS.__getitem__,
         key="vd_kv_region",
     )
+    last = max((row["layer"] for entry in entries.values() for row in entry["layers"]), default=0)
+    lo, hi = col_range.slider(
+        "层号范围", 0, last, (0, last), format="L%d", key="vd_kv_layer_range",
+    ) if last else (0, 0)
     layers = {}
     for key, entry in entries.items():
         rows = []
         for row in entry["layers"]:
+            if not lo <= row["layer"] <= hi:
+                continue
             text = row[f"{proj}_text"][region] if entry["has_text"] else {}
             rows.append({
                 "layer": row["layer"], **row[proj][region],
@@ -198,7 +204,10 @@ def _kv(entries, settings, ui):
         metrics = {"p_global": "di=orig"}
         if st.checkbox("叠加 di=text（虚线）", key="vd_kv_p_text"):
             metrics["p_global_text"] = "di=text"
-        if ui.layer_chart(layers, settings, f"{title}（{base_path}.p_global）", metrics, zero=True, pct=True):
+        if ui.layer_chart(
+            layers, settings, f"{title}（{base_path}.p_global）", metrics,
+            zero=True, pct=True, limits=(lo, hi), windows=True,
+        ):
             ui.caption(_P_DEF + "分子和分母分别跨头求和后再相除。", _P_READ)
     with right:
         title = f"{region_label} {proj_label} 的中心化有效秩"
@@ -206,27 +215,37 @@ def _kv(entries, settings, ui):
         metrics = {"erank_centered": "di=orig"}
         if st.checkbox("叠加 di=text（虚线）", key="vd_kv_erank_text"):
             metrics["erank_centered_text"] = "di=text"
-        if ui.layer_chart(layers, settings, f"{title}（{base_path}.erank_centered）", metrics):
+        if ui.layer_chart(
+            layers, settings, f"{title}（{base_path}.erank_centered）", metrics,
+            limits=(lo, hi), windows=True,
+        ):
             ui.caption(_RANK_DEF + "逐头计算后对有效头取平均。", _RANK_READ)
 
     paired = {key: rows for key, rows in layers.items() if entries[key]["has_text"]}
     if not paired:
         return
-    concat = st.checkbox("跨头拼接（concat）", key="vd_kv_concat")
+    ctrl_concat, ctrl_log = st.columns(2)
+    concat = ctrl_concat.checkbox("跨头拼接（concat）", key="vd_kv_concat")
+    log = ctrl_log.checkbox("正交偏置信噪比使用对数纵轴", key="vd_kv_rperp_log")
     mode = "先拼接各头的向量再计算。" if concat else "逐头计算后对有效头取平均。"
     left, right = st.columns(2, border=True)
     with left:
-        title = f"{region_label} {proj_label} 均值与 di=text 的余弦相似度"
+        title = f"{region_label} {proj_label} 均值与 di=text 余弦"
         st.markdown(f"**{title}**")
         field = "mean_cos_vs_text_concat" if concat else "mean_cos_vs_text"
-        if ui.layer_chart(paired, settings, f"{title}（{base_path}.{field}）", {field: ""}, reference=0.0):
+        if ui.layer_chart(
+            paired, settings, f"{title}（{base_path}.{field}）", {field: ""},
+            reference=0.0, limits=(lo, hi), windows=True,
+        ):
             ui.caption(_COS_DEF + mode, _COS_READ if concat else _MEAN_COS_READ)
     with right:
         title = f"{region_label} {proj_label} 的正交偏置信噪比"
         st.markdown(f"**{title}**")
         field = "r_perp_concat" if concat else "r_perp_head_mean"
-        log = st.checkbox("对数纵轴", key="vd_kv_rperp_log")
-        if ui.layer_chart(paired, settings, f"{title}（{base_path}.{field}）", {field: ""}, reference=1.0, log=log):
+        if ui.layer_chart(
+            paired, settings, f"{title}（{base_path}.{field}）", {field: ""},
+            reference=1.0, log=log, limits=(lo, hi), windows=True,
+        ):
             ui.caption(
                 _PERP_DEF + mode,
                 _PERP_READ if concat else "虚线为 1。曲线高于虚线表示各头的正交分量与波动尺度之比平均大于 1。",
@@ -832,6 +851,8 @@ def render_vector_mlp(group, settings, ui):
 
 def render_vector_kv(group, settings, ui):
     _render_section(
-        group, settings, ui, _kv, "全层 K / V 均值与方差分解",
-        caption="按层汇总所选区域的 K 或 V 向量。实线为 di=orig，叠加的虚线为 di=text。",
+        group, settings, ui, _kv, "全层 K / V 几何与对齐",
+        caption="本节在 D=all、di=orig 下按层展示所选区域的 K（RoPE 前）与 V 表示，分别刻画分布几何与相对 di=text 的对齐程度。"
+                "浅橙色底纹标示 L1–L6，浅蓝色底纹标示 L22–L29。",
+        suffix="",
     )

@@ -49,7 +49,6 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.figures impo
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import (
     COHORTS,
     COUNTERFACTUAL_SPECS,
-    GEOMETRY_REGIONS,
     RETRIEVAL_LAYERS,
     SHALLOW_LAYERS,
 )
@@ -62,10 +61,10 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.vector_decom
 
 
 VIEWS = (
-    "L0 输入 H",
-    "浅层触发与双路径分叉（K · V · O）",
-    "全层 RoPE 前 K 分布几何",
-    "同题反事实闭环（di=orig → di=text）",
+    "入口表示 · L0 输入 H",
+    "浅层触发 · Attn 注入与 MLP 写入",
+    "全层演化 · K / V 几何与对齐",
+    "因果验证 · 同题反事实对照",
     "静态展示图预览（论文 / 报告用图）",
 )
 NO_POINTS = "当前筛选下没有该指标的有效数据。"
@@ -606,61 +605,6 @@ def _l0_head_mass_detail(head_masses, settings):
     )
 
 
-def _line_chart(
-    settings, points, metric, title, limits, windows=False, phase=False, axis_titles=None,
-):
-    if not points:
-        st.info(NO_POINTS)
-        return
-    field = "槽位" if phase else "层号"
-    start, end = limits
-    axis = {"format": "d", "tickMinStep": 1}
-    if not phase:
-        axis["labelExpr"] = "'L' + datum.label"
-    x = {
-        "field": field, "type": "quantitative", "axis": axis,
-        "scale": {"domain": [start - 0.5, end + 0.5], "nice": False},
-    }
-    y = {"field": metric, "type": "quantitative", "scale": {"zero": not windows}}
-    colors, groups = _palette(settings, points)
-    spec = interactive_line_chart_spec(
-        x=x, y=y, series_field="设置", colors=colors, legend_groups=groups, height=300,
-        tooltip=[
-            {"field": "设置"}, {"field": field},
-            {"field": metric, "title": title, "type": "quantitative", "format": ".5g"},
-        ],
-    )
-    layers = spec["layer"][0]["layer"]
-    layers[-1]["encoding"]["size"]["value"] = 14 if phase else 24
-    if phase:
-        rule = reference_rule_layer("y", 1)
-        rule["data"] = {"values": [{}]}
-        layers.insert(0, rule)
-    if windows:
-        for window, color in ((SHALLOW_LAYERS[1:], "#dfaa58"), (RETRIEVAL_LAYERS, "#558dcd")):
-            left, right = max(start, window[0]), min(end, window[-1])
-            if left <= right:
-                layers.insert(0, {
-                    "data": {"values": [{}]},
-                    "mark": {"type": "rect", "color": color, "opacity": 0.12},
-                    "encoding": {
-                        "x": {"datum": left - 0.5, "type": "quantitative"},
-                        "x2": {"datum": right + 0.5},
-                    },
-                })
-    _render(points, spec, f"横轴为{field}，纵轴为{title}", axis_titles=axis_titles)
-
-
-def _layer_curve(group, settings, metric, title, limits, windows=False):
-    points = [
-        {"设置": s["short_label"], "层号": row["layer"], metric: row[metric]}
-        for key, s in settings.items()
-        for row in group["layers_full"][key]
-        if limits[0] <= row["layer"] <= limits[1] and row[metric] is not None
-    ]
-    _line_chart(settings, points, metric, title, limits, windows=windows)
-
-
 def _render_caption(spec=None, read=None):
     lines = []
     if spec:
@@ -816,7 +760,7 @@ def _h_norm_grid(layers, settings, log=False):
 
 def _exp7p_layer_chart(
     layers, settings, title, metrics, zero=False, pct=False, reference=None, log=False,
-    limits=None,
+    limits=None, windows=False,
 ) -> bool:
     paired = len(metrics) == 2
     series_field = "序列" if paired else "设置"
@@ -861,7 +805,7 @@ def _exp7p_layer_chart(
     x = _layer_x()
     if limits is not None:
         lo, hi = limits
-        x["scale"]["domain"] = [lo - 0.5, hi + 0.5] if lo == hi else [lo, hi]
+        x["scale"]["domain"] = [lo - 0.5, hi + 0.5] if (lo == hi or windows) else [lo, hi]
     y = {"field": "值", "type": "quantitative", "scale": {"type": "log"} if log else {"zero": zero}}
     if pct:
         y["axis"] = {"format": ".1~%"}
@@ -875,6 +819,23 @@ def _exp7p_layer_chart(
     )
     if reference is not None:
         spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
+    if windows:
+        start, end = (
+            limits if limits is not None
+            else (min(p["层号"] for p in points), max(p["层号"] for p in points))
+        )
+        plot_layers = spec["layer"][0]["layer"]
+        for window, color in ((SHALLOW_LAYERS[1:], "#dfaa58"), (RETRIEVAL_LAYERS, "#558dcd")):
+            left, right = max(start, window[0]), min(end, window[-1])
+            if left <= right:
+                plot_layers.insert(0, {
+                    "data": {"values": [{}]},
+                    "mark": {"type": "rect", "color": color, "opacity": 0.12, "tooltip": None},
+                    "encoding": {
+                        "x": {"datum": left - 0.5, "type": "quantitative"},
+                        "x2": {"datum": right + 0.5},
+                    },
+                })
     fields = " / ".join(metrics)
     _render(points, spec, f"横轴为层号，纵轴为{title}（exp7p_layers.{fields}）")
     return True
@@ -1062,42 +1023,12 @@ def _shallow(group, settings):
 
 
 def _geometry(group, settings):
-    last = max(
-        (row["layer"] for key in settings for row in group["layers_full"][key]), default=0,
-    )
-    with _section(
-        "K 分布几何 · 区域与层号",
-        caption="区域切换作用于有效秩与均值能量比两张图；层号范围作用于下方全部三张图。",
-    ):
-        left, right = st.columns(2)
-        region = left.radio(
-            "区域", list(GEOMETRY_REGIONS), horizontal=True,
-            format_func=lambda r: f"{GEOMETRY_REGIONS[r]}（{r}）",
-        )
-        limits = right.slider("层号范围", 0, last, (0, last), format="L%d") if last else (0, 0)
-    label = GEOMETRY_REGIONS[region]
-    for metric, title, caption in (
-        (
-            f"{region}_k_erank", f"{label} RoPE 前 K 有效秩",
-            "施加 RoPE 前区域中心化 K 协方差奇异值谱的指数有效秩，"
-            "衡量去均值后的内容维度多样性（数值越低说明维度坍缩越严重）。",
-        ),
-        (
-            "di_k_cos", "干扰区 RoPE 前 K 均值与 di=text 余弦",
-            "施加 RoPE 前干扰区均值 K 与同题等长纯文本对照（di=text）均值 K 的余弦相似度，"
-            "衡量压缩表示与文本流形的对齐程度（仅在干扰区定义，不随上方区域切换改变；原生基线无对照）。",
-        ),
-        (
-            f"{region}_k_p_global", f"{label} RoPE 前 K 均值能量比",
-            "施加 RoPE 前区域公共均值方向所占 K 总能量的比例；"
-            "越接近 1 说明各位置 K 越被单一公共方向主导、个体语义差异越小。",
-        ),
-    ):
-        with _section(title):
-            _layer_curve(group, settings, metric, title, limits, windows=True)
-            st.caption(caption + "浅橙色带标示 L1–L6，浅蓝色带标示 L22–L29。")
-
-    render_vector_kv(group, settings, _vector_ui())
+    ui = _vector_ui()
+    if not ui.selected(group.get("vector_decomp", {}), settings):
+        with _section("全层 K / V 几何与对齐"):
+            st.info("当前选中设置尚未接入全层 K / V 向量分解数据；运行 collect_vector_decomp.py 与 prepare.py 后自动展示。")
+        return
+    render_vector_kv(group, settings, ui)
 
 
 def _dumbbell(settings, metric, points):
