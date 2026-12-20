@@ -25,16 +25,16 @@ _P_DEF = "用区域均值向量的平方模除以各位置向量平方模的均�
 _P_READ = "越接近 1，各位置向量越被同一个公共方向主导，token 之间携带的个体差异占比越小；越接近 0，个体差异占比越大。"
 _RANK_DEF = "将中心化协方差矩阵的特征值归一化为概率，取其信息熵的指数。"
 _RANK_READ = "数值越高，去均值后的个体内容分布在越多正交方向上，表达维度越丰富（均匀分布在 d 个方向上时等于 d）；越低，表示个体差异集中在少数方向上。"
-_COS_DEF = "计算 D=all full 与同题 D=all text 在同一区域的均值向量余弦。"
+_COS_DEF = "计算 di=orig 与同题 di=text 在同一区域的均值向量余弦。"
 _COS_READ = "接近 1 表示公共偏置方向与纯文本接近；接近 0 表示几乎无关（正交）；为负表示方向相反（夹角大于 90°）。"
 _MEAN_COS_READ = "平均余弦越接近 1，方向越一致。均值接近 0 也可能来自正负余弦相抵。"
-_PERP_DEF = "取 full 均值中与 text 均值正交的分量，将其模长除以 full 中心化能量的平方根。"
+_PERP_DEF = "取 di=orig 均值中与 di=text 均值正交的分量，将其模长除以 di=orig 中心化能量的平方根。"
 _PERP_READ = "远大于 1 表示偏离纯文本方向的公共偏置远强于 token 自身的内容波动；远小于 1 表示自身内容波动占主导（虚线 1 为两者相等）。"
 _L0_TABLE_HELP = {
     "mean_norm": "L0 干扰区平均 L2 模长 · l0_hidden.{space}.distractor_soft.mean_norm",
     "p_global": "L0 干扰区全局均值能量比 · l0_hidden.{space}.distractor_soft.p_global",
     "erank_centered": "L0 干扰区中心化有效秩 · l0_hidden.{space}.distractor_soft.erank_centered",
-    "mean_cos_vs_text": "L0 干扰区均值与 text 余弦 · l0_hidden.{space}.distractor_soft.mean_cos_vs_text",
+    "mean_cos_vs_text": "L0 干扰区均值与 di=text 余弦 · l0_hidden.{space}.distractor_soft.mean_cos_vs_text",
     "r_perp": "L0 干扰区正交偏置信噪比 · l0_hidden.{space}.distractor_soft.r_perp",
     "phase_period": "编码相位周期 · l0_hidden.raw_slots.phase_period",
     "between_share": "L0 干扰区槽间方差占比 · l0_hidden.{space}_slots.between_share",
@@ -131,18 +131,18 @@ def _l0(entries, settings, ui):
         with left:
             _l0_di_bars(
                 paired, settings, ui, space, "mean_cos_vs_text",
-                f"L0 干扰区{prefix} 均值与 text 的余弦相似度",
-                "计算干扰区（di）在 D=all full 与同题 D=all text 下的均值向量余弦。",
+                f"L0 干扰区{prefix} 均值与 di=text 的余弦相似度",
+                "计算干扰区在 di=orig 与同题 di=text 下的均值向量余弦。",
                 _COS_READ, 0.0,
             )
         with right:
             _l0_di_bars(
                 paired, settings, ui, space, "r_perp",
                 f"L0 干扰区{prefix} 的正交偏置信噪比",
-                "取干扰区（di）full 均值中与 text 均值正交的分量，将其模长除以 full 中心化能量的平方根。",
+                "取干扰区 di=orig 均值中与 di=text 均值正交的分量，将其模长除以 di=orig 中心化能量的平方根。",
                 _PERP_READ, 1.0,
             )
-    with st.expander("干扰区（di）L0 明细表", expanded=False):
+    with st.expander("干扰区 L0 明细表", expanded=False):
         rows = []
         for key, entry in entries.items():
             hidden = entry["l0_hidden"]
@@ -192,17 +192,17 @@ def _kv(entries, settings, ui):
     with left:
         title = f"{region_label} {proj_label} 的全局均值能量比"
         st.markdown(f"**{title}**")
-        metrics = {"p_global": "full"}
-        if st.checkbox("叠加 D=all text（虚线）", key="vd_kv_p_text"):
-            metrics["p_global_text"] = "text"
+        metrics = {"p_global": "di=orig"}
+        if st.checkbox("叠加 di=text（虚线）", key="vd_kv_p_text"):
+            metrics["p_global_text"] = "di=text"
         if ui.layer_chart(layers, settings, f"{title}（{base_path}.p_global）", metrics, zero=True, pct=True):
             ui.caption(_P_DEF + "分子和分母分别跨头求和后再相除。", _P_READ)
     with right:
         title = f"{region_label} {proj_label} 的中心化有效秩"
         st.markdown(f"**{title}**")
-        metrics = {"erank_centered": "full"}
-        if st.checkbox("叠加 D=all text（虚线）", key="vd_kv_erank_text"):
-            metrics["erank_centered_text"] = "text"
+        metrics = {"erank_centered": "di=orig"}
+        if st.checkbox("叠加 di=text（虚线）", key="vd_kv_erank_text"):
+            metrics["erank_centered_text"] = "di=text"
         if ui.layer_chart(layers, settings, f"{title}（{base_path}.erank_centered）", metrics):
             ui.caption(_RANK_DEF + "逐头计算后对有效头取平均。", _RANK_READ)
 
@@ -213,7 +213,7 @@ def _kv(entries, settings, ui):
     mode = "先拼接各头的向量再计算。" if concat else "逐头计算后对有效头取平均。"
     left, right = st.columns(2, border=True)
     with left:
-        title = f"{region_label} {proj_label} 均值与 text 的余弦相似度"
+        title = f"{region_label} {proj_label} 均值与 di=text 的余弦相似度"
         st.markdown(f"**{title}**")
         field = "mean_cos_vs_text_concat" if concat else "mean_cos_vs_text"
         if ui.layer_chart(paired, settings, f"{title}（{base_path}.{field}）", {field: ""}, reference=0.0):
@@ -418,7 +418,7 @@ def _slot_charts(rows, source, setting, target, slot_path, ui):
     with right:
         title = f"{target_label} 各槽位均值方向余弦"
         st.markdown(f"**{title}**")
-        colors = {"与全局均值余弦": setting["color"], "与 text 均值余弦": "#808894"}
+        colors = {"与全局均值余弦": setting["color"], "与 di=text 均值余弦": "#808894"}
         points = [
             {"槽位": r["槽位"], "参照": label, "余弦": r[label]}
             for label in colors for r in rows if r[label] is not None
@@ -428,7 +428,7 @@ def _slot_charts(rows, source, setting, target, slot_path, ui):
             spec = interactive_line_chart_spec(
                 x=x, y={"field": "余弦", "type": "quantitative", "scale": {"zero": False}},
                 colors={k: v for k, v in colors.items() if k in present}, series_field="参照",
-                dashes={"与全局均值余弦": [], "与 text 均值余弦": [6, 4]}, height=300,
+                dashes={"与全局均值余弦": [], "与 di=text 均值余弦": [6, 4]}, height=300,
                 tooltip=[
                     {"field": "槽位"}, {"field": "参照"},
                     {"field": "余弦", "type": "quantitative", "format": ".5g"},
@@ -441,7 +441,7 @@ def _slot_charts(rows, source, setting, target, slot_path, ui):
                 f"横轴为相位槽位，纵轴为{title}（{slot_path}.per_slot_cos_vs_mean / per_slot_cos_vs_text_mean）",
                 axis_titles={"x": "相位槽位"},
             )
-            definition = "实线为各槽均值与 full 干扰区全局均值的方向余弦，虚线为与同题 text 干扰区全局均值的方向余弦"
+            definition = "实线为各槽均值与 di=orig 干扰区全局均值的方向余弦，虚线为与同题 di=text 干扰区全局均值的方向余弦"
             if target in _PROJECTIONS:
                 ui.caption(
                     definition + "，逐头计算后对有效头取平均（水平虚线为 0）。",
@@ -487,7 +487,7 @@ def _slot_profile(periodic, settings, proj, ui):
             "槽位": i, "曝光比例": entry["slot_exposure"][i], "方差贡献占比": share,
             "槽均值模长": slots["per_slot_mean_norm"][i],
             "与全局均值余弦": slots["per_slot_cos_vs_mean"][i],
-            "与 text 均值余弦": text_cos[i] if text_cos is not None else None,
+            "与 di=text 均值余弦": text_cos[i] if text_cos is not None else None,
             "偏移能量": slots["per_slot_shift_energy"][i],
         }
         for i, share in enumerate(slots["per_slot_variance_share"])
@@ -510,10 +510,10 @@ def _slot_profile(periodic, settings, proj, ui):
                 help=f"槽均值向量 L2 模长 · {slot_path}.per_slot_mean_norm",
             ),
             "与全局均值余弦": st.column_config.NumberColumn(
-                help=f"槽均值与 full 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_mean",
+                help=f"槽均值与 di=orig 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_mean",
             ),
-            "与 text 均值余弦": st.column_config.NumberColumn(
-                help=f"槽均值与 text 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_text_mean",
+            "与 di=text 均值余弦": st.column_config.NumberColumn(
+                help=f"槽均值与 di=text 干扰区全局均值余弦 · {slot_path}.per_slot_cos_vs_text_mean",
             ),
             "偏移能量": st.column_config.NumberColumn(
                 help=f"槽均值相对全局均值的平方距离 · {slot_path}.per_slot_shift_energy",
@@ -576,8 +576,8 @@ _ENERGY = {
         "写入能量", "写入向量 m 的平均平方模。", "值越大，MLP 写入向量的均方根模长越大。", None,
     ),
     "m_energy_ratio_vs_text": (
-        "相对 text 能量比", "D=all full 的平均写入能量除以同题 D=all text 的平均写入能量。",
-        "虚线为 1，高于或低于该线分别表示写入能量高于或低于 text。", 1.0,
+        "相对 di=text 能量比", "di=orig 的平均写入能量除以同题 di=text 的平均写入能量。",
+        "虚线为 1，高于或低于该线分别表示写入能量高于或低于 di=text。", 1.0,
     ),
     "delta_energy": (
         "残差流能量增量", "写入后的残差流能量减去写入前能量，即 ‖x + m‖² − ‖x‖² = ‖m‖² + 2⟨x, m⟩。",
@@ -606,14 +606,14 @@ _MLP_COLUMNS = (
     ("m_energy", "写入向量 m 的平均平方模"),
     ("cross_term", "写入前残差流 x 与 m 的平均交叉项"),
     ("delta_energy", "残差流能量增量"),
-    ("m_energy_ratio_vs_text", "相对 text 的写入能量比"),
+    ("m_energy_ratio_vs_text", "相对 di=text 的写入能量比"),
     ("m_norm_max_to_mean", "题内最大与平均写入模长之比"),
     ("m_within_q_p_global", "题内写入均值能量比"),
     ("m_last_top10_channel_energy_share", "末位 Top-10 通道能量占比"),
     ("m_qmean_p_global", "跨题平均写入向量的均值能量比"),
     ("m_last_p_global", "跨题末位写入向量的均值能量比"),
-    ("m_all_pos_cos_vs_text_mean", "问题区全部位置相对 text 写入余弦"),
-    ("m_last_pos_cos_vs_text_mean", "问题区末位相对 text 写入余弦"),
+    ("m_all_pos_cos_vs_text_mean", "问题区全部位置相对 di=text 写入余弦"),
+    ("m_last_pos_cos_vs_text_mean", "问题区末位相对 di=text 写入余弦"),
 )
 
 
@@ -661,13 +661,13 @@ def _mlp(entries, settings, ui):
     with left:
         _mlp_energy(layers, settings, ui)
     with right:
-        title = "相对 text 写入方向余弦"
+        title = "相对 di=text 写入方向余弦"
         st.markdown(f"**{title}**")
         metrics = {"m_all_pos_cos_vs_text_mean": "all", "m_last_pos_cos_vs_text_mean": "last"}
         desc = f"{title}（layers[i].ques_mlp.m_all_pos_cos_vs_text_mean / m_last_pos_cos_vs_text_mean）"
         if ui.layer_chart(layers, settings, desc, metrics, reference=0.0):
             ui.caption(
-                "逐位置比较同题 full 与 text 的写入向量。实线为问题区所有位置的平均余弦，虚线为末位余弦。",
+                "逐位置比较同题 di=orig 与 di=text 的写入向量。实线为问题区所有位置的平均余弦，虚线为末位余弦。",
                 _MEAN_COS_READ,
             )
 
@@ -748,8 +748,7 @@ def _render_section(group, settings, ui, render, title, caption, suffix=" · 纯
 def render_vector_l0(group, settings, ui):
     _render_section(
         group, settings, ui, _l0, "均值与方差分解",
-        caption="按系统区（sys）、证据区（ev）、干扰区（di）和问题区（ques）汇总 D=all full 的输入向量。"
-                "与 D=all text 的方向对照仅展示干扰区（di）。",
+        caption="按四区（sys / ev / di / ques）汇总 D=all、di=orig 的输入向量。与 di=text 的方向对照仅展示干扰区。",
         suffix="",
     )
 
@@ -761,7 +760,7 @@ def render_vector_slots(group, settings, ui):
     phases = ui.selected(group.get("exp7p_phase_l0", {}), settings)
     with ui.section(
         "干扰区周期槽位分解",
-        caption="本节在 D=all full 下按编码周期槽位对干扰区位置分组，对比槽间/槽内向量方差分解与全层各槽位注意力分布。",
+        caption="本节在 D=all、di=orig 下按编码周期槽位对干扰区位置分组，对比槽间/槽内向量方差分解与全层各槽位注意力分布。",
     ):
         _slots(entries, phases, settings, ui)
 
@@ -776,5 +775,5 @@ def render_vector_mlp(group, settings, ui):
 def render_vector_kv(group, settings, ui):
     _render_section(
         group, settings, ui, _kv, "全层 K / V 均值与方差分解",
-        caption="按层汇总所选区域的 K 或 V 向量。实线为 D=all full，叠加的虚线为 D=all text。",
+        caption="按层汇总所选区域的 K 或 V 向量。实线为 di=orig，叠加的虚线为 di=text。",
     )

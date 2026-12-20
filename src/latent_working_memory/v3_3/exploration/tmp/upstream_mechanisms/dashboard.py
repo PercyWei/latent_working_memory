@@ -49,7 +49,6 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.figures impo
 from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.spec import (
     COHORTS,
     COUNTERFACTUAL_SPECS,
-    GEOMETRY_REGION_FULL,
     GEOMETRY_REGIONS,
     RETRIEVAL_LAYERS,
     SHALLOW_LAYERS,
@@ -63,10 +62,10 @@ from latent_working_memory.v3_3.exploration.tmp.upstream_mechanisms.vector_decom
 
 
 VIEWS = (
-    "L0 输入残差流（H）",
+    "L0 输入 H",
     "浅层触发与双路径分叉（K · V · O）",
-    "全层 RoPE 前 Key 分布几何",
-    "同题反事实闭环（D=all full → D=all text）",
+    "全层 RoPE 前 K 分布几何",
+    "同题反事实闭环（di=orig → di=text）",
     "静态展示图预览（论文 / 报告用图）",
 )
 NO_POINTS = "当前筛选下没有该指标的有效数据。"
@@ -278,7 +277,7 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
     )
     if right_labels:
         right_panel = _bullet_panel(
-            "right", "相对 text 倍率", right_labels, 1.0,
+            "right", "相对 di=text 倍率", right_labels, 1.0,
             {"type": "log", "zero": False, "nice": True} if log else {"zero": True},
             1.0 if log else 0,
             [
@@ -300,11 +299,11 @@ def _l0_eff_score_chart(l0_scores, text_base, settings, *, log=False, container_
         "resolve": {"scale": {"color": "shared"}},
         "config": {"view": {"stroke": None}, **GROUPED_BAR_CONFIG},
         "background": "transparent",
-        "description": "横轴为设置，纵轴为 L0 干扰区原始有效打分（logit）" + ("及相对 text 倍率" if right_labels else ""),
+        "description": "横轴为设置，纵轴为 L0 干扰区原始有效打分（logit）" + ("及相对 di=text 倍率" if right_labels else ""),
     }
     render_vega_chart(points, spec, width="content")
     if not right_labels:
-        st.caption("当前选中设置没有对应的 exp7p D=all text 对照，右侧相对 text 倍率暂不展示。")
+        st.caption("当前选中设置没有对应的 exp7p di=text 对照，右侧相对 di=text 倍率暂不展示。")
     return True
 
 
@@ -683,12 +682,12 @@ def _vector_ui():
 def _l0_entry(group, settings):
     with _section(
         "词表基准对比",
-        caption="本节展示 exp7p 在 D=all full 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。",
+        caption="本节展示 exp7p 在 D=all、di=orig 下的四区 L0 输入 H，按 sys / ev / di / ques 排列。",
     ):
         entries = _selected_l0(group.get("l0_entry", {}), settings)
         if not entries:
             st.info(
-                "当前选中设置尚未接入 exp7p 的 L0 输入残差流（H）数据；"
+                "当前选中设置尚未接入 exp7p 的 L0 输入 H 数据；"
                 "运行 exp7p 并重跑 prepare.py 后自动展示，不与 exp7 旧指标混算。"
             )
         else:
@@ -809,14 +808,15 @@ def _h_norm_grid(layers, settings, log=False):
         layers, settings, lambda row, r: row["h_norm"][r],
         "upstream-grid-h-norm",
         "横轴为层号，纵轴为各区输入 H 的平均 L2 模长（layers[i].h_norm.<region>）。",
-        "各层输入残差流 H_in 在区域内各位置的平均 L2 模长，按区域内全部 token 等权累计。",
-        "`↑` 该区输入残差流整体幅值更大；`↓` 整体幅值更小。",
+        "各层输入 H 在区域内各位置的平均 L2 模长，按区域内全部 token 等权累计。",
+        "`↑` 该区输入 H 整体幅值更大；`↓` 整体幅值更小。",
         log=log,
     )
 
 
 def _exp7p_layer_chart(
     layers, settings, title, metrics, zero=False, pct=False, reference=None, log=False,
+    limits=None,
 ) -> bool:
     paired = len(metrics) == 2
     series_field = "序列" if paired else "设置"
@@ -858,11 +858,15 @@ def _exp7p_layer_chart(
     else:
         colors, legend_groups = _palette(settings, points)
         legend = {"legend_groups": legend_groups}
+    x = _layer_x()
+    if limits is not None:
+        lo, hi = limits
+        x["scale"]["domain"] = [lo - 0.5, hi + 0.5] if lo == hi else [lo, hi]
     y = {"field": "值", "type": "quantitative", "scale": {"type": "log"} if log else {"zero": zero}}
     if pct:
         y["axis"] = {"format": ".1~%"}
     spec = interactive_line_chart_spec(
-        x=_layer_x(), y=y, series_field=series_field, colors=colors, **legend, height=300,
+        x=x, y=y, series_field=series_field, colors=colors, **legend, height=300,
         tooltip=[
             {"field": series_field}, {"field": "层号"},
             {"field": "值", "type": "quantitative", "format": ".1~%" if pct else ".4g"},
@@ -871,7 +875,8 @@ def _exp7p_layer_chart(
     )
     if reference is not None:
         spec["layer"][0]["layer"][0]["data"] = {"values": [{}]}
-    _render(points, spec, f"横轴为层号，纵轴为{title}")
+    fields = " / ".join(metrics)
+    _render(points, spec, f"横轴为层号，纵轴为{title}（exp7p_layers.{fields}）")
     return True
 
 
@@ -883,8 +888,8 @@ def _shallow(group, settings):
     }
     missing = "当前选中设置尚未接入 exp7p 的逐层数据；运行 exp7p 并重跑 prepare.py 后自动展示。"
     with _section(
-        "层残差流（H）演化",
-        caption="本节展示 D=all full 下的全层残差流 H 演化（方向来自 exp7p，四区模长来自 vector_decomp）。",
+        "各层 H 演化",
+        caption="本节展示 D=all、di=orig 下的全层 H 演化（方向来自 exp7p，四区模长来自 vector_decomp）。",
     ):
         if not exp7p_layers and not vector_layers:
             st.info(missing)
@@ -906,7 +911,7 @@ def _shallow(group, settings):
 
     with _section(
         "L0 干扰区打分与注意力分布",
-        caption="本节展示 D=all full 下 L0 层干扰区的有效打分与各头全序列注意力占比分布。",
+        caption="本节展示 D=all、di=orig 下 L0 层干扰区的有效打分与各头全序列注意力占比分布。",
     ):
         l0_scores = {
             key: {"di_eff": row["di_eff"], "di_eff_bias_only": row["di_eff_bias_only"]}
@@ -937,7 +942,7 @@ def _shallow(group, settings):
                 log = False
                 if any(key in text_base for key in l0_scores):
                     log = st.checkbox(
-                        "右图对数纵轴", key="l0_eff_ratio_log", help="仅作用于右侧相对 text 倍率面板。",
+                        "右图对数纵轴", key="l0_eff_ratio_log", help="仅作用于右侧相对 di=text 倍率面板。",
                     )
                 if _l0_eff_score_chart(
                     l0_scores, text_base, settings, log=log, container_width=card_width,
@@ -945,11 +950,11 @@ def _shallow(group, settings):
                     _render_caption(
                         "浅色带框宽柱为 di_eff，同色深色实心窄柱为 di_eff_bias_only。"
                         "左图：di_eff 为干扰区头均 LSE 减去区域总位置数的自然对数 ln(N_di)，"
-                        "di_eff_bias_only 仅保留双折样本外估计的 RoPE 前干扰区均值 Key 旋转打分（虚线为 0）。"
-                        "右图：相对同设置同题 D=all text 的倍率 exp(di_eff − di_eff_text) 与 "
+                        "di_eff_bias_only 仅保留双折样本外估计的 RoPE 前干扰区均值 K 旋转打分（虚线为 0）。"
+                        "右图：相对同设置同题 di=text 的倍率 exp(di_eff − di_eff_text) 与 "
                         "exp(di_eff_bias_only − di_eff_text)（虚线为 1；对数纵轴以 1 为基线双向展开）。",
                         "左图数值越高，扣除长度后的单 token 等效打分越高；右图 > 1 高于等长纯文本干扰、< 1 低于纯文本。"
-                        "宽外柱与深窄内柱越齐平，打分越贴近公共均值 Key；两者差值越大，个体残差贡献越大。",
+                        "宽外柱与深窄内柱越齐平，打分越贴近公共均值 K；两者差值越大，个体残差贡献越大。",
                     )
 
         def _render_head_mass():
@@ -974,15 +979,25 @@ def _shallow(group, settings):
     render_vector_slots(group, settings, _vector_ui())
 
     with _section(
-        "L0–L7 V / O 注入与问题区写入",
-        caption="本节展示 exp7p 在 D=all full 下 L0–L7 的干扰区 V 偏置比、O 投影模长，"
-                "以及问题区相对同题 D=0 full 的 Attn / MLP 写入增量。",
+        "干扰区 V / O 注入与问题区 H 写入",
+        caption="本节展示 D=all、di=orig 下的干扰区 V 偏置比、O 写入模长，"
+                "以及问题区相对同题 D=0 的 Attn / MLP 写入变化（默认展示 L0–L7，可通过下方滑块调整层号范围）。",
     ):
         if not exp7p_layers:
             st.info(missing)
         else:
-            shallow = {
-                key: [row for row in rows if 0 <= row["layer"] <= 7]
+            last = max(
+                (row["layer"] for rows in exp7p_layers.values() for row in rows), default=0,
+            )
+            lo, hi = (
+                st.slider(
+                    "层号范围", 0, last, (0, min(7, last)), format="L%d",
+                    key="vo_write_layer_range",
+                )
+                if last else (0, 0)
+            )
+            scoped = {
+                key: [row for row in rows if lo <= row["layer"] <= hi]
                 for key, rows in exp7p_layers.items()
             }
             left, right = st.columns(2, border=True)
@@ -990,48 +1005,57 @@ def _shallow(group, settings):
                 title = "干扰区 V 偏置比"
                 st.markdown(f"**{title}**")
                 if _exp7p_layer_chart(
-                    shallow, settings, title, {"di_v_r_bias_raw": "raw", "di_v_r_bias_debias_mean": "debias"},
-                    zero=True, pct=True,
+                    scoped, settings, title,
+                    {"di_v_r_bias_raw": "原始", "di_v_r_bias_debias_mean": "去偏"},
+                    zero=True, pct=True, limits=(lo, hi),
                 ):
                     _render_caption(
-                        "逐 KV 头在干扰区全部位置计算 V 均值向量模长与 V 平均模长之比再跨头平均（raw）；"
-                        "debias 从本题 V 均值中扣除沿对侧折 V 均值方向的投影，分母沿用原始平均模长。",
-                        "`raw` `→ 1` 各位置 V 方向高度一致，`→ 0` 方向分散；"
-                        "`debias` 越低于 `raw`，跨题共享的 V 静态偏置越强。",
+                        "实线（原始）逐 KV 头计算干扰区 V 均值向量模长与平均模长之比再跨头平均（||E[V]|| / E[||V||]）；"
+                        "虚线（去偏）先从本题 V 均值中扣除沿对侧折跨题 V 均值方向的投影，分母沿用原始平均模长。",
+                        "实线越接近 100%，干扰区各位置 V 方向越一致（注意力加权后不易相互抵消）；越接近 0%，方向越分散。"
+                        "虚线越低于实线，说明该一致方向越属于跨题共享的静态 V 偏置，而非仅在单题内成立。",
                     )
             with right:
-                title = "干扰区 O 投影模长"
+                title = "干扰区 O 写入模长"
                 st.markdown(f"**{title}**")
-                if _exp7p_layer_chart(shallow, settings, title, {"di_post_o_norm": ""}, zero=True):
+                if _exp7p_layer_chart(
+                    scoped, settings, title, {"di_post_o_norm": ""},
+                    zero=True, limits=(lo, hi),
+                ):
                     _render_caption(
-                        "使用全序列归一化注意力权重汇总干扰区 V，拼接各头并经无偏置 o_proj 投影后取 L2 模长。",
-                        "`↑` 干扰区经注意力输出投影写入问题区末位的幅值越大；`↓` 幅值越小。",
+                        "用问题区末位对全序列归一化后的注意力权重汇总干扰区 V，"
+                        "拼接各头并经无偏置注意力输出映射得到 O 后取 L2 模长，再跨题平均。",
+                        "数值越大，干扰区经注意力实际写入问题区末位 H 的幅值越强"
+                        "（同时受注意力占比、V 方向一致性与 V 模长影响）；数值越小，干扰区对该层问题区的注入越弱。",
                     )
             left, right = st.columns(2, border=True)
             with left:
                 title = "问题区 Attn / MLP 写入方向余弦（相对 D=0）"
                 st.markdown(f"**{title}**")
                 if _exp7p_layer_chart(
-                    shallow, settings, title,
+                    scoped, settings, title,
                     {"ques_h_attn_delta_cos_vs_d0": "Attn", "ques_h_mlp_delta_cos_vs_d0": "MLP"},
-                    reference=1.0,
+                    reference=1.0, limits=(lo, hi),
                 ):
                     _render_caption(
-                        "以同题同层 D=0 full 为基准，逐位置计算 ΔH_attn = H_mid − H_in 与 ΔH_mlp = H_out − H_mid "
-                        "的方向余弦（截断到 [−1, 1]）后取平均。虚线为 1。",
-                        "`→ 1` 写入方向与无干扰基准一致；`≈ 0` 近似正交；`< 0` 方向相反。",
+                        "以同题同层 D=0 为基准，逐位置计算问题区 Attn 写入（实线）"
+                        "与 MLP 写入（虚线）的方向余弦后取平均（水平虚线为 1）。",
+                        "接近 1 表示存在干扰时该子层写入方向基本未偏离无干扰轨迹；"
+                        "跌向 0 表示近似正交，为负表示方向相反。曲线越早下跌，说明问题区 H 越早偏航。",
                     )
             with right:
                 title = "问题区 Attn / MLP 写入模长比（相对 D=0）"
                 st.markdown(f"**{title}**")
                 if _exp7p_layer_chart(
-                    shallow, settings, title,
+                    scoped, settings, title,
                     {"ques_h_attn_delta_norm_ratio_vs_d0": "Attn", "ques_h_mlp_delta_norm_ratio_vs_d0": "MLP"},
-                    reference=1.0,
+                    reference=1.0, limits=(lo, hi),
                 ):
                     _render_caption(
-                        "当前条件与同题同层 D=0 full 各自的 ΔH_attn、ΔH_mlp 逐位置平均 L2 模长之比。虚线为 1。",
-                        "`= 1` 写入幅值与无干扰基准一致；`> 1` 写入幅值放大；`< 1` 写入幅值缩小。",
+                        "将当前条件与同题同层 D=0 下问题区 Attn 写入（实线）、MLP 写入（虚线）"
+                        "的逐位置平均 L2 模长相除（水平虚线为 1）。",
+                        "接近 1 表示写入幅值与无干扰基准一致；显著大于 1 表示异常放大，小于 1 表示幅值被压低。"
+                        "对比实线与虚线可直接区分异常增幅主要由 Attn 还是 MLP 触发。",
                     )
 
     render_vector_mlp(group, settings, _vector_ui())
@@ -1042,31 +1066,31 @@ def _geometry(group, settings):
         (row["layer"] for key in settings for row in group["layers_full"][key]), default=0,
     )
     with _section(
-        "Key 分布几何 · 区域与层号",
+        "K 分布几何 · 区域与层号",
         caption="区域切换作用于有效秩与均值能量比两张图；层号范围作用于下方全部三张图。",
     ):
         left, right = st.columns(2)
         region = left.radio(
             "区域", list(GEOMETRY_REGIONS), horizontal=True,
-            format_func=lambda r: f"{GEOMETRY_REGIONS[r]} ({GEOMETRY_REGION_FULL[r]} / {r})",
+            format_func=lambda r: f"{GEOMETRY_REGIONS[r]}（{r}）",
         )
         limits = right.slider("层号范围", 0, last, (0, last), format="L%d") if last else (0, 0)
     label = GEOMETRY_REGIONS[region]
     for metric, title, caption in (
         (
-            f"{region}_k_erank", f"{label} RoPE 前 Key 有效秩",
-            "施加 RoPE 前区域中心化 Key 协方差奇异值谱的指数有效秩，"
+            f"{region}_k_erank", f"{label} RoPE 前 K 有效秩",
+            "施加 RoPE 前区域中心化 K 协方差奇异值谱的指数有效秩，"
             "衡量去均值后的内容维度多样性（数值越低说明维度坍缩越严重）。",
         ),
         (
-            "di_k_cos", "干扰区 RoPE 前 Key 均值与 text 余弦",
-            "施加 RoPE 前干扰区均值 Key 与同题等长纯文本对照（D=all text）均值 Key 的余弦相似度，"
+            "di_k_cos", "干扰区 RoPE 前 K 均值与 di=text 余弦",
+            "施加 RoPE 前干扰区均值 K 与同题等长纯文本对照（di=text）均值 K 的余弦相似度，"
             "衡量压缩表示与文本流形的对齐程度（仅在干扰区定义，不随上方区域切换改变；原生基线无对照）。",
         ),
         (
-            f"{region}_k_p_global", f"{label} RoPE 前 Key 均值能量比",
-            "施加 RoPE 前区域公共均值方向所占 Key 总能量的比例；"
-            "越接近 1 说明各位置 Key 越被单一公共方向主导、个体语义差异越小。",
+            f"{region}_k_p_global", f"{label} RoPE 前 K 均值能量比",
+            "施加 RoPE 前区域公共均值方向所占 K 总能量的比例；"
+            "越接近 1 说明各位置 K 越被单一公共方向主导、个体语义差异越小。",
         ),
     ):
         with _section(title):
@@ -1078,14 +1102,16 @@ def _geometry(group, settings):
 
 def _dumbbell(settings, metric, points):
     if not points:
-        st.info("当前设置没有该指标的 full / text 配对值。")
+        st.info("当前设置没有该指标的 di=orig / di=text 配对值。")
         return
     number = {"type": "quantitative", "scale": {"zero": False, "padding": 12}}
     encoding = {
         "y": {"field": "设置", "type": "nominal", "sort": [p["设置"] for p in points]},
-        "tooltip": [{"field": "设置"}] + [
-            {"field": field, "type": "quantitative", "format": metric["format"]}
-            for field in ("full", "text", "差值")
+        "tooltip": [
+            {"field": "设置"},
+            {"field": "full", "title": "di=orig", "type": "quantitative", "format": metric["format"]},
+            {"field": "text", "title": "di=text", "type": "quantitative", "format": metric["format"]},
+            {"field": "差值", "type": "quantitative", "format": metric["format"]},
         ],
     }
     full = {**encoding, "x": {**number, "field": "full"}}
@@ -1103,7 +1129,7 @@ def _dumbbell(settings, metric, points):
     ]
     _point_chart(
         settings, points, layers,
-        f"横轴为{metric['title']}（实心 full、空心 text），纵轴为设置",
+        f"横轴为{metric['title']}（实心 di=orig、空心 di=text），纵轴为设置",
         max(145, 32 * len(points)),
     )
 
@@ -1126,7 +1152,7 @@ def _counterfactual(group, settings):
         rows[key] = {"设置": s["short_label"], "题数": group["samples"][key]}
     with _section(
         VIEWS[3],
-        caption="固定同题证据区，仅将干扰区替换为等长纯文本；实心圆为 full，空心圈为 text，"
+        caption="固定同题证据区，仅将干扰区替换为等长纯文本；实心圆为 di=orig，空心圈为 di=text，"
                 "仅绘制有配对的设置。对照上排上游与下排下游的同步回落，可验证异常由软压缩干扰表示触发。",
     ):
         for i, metric in enumerate(COUNTERFACTUAL_SPECS):
@@ -1134,7 +1160,7 @@ def _counterfactual(group, settings):
                 columns = st.columns(2, border=True)
             field = metric["key"]
             label = metric["short_title"]
-            for suffix in ("full", "text", "Δ"):
+            for suffix in ("di=orig", "di=text", "Δ"):
                 column_config[f"{label} · {suffix}"] = st.column_config.NumberColumn(
                     help=f"{metric['title']} · {metric['full_name']} · {suffix}",
                 )
@@ -1146,8 +1172,8 @@ def _counterfactual(group, settings):
                 if full is not None and text is not None:
                     delta = text - full
                     points.append({"设置": row["设置"], "full": full, "text": text, "差值": delta})
-                row[f"{label} · full"] = full
-                row[f"{label} · text"] = text
+                row[f"{label} · di=orig"] = full
+                row[f"{label} · di=text"] = text
                 row[f"{label} · Δ"] = delta
             with columns[i % 2]:
                 st.markdown(f"**{metric['group_role']} · {_CF_TITLES[field]}**")
@@ -1156,7 +1182,7 @@ def _counterfactual(group, settings):
                     st.caption(metric["caption"])
     with _section(
         "反事实前后数值对照表",
-        caption="表中保留全部设置，Δ = text − full；缺失值留空。",
+        caption="表中保留全部设置，Δ = (di=text) − (di=orig)；缺失值留空。",
     ):
         with st.expander("数值对照表", expanded=False):
             st.dataframe(
@@ -1198,12 +1224,42 @@ def _static_preview(data, cohort, settings):
             )
 
 
+def _toggle_glossary():
+    st.session_state["sidebar-glossary-expanded"] = not st.session_state.get(
+        "sidebar-glossary-expanded", True,
+    )
+
+
+def _sidebar_glossary():
+    expanded = st.session_state.setdefault("sidebar-glossary-expanded", True)
+    with st.sidebar.container(border=True, gap="xxsmall"):
+        with st.container(
+            horizontal=True, horizontal_alignment="distribute",
+            vertical_alignment="center", gap="xsmall",
+        ):
+            st.markdown("**符号说明**", width="content")
+            st.button(
+                "▾" if expanded else "▸", key="sidebar-glossary-toggle",
+                type="tertiary", width="content",
+                help="收起符号说明" if expanded else "展开符号说明",
+                on_click=_toggle_glossary,
+            )
+        if expanded:
+            st.caption(
+                "`向量`：`H` 残差流 · `K` Attn 键 · `V` Attn 值 · `O` Attn 输出  \n"
+                "`区域`：`sys` 系统 · `ev` 证据 · `di` 干扰 · `ques` 问题  \n"
+                "`干扰量`：`D=all` 全干扰 · `D=0` 无干扰  \n"
+                "`干扰表示`：`di=orig` 原干扰 · `di=text` 干扰换文本"
+            )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--input-path", type=Path, default=DEFAULT_DASHBOARD_DATA_PATH)
     path = parser.parse_args(argv).input_path.expanduser()
     st.set_page_config(page_title="上游表示机理与成因分析", layout="wide")
     st.title("上游表示机理与成因分析")
+    _sidebar_glossary()
     overview = sidebar_overview_card()
     data = load_dashboard_data(path)
     if data is None:
