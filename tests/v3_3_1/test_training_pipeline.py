@@ -45,7 +45,8 @@ from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.balancing import sample_work
-from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
+from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
+from latent_working_memory.v3_3_1.training.pools import SamplePool
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
@@ -697,7 +698,7 @@ def test_dev_pool_stratifies_and_checks_full_document_ids(tmp_path):
         for i in range(count)
     ]
     dev_path = write_rows(tmp_path / "dev.jsonl", rows)
-    pool = _Pool(dev_path, "lm", limit=20, dev=True)
+    pool = SamplePool(dev_path, "lm", limit=20, dev=True)
     try:
         selected = [pool[i] for i in range(len(pool.offsets))]
         assert Counter(row["source"] for row in selected) == {"fineweb": 17, "wikipedia": 3}
@@ -735,7 +736,7 @@ def test_dev_pool_quota_ties_and_full_coverage(tmp_path, limit, selected):
         gain_row(i, str(i), gain=0.2 if i < 4 else 0.05) for i in range(6)
     ])
     options = {"gain_path": gains, "no_expand_min_prob": 0.75, "no_expand_max_gain": 0.10}
-    pool = _Pool(path, "qa", limit=limit, dev=True, **options)
+    pool = SamplePool(path, "qa", limit=limit, dev=True, **options)
     try:
         assert [pool[i]["id"] for i in range(len(pool.offsets))] == selected
         expected = {i for i, original in enumerate(selected) if original >= 4}
@@ -745,7 +746,7 @@ def test_dev_pool_quota_ties_and_full_coverage(tmp_path, limit, selected):
             "need_expand": [i for i in range(len(selected)) if i not in expected],
         }
         if limit >= len(rows):
-            uncapped = _Pool(path, "qa", limit=None, dev=True, **options)
+            uncapped = SamplePool(path, "qa", limit=None, dev=True, **options)
             assert pool.offsets == uncapped.offsets
             assert pool.groups == uncapped.groups
             assert pool.identity == uncapped.identity
@@ -766,7 +767,7 @@ def test_sidecar_errors_include_unselected_rows(tmp_path, issue):
         scores[1][issue] = 9
     gains = write_rows(tmp_path / "gain.jsonl", scores)
     with pytest.raises(ValueError):
-        _Pool(
+        SamplePool(
             path, "qa", limit=1, dev=False, gain_path=gains,
             no_expand_min_prob=0.75, no_expand_max_gain=0.1,
         )
@@ -875,7 +876,7 @@ def test_capped_dev_pool_validates_rows_beyond_limit(tmp_path, invalid):
     row = {"source": "fineweb", "split": "dev", "id": "fineweb:0:0"}
     path = write_rows(tmp_path / "dev.jsonl", [row, row | invalid])
     with pytest.raises(ValueError, match=next(iter(invalid))):
-        _Pool(path, "lm", limit=1, dev=True)
+        SamplePool(path, "lm", limit=1, dev=True)
 
 
 @pytest.mark.parametrize(

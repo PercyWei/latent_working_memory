@@ -8,11 +8,11 @@ import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 
+from ..generation import ACTION_PATTERN
 from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
-from ..model import _ACTION
 from ..scoring import score_answer
 from .continuous_gain import gain_diagnostics
-from .data import load_pools
+from .pools import load_pools
 from .samples import (
     continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_layout, pack_qa,
     reconstruction_sample,
@@ -59,7 +59,7 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     references = [row["answer"], *row.get("answer_aliases", [])]
     direct = model._generate(model._view(memory, set()), prefix, max_new_tokens, action=explicit)
     if explicit:
-        action = _ACTION.fullmatch(tok.decode(direct, skip_special_tokens=False))
+        action = ACTION_PATTERN.fullmatch(tok.decode(direct, skip_special_tokens=False))
         coarse_text = action[2] if action else None
     else:
         coarse_text = tok.decode(direct, skip_special_tokens=True)

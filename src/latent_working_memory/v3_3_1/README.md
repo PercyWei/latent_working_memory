@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261220 23:50:45 Asia/Shanghai
+最后修订时间：20261221 00:08:28 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -13,7 +13,10 @@
 | `modules.py` | M2 汇聚、M3 投影、M4 token 包裹与 ephemeral sink，以及 M6–M9 的 latent token、轮间状态、路由和停机模块。 |
 | `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。等长粗块预填后整批移除 ephemeral sink，沿批维一次拆分 KV，训练时保留视图。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算门控与路由。 |
 | [adapters.py](adapters.py) | PEFT 的编码与解码 LoRA、混合精度计算、切换时的梯度和 dropout 状态，以及梯度检查点重算时的逐层切换。 |
-| [model.py](model.py) | 阶段前向、隐式循环与显式动作解码。原文以 CPU int32 保留。常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量由会话持有。 |
+| [model.py](model.py) | 持有模型参数，执行块编码、KV 预填、逐轮决策和答案预测。`forward` 按配置调用各阶段的训练目标。 |
+| [memory.py](memory.py) | 保存单个样本的读取视图、激活预算、CPU int32 原文、常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量。 |
+| [generation.py](generation.py) | 单条和批量贪心解码、隐式展开循环、显式动作解析及停机诊断，复用模型的预填和决策计算。 |
+| [training/objectives.py](training/objectives.py) | 组织 Stage 0 到 Stage C 的各项监督、权重和训练指标，包括显式动作训练。模型直接绑定各阶段的损失函数作为 `forward_stage*` 入口。 |
 | [losses.py](losses.py) | 监督损失、展开收益、粗向量有效秩与块间相似度。 |
 | [engine.py](engine.py) | 继承 verl 的 `BaseEngine`，执行反向传播、梯度归约和优化器更新。多卡每步将 FP32 梯度和参数使用标记一起归约，全局未使用的参数保留 `None` 梯度。 |
 | [training/train.py](training/train.py)、[dev.py](training/dev.py)、[tracking.py](training/tracking.py) | 主循环按优化步调度训练、验证和保存。验证按 LM、QA、通用指令分别处理。进度、剩余时间、本地指标和 SwanLab 由 tracking 统一记录。 |
@@ -23,7 +26,10 @@
 | [training/coverage.py](training/coverage.py)、[training/online_gain.py](training/online_gain.py) | Stage B/C 主 QA 分别按证据覆盖和在线收益监督。在线二值与连续收益共用展开轨迹，连续质量函数和多成本统计见 [continuous_gain.py](training/continuous_gain.py)。 |
 | [training/grad_cache.py](training/grad_cache.py)、[training/writer_grad.py](training/writer_grad.py) | Stage C 的选块重算与独立写入端梯度诊断共用选块规则。Dense 训练在首次编码图上直接反传。 |
 | `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
-| [training/data.py](training/data.py)、[samples.py](training/samples.py) | 训练及验证数据索引、可恢复混合采样、分块与监督样本构造。 |
+| [training/pools.py](training/pools.py) | 索引训练和验证 JSONL，登记文档标识、离线评分和段落顺序，按字节偏移读取原始行。 |
+| [training/data.py](training/data.py) | `MixedSampleCursor` 管理任务配额、全局抽样顺序、各卡样本位置和断点恢复。各卡推进相同的采样随机流。 |
+| [training/sampling.py](training/sampling.py) | 按阶段选择采样组，控制 Stage 0 监督 token 比例、Stage A 超窗递延及 Stage B/C 的来源、长度与展开策略。 |
+| [training/samples.py](training/samples.py) | 将原始记录和选定的段落顺序转换为分块、输入 token、答案与证据标注。 |
 | `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_singlehop.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 

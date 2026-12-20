@@ -33,7 +33,8 @@ from .config import (
     save_config,
 )
 from .engine import TrainingEngine
-from .model import ContextMemory, MemoryCoupledLatentLoopModel
+from .memory import ContextMemory
+from .model import MemoryCoupledLatentLoopModel
 
 __all__ = [
     "DEFAULT_MODEL_PATH",

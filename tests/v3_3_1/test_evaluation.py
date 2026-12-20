@@ -14,7 +14,7 @@ import torch
 from transformers import DynamicCache
 
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
-from latent_working_memory.v3_3_1 import model as model_module
+from latent_working_memory.v3_3_1 import generation
 from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.evaluation import _common, lm
 from latent_working_memory.v3_3_1.evaluation._common import (
@@ -660,14 +660,14 @@ def test_batch_encoding_and_generation_match_single_rows(local_model, attention,
             single_results.append(reference)
     else:
         calls = []
-        prefill_units = model_module.prefill_units
+        prefill_units = generation.prefill_units
 
         def count_prefills(decoder, units, *args, **kwargs):
             calls.append(len(units))
             return prefill_units(decoder, units, *args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(model_module, "prefill_units", count_prefills)
+            patch.setattr(generation, "prefill_units", count_prefills)
             batch_results = model.prefill_generate_batch(samples, batched_coarse, 5)
         assert calls == [sum(map(len, chunk_groups))] + [1] * (2 + wrap_memory)
         single_results = [

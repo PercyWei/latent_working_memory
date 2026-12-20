@@ -24,7 +24,8 @@ from latent_working_memory.v3_3_1.preparation.bm25 import BM25, normalized
 from latent_working_memory.v3_3_1.preparation.records import (
     atomic_output, paragraph_text, read_rows, reserved_wiki_title, sample_rows, wikipedia_row, write_row,
 )
-from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
+from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
+from latent_working_memory.v3_3_1.training.pools import SamplePool
 import test_training_pipeline
 from test_training_pipeline import local_model_config
 
@@ -503,7 +504,7 @@ def test_prepare_instruct_deduplicates_and_splits_disjoint_pools(tmp_path):
         assert dev.ids == {("pwc", row["id"]) for row in random.Random(7).sample(expected, 2)}
         assert len(train.offsets) == len(dev.offsets) == 2
         for split, pool in (("train", train), ("dev", dev)):
-            assert isinstance(pool, _Pool)
+            assert isinstance(pool, SamplePool)
             assert [pool[i] for i in range(len(pool.offsets))] == [
                 dict(row, split=split) for row in expected if ("pwc", row["id"]) in pool.ids
             ]
@@ -608,8 +609,8 @@ def test_split_qa_counts_and_keeps_source_ids_disjoint(tmp_path, duplicate_ident
     corpus.split_qa(input_path, train_path, dev_path, dev_size=3, seed=1)
     assert (train_path.read_bytes(), dev_path.read_bytes()) == split
 
-    train = _Pool(train_path, "qa", limit=None, dev=False)
-    dev = _Pool(dev_path, "qa", limit=None, dev=True)
+    train = SamplePool(train_path, "qa", limit=None, dev=False)
+    dev = SamplePool(dev_path, "qa", limit=None, dev=True)
     assert not train.ids & dev.ids
     assert train.ids | dev.ids == {(row["source"], str(row["id"])) for row in rows}
     assert len(dev.ids) == 3

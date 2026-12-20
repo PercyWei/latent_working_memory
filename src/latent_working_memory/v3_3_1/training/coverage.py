@@ -6,7 +6,7 @@ import torch
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 
-from ..losses import collaborative_qa_loss, halting_loss, routing_kl
+from ..losses import answer_nll, collaborative_qa_loss, halting_loss, routing_kl
 
 
 def _candidate_pool(scores, available, remaining, label_free, limit):
@@ -132,7 +132,9 @@ def coverage_qa_loss(
         # 只拆开进入答案的边，保留先前轮次经 latent 到门控/路由/停机的原图。
         edges["latent"] = (prefix, prefix.detach().requires_grad_())
         prefix = edges["latent"][1]
-    answer = model._answer(answer_memory, answer_blocks, prefix, sample["answer_ids"], gates)
+    answer = answer_nll(*model._answer_predictions(
+        answer_memory, answer_blocks, prefix, sample["answer_ids"], gates,
+    ))
     if stage_c:
         answer = answer / len(sample["answer_ids"])
     route = torch.stack(routes).mean() if routes else answer.new_zeros(())

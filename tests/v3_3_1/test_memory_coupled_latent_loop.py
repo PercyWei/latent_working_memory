@@ -34,7 +34,7 @@ from latent_working_memory.v3_3_1 import (
 )
 from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
-from latent_working_memory.v3_3_1.model import _ACTION
+from latent_working_memory.v3_3_1.generation import ACTION_PATTERN
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
 from latent_working_memory.v3_3_1.training.balancing import local_samples, sample_work
 from latent_working_memory.v3_3_1.training.dev import validate
@@ -712,7 +712,7 @@ def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
             hidden, _ = suffix_forward(model.decoder, view.units, prefix[None])
             token = int(model.lm_head(hidden[0, -1]).argmax())
             tokens.append(token)
-            if action and _ACTION.fullmatch(model.tokenizer.decode(tokens, skip_special_tokens=False)):
+            if action and ACTION_PATTERN.fullmatch(model.tokenizer.decode(tokens, skip_special_tokens=False)):
                 break
             prefix = torch.cat((prefix, model._embed([token])))
         return tokens

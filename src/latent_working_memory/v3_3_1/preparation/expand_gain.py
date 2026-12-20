@@ -19,7 +19,7 @@ from latent_working_memory.runtime import initialize_device
 
 from ..config import QA_LENGTHS, config_from_dict
 from ..model import MemoryCoupledLatentLoopModel
-from ..training.data import qa_group
+from ..training.pools import qa_group
 from ..training.samples import pack_qa, pack_qa_order, qa_length_orders
 from ._distributed import launch_shards, merge_distributed_shards, shard_output, shard_rank
 from .records import atomic_output, batches, read_rows, separate_output, write_row

@@ -8,12 +8,13 @@ import random
 import pytest
 
 from latent_working_memory.v3_3_1 import (
-    STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig, TrainingConfig,
-    TrainingDataConfig, TrainingLoopConfig,
+    STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig,
+    OnlineStageCObjectiveConfig, TrainingConfig, TrainingDataConfig, TrainingLoopConfig,
 )
 from latent_working_memory.v3_3_1.chunking import Chunk, chunk_text
+from latent_working_memory.v3_3_1.config import MULTIHOP_SOURCES, QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
 from latent_working_memory.v3_3_1.preparation.records import paragraph_text
-from latent_working_memory.v3_3_1.training import data as cursor_data
+from latent_working_memory.v3_3_1.training import sampling
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.samples import (
     AE_PROMPTS, DEFAULT_SYSTEM_PROMPT, QA_SYSTEM_PROMPT, ContextBudgetError, _supporting_lengths,
@@ -371,7 +372,7 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monk
             return checked
 
         for name in ("_supporting_lengths", "_select_qa_paragraphs"):
-            monkeypatch.setattr(cursor_data, name, record_deferral(getattr(cursor_data, name)))
+            monkeypatch.setattr(sampling, name, record_deferral(getattr(sampling, name)))
     cfg = ExperimentConfig(
         stage=stage,
         model=ModelConfig.for_stage(stage, encoding=EncodingConfig(max_chunk_tokens=32)),
@@ -401,4 +402,55 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monk
             assert deferred_ids == {"deferred-support", "deferred-no-support"}
     finally:
         for cursor in (global_cursor, *workers):
+            cursor.close()
+
+
+def test_continuous_gain_rank_order_and_roll_in(tmp_path):
+    paragraphs = [{"title": str(i), "text": "Chunk. " * 33} for i in range(76)]
+
+    def pool(name, sources, supports):
+        path = tmp_path / f"{name}.jsonl"
+        rows = [
+            qa_row(paragraphs, supports, id=s, source=s, answer=s, native_paragraph_count=3)
+            for s in sources
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return str(path)
+
+    training = TrainingConfig.for_stage(
+        "stage_c",
+        objective=OnlineStageCObjectiveConfig(
+            halt_supervision="continuous_gain", qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0,
+        ),
+        data=TrainingDataConfig.for_stage(
+            "stage_c",
+            qa_path=pool("multi", MULTIHOP_SOURCES, [0, 1]),
+            qa_singlehop_path=pool("single", SINGLEHOP_SOURCES, [0]),
+            qa_source_ratios=dict.fromkeys(QA_SOURCES, 0.2),
+            qa_length_ratios=dict.fromkeys(QA_LENGTHS, 0.2),
+        ),
+        loop=TrainingLoopConfig(total_steps=5, micro_batch_size=1, gradient_accumulation_steps=1),
+    )
+    config = ExperimentConfig(stage="stage_c", seed=42, training=training)
+    # 重构前固定种子下，各列依次是 rank 0–4 的数据来源与自主展开标记。
+    expected = [
+        ("original", ["nq", "hotpotqa", "2wiki", "musique", "squad"], [False, True, True, True, False]),
+        ("4k", ["2wiki", "musique", "hotpotqa", "squad", "nq"], [False, True, True, False, False]),
+        ("8k", ["2wiki", "hotpotqa", "musique", "squad", "nq"], [True, False, False, False, False]),
+        ("8k-16k", ["2wiki", "musique", "nq", "hotpotqa", "squad"], [True, False, False, True, True]),
+        ("16k-32k", ["2wiki", "hotpotqa", "squad", "musique", "nq"], [True, False, False, False, False]),
+    ]
+    workers = [MixedSampleCursor(config, ByteTokenizer()) for _ in QA_SOURCES]
+    try:
+        for length, sources, self_expand in expected:
+            for rank, cursor in enumerate(workers):
+                (batch,) = cursor.next_step(world_size=len(workers), rank=rank)
+                sample = batch[rank]
+                assert sample["qa_length"] == length
+                source = bytes(sample["answer_ids"][:-1]).decode()
+                assert source == sources[rank]
+                assert sample["self_expand"] == self_expand[rank]
+            assert all(w.state_dict() == workers[0].state_dict() for w in workers[1:])
+    finally:
+        for cursor in workers:
             cursor.close()

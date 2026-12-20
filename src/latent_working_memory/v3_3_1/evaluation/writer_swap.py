@@ -16,7 +16,7 @@ from ..config import config_from_dict
 from ..losses import answer_nll, coarse_diagnostics
 from ..preparation.records import atomic_output, read_rows, write_row
 from ..scoring import score_answer
-from ..training.data import load_pools
+from ..training.pools import load_pools
 from ..training.samples import lm_chunks, pack_qa
 from ._common import (
     add_common_arguments, base_summary, load_eval_model, mean, prepare_output_dir,

@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from latent_working_memory.v3_3_1.training.objectives import collaborative_loss
 from test_memory_coupled_latent_loop import tiny_model
 
 
@@ -13,8 +14,8 @@ def test_implicit_expansion_requires_latent_controller(stage):
         model._decision(None, set(), None, None)
     with pytest.raises(RuntimeError, match="read_loop requires a latent controller"):
         model.read_loop(None, ())
-    with pytest.raises(RuntimeError, match="_collaborate requires a latent controller"):
-        model._collaborate({})
+    with pytest.raises(RuntimeError, match="collaborative_loss requires a latent controller"):
+        collaborative_loss(model, {})
 
 
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])
