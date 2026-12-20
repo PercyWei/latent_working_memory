@@ -6,7 +6,7 @@ import torch
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 
-from ..losses import halting_loss, routing_kl, stage_b_loss, stage_c_loss
+from ..losses import collaborative_qa_loss, halting_loss, routing_kl
 
 
 def _candidate_pool(scores, available, remaining, label_free, limit):
@@ -149,9 +149,9 @@ def coverage_qa_loss(
             metrics["route_loss"] = route.detach()
         if supervised_halt:
             metrics["halt_loss"] = halt.detach()
+    loss = collaborative_qa_loss(answer, route, halt, objective)
     if not stage_c:
-        return stage_b_loss(answer, route, halt, objective)
-    loss = stage_c_loss("qa_collab", answer, route, halt, objective)
+        return loss
     if split_writer_loss:
         # GradCache 用完整损失选块，另算答案与停机的联合梯度，避免 BF16 分项相减。
         return loss, (answer + objective.halt_weight * halt if routes else None)

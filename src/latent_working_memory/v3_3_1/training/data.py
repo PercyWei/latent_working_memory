@@ -16,6 +16,7 @@ from .samples import (
     continuation_sample, draw_reconstruction, instruct_ids, interleaved_lm_sample, lm_chunks,
     ntp_layout, pack_qa, pack_reconstruction, qa_length_orders,
 )
+from .schedule import context_cap, stage_b_schedule
 
 
 def qa_group(score, min_prob, max_gain):
@@ -247,22 +248,6 @@ def load_pools(config, dev=False, tokenizer=None):
         else:
             pools[name] = _Pool(path, name, limit, dev)
     return pools
-
-
-def context_cap(config, step):
-    training = config.training
-    total_steps = training.loop.total_steps
-    if config.stage == "stage0":
-        objective = training.objective
-        return (
-            objective.phase1_max_tokens
-            if step < objective.warmup_steps(total_steps)
-            else objective.phase2_max_tokens
-        )
-    if config.stage == "stage_a":
-        levels = training.data.length_curriculum
-        return levels[min(len(levels) - 1, step * len(levels) // total_steps)]
-    return training.data.max_context_tokens
 
 
 class MixedSampleCursor:
@@ -526,13 +511,12 @@ class MixedSampleCursor:
                 return None
         if cfg.training.data.qa_length_ratios is not None:
             return self._sample_qa_view(zero, materialize)
-        b_stage = stage in {"stage_b", "stage_b_explicit"}
-        b2 = b_stage and (self.step + 1) / cfg.training.loop.total_steps > objective.b1_ratio
+        b2, _ = stage_b_schedule(cfg, self.step)
         if zero:
             group = "no_expand"
         elif "no_expand" not in self.order:
             group = "need_expand"
-        elif b_stage:
+        elif stage in {"stage_b", "stage_b_explicit"}:
             group = "need_expand"
             if b2:
                 count = len(self.order["no_expand"])

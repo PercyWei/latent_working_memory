@@ -5,7 +5,7 @@ import random
 import torch
 from torch.nn import functional as F
 
-from ..losses import answer_loss, expansion_gains, routing_kl, stage_b_loss
+from ..losses import answer_nll, collaborative_qa_loss, expansion_gains, routing_kl
 from .continuous_gain import can_expand_after_coverage, saturated_quality
 
 
@@ -66,7 +66,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
             logits = model.lm_head(hidden[0, len(prefix) - 1:])
             exact = logits.detach().argmax(-1).eq(targets).all()
             if supervised or continuous:
-                nll = answer_loss(logits, targets)
+                nll = answer_nll(logits, targets)
             quality.append(saturated_quality(exact, nll, len(targets)) if continuous else exact)
             if supervised:
                 answer = nll / len(targets) if cfg.stage == "stage_c" else nll
@@ -118,4 +118,4 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         if not model.training:
             metrics["gains"] = gains
             metrics["stops"] = halt_logits[:len(gains)].detach().sigmoid() >= expansion.halt_threshold
-    return stage_b_loss(answer + objective.r0_answer_weight * r0_answer, route, halt, objective)
+    return collaborative_qa_loss(answer + objective.r0_answer_weight * r0_answer, route, halt, objective)

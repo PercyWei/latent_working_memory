@@ -30,13 +30,13 @@ from latent_working_memory.v3_3_1 import (
     chunk_text,
     config_to_dict,
     honest_ecr,
+    load_config,
 )
 from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
 from latent_working_memory.v3_3_1.training.balancing import local_samples, sample_work
-from latent_working_memory.v3_3_1.training.data import context_cap
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import (
     interleaved_lm_sample,
@@ -44,6 +44,7 @@ from latent_working_memory.v3_3_1.training.samples import (
     ntp_span_indices,
     reconstruction_sample,
 )
+from latent_working_memory.v3_3_1.training.schedule import context_cap
 
 
 WRAPPING_PRESETS = (
@@ -733,6 +734,38 @@ def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
     assert model._generate(view, prefix, 6) == first == naive(view, prefix, 6)
     assert view.rotated_kv is cached
     torch.testing.assert_close(cached, tuple(originals), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("template", [
+    "stage_b/cr8_mean-pool_r64_bs64_s1600",
+    "stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard",
+])
+@pytest.mark.parametrize("variant", ["online-gain", "continuous-gain"])
+@torch.no_grad()
+def test_online_qa_and_auxiliary_loss_weights(template, variant):
+    cfg = load_config(f"configs/v3_3_1/{template}_{variant}.json")
+    stage, training = cfg.stage, cfg.training
+    if stage == "stage_c":
+        # 正式配置两项权重相同，测试时用不同值区分指令与续写。
+        training = replace(training, objective=replace(training.objective, instruct_weight=0.5))
+    obj = training.objective
+    model = tiny_model(stage).eval()
+    model.config = replace(model.config, training=training)
+    sample = tiny_sample()
+    metrics = {}
+    loss = model(sample, metrics)
+    expected = metrics["ans_loss"] + obj.r0_answer_weight * metrics["r0_answer_loss"]
+    expected = (expected + obj.route_weight * metrics["route_loss"]
+                + obj.halt_weight * metrics["halt_loss"])
+    assert torch.equal(loss, expected)
+
+    for kind in ("general_instruct", "zero_expand_reg"):
+        aux = dict(sample, kind=kind)
+        nll = model.forward_stage_a(aux)
+        if stage == "stage_c":
+            weight = obj.instruct_weight if kind == "general_instruct" else obj.zero_expand_weight
+            nll = weight * (nll / len(aux["answer_ids"]))
+        assert torch.equal(model(aux), nll)
 
 
 def test_c2_blocks_route_gradients():

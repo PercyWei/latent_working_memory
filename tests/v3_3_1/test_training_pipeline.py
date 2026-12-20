@@ -48,6 +48,7 @@ from latent_working_memory.v3_3_1.training.balancing import sample_work
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor, _Pool
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
+from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
 from latent_working_memory.v3_3_1.training.train import train
 
 
@@ -263,6 +264,19 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         "read/uncompressed_instruct_acc", "dev/loss", "dev/em", "dev/f1",
     }
     assert expected <= metrics[-1].keys()
+
+
+def test_validation_and_next_update_use_their_own_context_budgets():
+    loop = TrainingLoopConfig(total_steps=2)
+    config = ExperimentConfig(training=TrainingConfig.for_stage(
+        "stage0", loop=loop, objective=Stage0ObjectiveConfig(proj_warmup_steps=1),
+    ))
+    assert validation_caps(config, 1) == (None, 4096)
+    assert context_cap(config, 1) == 8192
+    # 即使试训短于课程档数，Stage A 验证也使用最后一档。
+    config = ExperimentConfig(stage="stage_a", training=TrainingConfig.for_stage("stage_a", loop=loop))
+    assert context_cap(config, 1) == 16384
+    assert validation_caps(config, 1) == (32768, 8192)
 
 
 def test_stage0_cursor_tracks_supervised_tokens(tmp_path, local_model):
@@ -814,11 +828,15 @@ def test_b2_caps_no_expand_upsampling(tmp_path, local_model, stage, monkeypatch)
             gain_row(i, i, gain=0.2 if i else 0.05) for i in range(20)
         ]),
     ))
-    objective = replace(training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0)
+    objective = replace(
+        training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0, max_self_prob=0,
+    )
     config = replace(
         base, stage=stage, model=local_model_config(stage, base.model.encoding),
         training=replace(training, objective=objective, loop=TrainingLoopConfig(total_steps=10)),
     )
+    assert stage_b_schedule(config, 3) == (False, 0.0)
+    assert stage_b_schedule(config, 4) == (True, 0.0)
     cursor = MixedSampleCursor(config, tokenizer)
     try:
         monkeypatch.setattr(cursor.rng, "random", lambda: 0.0)

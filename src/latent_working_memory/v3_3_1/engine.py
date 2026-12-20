@@ -1,11 +1,7 @@
 """verl 训练引擎，支持 Stage C 全块直接反传和 GradCache 选块重算。"""
 
 from contextlib import contextmanager
-from dataclasses import replace
 from math import ceil
-from pathlib import Path
-import shutil
-from tempfile import NamedTemporaryFile
 
 import torch
 import torch.distributed as dist
@@ -15,9 +11,9 @@ from verl.workers.config import FSDPOptimizerConfig
 from verl.workers.config.optimizer import build_optimizer
 from verl.workers.engine import BaseEngine
 
-from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
+from latent_working_memory.runtime import capture_rng, initialize_device
 
-from .config import config_from_dict, config_to_dict
+from .training import checkpoint, schedule
 from .training.balancing import local_samples
 from .training.continuous_gain import gain_diagnostics
 from .training.grad_cache import backward_with_replay
@@ -165,13 +161,6 @@ class TrainingEngine(BaseEngine):
             return loss.detach()
         return backward_with_replay(self.model, sample, metrics)
 
-    def _stage_b_self_probability(self):
-        training = self.config.training
-        progress = (self.completed_steps + 1) / training.loop.total_steps
-        objective = training.objective
-        fraction = (progress - objective.b1_ratio) / (1 - objective.b1_ratio)
-        return objective.max_self_prob * min(1.0, max(0.0, fraction))
-
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         batches = data.get_non_tensor("microbatches")
         stage = self.config.stage
@@ -185,9 +174,7 @@ class TrainingEngine(BaseEngine):
             keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         trajectories = []
-        self_probability = (
-            self._stage_b_self_probability() if stage in {"stage_b", "stage_b_explicit"} else None
-        )
+        _, self_probability = schedule.stage_b_schedule(self.config, self.completed_steps)
         for sample in local_samples(self.model, batches, self.rank, self.world_size, self_probability):
             assert sample is not None
             if self_probability is not None and "self_probability" not in sample:
@@ -234,12 +221,6 @@ class TrainingEngine(BaseEngine):
             metrics["gate_temperature"] = self.model.gate_temperature
         return {"metrics": metrics}
 
-    def _gate_temperature(self, completed):
-        training = self.config.training
-        objective = training.objective
-        progress = completed / max(training.loop.total_steps - 1, 1)
-        return (1 - progress) * objective.gate_temperature + progress * objective.gate_temp_end
-
     def step(self, samples):
         """所有 rank 传入同一组全局微批（也可直接传一个样本列表），合并为一次更新。"""
         if not samples:
@@ -252,10 +233,10 @@ class TrainingEngine(BaseEngine):
         if not all(batches):
             raise ValueError("a microbatch cannot be empty")
         if self.config.stage == "stage0" and self.model.stage0_phase == 1:
-            if self.completed_steps == training.objective.warmup_steps(total_steps):
+            if schedule.stage0_phase(training, self.completed_steps) == 2:
                 self._configure_optimizer(2)
         if self.config.stage == "stage_c" and training.objective.use_soft_gate:
-            self.model.gate_temperature = self._gate_temperature(self.completed_steps)
+            self.model.gate_temperature = schedule.gate_temperature(training, self.completed_steps)
         data = TensorDict({}, batch_size=[])
         data.set_non_tensor("microbatches", batches)
         with self.train_mode():
@@ -315,126 +296,19 @@ class TrainingEngine(BaseEngine):
 
     def save_checkpoint(self, output_dir, cursor_state=None):
         """所有 rank 参与，rank 0 提交当前步后才清理超出保留数量的文件。"""
-        directory = Path(output_dir) / "checkpoints"
-        path = directory / f"global_step_{self.completed_steps}" / "state.pt"
         local = capture_rng(self.device)
         states = [local]
         if self.world_size > 1:
             states = [None] * self.world_size if self.rank == 0 else None
             dist.gather_object(local, states, dst=0)
-        error = None
-        if self.rank == 0:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                state = {
-                    "config": config_to_dict(self.model.config),
-                    "step": self.completed_steps,
-                    "cursor_state": cursor_state,
-                    "model": self.model.trainable_state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
-                    "scheduler": self.scheduler.state_dict(),
-                    "rng": states,
-                }
-                with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-                    temporary = Path(tmp.name)
-                try:
-                    torch.save(state, temporary)
-                    temporary.replace(path)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                completed = sorted(
-                    directory.glob("global_step_*/state.pt"),
-                    key=lambda p: int(p.parent.name.removeprefix("global_step_")),
-                )
-                for old in completed[:-self.config.training.loop.save_total_limit]:
-                    shutil.rmtree(old.parent)
-            except Exception as exc:
-                error = exc
-        status = [str(error) if error is not None else None]
-        if self.world_size > 1:
-            dist.broadcast_object_list(status, src=0)
-        if status[0] is not None:
-            raise RuntimeError(f"failed to save {path}: {status[0]}") from error
-        return path
+        return checkpoint.commit_checkpoint(self, output_dir, cursor_state, states)
 
     def load_checkpoint(self, path, resume=None):
-        """同阶段严格恢复优化器及各 rank 随机流；新阶段在新的引擎中继承方法权重。"""
-        state = torch.load(path, map_location="cpu", weights_only=False)
-        fields = {"config", "step", "cursor_state", "model", "optimizer", "scheduler", "rng"}
-        if set(state) != fields:
-            raise ValueError("invalid memory-coupled loop checkpoint fields")
-        saved = config_from_dict(state["config"])
-        if saved.model_name_or_path != self.config.model_name_or_path:
-            raise ValueError("checkpoint backbone differs")
-        source = saved.stage
-        target = self.config.stage
+        state, saved = checkpoint.read_checkpoint(path, self.config)
         if resume is None:
-            resume = target == source
-        if not resume:
-            predecessors = {
-                "stage0": (), "stage_a": ("stage0",), "stage_b": ("stage_a",),
-                "stage_b_explicit": ("stage_a",), "stage_c": ("stage_b", "stage_b_explicit"),
-            }
-            if self.completed_steps or source not in predecessors[target]:
-                raise ValueError(f"cannot initialize {target} from {source}")
-
-            if target == "stage_c" and saved.training.continuous_gain != self.config.training.continuous_gain:
-                raise ValueError("continuous_gain Stage B and Stage C must be paired")
-            if target == "stage_c" and self.config.training.online_gain and not saved.training.online_gain:
-                raise ValueError("online_gain Stage C requires an online_gain Stage B checkpoint")
-
-            saved_model, target_model = saved.model, self.config.model
-            saved_lora, target_lora = saved_model.lora, target_model.lora
-            saved_wrapping, target_wrapping = saved_model.wrapping, target_model.wrapping
-            if (
-                saved_model.encoding != target_model.encoding
-                or saved_wrapping.wrap_coarse != target_wrapping.wrap_coarse
-                or saved_wrapping.wrap_memory != target_wrapping.wrap_memory
-                or saved_lora.target_modules != target_lora.target_modules
-                or replace(saved_lora.encoder, dropout=target_lora.encoder.dropout) != target_lora.encoder
-                or (source != "stage0" and (
-                    saved_wrapping != target_wrapping
-                    or replace(saved_lora.decoder, dropout=target_lora.decoder.dropout) != target_lora.decoder
-                ))
-                or (source == "stage_b" and (
-                    saved_model.expansion.structural_key() != target_model.expansion.structural_key()
-                ))
-            ):
-                raise ValueError("checkpoint inherited method configuration differs")
-
-            groups = self.model.module_parameters()
-            added = []
-            if source == "stage0":
-                added = groups["m5"] + [
-                    p for name, p in self.model.m4.named_parameters()
-                    if name in {"fine_start", "fine_end", "sink"}
-                ]
-            elif source in ("stage_a", "stage_b_explicit") and self.model._has_latent_controller:
-                added = [p for name in ("m6", "m7", "m8", "m9") for p in groups[name]]
-            allowed_missing = set()
-            if added:
-                added_ids = {id(p) for p in added}
-                allowed_missing = {
-                    name for name, p in self.model._method_parameters().items() if id(p) in added_ids
-                }
-            self.model.load_trainable_state_dict(state["model"], allowed_missing_keys=allowed_missing)
-            return self.completed_steps
-
-        if saved != self.config or len(state["rng"]) != self.world_size:
-            raise ValueError("resuming requires the same experiment config and world size")
-        self.model.load_trainable_state_dict(state["model"])
-        self.completed_steps = state["step"]
-        self.cursor_state = state["cursor_state"]
-        if target == "stage0":
-            training = self.config.training
-            warmup = training.objective.warmup_steps(training.loop.total_steps)
-            phase = 1 if warmup and self.completed_steps <= warmup else 2
-            if self.model.stage0_phase != phase:
-                self._configure_optimizer(phase)
-        if target == "stage_c" and self.config.training.objective.use_soft_gate:
-            last_update = max(0, self.completed_steps - 1)
-            self.model.gate_temperature = self._gate_temperature(last_update)
-        self.optimizer.load_state_dict(state["optimizer"])
-        self.scheduler.load_state_dict(state["scheduler"])
-        restore_rng(state["rng"][self.rank], self.device)
+            resume = self.config.stage == saved.stage
+        if resume:
+            checkpoint.resume_training(self, state, saved)
+        else:
+            checkpoint.initialize_from_stage(self, state, saved)
         return self.completed_steps

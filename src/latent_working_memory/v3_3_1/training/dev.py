@@ -12,11 +12,12 @@ from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
 from ..model import _ACTION
 from ..scoring import score_answer
 from .continuous_gain import gain_diagnostics
-from .data import context_cap, load_pools
+from .data import load_pools
 from .samples import (
     continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_layout, pack_qa,
     reconstruction_sample,
 )
+from .schedule import stage_b_schedule, validation_caps
 
 
 def _write_metrics(coarse, add):
@@ -110,30 +111,8 @@ def _qa_metrics(model, row, sample, add, is_no_expand):
     return memory
 
 
-@torch.no_grad()
-def validate(model, completed_steps, pools=None):
-    cfg, tok = model.config, model.tokenizer
-    owns_pools = pools is None
-    if owns_pools:
-        pools = load_pools(cfg, dev=True, tokenizer=tok)
-    rank = dist.get_rank() if dist.is_initialized() else 0
-    world = dist.get_world_size() if dist.is_initialized() else 1
-    totals = defaultdict(lambda: [0.0, 0])
-    trajectories = []
-    state = capture_rng(model.device)
-    training = model.training
-    stage = cfg.stage
-    if stage == "stage0":
-        lm_cap = context_cap(cfg, max(0, completed_steps - 1))
-    else:
-        # 多长度 QA 使用固定的段号顺序，其余 QA 固定使用最终档预算。
-        data = cfg.training.data
-        qa_cap = data.length_curriculum[-1] if stage == "stage_a" else data.max_context_tokens
-        lm_cap = min(qa_cap, 8192)
-
-    def add(key, value, weight=1):
-        totals[key][0] += float(value) * weight
-        totals[key][1] += weight
+def _validate_qa(model, row, sample, qa_type, is_no_expand, b2, add, trajectories):
+    cfg = model.config
 
     def add_qa(key, value, weight=1):
         value = float(value)
@@ -147,102 +126,88 @@ def validate(model, completed_steps, pools=None):
         for group in (qa_type, sample["qa_length"]):
             add(f"qa_group/{group}/{metric}", value, weight)
 
-    model.eval()
-    error = None
-    try:
-        for name, pool in pools.items():
-            for i in range(rank, len(pool.offsets), world):
-                row = pool[i]
-                coarse, memory = None, None
-                if name in ("qa", "qa_singlehop"):
-                    qa_type = "singlehop" if name == "qa_singlehop" else "multihop"
-                    sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
-                    is_no_expand = i in pool.no_expand_indices
-                    memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
-                    if cfg.training.online_gain:
-                        # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
-                        sample["self_expand"] = True
-                        details = {}
-                        add("dev/loss", model(sample, details, memory=memory))
-                        if cfg.training.continuous_gain:
-                            trajectories.append((
-                                qa_type, sample["qa_length"], details["quality"], details.get("covered_stop_rate"),
-                            ))
-                            add_qa("halt/r0_quality", details["r0_quality"])
-                            if "covered_stop_rate" in details:
-                                add_qa("halt/covered_stop_rate", details["covered_stop_rate"])
-                        if "gains" in details:
-                            gains = details["gains"].tolist()
-                            stops = details["stops"].tolist()
-                            for t, (gain, stop) in enumerate(zip(gains, stops, strict=True)):
-                                add(f"halt/r{t}_gain", gain)
-                                add(f"halt/r{t}_positive_gain", gain > 0)
-                                if stop:
-                                    add_qa("halt/premature_stop_rate", gain > 0)
-                                else:
-                                    add_qa("halt/unprofitable_expand_rate", gain <= 0)
-                        continue
-                    b2 = (
-                        stage in {"stage_b", "stage_b_explicit"}
-                        and completed_steps / cfg.training.loop.total_steps
-                        > cfg.training.objective.b1_ratio
-                    )
-                    if is_no_expand and ("qa_length" in sample or b2 or stage == "stage_c"):
-                        sample["evidence"] = []
-                        if "actions" in sample:
-                            sample["actions"] = sample["actions"][-1:]
-                elif name == "instruct":
-                    sample = {"kind": "general_instruct", **instruct_ids(row, tok)}
-                    model._activate("decoder")
-                    prompt = model._ids(sample["system_ids"] + sample["question_ids"])[None]
-                    generated = model.backbone.generate(
-                        input_ids=prompt,
-                        attention_mask=torch.ones_like(prompt),
-                        do_sample=False,
-                        max_new_tokens=cfg.training.dev.max_new_tokens,
-                        pad_token_id=tok.eos_token_id,
-                    )
-                    text = tok.decode(
-                        generated[0, prompt.size(1) :].tolist(), skip_special_tokens=True
-                    )
-                    refs = [row["answer"], *row.get("answer_aliases", [])]
-                    add("read/uncompressed_instruct_acc", score_answer(text, refs)[1])
+    memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
+    if cfg.training.online_gain:
+        # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
+        sample["self_expand"] = True
+        details = {}
+        add("dev/loss", model(sample, details, memory=memory))
+        if cfg.training.continuous_gain:
+            trajectories.append((
+                qa_type, sample["qa_length"], details["quality"], details.get("covered_stop_rate"),
+            ))
+            add_qa("halt/r0_quality", details["r0_quality"])
+            if "covered_stop_rate" in details:
+                add_qa("halt/covered_stop_rate", details["covered_stop_rate"])
+        if "gains" in details:
+            gains = details["gains"].tolist()
+            stops = details["stops"].tolist()
+            for t, (gain, stop) in enumerate(zip(gains, stops, strict=True)):
+                add(f"halt/r{t}_gain", gain)
+                add(f"halt/r{t}_positive_gain", gain > 0)
+                if stop:
+                    add_qa("halt/premature_stop_rate", gain > 0)
                 else:
-                    chunks = lm_chunks(row, tok, cfg, lm_cap)
-                    coarse = model.encode_chunks(chunks)
-                    _write_metrics(coarse, add)
-                    if stage == "stage0":
-                        sample_rng = random.Random(cfg.seed + i)
-                        ae = reconstruction_sample(chunks, tok, sample_rng)
-                        ntp = interleaved_lm_sample(chunks, sample_rng)
-                        comp_indices = ntp_layout(ntp).compressed
-                        start = next(j for j, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
-                        # 独立重构的首块在 contextualized 模式下没有文档前缀。
-                        ae_coarse = (
-                            None
-                            if start and cfg.model.encoding.mask_type == "chunk_contextualized"
-                            else coarse[start : start + len(ae["chunks"])]
-                        )
-                        for sample, encoded in ((ntp, coarse[list(comp_indices)]), (ae, ae_coarse)):
-                            add(
-                                sample["kind"],
-                                model(sample, coarse=encoded),
-                                model.stage0_token_count(sample),
-                            )
-                        continue
-                    sample = continuation_sample(chunks, tok)
-                    coarse = coarse[:-1]
-                if stage != "stage0":
-                    add("dev/loss", model(sample, coarse=coarse, memory=memory))
-    except Exception as exc:
-        error = exc
-    finally:
-        if owns_pools:
-            for pool in pools.values():
-                pool.close()
-        model.train(training)
-        restore_rng(state, model.device)
+                    add_qa("halt/unprofitable_expand_rate", gain <= 0)
+        return
+    if is_no_expand and ("qa_length" in sample or b2 or cfg.stage == "stage_c"):
+        sample["evidence"] = []
+        if "actions" in sample:
+            sample["actions"] = sample["actions"][-1:]
+    add("dev/loss", model(sample, memory=memory))
 
+
+def _validate_instruct(model, row, add):
+    tok = model.tokenizer
+    sample = {"kind": "general_instruct", **instruct_ids(row, tok)}
+    model._activate("decoder")
+    prompt = model._ids(sample["system_ids"] + sample["question_ids"])[None]
+    generated = model.backbone.generate(
+        input_ids=prompt,
+        attention_mask=torch.ones_like(prompt),
+        do_sample=False,
+        max_new_tokens=model.config.training.dev.max_new_tokens,
+        pad_token_id=tok.eos_token_id,
+    )
+    text = tok.decode(
+        generated[0, prompt.size(1) :].tolist(), skip_special_tokens=True
+    )
+    refs = [row["answer"], *row.get("answer_aliases", [])]
+    add("read/uncompressed_instruct_acc", score_answer(text, refs)[1])
+    add("dev/loss", model(sample))
+
+
+def _validate_lm(model, row, i, lm_cap, add):
+    cfg, tok = model.config, model.tokenizer
+    chunks = lm_chunks(row, tok, cfg, lm_cap)
+    coarse = model.encode_chunks(chunks)
+    _write_metrics(coarse, add)
+    if cfg.stage != "stage0":
+        sample = continuation_sample(chunks, tok)
+        add("dev/loss", model(sample, coarse=coarse[:-1]))
+        return
+
+    sample_rng = random.Random(cfg.seed + i)
+    ae = reconstruction_sample(chunks, tok, sample_rng)
+    ntp = interleaved_lm_sample(chunks, sample_rng)
+    comp_indices = ntp_layout(ntp).compressed
+    start = next(j for j, chunk in enumerate(chunks) if chunk is ae["chunks"][0])
+    # 独立重构的首块在 contextualized 模式下没有文档前缀。
+    ae_coarse = (
+        None
+        if start and cfg.model.encoding.mask_type == "chunk_contextualized"
+        else coarse[start : start + len(ae["chunks"])]
+    )
+    for sample, encoded in ((ntp, coarse[list(comp_indices)]), (ae, ae_coarse)):
+        add(
+            sample["kind"],
+            model(sample, coarse=encoded),
+            model.stage0_token_count(sample),
+        )
+
+
+def _reduce_totals(totals, error, world, device):
+    """所有 rank 先交换异常和各自出现的指标名，再按相同顺序归约。"""
     if world > 1:
         metadata = [None] * world
         dist.all_gather_object(metadata, (tuple(totals), str(error) if error else None))
@@ -252,13 +217,61 @@ def validate(model, completed_steps, pools=None):
         keys = sorted({key for names, _ in metadata for key in names})
         if keys:
             values = torch.tensor(
-                [totals[k] for k in keys], dtype=torch.float64, device=model.device
+                [totals[k] for k in keys], dtype=torch.float64, device=device
             )
             dist.all_reduce(values)
             totals = dict(zip(keys, values.tolist(), strict=True))
     elif error is not None:
         raise error
 
+    return totals
+
+
+@torch.no_grad()
+def validate(model, completed_steps, pools=None):
+    cfg, tok = model.config, model.tokenizer
+    owns_pools = pools is None
+    if owns_pools:
+        pools = load_pools(cfg, dev=True, tokenizer=tok)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    totals = defaultdict(lambda: [0.0, 0])
+    trajectories = []
+    state = capture_rng(model.device)
+    training = model.training
+    qa_cap, lm_cap = validation_caps(cfg, completed_steps)
+    b2, _ = stage_b_schedule(cfg, completed_steps - 1)
+
+    def add(key, value, weight=1):
+        totals[key][0] += float(value) * weight
+        totals[key][1] += weight
+
+    model.eval()
+    error = None
+    try:
+        for name, pool in pools.items():
+            for i in range(rank, len(pool.offsets), world):
+                row = pool[i]
+                if name in ("qa", "qa_singlehop"):
+                    qa_type = "singlehop" if name == "qa_singlehop" else "multihop"
+                    sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
+                    _validate_qa(
+                        model, row, sample, qa_type, i in pool.no_expand_indices, b2, add, trajectories,
+                    )
+                elif name == "instruct":
+                    _validate_instruct(model, row, add)
+                else:
+                    _validate_lm(model, row, i, lm_cap, add)
+    except Exception as exc:
+        error = exc
+    finally:
+        if owns_pools:
+            for pool in pools.values():
+                pool.close()
+        model.train(training)
+        restore_rng(state, model.device)
+
+    totals = _reduce_totals(totals, error, world, model.device)
     result = {}
     grouped = defaultdict(dict)
     for name, (total, count) in totals.items():

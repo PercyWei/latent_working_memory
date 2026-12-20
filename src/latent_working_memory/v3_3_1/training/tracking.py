@@ -1,9 +1,10 @@
-"""按 optimizer step 提交本地标量并续接同一个 SwanLab run。"""
+"""训练进度与剩余时间估计，按优化步记录本地指标并续接同一个 SwanLab run。"""
 
 from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
+import time
 
 import swanlab
 
@@ -12,6 +13,93 @@ from latent_working_memory.tracking_credentials import swanlab_api_key
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import config_to_dict
+
+
+def format_duration(seconds):
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def format_pools(pools):
+    return " ".join(f"{name}={len(pool.offsets):,}" for name, pool in pools.items()) or "none"
+
+
+class TrainingProgress:
+    """主进程按本段实际训练和验证耗时估计剩余时间。"""
+
+    def __init__(self, config, start_step, end_step):
+        self.config = config
+        self.start_step = start_step
+        self.end_step = end_step
+        self.run_start = time.perf_counter()
+        self.step_time_total = self.dev_time_total = 0.0
+        self.dev_runs = 0
+
+    def log_step(self, step, scalars, resources, prev_phase):
+        config = self.config
+        loop = config.training.loop
+        step_s, mem_gib = resources.tolist()
+        values = {f"train/{name}": value for name, value in scalars.items()}
+        values["resources/step_seconds"] = step_s
+        if resources.device.type == "cuda":
+            values["resources/peak_memory_gib"] = mem_gib
+        self.step_time_total += step_s
+        rem_steps = self.end_step - step
+        eta = self.step_time_total / (step - self.start_step) * rem_steps
+        if self.dev_runs and rem_steps:
+            # 本段最后一步必定验证，整除 dev_every 时只计一次。
+            rem_devs = (self.end_step - 1) // loop.dev_every - step // loop.dev_every + 1
+            eta += self.dev_time_total / self.dev_runs * rem_devs
+        if config.stage == "stage0" and prev_phase == 1 and scalars.get("stage0_phase") == 2:
+            print(
+                f"[train] stage0 phase 1 -> 2 (unfroze encoder LoRA, "
+                f"max_tokens={config.training.objective.phase2_max_tokens})",
+                flush=True,
+            )
+        phase_part = (
+            f" phase={int(scalars['stage0_phase'])}" if "stage0_phase" in scalars else ""
+        )
+        split_part = "".join(
+            f" {label}={scalars[key]:.4f}"
+            for key, label in (("ntp_loss", "ntp"), ("ae_loss", "ae"))
+            if key in scalars
+        )
+        mem_part = f" mem={mem_gib:.2f}GiB" if resources.device.type == "cuda" else ""
+        print(
+            f"[train] step {step}/{loop.total_steps} ({100 * step / loop.total_steps:.1f}%)"
+            f"{phase_part} loss={scalars['loss']:.5f}{split_part} step={step_s:.1f}s{mem_part} "
+            f"elapsed={format_duration(time.perf_counter() - self.run_start)} "
+            f"eta={format_duration(eta)}",
+            flush=True,
+        )
+        return values
+
+    def log_validation(self, step, dev_metrics, dev_elapsed):
+        self.dev_time_total += dev_elapsed
+        self.dev_runs += 1
+        summary_parts = [
+            f"{label}={dev_metrics[key]:.4f}"
+            for key, label in (
+                ("dev/loss", "loss"),
+                ("write/coarse_effective_rank", "rank"),
+                ("write/inter_chunk_cos", "cos"),
+                ("dev/em", "em"),
+                ("dev/f1", "f1"),
+                ("read/ecr", "ecr"),
+            )
+            if key in dev_metrics
+        ]
+        print(
+            f"[dev] step {step}/{self.config.training.loop.total_steps} "
+            f"{' '.join(summary_parts)} ({dev_elapsed:.1f}s)",
+            flush=True,
+        )
 
 
 def _restore_metrics(path, checkpoint_step, required_key="train/loss"):

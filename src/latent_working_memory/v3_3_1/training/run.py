@@ -14,7 +14,8 @@ from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v3_1_1.training.run import _execute
 from latent_working_memory.v4_1.execution import run_lock
 from ..config import load_config, save_config
-from .train import add_execution_args, checkpoint_file, execution_end_step
+from .checkpoint import checkpoint_file
+from .train import add_execution_args, execution_end_step
 
 
 def _now():

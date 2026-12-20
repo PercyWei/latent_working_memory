@@ -13,7 +13,7 @@ import torch.distributed as dist
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import config_from_dict
-from ..losses import answer_loss, coarse_diagnostics
+from ..losses import answer_nll, coarse_diagnostics
 from ..preparation.records import atomic_output, read_rows, write_row
 from ..scoring import score_answer
 from ..training.data import load_pools
@@ -29,7 +29,7 @@ def _zero_expand(model, sample, coarse, references):
     view = model._view(memory, set())
     prefix = model._question(sample["question_ids"])
     targets = sample["answer_ids"]
-    nll = answer_loss(model._predict(view, prefix, targets), model._ids(targets)) / len(targets)
+    nll = answer_nll(model._predict(view, prefix, targets), model._ids(targets)) / len(targets)
     ids = model._generate(view, prefix, model.config.training.dev.max_new_tokens)
     prediction = model.tokenizer.decode(ids, skip_special_tokens=True)
     f1, em = score_answer(prediction, references)

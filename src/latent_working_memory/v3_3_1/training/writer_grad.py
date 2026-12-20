@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
-from ..losses import coarse_diagnostics, stage_c_loss
+from ..losses import coarse_diagnostics, collaborative_qa_loss
 from .coverage import coverage_qa_loss
 from .grad_cache import writer_replay_indices
 from .samples import continuation_sample, lm_chunks, pack_qa
@@ -111,7 +111,7 @@ def _coarse_gradients(model, sample, coarse):
     for name, source, partial in zip(edges, sources, partials, strict=True):
         parts[name] = vjp(source, partial)
     # 两个联合梯度保留相同的作答视图和跨轮路径，均按 Full 的难负例重算。
-    loss = stage_c_loss("qa_collab", answer, route, halt, obj)
+    loss = collaborative_qa_loss(answer, route, halt, obj)
     upstream = (torch.ones_like(loss), *partials)
     parts["no_route_kl"], = torch.autograd.grad(
         (answer + obj.halt_weight * halt, *sources), coarse, upstream, retain_graph=True,

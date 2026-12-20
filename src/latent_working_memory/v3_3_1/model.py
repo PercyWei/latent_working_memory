@@ -28,7 +28,7 @@ from .attention import (
 )
 from .chunking import Chunk
 from .config import ExperimentConfig
-from .losses import answer_loss, chunked_cross_entropy, explicit_action_loss, stage_c_loss
+from .losses import answer_nll, chunked_cross_entropy, token_cross_entropy
 from .modules import (
     AdaptiveMeanPoolCompressor,
     CrossSpaceProjector,
@@ -40,6 +40,7 @@ from .modules import (
     SimilarityRouter,
     TokenWrapping,
 )
+from .training import schedule
 from .training.coverage import coverage_qa_loss
 from .training.online_gain import online_qa_loss
 from .training.samples import ntp_layout
@@ -205,8 +206,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         training = self.config.training
         if stage == "stage0":
             if stage0_phase is None:
-                warmup_steps = training.objective.warmup_steps(training.loop.total_steps)
-                stage0_phase = 1 if warmup_steps else 2
+                stage0_phase = schedule.stage0_phase(training, 0)
             if stage0_phase not in (1, 2):
                 raise ValueError("stage0_phase must be 1 or 2")
         elif stage0_phase is not None:
@@ -1061,7 +1061,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
 
     def _answer(self, memory, expanded, prefix, targets, gates=None):
         logits = self._predict(self._view(memory, expanded, gates), prefix, targets, memory.activation_budget)
-        return answer_loss(logits, self._ids(targets))
+        return answer_nll(logits, self._ids(targets))
 
     def _native(self, sample):
         self._activate("decoder")
@@ -1082,7 +1082,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
         hidden, labels = h[0, -len(targets) :], self._ids(targets)
         if use_ckpt and len(targets) > 512:
             return chunked_cross_entropy(hidden, labels, self.lm_head, reduction="sum")
-        return answer_loss(self.lm_head(hidden), labels)
+        return answer_nll(self.lm_head(hidden), labels)
 
     @staticmethod
     def stage0_token_count(sample):
@@ -1227,6 +1227,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             return self.m6.weight.new_zeros(())
         if kind == "general_instruct":
             answer = self._native(sample)
+            weight = objective.instruct_weight
         else:
             # 连续收益版由 prefill_memory 统一编码，让写入和读取共享同一份预算。
             if coarse is None and memory is None and not self.config.training.continuous_gain:
@@ -1238,6 +1239,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
             if kind != "zero_expand_reg":
                 raise ValueError(f"unexpected Stage C microbatch {kind!r}")
             answer = self.forward_stage_a(sample, coarse, memory)
+            weight = objective.zero_expand_weight
         answer = answer / len(sample["answer_ids"])
         if metrics is not None:
             if not self.config.training.online_gain or kind == "zero_expand_reg":
@@ -1248,7 +1250,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
                 metrics["zero_expand_loss"] = answer.detach()
                 key = "zero_expand_lm_loss" if sample.get("is_continuation") else "zero_expand_qa_loss"
                 metrics[key] = answer.detach()
-        return stage_c_loss(kind, answer, None, None, objective)
+        return weight * answer
 
     def forward_stage_b_explicit(self, sample, coarse=None, memory=None):
         if sample["kind"] == "general_instruct":
@@ -1296,7 +1298,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone):
                     j, ids = int(parsed[1]) - 1, rollin
             expanded.add(j)
             prefix = torch.cat((prefix, self._embed(ids)))
-        return explicit_action_loss(torch.cat(logits), torch.cat(labels))
+        return token_cross_entropy(torch.cat(logits), torch.cat(labels))
 
     def forward(self, sample, metrics=None, *, coarse=None, memory=None):
         stage = self.config.stage

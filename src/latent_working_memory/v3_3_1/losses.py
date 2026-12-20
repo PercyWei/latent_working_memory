@@ -30,16 +30,13 @@ def chunked_cross_entropy(hidden, labels, lm_head, reduction="mean", chunk_size=
     return total / count if reduction == "mean" else total
 
 
-def stage0_loss(logits, labels):
-    """交错续写与 AE 共用一个监督词元均值，提示及连续嵌入位置标为 -100。"""
+def token_cross_entropy(logits, labels):
+    """对齐后的监督 token 取均值，忽略标签为 -100 的位置。"""
     return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1))
 
 
-explicit_action_loss = stage0_loss
-
-
-def answer_loss(logits, labels):
-    """训练方案 §5.2 的答案序列负对数似然。"""
+def answer_nll(logits, labels):
+    """答案序列的负对数似然，按目标 token 求和。"""
     return F.cross_entropy(
         logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1), reduction="sum"
     )
@@ -75,18 +72,8 @@ def halting_loss(halt_logits, halt_targets, pos_weight=1.0):
     )
 
 
-def stage_b_loss(answer, route, halt, objective):
+def collaborative_qa_loss(answer, route, halt, objective):
     return answer + objective.route_weight * route + objective.halt_weight * halt
-
-
-def stage_c_loss(kind, answer, route, halt, objective):
-    if kind == "qa_collab":
-        return stage_b_loss(answer, route, halt, objective)
-    if kind == "zero_expand_reg":
-        return objective.zero_expand_weight * answer
-    if kind == "general_instruct":
-        return objective.instruct_weight * answer
-    raise ValueError(f"unknown Stage C microbatch kind {kind!r}")
 
 
 @torch.no_grad()
