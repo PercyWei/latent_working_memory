@@ -979,9 +979,9 @@ def _shallow(group, settings):
     render_vector_slots(group, settings, _vector_ui())
 
     with _section(
-        "干扰区 V / O 注入与问题区 H 写入",
+        "干扰区 V / O 注入与问题区 Attn / MLP 写入",
         caption="本节展示 D=all、di=orig 下的干扰区 V 偏置比、O 写入模长，"
-                "以及问题区相对同题 D=0 的 Attn / MLP 写入变化（默认展示 L0–L7，可通过下方滑块调整层号范围）。",
+                "以及问题区 Attn / MLP 相对同题 D=0 对 H 的写入变化（默认展示 L0–L7，可通过下方滑块调整层号范围）。",
     ):
         if not exp7p_layers:
             st.info(missing)
