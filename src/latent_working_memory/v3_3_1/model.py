@@ -55,11 +55,11 @@ from .training.samples import ntp_span_indices
 
 
 @dataclass
-class _StageBActivationBudget:
-    """同一样本的所有解码前向共享预算，按保留的 token × 层数计费。"""
+class _ActivationBudget:
+    """同一样本的编码、预填和多轮读取共享保留激活的 token × 层数。"""
 
     layers: int
-    remaining: int = 80_000
+    remaining: int
 
     def take(self, tokens: int, units=(), reserve_half=False) -> int:
         # 后缀反传还要保留上下文 KV 和路由打分，按每 16 个上下文 token 折算 1 个完整激活。
@@ -67,7 +67,7 @@ class _StageBActivationBudget:
         cost = tokens + math.ceil(context / 16)
         if not cost:
             return 0
-        # 大批粗块和新增原文块给后续多轮短前向留出空间。
+        # 分块编码和预填给后续多轮短前向留出空间。
         available = self.remaining // 2 if reserve_half else self.remaining
         keep = min(self.layers, available // cost)
         self.remaining -= keep * cost
@@ -83,7 +83,7 @@ class ContextMemory:
     id_lengths: tuple[int, ...]
     explicit: bool
     expanded_kv: OrderedDict[int, UnitKV] = field(default_factory=OrderedDict)
-    activation_budget: _StageBActivationBudget | None = None
+    activation_budget: _ActivationBudget | None = None
 
 
 @dataclass
@@ -400,9 +400,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
     def _embed(self, ids):
         return self.decoder.embed_tokens(self._ids(ids))
 
-    def _stage_b_activation_budget(self):
-        if self.training and self.config.stage == "stage_b" and self.config.training.continuous_gain:
-            return _StageBActivationBudget(len(self.decoder.layers))
+    def _activation_budget(self):
+        if self.training and torch.is_grad_enabled() and self.config.training.continuous_gain:
+            limit = 40_000 if self.config.stage == "stage_c" else 80_000
+            return _ActivationBudget(len(self.decoder.layers), limit)
         return None
 
     def _checkpoint_keep_layers(self, total_tokens: int, budget=None, units=(), reserve_half=False) -> int:
@@ -412,7 +413,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return 0
         return min(len(self.decoder.layers), _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS // total_tokens)
 
-    def encode_chunks(self, chunks, chunk_indices=None, pooled=None):
+    def encode_chunks(self, chunks, chunk_indices=None, pooled=None, budget=None):
         """可选的 pooled 列表按编码批次收集投影前的表示，供写入诊断复用。"""
         encoding, compute = self.config.model.encoding, self.config.compute
         if not chunks or any(len(c.token_ids) > encoding.max_chunk_tokens for c in chunks):
@@ -462,6 +463,9 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                     hidden = forward_decoder_layers(
                         self.decoder, padded, use_checkpoint=True,
                         step_context=lambda index=None: self._adapter_scope("encoder", index),
+                        checkpoint_keep_layers=(
+                            budget.take(padded.size(0) * padded.size(1), reserve_half=True) if budget else 0
+                        ),
                     )
                 else:
                     hidden = self.decoder(inputs_embeds=padded, use_cache=False).last_hidden_state
@@ -494,6 +498,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if any(j < 0 or j >= len(chunks) for j in skip):
             raise ValueError("skip_chunks index out of range")
         similarity = isinstance(self.m8, SimilarityRouter)
+        budget = self._activation_budget()
         unexpanded = None
         if skip and coarse is None and not explicit and not similarity:
             unexpanded = [j for j in range(len(chunks)) if j not in skip]
@@ -504,7 +509,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             slots = self.encode_chunks(chunks, unexpanded) if unexpanded else ()
         else:
             if coarse is None:
-                coarse = self.encode_chunks(chunks)
+                coarse = self.encode_chunks(chunks, budget=budget)
             expected_shape = (
                 len(chunks),
                 self.config.model.encoding.num_coarse_tokens,
@@ -528,7 +533,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             ]
         units = [self.m4.coarse(c) for c in slots]
         use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
-        budget = self._stage_b_activation_budget() if use_ckpt else None
+        if not use_ckpt:
+            budget = None
         coarse_kv: Sequence[UnitKV | None] = []
         if units:
             coarse_kv = prefill_units(
@@ -1184,7 +1190,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             h = forward_decoder_layers(
                 self.decoder, self._embed(ids)[None], use_checkpoint=True,
                 step_context=lambda index=None: self._adapter_scope("decoder", index),
-                checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids), self._stage_b_activation_budget()),
+                checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids), self._activation_budget()),
             )
         else:
             h = self.decoder(input_ids=ids[None], use_cache=False).last_hidden_state
@@ -1497,7 +1503,8 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if kind == "general_instruct":
             answer = self._native(sample)
         else:
-            if coarse is None and memory is None:
+            # 连续收益版由 prefill_memory 统一编码，让写入和读取共享同一份预算。
+            if coarse is None and memory is None and not self.config.training.continuous_gain:
                 coarse = self.encode_chunks(sample["chunks"])
             if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
                 coarse = coarse.detach()

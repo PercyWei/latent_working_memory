@@ -80,9 +80,10 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
 
         if not added:
             break
+        # B 只在纯教师阶段预填，C 在采样时已为整道题确定是否走教师轨迹。
         if (
-            t == 0 and cfg.stage == "stage_b" and continuous and model.training
-            and torch.is_grad_enabled() and not p_self and not sample.get("self_expand")
+            t == 0 and continuous and model.training and torch.is_grad_enabled()
+            and not p_self and not sample.get("self_expand")
         ):
             _prefill_teacher_evidence(model, memory, evidence, added[0])
         routes.append(routing_kl(scores, remaining, sample.get("loo_scores"), objective.loo_temperature))

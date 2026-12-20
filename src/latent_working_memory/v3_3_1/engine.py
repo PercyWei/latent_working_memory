@@ -258,15 +258,19 @@ class TrainingEngine(BaseEngine):
         fraction = (progress - objective.b1_ratio) / (1 - objective.b1_ratio)
         return objective.max_self_prob * min(1.0, max(0.0, fraction))
 
-    def _stage_b_work(self, sample) -> int:
-        """用冻结编码、可训练解码及预计的多轮读取量估计连续收益版的相对耗时。"""
+    def _continuous_work(self, sample) -> int:
+        """估计连续收益版每道题的编码、预填和多轮读取工作量。"""
         model, compute = self.config.model, self.config.compute
+        stage_c = self.config.stage == "stage_c"
         lengths = [len(c.token_ids) for c in sample.get("chunks", ())]
         n = len(lengths)
         width = compute.encode_batch_size
         encoder = sum(
             min(width, n - i) * max(lengths[i:i + width]) for i in range(0, n, width)
         )
+        if stage_c:
+            # Dense Hard 对所有块反传，开启检查点时还需重算编码器。
+            encoder *= 3 if compute.checkpoint_encoder else 2
         coarse = n * model.coarse_unit_tokens
         suffix = len(sample["question_ids"]) + len(sample["answer_ids"])
         decoder = len(sample.get("system_ids", ())) + coarse + suffix
@@ -277,10 +281,16 @@ class TrainingEngine(BaseEngine):
             rounds = min(expansion.max_rounds - 1, blocks)
             gold = sample["evidence"][:rounds]
             # 教师每轮只展开一个证据块。自主轨迹用轮次和每轮选块上限近似。
-            p = sample.get("self_probability", self._stage_b_self_probability())
+            if stage_c:
+                # C 的整条轨迹已由采样器决定，教师预填按批内最长证据块计。
+                p = float(sample["self_expand"])
+                teacher_tokens = len(gold) * max((lengths[j] for j in gold), default=0)
+            else:
+                p = sample.get("self_probability", self._stage_b_self_probability())
+                teacher_tokens = sum(lengths[j] for j in gold)
             reads = (1 - p) * len(gold) + p * rounds
             selected = min(blocks, rounds * self.model._round_expand_cap(n))
-            fine = (1 - p) * sum(lengths[j] for j in gold) + p * selected * max(lengths)
+            fine = (1 - p) * teacher_tokens + p * selected * max(lengths)
             # 每轮还要读取可见 KV，短后缀按至少一次单块前向估算调度开销。
             decoder += fine + reads * (max(suffix, model.encoding.max_chunk_tokens) + coarse / 16)
         return encoder + round((3 if compute.checkpoint_decoder else 2) * decoder)
@@ -322,7 +332,7 @@ class TrainingEngine(BaseEngine):
             return [s for batch in batches for s in batch]
         sharded = any(s is None for batch in batches for s in batch)
         if (
-            self.config.stage == "stage_b" and self.config.training.continuous_gain
+            self.config.training.continuous_gain
             and all(len(batch) % self.world_size == 0 for batch in batches)
         ):
             # 游标仍然只在所属 rank 分词和打包一次，每个优化步只汇集一次 CPU 样本。
@@ -335,7 +345,7 @@ class TrainingEngine(BaseEngine):
                     [s for batch in batches for s in batch[r::self.world_size]]
                     for r in range(self.world_size)
                 ]
-            return _balanced_shard(shards, self.rank, self._stage_b_work)
+            return _balanced_shard(shards, self.rank, self._continuous_work)
         if sharded:
             return [s for batch in batches for s in batch[self.rank::self.world_size]]
         samples = [s for batch in batches for s in batch]
