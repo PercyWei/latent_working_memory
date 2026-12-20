@@ -18,7 +18,7 @@ from ..model import MemoryCoupledLatentLoopModel
 from .data import MixedSampleCursor
 from .dev import validate
 from .tracking import tracking_run
-from .writer_grad import writer_gradients, writer_probe_samples
+from .writer_grad import validate_writer_probe, writer_gradients, writer_probe_samples
 
 
 def _fmt_duration(seconds):
@@ -59,24 +59,7 @@ def execution_end_step(config, stop_at_step, writer_grad_every):
     if stop_at_step is not None and not 1 <= stop_at_step <= total:
         raise ValueError(f"--stop-at-step must be in [1, {total}]")
     if writer_grad_every is not None:
-        if writer_grad_every <= 0:
-            raise ValueError("--writer-grad-every must be positive")
-        if config.training.online_gain:
-            raise ValueError("--writer-grad-every uses the offline Stage C attribution probe")
-        model = config.model
-        if (
-            config.stage != "stage_c"
-            or config.training.objective.attribution_control not in {
-                "full", "c2_no_route_grad", "no_route_kl", "dense", "dense_hard",
-            }
-            or model.encoding.pooling_type != "mean_pool"
-            or model.encoding.mask_type != "chunk_independent"
-            or model.lora.encoder.dropout != 0
-        ):
-            raise ValueError(
-                "--writer-grad-every requires Stage C full, c2_no_route_grad, no_route_kl, dense or dense_hard with "
-                "mean_pool, chunk_independent and zero encoder dropout"
-            )
+        validate_writer_probe(config, writer_grad_every)
     return total if stop_at_step is None else stop_at_step
 
 

@@ -19,6 +19,7 @@ from latent_working_memory.runtime import capture_rng, initialize_device, restor
 
 from .config import config_from_dict, config_to_dict
 from .training.continuous_gain import gain_diagnostics
+from .training.grad_cache import backward_with_replay
 from .training.samples import ntp_span_indices
 
 
@@ -39,22 +40,6 @@ def _balanced_shard(shards, rank, sample_work):
                 local[i] = rows[i][source]
     original_peak = max(map(sum, zip(*costs, strict=True)))
     return local if max(loads) < original_peak else shards[rank]
-
-
-def writer_replay_indices(sample, gradients, objective):
-    """按合并后的粗表示梯度筛选，所有诊断分项共用这一组块。"""
-    indices = list(range(len(gradients)))
-    if sample["kind"] != "qa_collab":
-        return indices
-    label_free = objective.attribution_control == "c4_soft_gate_only"
-    positives = set() if label_free else set(sample["evidence"])
-    count = objective.num_hard_negatives + (objective.candidate_pool_size if label_free else 0)
-    if len(positives) + count >= len(indices):
-        return indices
-    negatives = [j for j in indices if j not in positives]
-    norms = gradients[negatives].float().flatten(1).norm(dim=1)
-    top = norms.argsort(descending=True, stable=True)[:count]
-    return sorted(positives.union(negatives[i] for i in top.tolist()))
 
 
 class TrainingEngine(BaseEngine):
@@ -165,7 +150,7 @@ class TrainingEngine(BaseEngine):
         return dist.group.WORLD if self.world_size > 1 else None
 
     def backward_stage_c(self, sample, metrics=None):
-        """累积单个样本的原始梯度；步间归一化统一在 optimizer_step 中进行。"""
+        """累积单样本梯度，按全局样本数归一化由 optimizer_step 完成。"""
         self.model.train()
         kind = sample["kind"]
         objective = self.config.training.objective
@@ -178,78 +163,7 @@ class TrainingEngine(BaseEngine):
             loss = self.model.forward_stage_c(sample, metrics=metrics)
             loss.backward()
             return loss.detach()
-
-        chunks = sample["chunks"]
-        replay = self.config.model.lora.encoder.dropout > 0
-        contextualized = self.config.model.encoding.mask_type == "chunk_contextualized"
-        batch_size = self.config.compute.encode_batch_size
-        states = []
-        with torch.no_grad():
-            if replay and not contextualized:
-                writes = []
-                for chunk in chunks:
-                    states.append(capture_rng(self.device))
-                    writes.append(self.model.encode_chunks([chunk]))
-                coarse = torch.cat(writes)
-                del writes
-            else:
-                if replay:
-                    states.append(capture_rng(self.device))
-                coarse = self.model.encode_chunks(chunks)
-        train_writer = objective.attribution_control != "c1_frozen_comp"
-        coarse.requires_grad_(train_writer)
-        writer_grad = None
-        if kind == "qa_collab" and objective.attribution_control == "no_route_kl":
-            loss, writer_loss = self.model._collaborate(
-                sample, coarse, stage_c=True, metrics=metrics, split_writer_loss=True,
-            )
-            if writer_loss is not None:
-                # 仅计算到粗表示为止，不累积读端参数梯度。读端仍按原损失更新一次。
-                writer_grad, = torch.autograd.grad(writer_loss, coarse, retain_graph=True)
-                del writer_loss
-        else:
-            loss = self.model.forward_stage_c(sample, coarse, metrics)
-        loss.backward()
-        value, gradients = loss.detach(), coarse.grad
-        del loss, coarse
-        if gradients is None:
-            return value
-
-        selected = writer_replay_indices(sample, gradients, objective)
-        if writer_grad is not None:
-            # 难负例始终按本次前向的完整梯度选择，选定后才切换写入端上游。
-            gradients = writer_grad
-
-        # Pass 3 重放只影响重算。下一样本继续使用 Pass 2 结束时的随机流。
-        after_reader = capture_rng(self.device) if replay else None
-        try:
-            if contextualized:
-                if replay:
-                    restore_rng(states[0], self.device)
-                    outputs = self.model.encode_chunks(chunks)
-                    if len(selected) < len(chunks):
-                        upstream = torch.zeros_like(gradients)
-                        upstream[selected] = gradients[selected]
-                    else:
-                        upstream = gradients
-                    torch.autograd.backward(outputs, upstream)
-                else:
-                    outputs = self.model.encode_chunks(chunks, selected)
-                    torch.autograd.backward(outputs, gradients[selected])
-            elif replay:
-                for idx in selected:
-                    restore_rng(states[idx], self.device)
-                    out = self.model.encode_chunks([chunks[idx]])
-                    torch.autograd.backward(out, gradients[idx : idx + 1])
-            else:
-                for start in range(0, len(selected), batch_size):
-                    batch = selected[start : start + batch_size]
-                    out = self.model.encode_chunks([chunks[j] for j in batch])
-                    torch.autograd.backward(out, gradients[batch])
-        finally:
-            if replay:
-                restore_rng(after_reader, self.device)
-        return value
+        return backward_with_replay(self.model, sample, metrics)
 
     def _stage_b_self_probability(self):
         training = self.config.training

@@ -1,6 +1,5 @@
 """Stage B 与 Stage C Dense Hard 的在线展开收益监督。"""
 
-from dataclasses import replace
 import random
 
 import torch
@@ -37,10 +36,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         j < 0 or j >= len(sample["chunks"]) for j in evidence
     ):
         raise ValueError("online QA requires distinct in-range gold evidence chunks")
-    if memory is None:
-        memory = model.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
-    else:
-        memory = replace(memory, expanded_kv=memory.expanded_kv.copy())
+    memory = model._training_memory(sample, coarse, memory)
 
     targets = model._ids(sample["answer_ids"])
     answer_inputs = model._embed(targets[:-1])

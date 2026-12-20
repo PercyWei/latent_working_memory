@@ -2,24 +2,22 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import chain, islice
 import math
 import random
 import re
 
 import torch
-from peft import LoraConfig, get_peft_model
-from peft.tuners.lora import LoraLayer
-from peft.tuners.lora.variants import LoraVariant
-from torch import Tensor, nn
-from torch.nn import functional as F
+from torch import Tensor
 from torch.nn.utils.rnn import pad_sequence
 from transformers import DynamicCache, Qwen3ForCausalLM
 
-from latent_working_memory.runtime import capture_rng, initialize_device, restore_rng
+from latent_working_memory.runtime import initialize_device
 
+from .adapters import AdapterBackbone
 from .attention import (
     UnitKV,
     contextualized_encode,
@@ -30,15 +28,7 @@ from .attention import (
 )
 from .chunking import Chunk
 from .config import ExperimentConfig
-from .losses import (
-    answer_loss,
-    chunked_cross_entropy,
-    explicit_action_loss,
-    halting_loss,
-    routing_kl,
-    stage_b_loss,
-    stage_c_loss,
-)
+from .losses import answer_loss, chunked_cross_entropy, explicit_action_loss, stage_c_loss
 from .modules import (
     AdaptiveMeanPoolCompressor,
     CrossSpaceProjector,
@@ -50,6 +40,7 @@ from .modules import (
     SimilarityRouter,
     TokenWrapping,
 )
+from .training.coverage import coverage_qa_loss
 from .training.online_gain import online_qa_loss
 from .training.samples import ntp_span_indices
 
@@ -103,44 +94,19 @@ _BLOCK_PREFILL_STAGE_ERROR = "Block Attention prefill requires stage_a or later;
 _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS = 28_000
 
 
-class _ComputeDtypeLoraVariant(LoraVariant):
-    """保持 LoRA 权重为 FP32，前向与反传统一按基座输出精度计算。"""
-
-    @staticmethod
-    def merge_safe(module, active_adapter, orig_weight):
-        return orig_weight + module.get_delta_weight(active_adapter).to(orig_weight.dtype)
-
-    @staticmethod
-    def merge_unsafe(module, active_adapter, orig_weight):
-        orig_weight.data += module.get_delta_weight(active_adapter).to(orig_weight.dtype)
-
-    @staticmethod
-    def unmerge(module, active_adapter, orig_weight):
-        return orig_weight.data - module.get_delta_weight(active_adapter).to(orig_weight.dtype)
-
-    @staticmethod
-    def forward(module, active_adapter, x, result, **kwargs):
-        lora_A = module.lora_A[active_adapter]
-        lora_B = module.lora_B[active_adapter]
-        dropout = module.lora_dropout[active_adapter]
-        scaling = module.scaling[active_adapter]
-        dtype = result.dtype
-        bias_a = lora_A.bias.to(dtype) if lora_A.bias is not None else None
-        bias_b = lora_B.bias.to(dtype) if lora_B.bias is not None else None
-        hidden = F.linear(dropout(x.to(dtype)), lora_A.weight.to(dtype), bias_a)
-        delta = F.linear(hidden, lora_B.weight.to(dtype), bias_b)
-        return result + delta * scaling
+def _attention_implementation(compute, device):
+    if device.type == "cuda" and compute.dtype != "bfloat16":
+        raise ValueError("CUDA execution requires compute.dtype=bfloat16")
+    if device.type != "cuda" and compute.attention_implementation == "flash_attention_2":
+        return "sdpa"
+    return compute.attention_implementation
 
 
-class MemoryCoupledLatentLoopModel(nn.Module):
+class MemoryCoupledLatentLoopModel(AdapterBackbone):
     def __init__(self, config: ExperimentConfig, backbone=None, tokenizer=None, device=None):
-        super().__init__()
-        self.config = config
-        self.tokenizer = tokenizer
         encoding = config.model.encoding
-        expansion, lora = config.model.expansion, config.model.lora
-        self._has_decoder_lora = lora.decoder is not None
-        self._has_latent_controller = expansion is not None and expansion.router_type is not None
+        expansion = config.model.expansion
+        has_latent_controller = expansion is not None and expansion.router_type is not None
         dtype = getattr(torch, config.compute.dtype)
         if device is None:
             device = (
@@ -151,7 +117,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 else "cpu"
             )
         device = torch.device(device)
-        backend = self._attention_implementation(device)
+        backend = _attention_implementation(config.compute, device)
         if device.type == "cuda":
             device = initialize_device(device)
         if backbone is None:
@@ -169,43 +135,27 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("compact prefill requires fixed default RoPE")
         if base.attention_dropout:
             raise ValueError("chunk replay requires zero backbone attention dropout")
-        if self._has_latent_controller and expansion.router_type == "inner_attention":
-            self.router_layers = (
+        if has_latent_controller and expansion.router_type == "inner_attention":
+            router_layers = (
                 expansion.router_layers
                 if expansion.router_layers is not None
                 else tuple(range(base.num_hidden_layers // 2, base.num_hidden_layers))
             )
-            if max(self.router_layers) >= base.num_hidden_layers:
+            if max(router_layers) >= base.num_hidden_layers:
                 raise ValueError("router_layers exceeds Qwen3 layer count")
         else:
-            self.router_layers = ()
+            router_layers = ()
 
         # 只转换权重；RoPE 的 FP32 inv_freq 在长上下文上需要保留原有精度。
         backbone.requires_grad_(False)
         for p in backbone.parameters():
             if p.dtype != dtype:
                 p.data = p.data.to(dtype)
-        projections = list(lora.target_modules)
-        self.backbone = get_peft_model(
-            backbone,
-            LoraConfig(
-                r=lora.encoder.rank,
-                lora_alpha=lora.encoder.alpha,
-                lora_dropout=lora.encoder.dropout,
-                target_modules=projections,
-            ),
-            adapter_name="encoder",
-        )
-        if self._has_decoder_lora:
-            self.backbone.add_adapter(
-                "decoder",
-                LoraConfig(
-                    r=lora.decoder.rank,
-                    lora_alpha=lora.decoder.alpha,
-                    lora_dropout=lora.decoder.dropout,
-                    target_modules=projections,
-                ),
-            )
+        super().__init__(backbone, config.model.lora)
+        self.config = config
+        self.tokenizer = tokenizer
+        self._has_latent_controller = has_latent_controller
+        self.router_layers = router_layers
         d = base.hidden_size
         self.m2 = (
             AdaptiveMeanPoolCompressor(encoding.num_coarse_tokens)
@@ -227,50 +177,18 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self.m9 = HaltingGateHead(d, expansion.latent_readout)
         else:
             self.m6 = self.m7 = self.m8 = self.m9 = None
-        self._lora_layers = [
-            layer for layer in self.backbone.modules() if isinstance(layer, LoraLayer)
-        ]
-        variant = _ComputeDtypeLoraVariant()
-        for layer in self._lora_layers:
-            layer.cast_input_dtype_enabled = False
-            for name in layer.lora_A:
-                layer.lora_variant[name] = variant
-        self._decoder_layer_loras = tuple(
-            tuple(layer for layer in block.modules() if isinstance(layer, LoraLayer))
-            for block in self.decoder.layers
-        )
         if config.stage == "stage_c" and config.training.objective.use_soft_gate:
             self.gate_temperature = config.training.objective.gate_temperature
         self.place_on_device(device)
         self.configure_stage()
 
-    def _attention_implementation(self, device):
-        compute = self.config.compute
-        if device.type == "cuda" and compute.dtype != "bfloat16":
-            raise ValueError("CUDA execution requires compute.dtype=bfloat16")
-        if device.type != "cuda" and compute.attention_implementation == "flash_attention_2":
-            return "sdpa"
-        return compute.attention_implementation
-
     def place_on_device(self, device):
-        backend = self._attention_implementation(device)
+        backend = _attention_implementation(self.config.compute, device)
         self.to(device)
         if device.type == "cuda" and self.decoder.embed_tokens.weight.dtype != torch.bfloat16:
             raise ValueError("CUDA execution requires a BF16 Qwen3 backbone")
         if self.decoder.config._attn_implementation != backend:
             self.backbone.get_base_model().set_attn_implementation(backend)
-
-    @property
-    def decoder(self):
-        return self.backbone.get_base_model().model
-
-    @property
-    def lm_head(self):
-        return self.backbone.get_base_model().lm_head
-
-    @property
-    def device(self):
-        return self.decoder.embed_tokens.weight.device
 
     def module_parameters(self):
         return {
@@ -316,60 +234,6 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             for p in params:
                 p.requires_grad_(int(name[1:]) in active)
         self.train(self.training)
-
-    def train(self, mode=True):
-        super().train(mode)
-        # 冻结的写入端在 A/B 保持确定性。只有确实在训练的 LoRA 才采样 dropout。
-        for layer in self._lora_layers:
-            for name, dropout in layer.lora_dropout.items():
-                dropout.train(mode and self._adapter_grad[name])
-        return self
-
-    def _adapter_parameters(self, name):
-        return [
-            p
-            for layer in self._lora_layers
-            for p in (layer.lora_A[name].weight, layer.lora_B[name].weight)
-        ]
-
-    def _restore_adapter_grads(self):
-        for name, trainable in self._adapter_grad.items():
-            for p in self._adapter_parameters(name):
-                p.requires_grad_(trainable)
-
-    def _activate(self, name):
-        if self.backbone.active_adapter != name:
-            self.backbone.set_adapter(name)
-            # PEFT 会冻结另一套 LoRA；两条已构建的计算图反传时仍须能累加叶子梯度。
-            self._restore_adapter_grads()
-
-    @contextmanager
-    def _adapter_scope(self, name: str | None, layer_index: int | None = None):
-        # 检查点重算时恢复该计算图的 LoRA 路由，保留叶子的 requires_grad。
-        layers = (
-            self._decoder_layer_loras[layer_index]
-            if layer_index is not None
-            else self._lora_layers
-        )
-        adapter = [name] if name is not None else None
-        disabled = adapter is None
-        if not layers or all(
-            layer._disable_adapters == disabled and (disabled or layer._active_adapter == adapter)
-            for layer in layers
-        ):
-            yield
-            return
-        saved = [(layer._active_adapter, layer._disable_adapters) for layer in layers]
-        for layer in layers:
-            if adapter is not None:
-                layer._active_adapter = adapter
-            layer._disable_adapters = disabled
-        try:
-            yield
-        finally:
-            for layer, (active, was_disabled) in zip(layers, saved, strict=True):
-                layer._active_adapter = active
-                layer._disable_adapters = was_disabled
 
     def _method_parameters(self):
         method = {id(p) for group in self.module_parameters().values() for p in group}
@@ -446,7 +310,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 raw = [self._embed(c.token_ids) for c in chunks[: indices[-1] + 1]]
                 encoded = contextualized_encode(
                     self.decoder, raw, indices, gist, use_ckpt,
-                    step_context=lambda index=None: self._adapter_scope("encoder", index),
+                    step_context=partial(self._adapter_scope, "encoder"),
                 )
                 features = encoded if gist is not None else torch.stack([self.m2(h) for h in encoded])
                 if pooled is not None:
@@ -462,7 +326,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
                 if use_ckpt:
                     hidden = forward_decoder_layers(
                         self.decoder, padded, use_checkpoint=True,
-                        step_context=lambda index=None: self._adapter_scope("encoder", index),
+                        step_context=partial(self._adapter_scope, "encoder"),
                         checkpoint_keep_layers=(
                             budget.take(padded.size(0) * padded.size(1), reserve_half=True) if budget else 0
                         ),
@@ -540,7 +404,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             coarse_kv = prefill_units(
                 self.decoder, units, [self.m4.coarse_drop_prefix] * len(units),
                 use_checkpoint=use_ckpt,
-                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                step_context=partial(self._adapter_scope, "decoder"),
                 checkpoint_keep_layers=(
                     self._checkpoint_keep_layers(len(units) * max(map(len, units)), budget, reserve_half=True)
                     if use_ckpt else 0
@@ -558,7 +422,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in chunks),
             prefill_units(
                 self.decoder, [system] if len(system) else [], use_checkpoint=use_ckpt,
-                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                step_context=partial(self._adapter_scope, "decoder"),
                 checkpoint_keep_layers=budget.take(len(system)) if budget else 0,
             ),
             coarse_kv,
@@ -580,7 +444,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             fine_kv = prefill_units(
                 self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
                 use_checkpoint=use_ckpt,
-                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                step_context=partial(self._adapter_scope, "decoder"),
                 checkpoint_keep_layers=(
                     self._checkpoint_keep_layers(
                         len(raw) * max(map(len, raw)), memory.activation_budget, reserve_half=True,
@@ -655,7 +519,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             None if halt_only else self._ids(view.columns),
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
-            step_context=lambda index=None: self._adapter_scope("decoder", index),
+            step_context=partial(self._adapter_scope, "decoder"),
             checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix), memory.activation_budget, view.units),
         )
         z = hidden[:, end - (k if use_latent else 1):end]
@@ -823,14 +687,11 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self._stage0_inputs(dict(sample, kind="ae", answer_ids=[]), coarse, expanded)[0]
             for sample, coarse, expanded in zip(samples, coarse_list, expanded_sets, strict=True)
         ]
-        try:
-            with self.backbone.disable_adapter():
-                return self._greedy_decode_batch(
-                    prompts, max_new_tokens, self._stop_token_ids(), DynamicCache(),
-                    [0] * len(prompts), score=score,
-                )
-        finally:
-            self._restore_adapter_grads()
+        with self.without_adapters():
+            return self._greedy_decode_batch(
+                prompts, max_new_tokens, self._stop_token_ids(), DynamicCache(),
+                [0] * len(prompts), score=score,
+            )
 
     @torch.inference_mode()
     def prefill_generate_batch(
@@ -1169,7 +1030,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             self.decoder, view.units, suffix[None], context_bias=view.bias,
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
-            step_context=lambda index=None: self._adapter_scope("decoder", index),
+            step_context=partial(self._adapter_scope, "decoder"),
             checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix), budget, view.units),
         )
         return self.lm_head(h[0, -len(targets) :])
@@ -1189,7 +1050,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
         if use_ckpt and len(ids) > 512:
             h = forward_decoder_layers(
                 self.decoder, self._embed(ids)[None], use_checkpoint=True,
-                step_context=lambda index=None: self._adapter_scope("decoder", index),
+                step_context=partial(self._adapter_scope, "decoder"),
                 checkpoint_keep_layers=self._checkpoint_keep_layers(len(ids), self._activation_budget()),
             )
         else:
@@ -1280,202 +1141,46 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
         x, labels = self._stage0_inputs(sample, coarse)
         target = labels[1:]
-        try:
-            with self.backbone.disable_adapter():
-                h = forward_decoder_layers(
-                    self.decoder, x[None, :-1],
-                    use_checkpoint=(
-                        self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
-                    ),
-                    step_context=lambda index=None: self._adapter_scope(None, index),
-                )
-        finally:
-            self._restore_adapter_grads()
+        with self.without_adapters():
+            h = forward_decoder_layers(
+                self.decoder, x[None, :-1],
+                use_checkpoint=(
+                    self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
+                ),
+                step_context=partial(self._adapter_scope, None),
+            )
         valid = target != -100
         return chunked_cross_entropy(h[0, valid], target[valid], self.lm_head)
+
+    def _training_memory(self, sample, coarse, memory, explicit=False, skip_chunks=()):
+        """复用预填结果时仅复制展开缓存，避免不同监督轨迹互相改写 LRU 顺序。"""
+        if memory is not None:
+            return replace(memory, expanded_kv=memory.expanded_kv.copy())
+        return self.prefill_memory(
+            sample["chunks"], sample.get("system_ids", ()), coarse,
+            explicit=explicit, skip_chunks=skip_chunks,
+        )
 
     def forward_stage_a(self, sample, coarse=None, memory=None):
         if sample["kind"] == "general_instruct":
             return self._native(sample)
-        expanded = set(sample.get("expanded", sample.get("evidence", ())))
-        if sample["kind"] == "zero_expand_reg":
-            expanded.clear()
-        if memory is None:
-            skip = (
-                expanded
-                if (coarse is None and expanded and self.config.model.encoding.mask_type == "chunk_independent")
-                else ()
-            )
-            memory = self.prefill_memory(
-                sample["chunks"], sample.get("system_ids", ()), coarse, skip_chunks=skip,
-            )
-        else:
-            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
+        expanded = set()
+        if sample["kind"] != "zero_expand_reg":
+            expanded.update(sample.get("expanded", sample.get("evidence", ())))
+        skip = ()
+        if coarse is None and expanded and self.config.model.encoding.mask_type == "chunk_independent":
+            skip = expanded
+        memory = self._training_memory(sample, coarse, memory, skip_chunks=skip)
         return self._answer(
             memory, expanded, self._question(sample["question_ids"]), sample["answer_ids"]
         )
 
-    def _candidate_pool(self, scores, available, remaining, label_free):
-        limit = self.config.training.objective.candidate_pool_size
-        ranked = [
-            j
-            for j in scores.detach().argsort(descending=True, stable=True).tolist()
-            if j in available
-        ]
-        if label_free:
-            return ranked[:limit]
-        positives = remaining[: min(2, limit)]
-        negatives = [j for j in ranked if j not in remaining]
-        return (positives + negatives)[:limit]
-
-    def _collaborate(
-        self, sample, coarse=None, stage_c=False, metrics=None, memory=None,
-        probe_writer=False, split_writer_loss=False,
-    ):
+    def _collaborate(self, sample, coarse=None, metrics=None, memory=None):
+        """隐式 Stage B/C 共用主 QA 入口。两种在线收益监督共享同一条展开轨迹。"""
         if not self._has_latent_controller:
             raise RuntimeError("_collaborate requires a latent controller")
-        objective = self.config.training.objective
-        expansion = self.config.model.expansion
-        control = objective.attribution_control if stage_c else None
-        if probe_writer:
-            # 探针保留当前作答视图，在同一条轨迹上拆分完整梯度与直接阅读梯度。
-            control = "full"
-            edges = {}
-        label_free_gate = control == "c4_soft_gate_only"
-        supervised_halt = "evidence" in sample or not label_free_gate
-        evidence = list(sample["evidence"]) if supervised_halt else []
-        n = len(sample["chunks"])
-        if len(set(evidence)) != len(evidence) or any(j < 0 or j >= n for j in evidence):
-            raise ValueError("evidence must contain distinct zero-based chunk indices")
-        system = sample.get("system_ids", ())
-        if coarse is None:
-            coarse = self.encode_chunks(sample["chunks"]) if memory is None else memory.coarse
-        # C-2 只在决策图的写入边界停止梯度，M5/M8 仍可由路由和软门控训练。
-        stop_route = (
-            control == "c2_no_route_grad" and coarse is not None
-            and coarse.requires_grad and torch.is_grad_enabled()
-        )
-        replay = stop_route and self.training and self.config.model.lora.decoder.dropout > 0
-        before_prefill = capture_rng(self.device) if replay else None
-        if memory is None or stop_route:
-            decision = self.prefill_memory(
-                sample["chunks"], system, coarse.detach() if stop_route else coarse
-            )
-        else:
-            decision = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
-        single = control == "c3_single_step_q"
-        route_only = control == "c4_route_only"
-        use_pool = stage_c and objective.use_soft_gate
-        self_expand = label_free_gate or (stage_c and sample.get("self_expand", False))
-        p_self = 0.0 if stage_c else sample.get("self_probability", 0.0)
-        prefix, z = self._question(sample["question_ids"]), None
-        expanded, routes, halts, targets = set(), [], [], []
-        gates = None
-        for r in range(expansion.max_rounds):
-            remaining = [j for j in evidence if j not in expanded]
-            last = r + 1 == expansion.max_rounds
-            # 收齐证据或到达决策上限时，Stage C 只读停机头，省去路由注意力切片。
-            halt_only = stage_c and not single and (last or (not remaining and not label_free_gate))
-            prefix, z, scores, halt = self._decision(
-                decision, expanded, prefix, z, use_latent=not single, halt_only=halt_only
-            )
-            if remaining and not label_free_gate and not halt_only:
-                routes.append(
-                    routing_kl(
-                        scores, remaining, sample.get("loo_scores"), objective.loo_temperature
-                    )
-                )
-            if single:
-                route = routes[0] if routes else scores.new_zeros(())
-                if metrics is not None:
-                    metrics["route_loss"] = route.detach()
-                return objective.route_weight * route
-            halts.append(halt)
-            targets.append(not remaining)
-            terminal = (
-                (not remaining)
-                if not label_free_gate
-                else bool(halt.detach().sigmoid() >= expansion.halt_threshold)
-            )
-            if last or terminal:
-                break
-            if self_expand or (p_self and random.random() < p_self):
-                added = self._select(decision, expanded, scores)
-            else:
-                added = [j for j in remaining if self._permitted(decision, expanded, j)][:1]
-            if not added:
-                break
-            if use_pool and (
-                r + 2 == expansion.max_rounds or (not label_free_gate and len(remaining) == 1)
-            ):
-                # 软池只影响本轮答案。下一硬态只监督停机，不能把候选池当成已读证据。
-                pool = self._candidate_pool(scores, set(range(n)) - expanded, remaining, label_free_gate)
-                log_g = ((scores[pool] / self.gate_temperature).softmax(0) + 1e-8).log()
-                if probe_writer:
-                    edges["gate"] = (log_g, log_g.detach().requires_grad_())
-                    log_g = edges["gate"][1]
-                gates = dict(zip(pool, log_g, strict=True))
-                if supervised_halt:
-                    hard = expanded.union(added)
-                    _, _, _, next_halt = self._decision(decision, hard, prefix, z, halt_only=True)
-                    halts.append(next_halt)
-                    targets.append(hard.issuperset(evidence))
-                break
-            # 硬展开只读实际选中的块。漏选时继续决策，末轮用更新后的前缀作答。
-            expanded.update(added)
-        answer_blocks = expanded.union(gates) if gates else expanded
-        answer_memory = decision
-        if stop_route and len(answer_blocks) < n:
-            # 重用同一份 M5 dropout，使 C-2 与 full 的前向值及后续随机流一致。
-            after_decision = capture_rng(self.device) if replay else None
-            try:
-                if replay:
-                    restore_rng(before_prefill, self.device)
-                answer_memory = self.prefill_memory(sample["chunks"], system, coarse)
-            finally:
-                if replay:
-                    restore_rng(after_decision, self.device)
-            answer_memory.expanded_kv = decision.expanded_kv
-        if probe_writer:
-            # 只拆开进入答案的边，保留先前轮次经 latent 到门控/路由/停机的原图。
-            edges["latent"] = (prefix, prefix.detach().requires_grad_())
-            prefix = edges["latent"][1]
-        answer = self._answer(answer_memory, answer_blocks, prefix, sample["answer_ids"], gates)
-        if stage_c:
-            answer = answer / len(sample["answer_ids"])
-        route = torch.stack(routes).mean() if routes else answer.new_zeros(())
-        halt = (
-            halting_loss(torch.stack(halts), targets, objective.halt_pos_weight)
-            if supervised_halt
-            else answer.new_zeros(())
-        )
-        if probe_writer:
-            return answer, route, halt, edges
-        if metrics is not None:
-            metrics["ans_loss"] = answer.detach()
-            if routes:
-                metrics["route_loss"] = route.detach()
-            if supervised_halt:
-                metrics["halt_loss"] = halt.detach()
-        if not stage_c:
-            return stage_b_loss(answer, route, halt, objective)
-        loss = stage_c_loss("qa_collab", answer, route, halt, objective)
-        if split_writer_loss:
-            # GradCache 用完整损失选块，另算答案与停机的联合梯度，避免 BF16 分项相减。
-            return loss, (answer + objective.halt_weight * halt if routes else None)
-        no_route_kl = control == "no_route_kl" and bool(routes)
-        if (route_only or (label_free_gate and supervised_halt) or no_route_kl) and (
-            coarse is not None and torch.is_grad_enabled() and coarse.requires_grad
-        ):
-            # 直接反传时保留读端的完整监督，仅消除指定损失项在粗表示边界处的梯度。
-            if no_route_kl:
-                excluded = objective.route_weight * route
-            else:
-                excluded = objective.halt_weight * halt + (answer if route_only else 0)
-            (grad,) = torch.autograd.grad(excluded, coarse, retain_graph=True, allow_unused=True)
-            if grad is not None:
-                loss = loss - ((coarse - coarse.detach()) * grad.detach()).sum()
-        return loss
+        objective = online_qa_loss if self.config.training.online_gain else coverage_qa_loss
+        return objective(self, sample, coarse, memory, metrics)
 
     def forward_stage_b(self, sample, metrics=None, coarse=None, memory=None):
         if sample["kind"] == "general_instruct":
@@ -1489,9 +1194,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if metrics is not None:
                 metrics["reg_loss"] = loss.detach()
             return loss
-        if self.config.training.online_gain:
-            return online_qa_loss(self, sample, coarse, memory, metrics)
-        return self._collaborate(sample, coarse, metrics=metrics, memory=memory)
+        return self._collaborate(sample, coarse, metrics, memory)
 
     def forward_stage_c(self, sample, coarse=None, metrics=None, memory=None):
         objective = self.config.training.objective
@@ -1509,18 +1212,10 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             if objective.attribution_control == "c1_frozen_comp" and coarse is not None:
                 coarse = coarse.detach()
             if kind == "qa_collab":
-                if self.config.training.online_gain:
-                    return online_qa_loss(self, sample, coarse, memory, metrics)
-                return self._collaborate(sample, coarse, True, metrics, memory)
+                return self._collaborate(sample, coarse, metrics, memory)
             if kind != "zero_expand_reg":
                 raise ValueError(f"unexpected Stage C microbatch {kind!r}")
-            if memory is None:
-                memory = self.prefill_memory(sample["chunks"], sample.get("system_ids", ()), coarse)
-            else:
-                memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
-            answer = self._answer(
-                memory, set(), self._question(sample["question_ids"]), sample["answer_ids"]
-            )
+            answer = self.forward_stage_a(sample, coarse, memory)
         answer = answer / len(sample["answer_ids"])
         if metrics is not None:
             if not self.config.training.online_gain or kind == "zero_expand_reg":
@@ -1538,12 +1233,7 @@ class MemoryCoupledLatentLoopModel(nn.Module):
             return self._native(sample)
         if sample["kind"] == "zero_expand_reg":
             sample = {**sample, "evidence": (), "actions": None}
-        if memory is None:
-            memory = self.prefill_memory(
-                sample["chunks"], sample.get("system_ids", ()), coarse, explicit=True
-            )
-        else:
-            memory = replace(memory, expanded_kv=OrderedDict(memory.expanded_kv))
+        memory = self._training_memory(sample, coarse, memory, explicit=True)
         prefix = self._question(sample["question_ids"])
         expanded, logits, labels = set(), [], []
         scripted = sample.get("actions")

@@ -32,7 +32,6 @@ from latent_working_memory.v3_3_1 import (
     honest_ecr,
 )
 from latent_working_memory.v3_3_1 import attention
-from latent_working_memory.v3_3_1 import model as model_module
 from latent_working_memory.v3_3_1.attention import suffix_forward
 from latent_working_memory.v3_3_1.model import _ACTION
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
@@ -1046,13 +1045,13 @@ def test_bf16_compute_keeps_fp32_lora_weights_and_grads(monkeypatch):
     TrainingEngine(model)
 
     calls = []
-    real_linear = model_module.F.linear
+    real_linear = torch.nn.functional.linear
 
     def tracked_linear(input, weight, bias=None):
         calls.append((input.dtype, weight.dtype))
         return real_linear(input, weight, bias)
 
-    monkeypatch.setattr(model_module.F, "linear", tracked_linear)
+    monkeypatch.setattr(torch.nn.functional, "linear", tracked_linear)
 
     sample = tiny_sample(2)
     loss = model.forward_stage_a(sample)

@@ -185,15 +185,12 @@ def _evaluate_lm_item(model, row, tokenizer, config, index, chunks, coarse):
 def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
     chunks = lm_chunks(row, tokenizer, config, max_tokens)
     coarse = model.encode_chunks(chunks)
-    try:
-        with model.backbone.disable_adapter():
-            result, prompt, reference_ids = _evaluate_lm_item(
-                model, row, tokenizer, config, index, chunks, coarse,
-            )
-            if generate:
-                prediction_ids, = _greedy_tokens_batch(model, [prompt], min(len(reference_ids) + 16, 1024))
-    finally:
-        model._restore_adapter_grads()
+    with model.without_adapters():
+        result, prompt, reference_ids = _evaluate_lm_item(
+            model, row, tokenizer, config, index, chunks, coarse,
+        )
+        if generate:
+            prediction_ids, = _greedy_tokens_batch(model, [prompt], min(len(reference_ids) + 16, 1024))
     if generate:
         result.update(_ae_generation_metrics(tokenizer, prediction_ids, reference_ids))
     return result
@@ -203,21 +200,18 @@ def evaluate_lm_batch(model, batch_items, tokenizer, config, max_tokens):
     """以已按 max_tokens 切分的样本批量编码粗记忆和生成重构。"""
     coarse_list = model.encode_chunks_batch([chunks for _, _, _, chunks in batch_items])
     results, generation = [], []
-    try:
-        with model.backbone.disable_adapter():
-            for (index, row, generate, chunks), coarse in zip(batch_items, coarse_list, strict=True):
-                result, prompt, reference_ids = _evaluate_lm_item(
-                    model, row, tokenizer, config, index, chunks, coarse,
-                )
-                results.append(result)
-                if generate:
-                    generation.append((result, prompt, reference_ids))
-            predictions = _greedy_tokens_batch(
-                model, [prompt for _, prompt, _ in generation],
-                [min(len(ref) + 16, 1024) for _, _, ref in generation],
+    with model.without_adapters():
+        for (index, row, generate, chunks), coarse in zip(batch_items, coarse_list, strict=True):
+            result, prompt, reference_ids = _evaluate_lm_item(
+                model, row, tokenizer, config, index, chunks, coarse,
             )
-    finally:
-        model._restore_adapter_grads()
+            results.append(result)
+            if generate:
+                generation.append((result, prompt, reference_ids))
+        predictions = _greedy_tokens_batch(
+            model, [prompt for _, prompt, _ in generation],
+            [min(len(ref) + 16, 1024) for _, _, ref in generation],
+        )
     for (result, _, reference_ids), prediction_ids in zip(generation, predictions, strict=True):
         result.update(_ae_generation_metrics(tokenizer, prediction_ids, reference_ids))
     return results

@@ -7,9 +7,31 @@ import torch
 import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
-from ..engine import writer_replay_indices
 from ..losses import coarse_diagnostics, stage_c_loss
+from .coverage import coverage_qa_loss
+from .grad_cache import writer_replay_indices
 from .samples import continuation_sample, lm_chunks, pack_qa
+
+
+def validate_writer_probe(config, writer_grad_every):
+    if writer_grad_every <= 0:
+        raise ValueError("--writer-grad-every must be positive")
+    if config.training.online_gain:
+        raise ValueError("--writer-grad-every uses the offline Stage C attribution probe")
+    model = config.model
+    if (
+        config.stage != "stage_c"
+        or config.training.objective.attribution_control not in {
+            "full", "c2_no_route_grad", "no_route_kl", "dense", "dense_hard",
+        }
+        or model.encoding.pooling_type != "mean_pool"
+        or model.encoding.mask_type != "chunk_independent"
+        or model.lora.encoder.dropout != 0
+    ):
+        raise ValueError(
+            "--writer-grad-every requires Stage C full, c2_no_route_grad, no_route_kl, dense or dense_hard with "
+            "mean_pool, chunk_independent and zero encoder dropout"
+        )
 
 
 def writer_probe_samples(cursor, engine):
@@ -62,7 +84,9 @@ def _coarse_gradients(model, sample, coarse):
 
     # 把答案对门控和前缀的偏导分别接回原决策图。其余路径只经过未展开块。
     obj = model.config.training.objective
-    answer, route, halt, edges = model._collaborate(sample, coarse, stage_c=True, probe_writer=True)
+    answer, route, halt, edges = coverage_qa_loss(
+        model, sample, coarse, memory=None, metrics=None, probe_writer=True,
+    )
     sources, leaves = zip(*edges.values(), strict=True)
     direct, *partials = torch.autograd.grad(
         answer, (coarse, *leaves), retain_graph=True, allow_unused=True,
