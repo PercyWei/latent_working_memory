@@ -48,6 +48,7 @@ from latent_working_memory.v3_3_1.training.balancing import sample_work
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.pools import SamplePool
 from latent_working_memory.v3_3_1.training.dev import validate
+from latent_working_memory.v3_3_1.training.run import _c1_config
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
 from latent_working_memory.v3_3_1.training.train import train
@@ -109,6 +110,77 @@ def local_model(tmp_path):
         compute=ComputeConfig(dtype="float32", attention_implementation="sdpa"),
     )
     return config, tokenizer, teacher
+
+
+def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
+    original = load_config(
+        "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json"
+    )
+    # 正式四卡运行和双卡模板的编码批宽、累积次数不同。
+    training = original.training
+    source = replace(
+        original, compute=replace(original.compute, encode_batch_size=80),
+        training=replace(
+            training, loop=replace(training.loop, gradient_accumulation_steps=16),
+            run=replace(training.run, run_id="dense", init_checkpoint="b/global_step_1600/state.pt"),
+        ),
+    )
+    (tmp_path / "plan").mkdir()
+    (tmp_path / "train").mkdir()
+    save_config(source, tmp_path / "plan/config.json")
+    (tmp_path / "train/status.json").write_text('{"command":["--nproc-per-node=4"]}')
+    with pytest.raises(ValueError, match="same number of GPUs"):
+        _c1_config(tmp_path, 2)
+    c1 = _c1_config(tmp_path, 4)
+    expected = config_to_dict(source)
+    expected["training"]["run"]["run_id"] = None
+    expected["training"]["objective"]["attribution_control"] = "c1_frozen_comp"
+    tags = expected["training"]["swanlab"]["tags"]
+    tags[tags.index("control:dense-hard")] = "control:c1-frozen-comp"
+    assert config_to_dict(c1) == expected
+    assert config_from_dict(expected) == c1
+    assert not c1.training.objective.use_grad_cache and not c1.training.objective.use_soft_gate
+
+
+def test_continuous_c1_matches_reader_gradients_before_clipping(local_model):
+    base, _, _ = local_model
+    config = load_config(
+        "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json"
+    )
+    config = replace(
+        config, model_name_or_path=base.model_name_or_path, compute=base.compute,
+        model=local_model_config("stage_c", base.model.encoding),
+    )
+    sample = dict(
+        kind="qa_collab", chunks=[Chunk((i, i + 1, i + 2)) for i in range(6, 11)],
+        system_ids=(1, 2), question_ids=(3, 4), answer_ids=(5, 1), evidence=(0, 1),
+    )
+    readers = {"m4", "m5", "m6", "m7", "m8", "m9"}
+    results = []
+    for control in ("dense_hard", "c1_frozen_comp"):
+        objective = replace(config.training.objective, attribution_control=control)
+        torch.manual_seed(config.seed)
+        model = MemoryCoupledLatentLoopModel(
+            replace(config, training=replace(config.training, objective=objective)), device="cpu",
+        )
+        engine = TrainingEngine(model)
+        losses = [
+            engine.backward_stage_c(sample | changes)
+            for changes in ({"self_expand": False}, {"self_expand": True},
+                            {"kind": "zero_expand_reg"}, {"kind": "general_instruct"})
+        ]
+        groups = model.module_parameters()
+        rates = {g["name"]: g["lr"] for g in engine.optimizer.param_groups}
+        if control == "c1_frozen_comp":
+            assert rates.keys() == readers
+            assert all(not p.requires_grad and p.grad is None
+                       for name in ("m1", "m2", "m3") for p in groups[name])
+        else:
+            assert any(p.grad is not None for p in groups["m1"])
+        gradients = {name: [p.grad for p in groups[name]] for name in readers}
+        assert all(any(g is not None for g in grads) for grads in gradients.values())
+        results.append((losses, gradients, {k: rates[k] for k in readers}, torch.get_rng_state()))
+    torch.testing.assert_close(*results)
 
 
 def test_training_pipeline(tmp_path, local_model, monkeypatch):

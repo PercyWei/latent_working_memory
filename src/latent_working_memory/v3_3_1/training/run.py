@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import replace
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -22,9 +23,44 @@ def _now():
     return datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
+def _c1_config(source, world_size):
+    """复用连续收益 Dense Hard 的计划和 B 起点，卡数取自实际 torchrun 命令。"""
+    config = load_config(source / "plan/config.json")
+    training = config.training
+    if (
+        config.stage != "stage_c" or not training.continuous_gain
+        or training.objective.attribution_control != "dense_hard"
+    ):
+        raise ValueError("--c1-from requires a continuous_gain Stage C Dense Hard run")
+    command = json.loads((source / "train/status.json").read_text(encoding="utf-8"))["command"]
+    source_size = next(
+        int(arg.removeprefix("--nproc-per-node="))
+        for arg in command if arg.startswith("--nproc-per-node=")
+    )
+    if world_size != source_size:
+        raise ValueError(
+            f"C-1 requires the same number of GPUs as Stage C ({source_size}), got {world_size}"
+        )
+    tags = tuple(
+        "control:c1-frozen-comp" if tag == "control:dense-hard" else tag
+        for tag in training.swanlab.tags
+    )
+    training = replace(
+        training,
+        run=replace(training.run, run_id=None),
+        objective=replace(training.objective, attribution_control="c1_frozen_comp"),
+        swanlab=replace(training.swanlab, tags=tags),
+    )
+    return replace(config, training=training)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--c1-from", type=Path, metavar="RUN_DIR",
+        help="沿用连续收益 Stage C Dense Hard 的训练计划和 Stage B 起点，冻结 M1–M3",
+    )
     parser.add_argument("--run-id")
     parser.add_argument("--init-checkpoint")
     parser.add_argument(
@@ -43,6 +79,7 @@ def main(argv=None):
         parser.error("--resume and --checkpoint must be used together")
     if args.resume and (
         args.config
+        or args.c1_from
         or args.use_liger_rmsnorm
         or args.use_liger_swiglu
         or args.init_checkpoint
@@ -51,6 +88,10 @@ def main(argv=None):
         or args.swanlab_tag
     ):
         parser.error("--resume uses the configuration from the existing plan")
+    if args.c1_from and (
+        args.config or args.init_checkpoint or args.use_liger_rmsnorm or args.use_liger_swiglu
+    ):
+        parser.error("--c1-from inherits the config, initialization and kernels from Stage C")
     devices = visible_devices()
     allowed = {
         v.strip() for v in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")
@@ -68,7 +109,10 @@ def main(argv=None):
             raise ValueError("resume requires train/checkpoints/global_step_<step>/state.pt")
         run_dir = checkpoint.parents[3]
     else:
-        config = load_config(args.config or "configs/v3_3_1/stage0.json")
+        if args.c1_from:
+            config = _c1_config(args.c1_from.expanduser(), len(devices))
+        else:
+            config = load_config(args.config or "configs/v3_3_1/stage0.json")
         compute = replace(
             config.compute,
             use_liger_rmsnorm=config.compute.use_liger_rmsnorm or args.use_liger_rmsnorm,
@@ -77,6 +121,8 @@ def main(argv=None):
         run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
         variant = "_continuous-gain" if config.training.continuous_gain else ""
+        if args.c1_from:
+            variant = "_c1-frozen-comp" + variant
         run_id = args.run_id or run.run_id or (
             f"latent-loop_m{config.model.encoding.num_coarse_tokens}_{config.stage}{variant}_{stamp}"
         )

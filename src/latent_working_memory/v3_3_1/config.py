@@ -587,6 +587,10 @@ class StageCObjectiveConfig:
     def use_soft_gate(self) -> bool:
         return self.attribution_control not in {"c3_single_step_q", "c4_route_only", "dense_hard"}
 
+    @property
+    def use_grad_cache(self) -> bool:
+        return self.attribution_control not in {"dense", "dense_hard"}
+
 
 @dataclass(frozen=True)
 class OnlineGainObjective:
@@ -629,10 +633,14 @@ class OnlineStageCObjectiveConfig(OnlineGainObjective):
     zero_expand_weight: float = 0.25
     instruct_weight: float = 0.25
     use_soft_gate = False
+    use_grad_cache = False
 
     def __post_init__(self):
         super().__post_init__()
-        _choice("attribution_control", self.attribution_control, ("dense_hard",))
+        controls = ("dense_hard",)
+        if self.halt_supervision == "continuous_gain":
+            controls += ("c1_frozen_comp",)
+        _choice("attribution_control", self.attribution_control, controls)
         _number("self_expand_prob", self.self_expand_prob, maximum=1)
         _number("zero_expand_weight", self.zero_expand_weight)
         _number("instruct_weight", self.instruct_weight)
@@ -878,8 +886,8 @@ class ExperimentConfig:
             self.training._validate_stage(self.stage)
         if self.compute.use_liger_swiglu and self.stage == "stage_c":
             # Liger SwiGLU 反传会覆写保存的门控与上投影，不能重复取同一张图的梯度。
-            if self.training.objective.attribution_control not in {"dense", "dense_hard"}:
-                raise ValueError("Stage C with Liger SwiGLU requires dense or dense_hard")
+            if self.training.objective.use_grad_cache:
+                raise ValueError("Stage C with Liger SwiGLU does not support GradCache")
 
 
 def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):

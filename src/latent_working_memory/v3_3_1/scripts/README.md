@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261221 19:22:33 Asia/Shanghai
+最后修订时间：20261221 21:30:52 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -291,7 +291,7 @@ bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
 
 模板默认关闭两项。仅测试 SwiGLU 时，在默认模板上只追加 `--use-liger-swiglu`。同时传入两个参数会启用两项。启动参数只开启对应算子，保留配置中已开启的其他算子。训练计划和 checkpoint 记录两个开关，`--resume` 沿用计划，不接受这两个参数。
 
-Stage 0、A 和 B（含显式动作）支持两项。Stage C 各模式均可使用 Liger RMSNorm。Liger SwiGLU 反传会复用输入张量存储梯度，因此 Stage C 仅在 `dense` 和 `dense_hard` 下支持该算子，使用 `--writer-grad-every` 时须关闭它。
+Stage 0、A 和 B（含显式动作）支持两项。Stage C 各模式均可使用 Liger RMSNorm。Liger SwiGLU 反传会复用输入张量存储梯度，因此 Stage C 仅在直接反传的 `dense`、`dense_hard` 和连续收益 C-1 下支持该算子，使用 `--writer-grad-every` 时须关闭它。
 
 - 拷贝 [`configs/v3_3_1/`](../../../../configs/v3_3_1/) 模板后填入 `data/v3-3-1/...` 路径，默认上报至 SwanLab 项目 `latent-working-memory-v3.3`。
 - 各 Stage A checkpoint 的展开增益旁表按模型变体与压缩倍率分别保存。
@@ -441,7 +441,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 #### 连续收益 Stage C Dense Hard
 
-将 `continuous_b` 设为上节连续收益 B 的实际运行名。双卡各累积 32 个单样本微批，全局 batch 为 64。连续收益 B、C 必须配对。
+将 `continuous_b` 设为上节连续收益 B 的实际运行名。下方双卡模板的编码批宽为 64，每卡累积 32 个单样本微批，全局 batch 为 64。连续收益 B、C 必须配对。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh \
@@ -449,6 +449,22 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
   --init-checkpoint "artifacts/v3-3-1/$continuous_b/train/checkpoints/global_step_1600/state.pt" \
   --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
 ```
+
+#### 连续收益 C-1 冻结压缩器
+
+`--c1-from` 指向连续收益 Dense Hard 的运行目录。入口读取 `plan/config.json`，从其中的 Stage B checkpoint 新建训练，按 `train/status.json` 中的实际启动命令核对卡数。C-1 将 `attribution_control` 设为 `c1_frozen_comp`，冻结 M1–M3，训练 M4–M9。新运行沿用原 SwanLab 分组，使用独立的运行名和 `control:c1-frozen-comp` 标签。
+
+第三版正式 C 从 `mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219` 的第 1,600 步开始，编码批宽为 80，四卡各累积 16 个单样本微批，全局 batch 为 64，共训练 1,000 步。与这次运行配对时需要同样的四卡配置。以下命令中的 `C1_GPUS` 需预先设为明确分配的四张物理卡编号，以逗号分隔。
+
+```bash
+source_c=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_40k-batched_20261220
+CUDA_VISIBLE_DEVICES="${C1_GPUS:?请指定已分配的四张物理卡}" LWM_ALLOWED_PHYSICAL_GPUS="$C1_GPUS" \
+  bash src/latent_working_memory/v3_3_1/scripts/train.sh \
+  --c1-from "$source_c" \
+  --run-id "mean-pool_cr8-r64-bs64-s1000_stage-c-c1-frozen-comp_continuous-gain_40k-batched_$(TZ=Asia/Shanghai date +%Y%m%d)"
+```
+
+新建 C-1 时由源计划确定初始化和计算设置，省略 `--config`、`--init-checkpoint` 及 Liger 开关。恢复训练按第 4.5 节使用 C-1 自身的 checkpoint。
 
 #### 二值收益 Stage C Dense Hard
 

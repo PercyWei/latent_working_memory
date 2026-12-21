@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261221 19:22:33 Asia/Shanghai
+最后修订时间：20261221 21:30:30 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -54,7 +54,7 @@
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
 | `compute` | 权重精度、attention 实现、逐层梯度检查点、编码批大小和展开 KV 缓存容量。`compute.gradient_checkpointing` 设为 `true` 时两端均启用，设为 `false` 时两端均关闭，设为 `"encoder"` 或 `"decoder"` 时只启用对应端。Stage 0 模板使用 `"encoder"`。 |
 | `compute.use_liger_rmsnorm` | 默认 `false`。启用 [Liger RMSNorm](training/kernels.py)，覆盖层输入、注意力后、Q/K 和最终归一化，沿用各层 epsilon，反传不覆写上游梯度。 |
-| `compute.use_liger_swiglu` | 默认 `false`。启用 [Liger SwiGLU](training/kernels.py)，复用现有 LoRA 投影。Stage C 仅支持 `dense` 和 `dense_hard`，分项梯度诊断需关闭此项。 |
+| `compute.use_liger_swiglu` | 默认 `false`。启用 [Liger SwiGLU](training/kernels.py)，复用现有 LoRA 投影。Stage C 支持直接反传的配置，GradCache 和分项梯度诊断需关闭此项。 |
 | `training.run`、`training.data` | 运行目录、初始 checkpoint、训练及验证数据路径与阶段的上下文预算。启动前填写本地数据路径。 |
 | `training.objective`、`training.loop` | 阶段目标、混合比例、训练步数、梯度累积与保存频率。 |
 | `training.optimizer`、`training.scheduler` | 当前阶段的模块学习率、AdamW 参数、梯度裁剪及余弦调度。 |
@@ -90,6 +90,8 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | 在线二值收益 | [B](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_online-gain.json) | [C](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_online-gain.json) | 多跳 | `online_gain`，严格命中，成本 0.05 |
 | 在线连续收益 | [B](../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json) | [C](../../../configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json) | 70% 多跳、30% 单跳 | `continuous_gain`，正确性饱和，成本 0.03，收齐后监督停机 |
 
+第三版的[连续收益 C-1 对照](scripts/README.md#连续收益-c-1-冻结压缩器)从 Dense Hard 的训练计划派生。两组从同一 Stage B checkpoint 初始化，C 训练 M1–M9，C-1（`c1_frozen_comp`）冻结 M1–M3，仅优化 M4–M9。两组共用硬展开、连续收益监督和直接反传路径，均关闭软门控和 GradCache。全局梯度裁剪阈值同为 1.0，C-1 的范数只计入读取端，因此实际裁剪系数可能不同。
+
 ### Stage B / C 在线展开收益
 
 两套在线方案由 `training.objective.halt_supervision` 区分。两阶段从基础 QA 池构造五档输入，保留全部证据。主 QA 占 75%，零展开 LM 续写占 10%，原文通用指令占 15%。只有主 QA 进入[在线收益训练循环](training/online_gain.py)。
@@ -99,7 +101,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 - **M8** 在每次实际展开前，对未覆盖的真值证据计算路由 KL，与 M9 的标签独立。
 - **M9** 对每个有真实后继的状态计算 `G_t = max_{j>t}(r_j - r_t - c × (j-t))`，其中 `c = halt_expand_cost`。停机目标为 `G_t <= 0`，BCE 乘以 `abs(G_t)` 后按有效决策数取均值。
 - **终止轮 T** 在二值版只提供回答质量。连续版若已收齐证据且还有轮次和合法候选，则假设再展开一次质量不变，取 `G_T = -c`，以相同的加权 BCE 监督停机。直接复用当前状态，无额外展开、路由 KL 或答案前向。预算耗尽或无合法候选时，终轮不监督 M9。
-- **主 QA 损失**为 `NLL_final + r0_answer_weight × NLL_R0 + route_weight × KL + halt_weight × BCE`，路由与停机系数分别为 1.0、0.5。B 的答案 NLL 按 token 求和，R0 系数为 0.1。C 按 token 平均，R0 系数为 0.025，全部粗块直接反传。R0 即终轮时只计算一次 NLL。LM 与通用指令在 B 中沿用原始序列损失，在 C 中分别乘以 0.25。
+- **主 QA 损失**为 `NLL_final + r0_answer_weight × NLL_R0 + route_weight × KL + halt_weight × BCE`，路由与停机系数分别为 1.0、0.5。B 的答案 NLL 按 token 求和，R0 系数为 0.1。C 按 token 平均，R0 系数为 0.025，Dense Hard 对全部粗块直接反传。R0 即终轮时只计算一次 NLL。LM 与通用指令在 B 中沿用原始序列损失，在 C 中分别乘以 0.25。
 
 训练记录 `train/ans_loss`、`train/r0_answer_loss`、`train/r0_gain` 和 `train/r0_positive_gain` 等分项。验证保留正常推理的 EM/F1、ECR、证据块召回率、完整证据覆盖率、`halt/r0_rate_<长度档>` 与平均展开次数。另用自主选块的完整训练轨迹统计各轮净收益及正收益比例。对所有可比较的决策，`halt/premature_stop_rate` 是预测停止中仍有正收益的比例，`halt/unprofitable_expand_rate` 是预测继续中净收益非正的比例。零展开 EM/F1 沿用独立评估的直接粗读方式，与带 latent 的 R0 区分。
 
@@ -109,7 +111,7 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 
 - **选择性梯度检查点**。Stage B 每条样本的读取端预算为 80,000 token × 层。Stage C 的独立分块编码、预填和多轮读取共享 40,000 token × 层。开启检查点时，按填充后的长度计费，每次编码或批量预填粗块、原文块最多用掉剩余预算的一半，给系统提示和后续决策留出空间。后缀每读取 16 个上下文 token 额外计 1 个 token。预算内保留上层激活，其余层在反传时重算。实际显存峰值取决于输入和硬件。
 - **教师证据批量预填**。Stage B 在纯教师阶段（默认第 1–640 步）启用，Stage C 对整题走教师轨迹的样本启用。R0 选出首块后，一次预填允许展开的真值证据块，遵守轮次、总展开块数、最低 ECR 和缓存容量限制。每轮只读取该轮已展开的原文，其他块保持粗表示。自主展开仍按实际选择逐轮预填。
-- **多卡负载均衡**。每步汇集一次各卡已打包的样本。Stage B 根据冻结编码成本和当前自选概率估计工作量。Stage C 计入全块编码反传及重算成本，按每题已抽定的教师或自主策略估计原文预填和多轮读取量。只在同一微批内调换样本，且仅当最重卡的预计负载下降时采用。每步全局样本、任务顺序和每卡样本数不变。批量预填和换卡可能改变 dropout 掩码，换卡还可能改变自选结果和梯度求和顺序。
+- **多卡负载均衡**。每步汇集一次各卡已打包的样本。Stage B 根据冻结编码成本和当前自选概率估计工作量。Stage C 计入全块编码反传及重算成本，按每题已抽定的教师或自主策略估计原文预填和多轮读取量。C-1 沿用相同的成本估计，保持每卡样本顺序一致。只在同一微批内调换样本，且仅当最重卡的预计负载下降时采用。每步全局样本、任务顺序和每卡样本数不变。批量预填和换卡可能改变 dropout 掩码，换卡还可能改变自选结果和梯度求和顺序。
 
 ### Stage B / C 证据覆盖停机
 

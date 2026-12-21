@@ -154,8 +154,8 @@ class TrainingEngine(BaseEngine):
             kind != "qa_collab" or not sample["evidence"]
         ):
             return torch.zeros((), device=self.device)
-        # Dense 的主 QA 和零展开都需要全部写入梯度，直接复用首次编码的计算图。
-        if kind == "general_instruct" or objective.attribution_control in {"dense", "dense_hard"}:
+        # 连续收益 C 和 C-1 共用硬展开前向，冻结的写入端由 encode_chunks 自动关闭梯度。
+        if kind == "general_instruct" or not objective.use_grad_cache:
             loss = self.model.forward_stage_c(sample, metrics=metrics)
             loss.backward()
             return loss.detach()

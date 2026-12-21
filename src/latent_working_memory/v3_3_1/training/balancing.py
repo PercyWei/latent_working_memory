@@ -52,7 +52,7 @@ def _continuous_work(model, sample, self_probability) -> int:
         min(width, n - i) * max(lengths[i:i + width]) for i in range(0, n, width)
     )
     if stage_c:
-        # Dense Hard 对所有块反传，开启检查点时还需重算编码器。
+        # C-1 沿用 Dense Hard 的反传和重算成本估计，保持同一批样本的分卡顺序。
         encoder *= 3 if compute.checkpoint_encoder else 2
     coarse = n * cfg.coarse_unit_tokens
     suffix = len(sample["question_ids"]) + len(sample["answer_ids"])
