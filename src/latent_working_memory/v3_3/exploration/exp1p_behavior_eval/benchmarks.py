@@ -56,13 +56,18 @@ class LongMemEvalBenchmark:
     default_data_dir = Path("data/benchmarks/longmemeval")
 
     def add_arguments(self, parser):
+        nonzero = ["2", "4", "8", "16", "32", "all"]
         parser.add_argument("--source", choices=["s", "oracle"], default="s")
-        parser.add_argument("--levels", nargs="+", choices=["0", "2", "4", "8", "16", "32", "all"],
+        parser.add_argument("--levels", nargs="+", choices=["0", *nonzero],
                             default=["0", "all"], help="干扰会话数，默认 0 all")
         parser.add_argument("--position", choices=["chronological", "front", "middle", "back"],
                             default="chronological")
         parser.add_argument("--no-text", action="store_true", help="关闭等长干扰文本对照")
+        parser.add_argument("--text-levels", nargs="+", choices=nonzero,
+                            help="仅在指定非零干扰档位运行等长文本对照")
         parser.add_argument("--with-slice", action="store_true", help="固定倍率 SDCC 附加证据切片对照")
+        parser.add_argument("--slice-levels", nargs="+", choices=nonzero,
+                            help="固定倍率 SDCC 仅在指定非零干扰档位附加证据切片对照")
         parser.add_argument("--max-questions", type=int, help="仅取前 N 道符合条件的可答题")
         parser.add_argument("--max-guards", type=int, help="仅取前 N 道不可答题，0 表示不取")
 
@@ -96,13 +101,31 @@ class LongMemEvalBenchmark:
     def conditions(self, args, settings):
         if len(args.levels) != len(set(args.levels)):
             raise ValueError("--levels must be distinct")
-        if args.with_slice and (settings["method"] != "sdcc" or settings["ratio"] is None):
-            raise ValueError("--with-slice requires --method sdcc with a fixed --ratio")
+        for flag, selected in (("--text-levels", args.text_levels),
+                               ("--slice-levels", args.slice_levels)):
+            if selected is not None:
+                if len(selected) != len(set(selected)):
+                    raise ValueError(f"{flag} must be distinct")
+                if not set(selected).issubset(args.levels):
+                    raise ValueError(f"{flag} must be a subset of --levels")
+        if args.text_levels is not None:
+            if args.no_text:
+                raise ValueError("--text-levels and --no-text are mutually exclusive")
+            if diagnostic_variants(settings, "all") == ("full",):
+                raise ValueError("--text-levels requires a compressed history")
+        if args.slice_levels is not None and args.with_slice:
+            raise ValueError("--slice-levels and --with-slice are mutually exclusive")
+        if args.with_slice or args.slice_levels is not None:
+            if settings["method"] != "sdcc" or settings["ratio"] is None:
+                flag = "--with-slice" if args.with_slice else "--slice-levels"
+                raise ValueError(f"{flag} requires --method sdcc with a fixed --ratio or --ratios")
         conditions = {}
         for level in args.levels:
             d = level if level == "all" else int(level)
-            variants = ("full",) if args.no_text else diagnostic_variants(settings, d)
-            if d != 0 and args.with_slice:
+            variants = diagnostic_variants(settings, d)
+            if args.no_text or (args.text_levels is not None and level not in args.text_levels):
+                variants = ("full",)
+            if d != 0 and (args.with_slice or level in (args.slice_levels or ())):
                 variants += ("slice",)
             for variant in variants:
                 conditions[f"{args.source}_d{d}_{variant}"] = {

@@ -27,31 +27,89 @@ class ICAEBackend:
     def read_mode(self):
         return self.model.icae.disable_adapter()
 
-    def _encode_session(self, text):
+    def _session_pieces(self, text):
         body = self.tokenizer.encode(text, add_special_tokens=False, truncation=False)
         ids = self.tokenizer.build_inputs_with_special_tokens(body)
         count = self.model.compute_num_segments(len(ids))
         width = (len(ids) + count - 1) // count
-        inputs = self.adapter.token_tensor(ids)
+        pieces = [
+            torch.cat((piece, self.model.append_sequence[0]))
+            for piece in self.adapter.token_tensor(ids)[0].split(width)
+        ]
+        return pieces, [i for i in body if i not in self.special_ids], len(ids)
+
+    def _encode_session(self, text):
+        pieces, tokens, length = self._session_pieces(text)
         blocks = []
-        for piece in inputs.split(width, dim=1):
-            writer_ids = torch.cat((piece, self.model.append_sequence), dim=1)
+        for piece in pieces:
             hidden = self.decoder.model(
-                inputs_embeds=self.model.tokens_to_embeddings(writer_ids),
+                inputs_embeds=self.model.tokens_to_embeddings(piece.unsqueeze(0)),
                 use_cache=False, return_dict=True,
             ).last_hidden_state
             blocks.append(hidden[0, -self.model.mem_size:].clone())
-        return torch.cat(blocks), [i for i in body if i not in self.special_ids], len(ids)
+        return torch.cat(blocks), tokens, length
+
+    def _encode_sessions(self, sessions, cache):
+        # 自定义逐会话投影器和仅提供逐块调用接口的 writer 沿用各自的编码路径。
+        if type(self)._encode_session is not ICAEBackend._encode_session or not isinstance(
+            self.decoder.model, torch.nn.Module
+        ):
+            for key, text in sessions.items():
+                cache[key] = self._encode_session(text)
+            return
+
+        pending, chunks = {}, []
+        for key, text in sessions.items():
+            pieces, tokens, length = self._session_pieces(text)
+            pending[key] = ([None] * len(pieces), tokens, length)
+            chunks.extend((key, i, piece) for i, piece in enumerate(pieces))
+
+        # 降序后首块决定整批宽度。记忆槽紧跟正文，右侧填充不改变有效位置。
+        chunks.sort(key=lambda row: len(row[2]), reverse=True)
+        start = 0
+        while start < len(chunks):
+            width = len(chunks[start][2])
+            batch_size = min(32, 16384 // width)
+            if not batch_size:
+                raise ValueError(f"ICAE writer block exceeds token budget: {width}")
+            rows = chunks[start:start + batch_size]
+            writer_ids = [piece for _, _, piece in rows]
+            if len(chunks) == 1:
+                ids = writer_ids[0].unsqueeze(0)
+                mask_args = {}
+            else:
+                ids = torch.nn.utils.rnn.pad_sequence(writer_ids, batch_first=True)
+                positions = torch.arange(width, device=ids.device)[None].expand(len(rows), -1)
+                lengths = torch.tensor([len(piece) for piece in writer_ids], device=ids.device)
+                mask_args = {
+                    "attention_mask": positions < lengths[:, None],
+                    "position_ids": positions,
+                }
+            hidden = self.decoder.model(
+                inputs_embeds=self.model.tokens_to_embeddings(ids),
+                **mask_args, use_cache=False, return_dict=True,
+            ).last_hidden_state
+            for row, (key, i, piece) in enumerate(rows):
+                end = len(piece)
+                blocks, _, _ = pending[key]
+                blocks[i] = hidden[row, end - self.model.mem_size:end].clone()
+            del hidden
+            start += len(rows)
+        for key, (blocks, tokens, length) in pending.items():
+            slots = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+            cache[key] = slots, tokens, length
+            blocks.clear()
 
     @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
         if ratio is not None:
             raise ValueError("ICAE-ft uses mem=128, cr=4")
+        missing = {key: sessions[key] for key in order if key not in cache}
+        if missing:
+            self._encode_sessions(missing, cache)
         blocks, spans, distractor_ids, encoder_lengths = [], {}, [], {}
         count = 0
         for key in order:
-            if key not in cache:
-                cache[key] = self._encode_session(sessions[key])
             block, tokens, encoder_lengths[key] = cache[key]
             blocks.append(block)
             spans[key] = (count, count + len(block))
@@ -186,14 +244,40 @@ class LCLMBackend:
     def read_mode(self):
         return nullcontext()
 
-    @torch.inference_mode()
-    def encode(self, sessions, order, core, cache, ratio=None):
+    def _tokenize(self, sessions, order, ratio):
         if ratio is not None:
             raise ValueError("LCLM compression ratio is fixed by the checkpoint")
         adapter = self.adapter
+        tokenizer = adapter.embed_tokenizer if adapter.mode == "compressed" else self.tokenizer
+        return session_tokenization(tokenizer, [sessions[i] for i in order])
+
+    @torch.inference_mode()
+    def encode(self, sessions, order, core, cache, ratio=None):
+        ids, bodies = self._tokenize(sessions, order, ratio)
+        slots = self.adapter.encode_history_ids(ids) if self.adapter.mode == "compressed" else None
+        return self._history(sessions, order, core, ids, bodies, slots)
+
+    @torch.inference_mode()
+    def encode_batch(self, items):
+        if self.adapter.mode != "compressed":
+            return [
+                self.encode(sessions, order, core, {}, ratio)
+                for sessions, order, core, ratio in items
+            ]
+        tokenized = [
+            self._tokenize(sessions, order, ratio) for sessions, order, _, ratio in items
+        ]
+        memories = self.adapter.encode_token_ids([ids for ids, _ in tokenized])
+        return [
+            self._history(sessions, order, core, ids, bodies, slots)
+            for (sessions, order, core, _), (ids, bodies), slots in zip(
+                items, tokenized, memories, strict=True
+            )
+        ]
+
+    def _history(self, sessions, order, core, ids, bodies, slots):
+        adapter = self.adapter
         compressed = adapter.mode == "compressed"
-        tokenizer = adapter.embed_tokenizer if compressed else self.tokenizer
-        ids, bodies = session_tokenization(tokenizer, [sessions[i] for i in order])
         length = len(ids)
         token_spans = dict(zip(order, bodies, strict=True))
         distractor_ids = []
@@ -205,7 +289,6 @@ class LCLMBackend:
 
         pool = adapter.compression_ratio
         if compressed:
-            slots = adapter.encode_history_ids(ids)
             if len(slots) != (length + pool - 1) // pool:
                 raise ValueError("LCLM projected slot count disagrees with its pooling geometry")
             # 编码窗宽是池化宽度的整数倍，末窗也从首个有效 token 开始分组。

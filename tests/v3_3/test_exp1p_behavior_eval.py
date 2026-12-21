@@ -1,21 +1,31 @@
 """用 CPU 小模型贯通原生解码、LongMemEval 子集评分、汇总与看板。"""
 
 import ast
+from collections import Counter
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+from peft import LoraConfig, get_peft_model
 from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 import torch
+from transformers import Qwen3Model
 
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval import judge
-from latent_working_memory.v3_3.exploration import probe, score_subset
-from latent_working_memory.v3_3.exploration.backends import LCLMBackend
+from latent_working_memory.v3_3.exploration import diagnostic_settings, probe, score_subset
+from latent_working_memory.v3_3.exploration.backends import ICAEBackend, LCLMBackend, SDCCBackend
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval import dashboard, run, summarize
-from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import greedy_decode
-from test_lclm_exploration import tiny_adapter
+from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import get_benchmark
+from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import (
+    greedy_decode, greedy_decode_batch,
+)
+from reproductions.lclm.evaluation.locomo_adapter import MEMORY_PLACEHOLDER
+from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
+from reproductions.sdcc.evaluation.model import SDCCForEvaluation
+from test_lclm_exploration import tiny_adapter, tiny_tokenizer
 from test_probe import REGION_SPANS, tiny_model
 from test_subset import row, write_question_pool
 
@@ -39,6 +49,128 @@ def test_native_decode_matches_probe(kind, window):
     tokens = compare(1, "max_new_tokens")
     assert len(tokens) == 5
     assert compare(tokens[0], "eos") == tokens[:1]
+
+
+@pytest.mark.parametrize("kind,window,equal", [
+    ("qwen3", None, False), ("mistral", 5, False), ("mistral", 5, True),
+])
+@torch.random.fork_rng(devices=[])
+def test_batch_decode_matches_greedy_through_eos_and_truncation(kind, window, equal):
+    lm = tiny_model(kind, window=window)
+    torch.manual_seed(11 if equal else 17)
+    sizes = [(9, 3), (8, 4), (1, 11)] if equal else [(5, 2), (9, 5), (1, 3), (2, 1)]
+    items = [(torch.randn(p, 32), torch.randn(s, 32)) for p, s in sizes]
+    options = dict(eos_id=34, max_new_tokens=6, vocab_size=36, chunk_size=9)
+    expected = [greedy_decode(lm, p, s, **options) for p, s in items]
+    assert any(len(r.token_ids) == 1 for r in expected)
+    assert any(1 < len(r.token_ids) < 6 and r.stop_reason == "eos" for r in expected)
+    assert any(r.stop_reason == "max_new_tokens" for r in expected)
+
+    masks = []
+
+    def capture(_module, _args, kwargs):
+        if kwargs.get("attention_mask") is not None:
+            masks.append(tuple(kwargs["attention_mask"].shape))
+
+    with lm.model.register_forward_pre_hook(capture, with_kwargs=True):
+        actual = greedy_decode_batch(lm, items, **options)
+    for result, ref in zip(actual, expected, strict=True):
+        assert result.token_ids == ref.token_ids
+        assert result.stop_reason == ref.stop_reason
+        assert result.delta_eos == pytest.approx(ref.delta_eos, abs=1e-5)
+    if kind == "qwen3":
+        # 第三步仅剩长度 4 的样本，最长行完结后裁掉十列空 KV。
+        assert masks == [(3, 15), (3, 16), (1, 7), (1, 8), (1, 9)]
+    elif equal:
+        assert masks[0][0] == 2 and masks[-1][0] == 1
+    else:
+        assert all(batch == 1 for batch, _ in masks)
+
+
+@torch.inference_mode()
+@torch.random.fork_rng(devices=[])
+def test_icae_batches_variable_pieces_and_reuses_sessions():
+    lm = tiny_model("qwen3")
+    tokenizer = tiny_tokenizer()
+    size = len(tokenizer)
+    lm.resize_token_embeddings(size + 2, mean_resizing=False)
+    model = SimpleNamespace(
+        tokenizer=tokenizer, vocab_size=size, mem_size=2,
+        append_sequence=torch.tensor([[size, size + 1]]),
+        compute_num_segments=lambda n: (n + 3) // 4,
+        tokens_to_embeddings=lm.get_input_embeddings(),
+    )
+    backend = ICAEBackend(SimpleNamespace(
+        model=model, decoder=lm, eos_id=1, token_tensor=lambda ids: torch.tensor([ids]),
+    ))
+    sessions = {7: "ABCDEFG", 1: "XY", 4: "0123456789"}
+    order = [4, 7, 1]
+    expected = {key: backend._encode_session(sessions[key]) for key in order}
+    cache, batches = {}, []
+
+    def capture(_module, _args, kwargs):
+        mask = kwargs["attention_mask"]
+        positions = torch.arange(mask.size(1)).expand_as(mask)
+        assert torch.equal(kwargs["position_ids"], positions)
+        assert torch.equal(mask, positions < mask.sum(1, keepdim=True))
+        batches.append(sorted(mask.sum(1).tolist()))
+
+    with lm.model.register_forward_pre_hook(capture, with_kwargs=True):
+        history = backend.encode(sessions, order, {7}, cache)
+        reused = backend.encode(sessions, [7], {7}, cache)
+    assert batches == [[4, 4, 5, 6, 6, 6]]
+    torch.testing.assert_close(history.slots, torch.cat([expected[k][0] for k in order]))
+    torch.testing.assert_close(reused.slots, expected[7][0])
+    for key in order:
+        assert cache[key][1:] == expected[key][1:]
+
+
+def _conditions(options):
+    args = run.parse_args(["--levels", "0", "2", "all", *options.split()])
+    return get_benchmark(args.benchmark).conditions(args, diagnostic_settings(args))
+
+
+SDCC = "--method sdcc --model-path base --checkpoint tiny"
+
+
+def test_variant_levels_and_defaults():
+    fixed = SDCC + " --ratio 0.25"
+    assert list(_conditions(fixed + " --text-levels all --slice-levels 2")) == [
+        "s_d0_full", "s_d2_full", "s_d2_slice", "s_dall_full", "s_dall_text",
+    ]
+    assert list(_conditions(fixed + " --with-slice")) == [
+        "s_d0_full", "s_d2_full", "s_d2_text", "s_d2_slice",
+        "s_dall_full", "s_dall_text", "s_dall_slice",
+    ]
+    assert list(_conditions(fixed + " --no-text")) == ["s_d0_full", "s_d2_full", "s_dall_full"]
+
+
+@pytest.mark.parametrize("method,options", [
+    (SDCC, "--no-text --text-levels 2"),
+    (SDCC, "--text-levels all all"),
+    (SDCC, "--text-levels 4"),
+    (SDCC, "--ratio 0.25 --with-slice --slice-levels 2"),
+    (SDCC, "--ratio 0.25 --slice-levels 2 2"),
+    (SDCC, "--ratio 0.25 --slice-levels 4"),
+    (SDCC, "--slice-levels all"),
+    ("--method icae --model-path base --checkpoint tiny", "--slice-levels all"),
+    ("--method full_context --model-path base", "--text-levels 2"),
+    ("--method lclm --checkpoint tiny --lclm-mode full_context", "--text-levels all"),
+])
+def test_reject_invalid_variant_levels(method, options):
+    with pytest.raises(ValueError, match="--(text|slice)-levels"):
+        _conditions(f"{method} {options}")
+
+
+@pytest.mark.parametrize("options", [
+    SDCC + " --slice-levels 0", SDCC + " --text-levels 0",
+    SDCC + " --ratio 0.5 --ratios 0.25", "--method lclm --checkpoint tiny --ratios 0.25",
+    SDCC + " --ratios 0 1", SDCC + " --ratios 1.01", SDCC + " --ratios 0.5 0.50",
+    SDCC + " --max-batch-size 0", SDCC + " --max-batch-tokens -1",
+])
+def test_invalid_batch_arguments(options):
+    with pytest.raises(SystemExit):
+        run.parse_args(options.split())
 
 
 IDS = ["z", "a", "a_abs"]
@@ -80,6 +212,139 @@ def generated(tmp_path, monkeypatch):
 
 def _rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _assert_same_outputs(directory, reference, names):
+    plan = json.loads((directory / "plan.json").read_text())
+    assert plan["question_ids"] == IDS and list(plan["conditions"]) == names
+    done = json.loads((directory / "done.json").read_text())
+    assert done["questions"] == len(IDS) and done["conditions"] == len(names)
+    assert done["records"] == len(names) * len(IDS)
+    for name in names:
+        path = directory / name
+        assert json.loads((path / "condition.json").read_text()) == plan["conditions"][name]
+        for file in ("records.jsonl", "predictions.jsonl"):
+            rows = _rows(path / file)
+            assert [r["question_id"] for r in rows] == IDS
+            assert rows == _rows(reference / name / file)
+    return plan
+
+
+def test_batch_budget_and_output_order(tmp_path, monkeypatch):
+    args = _generation_args(tmp_path, monkeypatch, 3)
+    args += ["--levels", "0", "2", "all", "--chunk-size", "256"]
+    # 两种长度排序方向都会打乱题池顺序。
+    for source in ("oracle", "s_cleaned"):
+        path = tmp_path / f"longmemeval_{source}.json"
+        rows = json.loads(path.read_text())
+        for item, extra in zip(rows, (24, 1200, 0), strict=True):
+            item["haystack_sessions"][-1][0]["content"] += "x" * extra
+        write_json(path, rows)
+    adapter = tiny_adapter("compressed")
+    adapter.model.bfloat16()
+    monkeypatch.setattr(run, "load_backend", lambda *args: LCLMBackend(adapter))
+    single = run.main([*args, "--max-batch-size", "1", "--output-root", str(tmp_path / "one")])
+    lengths = [r["reader_tokens"] for r in _rows(single / "s_d0_full/records.jsonl")]
+    limit = 2 * sorted(lengths)[1]
+    assert limit < max(lengths)
+    sizes = []
+
+    def capture(_module, _args, kwargs):
+        sizes.append(len(kwargs["inputs_embeds"]))
+
+    with adapter.decoder.model.register_forward_pre_hook(capture, with_kwargs=True):
+        batched = run.main([*args, "--max-batch-size", "4", "--max-batch-tokens", str(limit)])
+    assert max(sizes) == 2
+    names = ["s_d0_full", "s_d2_full", "s_d2_text", "s_dall_full", "s_dall_text"]
+    _assert_same_outputs(batched, single, names)
+    root = tmp_path / "exp1p"
+    assert len(summarize.summarize(root)["conditions"]) == len(names)
+    app = _dashboard(root)
+    assert not app.exception and app.main.dataframe
+
+
+@torch.random.fork_rng(devices=[])
+def test_sdcc_ratios_share_encoding_and_match_single_runs(tmp_path, monkeypatch):
+    args = _generation_args(tmp_path, monkeypatch, 3)
+    args[args.index("lclm")] = "sdcc"
+    args += [
+        "--model-path", "base", "--chunk-size", "256", "--levels", "0", "2", "all",
+        "--text-levels", "all", "--slice-levels", "all",
+    ]
+    ratios = [0.25, 0.125]
+    torch.manual_seed(31)
+    reader = tiny_adapter("full_context")
+    tokenizer = reader.decoder_tokenizer
+    marker = tokenizer.convert_tokens_to_ids(MEMORY_PLACEHOLDER)
+    decoder = get_peft_model(reader.decoder, LoraConfig(r=2, task_type="CAUSAL_LM"))
+    with pytest.warns(UserWarning, match="is_causal to False"):
+        bridge = SDCCForEvaluation(
+            Qwen3Model(decoder.config), decoder, marker, comp_ratio_or_len=ratios,
+            mlp_converter_hidden_dim=16, feature_extract_method="mean_pooling",
+        ).eval().bfloat16()
+    adapter = SDCCLoCoMo(bridge, tokenizer, 0.0, sdcc_input_format(tokenizer, marker), "QA")
+    loads, calls, batches = [], [], []
+    orig_generate = run._generate
+
+    def load_backend(method, *args):
+        loads.append(method)
+        return SDCCBackend(adapter)
+
+    def capture(_module, _args, kwargs):
+        calls.append(kwargs["input_ids"].size(1))
+
+    def record_generate(backend, benchmark, batch, budget, chunk_size):
+        tags = []
+        for _, _, record in batch:
+            variant = "slice" if "slice_fidelity" in record else (
+                "text" if record["context"]["soft_tokens"] != record["context"]["history_tokens"]
+                else "full"
+            )
+            tags.append((record["context"]["retention"], variant, record["reader_tokens"],
+                         record["region_tokens"]["distractor_soft"]))
+        batches.append(tags)
+        return orig_generate(backend, benchmark, batch, budget, chunk_size)
+
+    monkeypatch.setattr(run, "load_backend", load_backend)
+    monkeypatch.setattr(run, "_generate", record_generate)
+    with bridge.encoder.register_forward_pre_hook(capture, with_kwargs=True):
+        directories = run.main([*args, "--ratios", "0.25", "0.125"])
+    assert loads == ["sdcc"]
+    assert list(Counter(calls).values()) == [len(IDS)] * 3
+    for tags in batches:
+        keys = {(retention, variant) for retention, variant, _, _ in tags}
+        assert len(keys) == 1
+        (_, variant), = keys
+        if variant == "slice":
+            assert all(distractor == 0 for _, _, _, distractor in tags)
+    assert len({(t[0], t[1]) for tags in batches for t in tags}) == 2 * 3
+    root = tmp_path / "exp1p"
+    parent = root / "longmemeval/sdcc/tiny"
+    assert directories == [parent / f"ratio{r:g}_s" for r in ratios]
+    names = ["s_d0_full", "s_d2_full", "s_dall_full", "s_dall_text", "s_dall_slice"]
+    for directory, ratio in zip(directories, ratios, strict=True):
+        single = run.main([*args, "--ratio", str(ratio), "--output-root", str(tmp_path / "one")])
+        plan = _assert_same_outputs(directory, single, names)
+        assert plan["ratio"] == plan["args"]["ratio"] == ratio
+        assert plan["compression"] == f"ratio{ratio:g}" and plan["args"].get("ratios") is None
+        plan["args"]["output_root"] = str(tmp_path / "one")
+        assert plan == json.loads((single / "plan.json").read_text())
+    assert len(summarize.summarize(root)["conditions"]) == len(names) * len(ratios)
+
+    # 省略 D=0 时仍需预先编码基准，但只输出请求的档位。
+    calls.clear()
+    with bridge.encoder.register_forward_pre_hook(capture, with_kwargs=True):
+        subset = run.main([
+            *args, "--levels", "all", "--ratio", "0.25", "--output-root", str(tmp_path / "all"),
+        ])
+    assert list(Counter(calls).values()) == [len(IDS)] * 2
+    _assert_same_outputs(subset, directories[0], names[2:])
+
+    # 首个目标尚未创建、第二个已存在时，也必须在建目录或加载模型前失败。
+    loads.clear()
+    with pytest.raises(FileExistsError):
+        run.main([*args, "--ratios", "0.5", "0.125"])
+    assert not loads and not (parent / "ratio0.5_s").exists()
 
 
 def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch):

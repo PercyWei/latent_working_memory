@@ -2,7 +2,7 @@
 
 创建时间：20261216 16:28:29 Asia/Shanghai
 
-最后修订时间：20261216 21:22:29 Asia/Shanghai
+最后修订时间：20261221 10:38:45 Asia/Shanghai
 
 在 LongMemEval 的同一批题上比较干扰会话数 D、证据位置和输入变体对回答的影响。只记录生成、首步 EOS 余量和输入统计，不采集逐层隐态或注意力。
 
@@ -23,13 +23,19 @@ out=artifacts/v3-3/exploration/exp1p_behavior_eval
 
 - `full_context` 只传 `--model-path` 和所需的 `--pool-checkpoint`。ICAE、SDCC、LatentPress 传 `--model-path` 与 `--checkpoint`。LCLM 自带解码器，支持 `--lclm-mode full_context`。LatentPress 的 `--enc-window` 默认 512，0 表示整篇编码。
 - 默认读 `data/benchmarks/longmemeval`，可用 `--benchmark-data` 指定。默认 `--source s --levels 0 all --position chronological`。选择 `oracle` 时用 Oracle 的核心会话与提问日期，两种来源的干扰均取自 S。位置设为 `front`、`middle`、`back` 时只保留单核心单会话可答题。
-- `--max-questions` 与 `--max-guards` 分别截取符合条件的前 N 道可答题和不可答题，后者可为 0。默认全部入选。生成预算 `--max-new-tokens` 默认 128，前缀预填块长 `--chunk-size` 默认 8192。
+- `--max-questions` 与 `--max-guards` 分别截取符合条件的前 N 道可答题和不可答题，后者可为 0。默认全部入选。生成预算 `--max-new-tokens` 默认 128，预填块预算 `--chunk-size` 默认 8192 个 token。
+- `--max-batch-size` 默认 16，设为 1 时逐条解码。`--max-batch-tokens` 限制批大小乘以批内最长输入的 token 数，单条超限时单独运行。默认按每张卡的总显存选择，至少 70 GiB 用 131072，35 至不足 70 GiB 用 49152，不足 35 GiB 用 16384，CPU 用 4096。各档按历史长度组批，ICAE 按最大档分组并在组内复用会话编码。
 
 ## 条件与产物
 
-`full` 保留原输入。非零 D 的压缩模式同时测 `text`，按每场干扰自己的正文等长替换其 soft token，共用边界优先归证据，位置和总长度与 `full` 相同。可用 `--no-text` 关闭。SDCC 指定固定保留比例（如 `--ratio 0.125`）时可加 `--with-slice`，在非零 D 下单独读出证据切片，与同来源 D=0 的证据比较余弦和范数比。仅为比较而计算的 D=0 不额外写出。
+各档均运行 `full`，保留原输入。以下两个档位列表都只能选取 `--levels` 中的非零档，列表内不能重复。
 
-运行目录为 `<output-root>/<benchmark>/<method>/<checkpoint>/<compression>_<source>/`，与 exp7 对齐。指定非自然位置时末级为 `<compression>_<position>_<source>`。已有运行目录拒绝覆盖。根层保存 `plan.json` 和完成标记 `done.json`。每个 `<source>_d<D>_<variant>/` 含 `condition.json`、原题序的 `records.jsonl` 与可独立送评的 `predictions.jsonl`。
+- 压缩模式默认在所有非零档运行 `text`，按每场干扰自己的正文等长替换其 soft token，共用边界优先归证据，位置和总长度与 `full` 相同。`--text-levels` 限定运行档位，与关闭对照的 `--no-text` 互斥。纯文本模式只运行 `full`。
+- 固定保留比例的 SDCC 可用 `--slice-levels` 指定运行 `slice` 的档位，或用 `--with-slice` 选择所有非零档，两者互斥。`slice` 单独读出证据切片，与同来源 D=0 的证据比较余弦和范数比。仅为比较而计算的 D=0 不额外写出。
+
+SDCC 用 `--ratio 0.125` 指定单个保留比例，或用 `--ratios 0.25 0.125` 在每题每档共享一次双向编码，按比例分别写出标准运行目录。两者互斥，比例须在 `(0, 1]` 内且互不重复。两者都省略时动态预测。例如 `--ratios 0.25 0.125 --levels 0 2 all --text-levels all --slice-levels all` 在两个倍率下都只为 D=all 增加两种对照。
+
+运行目录为 `<output-root>/<benchmark>/<method>/<checkpoint>/<compression>_<source>/`，与 exp7 对齐。指定非自然位置时末级为 `<compression>_<position>_<source>`。任一目标目录已存在时，整次运行在创建目录前退出。根层保存 `plan.json` 和完成标记 `done.json`。每个 `<source>_d<D>_<variant>/` 含 `condition.json`、原题序的 `records.jsonl` 与可独立送评的 `predictions.jsonl`。
 
 ## 评分、汇总与看板
 
