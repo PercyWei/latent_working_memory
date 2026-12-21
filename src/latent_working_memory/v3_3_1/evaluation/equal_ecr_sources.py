@@ -1,88 +1,8 @@
-"""等 ECR 诊断的同题校验、已有判定索引和基线指标。"""
+"""等 ECR 诊断的同题校验和判定复用。"""
 
-from dataclasses import dataclass
-import hashlib
-import json
 from pathlib import Path
 
-from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
-
-from ..preparation.records import read_rows
-from .judge import _load_judgments, _question_key, _question_views
-
-
-@dataclass
-class ScoredRun:
-    directory: Path
-    summary: dict
-    judge: dict
-    details: list
-    judgments: dict
-
-    @classmethod
-    def load(cls, directory, benchmark):
-        directory = Path(directory)
-        summary = json.loads((directory / "summary.json").read_text())
-        judge = json.loads((directory / "judge_summary.json").read_text())
-        protocol = dict(benchmark=benchmark, model=JUDGE_MODEL, system_prompt=judge_system_prompt(benchmark), **JUDGE_OPTIONS)
-        if summary["benchmark"] != benchmark or any(judge[k] != v for k, v in protocol.items()):
-            raise ValueError(f"{directory}: incompatible Judge protocol")
-        content = (directory / "details.jsonl").read_bytes()
-        if hashlib.sha256(content).hexdigest() != judge["details_sha256"]:
-            raise ValueError(f"{directory}: Judge predictions changed")
-        details = [json.loads(line) for line in content.splitlines()]
-        path = directory / "judge_details.jsonl"
-        if summary.get("method") == "full-context":
-            if summary["data"]["fingerprint"] != judge["data_fingerprint"]:
-                raise ValueError(f"{directory}: Full Context data changed")
-            source = benchmark
-            if benchmark == "musique":
-                source = {"official": "musique", "v331-ext": "musique-dev-ext"}[summary["settings"]["input_variant"]]
-            labels = list(read_rows(path))
-            by_id = {r["question_id"]: r for r in labels}
-            if len(by_id) != len(labels) or len(labels) != len(details):
-                raise ValueError(f"{directory}: incomplete or duplicate Full Context judgments")
-            judgments = {}
-            for i, row in enumerate(details):
-                if benchmark == "locomo":
-                    row.update(question=row["metadata"]["question"], group=row["metadata"]["category_name"])
-                else:
-                    row.update(id=row["question_id"], prediction=row["predicted_answer"])
-                row["source"] = source
-                label = by_id.pop(row["id"])
-                if type(label["correct"]) is not bool or not label["reason"].strip():
-                    raise ValueError(f"{directory}: invalid judgment for {row['id']}")
-                judgments[i] = label
-        else:
-            if summary["task"] not in ("qa", "qa_halting_grid") or judge["task"] != summary["task"]:
-                raise ValueError(f"{directory}: expected QA or halting grid")
-            judgments = _load_judgments(path, details, judge)
-            if len(judgments) != len(details) or len(details) != summary["overall"]["samples"]:
-                raise ValueError(f"{directory}: incomplete Judge results")
-        return cls(directory, summary, judge, details, judgments)
-
-    def answers(self):
-        for i, row in enumerate(self.details):
-            label = self.judgments[i]
-            key = _question_key(row)
-            if self.summary.get("method") == "full-context":
-                yield key, row["prediction"], label["correct"], label["reason"]
-            else:
-                for view in _question_views(self.judge, row):
-                    yield key, row[f"{view}_prediction"], label[f"{view}_judge_correct"], label[f"{view}_judge_reason"]
-
-    def metrics(self):
-        if self.summary.get("method") == "full-context":
-            scores = self.summary["metrics"]
-            return {
-                "judge_acc": self.judge["metrics"]["score"], "f1": scores["score"], "ecr": 1.0,
-                **({"em": scores["exact_match"]} if "exact_match" in scores else {}),
-            }
-        return {
-            "judge_acc": self.judge["overall"]["adaptive_expand_judge_acc"],
-            **{k.removeprefix("adaptive_expand_"): v for k, v in self.summary["overall"].items()
-               if k.startswith("adaptive_expand_")},
-        }
+from .qa_sources import _question_key, matching_judgments
 
 
 def validate_pair(b, c, fc):
@@ -134,18 +54,14 @@ def attach_judgments(details, b, c, fc, extra):
                 "source": str(b.directory),
             }
         else:
-            pending[_question_key(row)] = row
+            pending[_question_key(row), prediction] = row
 
-    for run in (b, c, fc, *extra):
-        for key, answer, correct, reason in run.answers():
-            row = pending.get(key)
-            if row is None or row["adaptive_expand_prediction"] != answer:
-                continue
-            cached = row.setdefault("cached_judge", {"correct": correct, "reason": reason, "source": str(run.directory)})
-            if cached["correct"] != correct:
-                del row["cached_judge"]
-                row["judge_conflict"] = True
-                del pending[key]
+    found, conflicts = matching_judgments(pending, (b, c, fc, *extra))
+    for pair, judgment in found.items():
+        if pair in conflicts:
+            pending[pair]["judge_conflict"] = True
+        else:
+            pending[pair]["cached_judge"] = judgment
     return {
         "reused": sum("cached_judge" in row for row in details),
         "conflicts": sum("judge_conflict" in row for row in details),

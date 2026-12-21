@@ -290,9 +290,8 @@ class GenerationMixin:
         hidden, _ = suffix_forward(self.decoder, (), prompts, rotated_kv=kv, attention_mask=mask)
         return hidden[:, -self.config.model.expansion.num_latent_tokens:]
 
-    @torch.inference_mode()
-    def replay_prefix_batch(self, memories, samples, traces, max_new_tokens):
-        """沿已保存的选块前缀重建 latent，只在各题的目标轮作答，不再调用 M8/M9。"""
+    def _replay_prefixes(self, memories, samples, traces):
+        """按已保存的原始轨迹重建作答前缀，不再调用 M8/M9。"""
         self._activate("decoder")
         prefixes = [self._latent_prefix(self._question(s["question_ids"]), None) for s in samples]
         expanded = [set() for _ in traces]
@@ -304,12 +303,29 @@ class GenerationMixin:
                 prefixes[i] = self._latent_prefix(prefixes[i], z[k:k + 1])
                 expanded[i].update(traces[i][r])
             del z, views
+        return prefixes, expanded
+
+    @torch.inference_mode()
+    def replay_prefix_batch(self, memories, samples, traces, max_new_tokens):
+        """在各题的目标轮作答。"""
+        prefixes, expanded = self._replay_prefixes(memories, samples, traces)
         views = self._prefill_views(memories, expanded)
         decoded = self._decode_contexts(*self._pad_contexts(views), prefixes, max_new_tokens)
         return [
             (answer, self._ecr(memory, selected))
             for answer, memory, selected in zip(decoded, memories, expanded, strict=True)
         ]
+
+    @torch.inference_mode()
+    def answer_ablation_batch(self, memories, samples, traces, max_new_tokens):
+        """两次作答共享同一条自主轨迹的预填结果，只改变最后一次读取。"""
+        prefixes, expanded = self._replay_prefixes(memories, samples, traces)
+        # B 读所有已选块，只接问题。C 复用原 latent，额外块退回粗表示。
+        b = self.generate_from_memories(memories, samples, max_new_tokens, expanded)
+        gold = [set(sample["evidence"]) for sample in samples]
+        views = self._prefill_views(memories, gold)
+        c = self._decode_contexts(*self._pad_contexts(views), prefixes, max_new_tokens)
+        return zip(b, c, strict=True)
 
     def _decision_batch(self, memories, expanded_sets, prefixes, answer_tokens=None):
         views = self._prefill_views(memories, expanded_sets)

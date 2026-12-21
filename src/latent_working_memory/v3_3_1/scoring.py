@@ -48,3 +48,45 @@ def summarize_qa_groups(rows, summarize):
         if 0 < len(paired) < len(rows):
             result["on_gold"] = summarize_qa_groups(paired, summarize)
     return result
+
+
+ANSWER_VIEWS = ("A", "B", "C", "D")
+
+
+def summarize_answer_ablation(rows, judged=False):
+    """同题配对比较，正值表示移除相应因素后得分提高。"""
+    def summarize(group):
+        metrics = {"f1": "f1"}
+        if "A_em" in group[0]:
+            metrics["em"] = "em"
+        if judged:
+            metrics["judge_acc"] = "judge_correct"
+        scores = {
+            v: {"ecr": sum(r[f"{v}_ecr"] for r in group) / len(group)}
+            for v in ANSWER_VIEWS
+        }
+        result = {"samples": len(group), "scores": scores, "effects": {}}
+        for name, suffix in metrics.items():
+            for v in ANSWER_VIEWS:
+                scores[v][name] = sum(r[f"{v}_{suffix}"] for r in group) / len(group)
+            a, b, c, d = (scores[v][name] for v in ANSWER_VIEWS)
+            result["effects"][name] = {
+                "B-A": b - a, "D-C": d - c, "C-A": c - a, "D-B": d - b,
+                "remove_latent": ((b - a) + (d - c)) / 2,
+                "remove_extra": ((c - a) + (d - b)) / 2,
+                "interaction": (d - c) - (b - a),
+            }
+        if judged:
+            result["paired"] = {}
+            for new, old in ("BA", "DC", "CA", "DB"):
+                delta = [r[f"{new}_judge_correct"] - r[f"{old}_judge_correct"] for r in group]
+                result["paired"][f"{new}-{old}"] = {"gains": delta.count(1), "losses": delta.count(-1)}
+        return result
+
+    result = summarize_qa_groups(rows, summarize)
+    result["by_expansion"] = {}
+    for label, extra in (("exact", False), ("with_extra", True)):
+        subset = [r for r in rows if bool(r["extra_chunks"]) == extra]
+        if subset:
+            result["by_expansion"][label] = summarize(subset)
+    return result

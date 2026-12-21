@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261221 15:56:39 Asia/Shanghai
+最后修订时间：20261221 19:22:33 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -25,6 +25,7 @@
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
 | `eval_equal_ecr.sh` | `evaluation.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
+| `eval_answer_ablation.sh` | `evaluation.answer_ablation` | 固定已收齐证据的轨迹，补评去掉 latent 或撤回额外原文块后的作答 |
 | `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
@@ -760,3 +761,89 @@ done
 异机评分只需同步各诊断目录的 `summary.json` 和 `details.jsonl`。在已有评分的机器上用 `--resume` 续评，将 `judge_config.json`、`judge_details.jsonl`、`judge_summary.json` 回传同一诊断目录。全部命中缓存时也执行评分命令以生成对照表，此时无需 API 凭据，也不会发出请求。
 
 `judge_summary.json` 的 `comparison.scores` 合并全文、原 B、等 ECR 的 B 和原 C。`comparison.vs_matched_b` 以等 ECR 的 B 为参照，分别统计切换到原 B、原 C 时由错转对、由对转错的题数及 Judge 差值。各轮 `halt_rate` 只统计有决策权的样本，R4 展示全量结束占比。诊断结果与正式 QA 目录分开保存。
+
+### 4.12 作答对照
+
+在第三版 Stage B 和 Stage C Dense Hard 上分别做 2×2 对照。表中 A、B、C、D 是四种作答条件。每个 checkpoint 都有完整的四格，沿用该 checkpoint 的题目、原始分块、选块轨迹、停机轮和生成预算。
+
+| 最终作答时的上下文 | 带自主轨迹的 latent 前缀 | 只接问题，无 latent |
+|---|---|---|
+| 自主展开选中的全部原文块 | A，复用自主展开 | B，补评 |
+| 仅真值块保留原文，其他块使用粗表示 | C，补评 | D，复用真值展开 |
+
+**筛题**　每个 checkpoint 独立筛选。D 使用的 `evidence_chunks` 必须非空且全部出现在自主展开的轨迹中。`selection` 记录总题数 `total` 和以下五个互斥分组。
+
+| 分组 | 处理 |
+|---|---|
+| `unannotated` | 无可用真值证据，跳过 |
+| `uncovered` | 未完整覆盖任何一组真值证据，跳过 |
+| `other_reference_only` | 只覆盖了其他参考标注，跳过。QASPER 有多组标注，C 与 D 必须使用同一组原文 |
+| `exact` | 恰好展开真值块，直接复用 B = D、C = A 的答案和判定 |
+| `with_extra` | 已收齐且另有展开块，仅补算 B、C |
+
+**重放**　原评估保存了选块序列。按序重建原轨迹的 latent，跳过 M8 选块和 M9 停机决策。B、C 共享粗表示和已预填的原文块，C 只在最后作答时将额外块恢复为粗表示。更早轮次读过的内容仍可能影响 latent。MuSiQue 扩长版沿用原题号和种子，LoCoMo、QASPER 按文档共享预填结果。
+
+#### 生成四格对照
+
+以下命令在原评估所在机器运行。`--source` 指向已完成 Judge 的正式 QA 目录。若要诊断等 ECR 下的 Stage B，可单独把来源换成 §4.11 的结果，保留 `match.stage_b` 指向的原目录以复用 D，并指定新的输出目录。
+
+```bash
+set -e
+scripts=src/latent_working_memory/v3_3_1/scripts
+root=artifacts/v3-3-1
+b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
+c=$root/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_40k-batched_20261220/eval/global_step_1000
+old=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_20261218/eval/global_step_1600
+fc=artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507
+matched=$root/compare/continuous-gain_equal-ecr_b1600-c1000
+out=$root/compare/continuous-gain_answer-ablation_b1600-c1000
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  for stage in stage_b stage_c; do
+    src=$b
+    other=$c
+    if [[ $stage == stage_c ]]; then
+      src=$c
+      other=$b
+    fi
+    reuse=("$other/$ds" "$matched/$ds" "$old/$ds" "$fc/$ds")
+    if [[ $ds == musique* ]]; then
+      reuse+=("$fc/${ds}_gen128")
+    fi
+    CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_answer_ablation.sh" \
+      --source "$src/$ds" --run-dir "$out/$stage/$ds" --reuse-judge-from "${reuse[@]}"
+  done
+done
+```
+
+每个目录首次运行需为空。推理中断后，在对应命令加 `--resume`，按 `plan.json` 核对来源并复用 `batches/` 中已完成的批次。每卡批量默认沿用原评估，可用 `--batch-size` 调整。`details.jsonl` 记录原题号 `source_index`、轨迹、额外块及四格答案。`summary.json` 记录筛选分布、自动评分和 Judge 预计用量。
+
+#### 复用判定并补评
+
+原 A、D 的判定保持不变。可选的 `--reuse-judge-from` 指定其他已评分目录。只匹配 Judge 设置、数据来源、题号、问题、参考答案及预测文本完全一致的结果，LoCoMo 还需类别一致。B、C 与 A 或 D 同答案时优先沿用原判，候选判定正误冲突时交给 Judge。相同题目的 B、C 输出一致时最多请求一次。
+
+异机评分只需按原目录结构复制 `summary.json` 和 `details.jsonl`。下例在 Mac 上用官方 API 先评 Stage B，再让 Stage C 复用 Stage B 刚补齐的结果。全部命中缓存时也执行评分命令生成汇总，此时无需 API 凭据。
+
+```bash
+set -e
+scripts=src/latent_working_memory/v3_3_1/scripts
+out=artifacts/v3-3-1/compare/continuous-gain_answer-ablation_b1600-c1000
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  bash "$scripts/eval_qa_judge.sh" --run-dir "$out/stage_b/$ds" --resume --judge-provider official
+  bash "$scripts/eval_qa_judge.sh" --run-dir "$out/stage_c/$ds" --resume --judge-provider official \
+    --reuse-judge-from "$out/stage_b/$ds"
+done
+```
+
+将各目录的 `judge_config.json`、`judge_details.jsonl`、`judge_summary.json` 回传原目录。`judge_cache` 统计复用的作答数、冲突数及去重后待评分的答案数，`judge_requests` 为实际补评的答案数。
+
+#### 结果解读
+
+优先看 `judge_summary.json` 的 `by_expansion.with_extra`。`overall` 包含 `exact`，后者适合单独看 latent 的影响。`scores` 给出四格的 Judge、F1、ECR 和适用的 EM。`paired` 记录各对照中由错转对和由对转错的题数。`effects` 按分数相减，正值表示对应操作后得分提高。
+
+| 对照 | 含义 |
+|---|---|
+| `B-A`、`D-C` | 在全部选中块、仅真值块两种视图下移除 latent。`remove_latent` 为两项均值 |
+| `C-A`、`D-B` | 保留、不保留 latent 时将额外块恢复为粗表示。`remove_extra` 为两项均值 |
+| `interaction` | `(D-C) - (B-A)`，衡量额外展开块是否改变了移除 latent 的效果 |
+
+额外块可能含有未标注的有用信息。对照衡量最终读取方式的影响，无法单独确定哪一轮的 latent 更新或训练损失导致了差异。跨阶段比较同题效果时，用 `source` 和 `id` 取交集，并同时报告两阶段各自的覆盖样本量。

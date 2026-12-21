@@ -2,9 +2,8 @@
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import asdict
 from functools import partial
-from itertools import groupby, islice
+from itertools import groupby
 import json
 import math
 import os
@@ -19,13 +18,14 @@ from benchmarks.answer_judge import JUDGE_OPTIONS
 from benchmarks.io import write_json, write_jsonl
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..config import config_from_dict
 from ..preparation.records import read_rows
 from ..scoring import summarize_qa_groups
-from ._common import gather_ordered_rows, load_eval_model, resolve_checkpoint, run_on_devices
-from .equal_ecr_sources import ScoredRun, attach_judgments, validate_pair
-from .qa import _qa_ecr, _score_prediction, _summarize_qa, add_expansion_metrics, musique_batches
-from .qa_documents import DOCUMENT_FILES, document_batches, document_sample_batches
+from ._common import gather_ordered_rows, resolve_checkpoint, run_on_devices
+from .equal_ecr_sources import attach_judgments, validate_pair
+from .qa import _qa_ecr, _score_prediction, _summarize_qa, add_expansion_metrics
+from .qa_documents import DOCUMENT_FILES, document_sample_batches
+from .qa_replay import check_sample, checkpoint_config, musique_replay_batches, replay_batches
+from .qa_sources import ScoredRun
 
 
 TOLERANCE = 0.005
@@ -41,37 +41,6 @@ def _inputs(args):
     return runs
 
 
-def _checkpoint_config(summary):
-    checkpoint = summary["checkpoint"]
-    state = torch.load(checkpoint["path"], map_location="cpu", weights_only=False, mmap=True)
-    config = config_from_dict(state["config"])
-    saved = summary["config"]
-    if (state["step"] != checkpoint["step"] or config.stage != checkpoint["stage"]
-            or config.seed != saved["seed"] or config.model_name_or_path != saved["model_name_or_path"]
-            or any(asdict(getattr(config.model, k)) != saved[k] for k in ("encoding", "wrapping", "expansion"))):
-        raise ValueError(f"checkpoint and evaluation config differ: {checkpoint['path']}")
-    return config
-
-
-def _musique_batches(args, path, config, tokenizer, indices=None, rank=0, world=1):
-    # 扩长版排段使用 seed + 原始行号，不能在筛题或分卡后重新编号。
-    items = enumerate(islice(read_rows(path), args.max_samples))
-    if indices is not None:
-        items = ((i, row) for i, row in items if i in indices)
-    return musique_batches(islice(items, rank, None, world), args, tokenizer, config)
-
-
-def _check_sample(detail, row, sample):
-    references = row["references"] if "references" in row else [row["answer"], *row.get("answer_aliases", [])]
-    fields = ("id", "source", "question")
-    if "document_id" in detail:
-        fields += ("document_id", "group")
-    if (any(detail[k] != row[k] for k in fields)
-            or detail["references"] != list(references) or detail["num_chunks"] != len(sample["chunks"])
-            or detail["evidence_sets"] != sample["evidence_sets"]):
-        raise ValueError(f"input changed for {detail['id']}")
-
-
 def _prefix_events(b, config, baseline):
     """对每个可提前停机的状态记录 (概率, 题号, 轮次, 精确 ECR)。"""
     args = argparse.Namespace(benchmark=b.summary["benchmark"], **b.summary["inputs"])
@@ -80,12 +49,12 @@ def _prefix_events(b, config, baseline):
     if args.benchmark in DOCUMENT_FILES:
         work = document_sample_batches(args, path, config, tokenizer, 0, 1)
     else:
-        work = _musique_batches(args, path, config, tokenizer)
+        work = musique_replay_batches(args, path, config, tokenizer)
     seen = set()
     for batch in work:
         for i, row, sample in batch:
             detail = b.details[i]
-            _check_sample(detail, row, sample)
+            check_sample(detail, row, sample)
             trace = detail["adaptive_expand_expansions"]
             probs = detail["adaptive_expand_halt_probs"]
             selected = set()
@@ -142,8 +111,8 @@ def match_threshold(details, events, baseline, target):
 def _plan(args):
     runs = _inputs(args)
     b, c, fc = runs[:3]
-    config = _checkpoint_config(b.summary)
-    joint = _checkpoint_config(c.summary)
+    config = checkpoint_config(b.summary)
+    joint = checkpoint_config(c.summary)
     init = joint.training.run.init_checkpoint
     if not init or resolve_checkpoint(init) != Path(b.summary["checkpoint"]["path"]).resolve():
         raise ValueError("Stage C was not initialized from this Stage B checkpoint")
@@ -167,37 +136,16 @@ def _plan(args):
 @torch.inference_mode()
 def _replay_shard(directory, plan, device):
     rank = dist.get_rank() if dist.is_initialized() else 0
-    world = dist.get_world_size() if dist.is_initialized() else 1
     changes = {v["index"]: v for v in plan["changes"]}
     b = Path(plan["stage_b"])
     summary = json.loads((b / "summary.json").read_text())
     details = list(read_rows(b / "details.jsonl"))
-    args = argparse.Namespace(benchmark=summary["benchmark"], **summary["inputs"])
-    args.batch_size = plan["replay_batch_size"]
-    checkpoint = summary["checkpoint"]
-    model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, ("stage_b",))
-    if step != checkpoint["step"]:
-        raise ValueError("Stage B checkpoint step changed")
-    path = Path(args.data)
-    if args.benchmark in DOCUMENT_FILES:
-        work = document_batches(args, path, model, tokenizer, rank, world, changes)
-    else:
-        work = (
-            (batch, None)
-            for batch in _musique_batches(args, path, config, tokenizer, changes, rank, world)
-        )
+    work = replay_batches(summary, details, changes, plan["replay_batch_size"], device)
     result = []
-    for batch, memories in work:
-        samples, traces = [], []
-        for i, row, sample in batch:
-            _check_sample(details[i], row, sample)
-            samples.append(sample)
-            traces.append(details[i]["adaptive_expand_expansions"][:changes[i]["round"]])
-        if memories is None:
-            coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-            memories = model.prefill_memory_batch(samples, coarse)
-            del coarse
-        answers = model.replay_prefix_batch(memories, samples, traces, args.max_new_tokens)
+    for model, tokenizer, batch, memories in work:
+        samples = [sample for _, _, sample in batch]
+        traces = [details[i]["adaptive_expand_expansions"][:changes[i]["round"]] for i, _, _ in batch]
+        answers = model.replay_prefix_batch(memories, samples, traces, summary["inputs"]["max_new_tokens"])
         del memories
         for (i, row, _), (answer, ecr) in zip(batch, answers, strict=True):
             if not math.isclose(ecr, changes[i]["ecr"]):
@@ -290,7 +238,7 @@ def main(argv=None):
             runs = _inputs(argparse.Namespace(**plan))
             if [run.judge["details_sha256"] for run in runs] != plan["details_sha256"]:
                 raise ValueError("source predictions changed after planning")
-            config = _checkpoint_config(runs[0].summary)
+            config = checkpoint_config(runs[0].summary)
         if plan["changes"] and not (directory / "replayed.jsonl").exists():
             if not worker:
                 plan["replay_batch_size"] = args.batch_size or runs[0].summary["inputs"]["batch_size"]
