@@ -2,7 +2,7 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261221 15:59:20 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目用 `simple` 均匀压缩，支持 §4.2 的问答监督（`sourceqa`）和 UltraChat 重构与蒸馏（`uniform_fkl`）。评估时压缩用户与助手的全部历史，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -83,10 +83,10 @@ done
 
 ## 公共评估
 
-先准备[公共数据](../../benchmarks/README.md)。示例使用 SourceQA 8× checkpoint。评估和诊断 UltraChat 8× 时将 `name` 设为 `qwen3-4b-instruct-2507_uniform-fkl-2048_cr8`。LongMemEval 生成后自动调用项目主环境评分，需预先设置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余三个任务示例只计算官方指标，去掉 `--no-llm-as-judge` 可同时计算裁判准确率。
+先准备[公共数据](../../benchmarks/README.md)。示例使用 SourceQA 8× checkpoint。评估和诊断 UltraChat 8× 时将 `name` 设为 `qwen3-4b-instruct-2507_uniform-fkl-2048_cr8`。LongMemEval 生成后自动调用项目主环境评分，需预先设置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余任务示例只计算官方指标，去掉 `--no-llm-as-judge` 可同时计算裁判准确率。
 
 ```bash
-for task in locomo longmemeval qasper musique; do
+for task in locomo longmemeval qasper musique longbench_qa; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 
@@ -98,6 +98,7 @@ bash "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_oracle
 bash "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_s_cleaned
 bash "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
 bash "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
+bash "$scripts/eval_longbench_qa.sh" "${args[@]}" --no-llm-as-judge
 ```
 
 [评估适配器](evaluation/locomo_adapter.py) 对整段正文分词，不额外添加特殊标记。每 F 个 token 均值池化为一个槽，末组右侧补零，总计 `ceil(N/F)` 个槽。解码器预填模板前缀和全部槽，同一正文各题共享只读 KV 缓存，分别续接问题与模板后缀。生成结果保留模型输出中的多余对话轮次。
@@ -114,6 +115,9 @@ bash "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
 | LongMemEval S / Oracle | `longmemeval_s_cleaned` / `longmemeval_oracle` | 裁判准确率 |
 | QASPER test | `qasper_test` | Answer F1 |
 | MuSiQue-Ans v1.0 完整 dev（2,417 题） | `musique_dev` | Answer F1 和 EM，test 无公开标签 |
+| [LongBench-QA](../../benchmarks/longbench_qa/README.md) 英文六子集 test | `longbench_qa` | Answer F1 和 Judge Accuracy 按子集等权平均 |
+
+LongBench-QA 按子集使用官方生成预算。可追加 `--subsets qasper hotpotqa --output-id cr8_w512_longbench_qa_qasper-hotpotqa` 将指定子集单独保存，或用 `--max-new-tokens` 统一指定生成上限。
 
 看板接收一个或多个 checkpoint 评估目录，按压缩倍率和编码窗长区分运行。
 

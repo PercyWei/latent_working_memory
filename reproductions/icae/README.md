@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261215 11:32:00 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -310,6 +310,10 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/eval_musique.sh \
   --batch-size-per-gpu 2
 ```
 
+#### 5. LongBench-QA
+
+运行 `reproductions/icae/scripts/eval_longbench_qa.sh`，沿用上例的模型参数和每卡批量，省略 `--split dev`。默认评估[六个英文 QA 子集](../../benchmarks/longbench_qa/README.md)，也可用 `--subsets` 指定子集。总体 Answer F1 和 Judge Accuracy 均按子集等权平均。
+
 <a id="33-结果展示"></a>
 
 ### 3.2 结果展示
@@ -332,4 +336,4 @@ bash reproductions/icae/scripts/dashboard.sh --output-dir \
 
 LoCoMo 记忆表列出各设置的 ICAE 阶段、基座、每块记忆槽数和目标压缩率，并按对话等权汇总记忆 token 数和保留比例。展开明细可查看每段对话的正文与记忆 token 数及保留比例。
 
-汇总指标保存在各运行的 `summary.json` 中，逐题回答、参考答案及评分保存在 `details.jsonl` 中。页面底部可对照各运行对同一道题的回答和评分。先选择任务，再选择问题。LoCoMo 可按题型和对话筛选，LongMemEval 可按题型筛选，QASPER 可按论文筛选，MuSiQue 可按推理跳数筛选。
+汇总指标保存在各运行的 `summary.json` 中，逐题回答、参考答案及评分保存在 `details.jsonl` 中。页面底部可对照各运行对同一道题的回答和评分。先选择任务，再选择问题。LoCoMo 可按题型和对话筛选，LongMemEval 可按题型筛选，QASPER 可按论文筛选，MuSiQue 可按推理跳数筛选，LongBench-QA 可按数据集筛选。

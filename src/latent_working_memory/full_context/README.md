@@ -2,9 +2,9 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261221 14:48:56 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
-Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans 和 RULER。[公共数据准备](../../../benchmarks/README.md)
+Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans、LongBench-QA 和 RULER。[公共数据准备](../../../benchmarks/README.md)
 
 ## 一、运行环境
 
@@ -130,6 +130,18 @@ done
 
 按题分卡，按原始题序保存预测并统计总体和 2、3、4 跳的 EM、F1 与 Judge Accuracy。加 `--no-llm-as-judge` 可只计算 EM 和 F1。续评在原命令后加 `--resume`，沿用同一输入协议、数据、模型和生成设置。公共看板按评估集分组展示。
 
+### 5. LongBench-QA
+
+默认从 `data/benchmarks/longbench_qa` 读取[六个英文 QA 子集](../../../benchmarks/longbench_qa/README.md)的 test 数据。相同正文分配到同一卡，按每块最多 4,096 个 token 预填一次，各题从共享前缀独立贪心作答。默认按子集使用 128、64 或 32 个新 token 的预算，`--max-new-tokens` 可统一覆盖。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_longbench_qa.sh \
+  --model-path ~/models/Qwen3-4B-Instruct-2507 \
+  --batch-size-per-gpu 2
+```
+
+总体 Answer F1 和 Judge Accuracy 均对子集等权平均。加 `--no-llm-as-judge` 可只计算 F1。结果默认写入 `<output_root>/eval/<model_name>/longbench_qa/`。只评部分子集时可追加 `--subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa`，将结果与全量评估分开保存。
+
 ## 三、RULER 评估
 
 新建 RULER 评估时，基座模型、精度、注意力实现、随机种子和每卡批量的默认值见[共同参数表](#二benchmark-评估)。
@@ -173,6 +185,6 @@ bash src/latent_working_memory/full_context/scripts/dashboard.sh --output-dir \
   artifacts/baselines/full_context/eval/Qwen3-8B
 ```
 
-汇总指标保存在各运行的 `summary.json` 中，逐题回答、参考答案及评分保存在 `details.jsonl` 中。页面底部先选择任务，再选择问题，可对照各运行对同一道题的回答和评分。LoCoMo 可按题型和对话筛选，LongMemEval 可按题型筛选，QASPER 可按论文筛选，MuSiQue 可按推理跳数筛选，RULER 可按长度和子任务筛选。
+汇总指标保存在各运行的 `summary.json` 中，逐题回答、参考答案及评分保存在 `details.jsonl` 中。页面底部先选择任务，再选择问题，可对照各运行对同一道题的回答和评分。LoCoMo 可按题型和对话筛选，LongMemEval 可按题型筛选，QASPER 可按论文筛选，MuSiQue 可按推理跳数筛选，LongBench-QA 可按数据集筛选，RULER 可按长度和子任务筛选。
 
 RULER 主图展示总体及各长度档准确率，详细统计中可选择长度查看子任务表现；参与比较的运行须使用相同数据及长度范围。LongMemEval-S 与 Oracle 的同题对照见[公共跨运行比较](../../../benchmarks/longmemeval/README.md#跨运行比较)。

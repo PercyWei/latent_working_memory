@@ -2,9 +2,9 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261221 16:33:36 Asia/Shanghai
+最后修订时间：20261221 20:31:58 Asia/Shanghai
 
-本文介绍 RULER、LoCoMo、LongMemEval、QASPER 和 MuSiQue 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
+本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue 和 LongBench-QA 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
 ## 1. 数据概览
 
@@ -17,6 +17,7 @@
 | LongMemEval | JSON 数组，每条是一道题及其会话历史 | `haystack_sessions` 中的 `role`、`content`，结合 `haystack_dates` 按日期排列 | `question` 与提问日期 `question_date` | `answer` |
 | QASPER v0.3 | JSON 对象，以论文 ID 为键，每篇论文含多道题 | `full_text` 中的 `section_name` 与 `paragraphs`，按章节原顺序拼接 | `qas[].question` | `qas[].answers`，每题可有多份人工标注 |
 | MuSiQue-Ans v1.0 | JSONL，每行一道题及其候选段落 | `paragraphs` 中全部段落的 `title`、`paragraph_text`；dev 每题 17–20 段，保留原始顺序 | `question` | `answer` 及别名 `answer_aliases` |
+| LongBench-QA | 每个英文问答子集一个 JSONL，每行一道题 | 原始 `context`，相同正文共享预填或编码状态 | `input` | `answers` 中的全部参考答案 |
 
 ### 评估属性
 
@@ -27,8 +28,11 @@
 | LongMemEval | 6 类题型：单会话用户信息、单会话用户偏好、单会话助手信息、多会话、时间推理、知识更新；另以 `_abs` 标记拒答题 | **[正确性判定](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py)**：本项目使用 `gpt-6-luna`，按官方题型规则，根据问题与参考答案判断回答；正确计 1，否则计 0。 |
 | QASPER v0.3 | 4 种答案类型：抽取片段、自由文本、是非、不可回答 | **[Answer F1](https://github.com/allenai/qasper-led-baseline/blob/afd0fb96bf78ce8cd8157639c6f6a6995e4f9089/scripts/evaluator.py)**：预测与数据集参考答案归一化后计算词级 F1，多份参考答案取最高分。<br>**Evidence F1**：预测与数据集参考证据按条目精确匹配计算 F1，多组参考证据取最高分。 |
 | MuSiQue-Ans v1.0 | 按推理跳数分 3 组：2 跳、3 跳、4 跳 | **[Answer F1／EM](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/evaluate_v1.0.py)**：答案归一化后，F1 按词级匹配计算，EM 在字符串完全相同时计 1，否则计 0；两项分别取主答案及别名中的最高分。<br>**[Support F1](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/metrics/support.py)**：按预测与参考支持段落索引集合的交集计算 F1。 |
+| LongBench-QA | 3 个单文档、3 个多文档英文问答子集 | **[Answer F1](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/metrics.py)** 按词计算 F1，多参考取最高分。本项目对非空子集等权平均，另存按题平均值。 |
 
 ### 规模与长度
+
+[LongBench-QA](longbench_qa/README.md#评估约定) 使用 LongBench test 的 1,150 道英文问答题，MultiFieldQA-en 有 150 题，其余五个子集各 200 题。其 `length` 沿用上游定义，未纳入下表的 token 统计。
 
 长度使用 [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) tokenizer 统计，单位为 tokens，不加特殊 token、不截断。RULER 统计完整题面，其余统计正文（不含问题和聊天模板），正文按表中单位计数，同一对话或论文只计一次；P50、P95 采用线性插值。
 
@@ -131,7 +135,7 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark all
 
 **原始数据下载：[download_benchmarks.sh](scripts/download_benchmarks.sh)**
 
-下载入口统一将上游原始文件保存到 `--raw-root`（默认 `data/raw/`）并覆盖同名文件：RULER 将源码与 NLTK 分别写入 `ruler-v1-source/` 和 `nltk_data/tokenizers/` 后仍需生成评估样本；LoCoMo、LongMemEval、QASPER 和 MuSiQue 的真实文件均保存在 `data/raw/<数据集>/`，并在 `--data-root/<benchmark>/`（默认 `data/benchmarks/<benchmark>/`）下建立相对软链接供公共评估入口直接读取。
+下载入口将上游原始文件保存到 `--raw-root`（默认 `data/raw/`）。RULER 还需生成评估样本，其他任务在 `--data-root/<benchmark>/`（默认 `data/benchmarks/<benchmark>/`）下建立相对软链接，供公共评估入口直接读取。
 
 - **RULER v1**：采用固定提交的 [NVIDIA/RULER v1 源码](https://github.com/NVIDIA/RULER/tree/c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a)。
   - 下载源码及 essay、SQuAD、HotpotQA、CWE 词表，保存到 `data/raw/ruler-v1-source/`。
@@ -140,14 +144,15 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark all
 - **LongMemEval-S / Oracle**：下载作者[清洗版](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned)的 S 与 Oracle JSON 至 `data/raw/longmemeval/`，并链接至 `data/benchmarks/longmemeval/`。
 - **QASPER v0.3**：从[测试集压缩包](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-test-and-evaluator-v0.3.tgz)提取 `qasper-test-v0.3.json` 至 `data/raw/qasper/`，并链接至 `data/benchmarks/qasper/`。
 - **MuSiQue-Ans v1.0**：由于 test 未公开答案标签，因此使用完整 dev 的 2,417 道题作为当前评估划分。从固定提交的 [`voidful/MuSiQue` 第三方镜像](https://huggingface.co/datasets/voidful/MuSiQue/tree/a7d9f9adf6191604fc67cde318ee1a86fcf7babc)下载原始 `musique_ans_v1.0_dev.jsonl` 至 `data/raw/musique/`，并链接至 `data/benchmarks/musique/`。[官方来源](https://github.com/StonyBrookNLP/musique#data)
+- **LongBench-QA** 从 [THUDM/LongBench](https://huggingface.co/datasets/THUDM/LongBench/tree/5e628be450b7e67fb7ae6e201bd6d8f7056f7672) 的 `data.zip` 按需提取六个英文问答子集至 `data/raw/longbench/`，链接至 `data/benchmarks/longbench_qa/`。[单独下载与本地压缩包用法](longbench_qa/README.md#数据准备)
 
 | 参数 | 填法与默认值 |
 |---|---|
-| `--benchmark` | 支持 `all`（默认）、`ruler`、`locomo`、`longmemeval`、`qasper` 或 `musique` |
+| `--benchmark` | 支持 `all`（默认）、`ruler`、`locomo`、`longmemeval`、`qasper`、`musique` 或 `longbench_qa` |
 | `--raw-root` | 所有上游原始下载与素材的存放根目录，默认 `data/raw` |
-| `--data-root` | LoCoMo、LongMemEval、QASPER 和 MuSiQue 评估入口的父目录，默认 `data/benchmarks` |
+| `--data-root` | 各公共评估入口的软链接父目录，默认 `data/benchmarks` |
 
-HotpotQA、LongMemEval 和 MuSiQue 默认从 `https://hf-mirror.com` 下载，可通过 `HF_ENDPOINT` 统一覆盖。
+RULER 的 HotpotQA 素材、LongMemEval、MuSiQue 和 LongBench-QA 默认从 `https://hf-mirror.com` 下载，可通过 `HF_ENDPOINT` 统一覆盖。
 
 通过 ModelScope 分发或还原数据时，保留下列完整目录：
 
@@ -163,6 +168,8 @@ data/
 │   │   └── qasper-test-v0.3.json
 │   ├── musique/
 │   │   └── musique_ans_v1.0_dev.jsonl
+│   ├── longbench/
+│   │   └── <子集>.jsonl          # 六个英文问答子集
 │   ├── ruler-v1-source/          # RULER 源码与已下载素材
 │   └── nltk_data/                # punkt、punkt_tab 及其目录结构
 └── benchmarks/
@@ -173,8 +180,10 @@ data/
     │   └── longmemeval_oracle.json -> ../../raw/longmemeval/longmemeval_oracle.json
     ├── qasper/
     │   └── qasper-test-v0.3.json -> ../../raw/qasper/qasper-test-v0.3.json
-    └── musique/
-        └── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
+    ├── musique/
+    │   └── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
+    └── longbench_qa/
+        └── <子集>.jsonl -> ../../raw/longbench/<子集>.jsonl
 ```
 
 **RULER 样本生成：[generate_ruler.sh](scripts/generate_ruler.sh)**
@@ -232,11 +241,15 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、CO
 
 Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
 
+### 公共 LongBench-QA 评估
+
+Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均提供 `scripts/eval_longbench_qa.sh`。默认评估六个英文问答子集，也可通过 `--subsets` 选择部分子集。用 `benchmarks/longbench_qa/scripts/dashboard.sh` 比较同一组子集的运行。[生成预算、评分与看板](longbench_qa/README.md)
+
 ### Judge Accuracy
 
-LoCoMo、QASPER 和 MuSiQue-Ans 的公共评估脚本先生成答案并保存官方 F1／EM，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
+LoCoMo、QASPER、MuSiQue-Ans 和 LongBench-QA 的公共评估脚本先生成答案并保存官方 F1／EM，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
 
-裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、人工参考及模型预测。Judge Accuracy 为判对的题数占比。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
+裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、人工参考及模型预测。LongBench-QA 另提交子集名称，总体 Judge Accuracy 对各非空子集的准确率等权平均，微平均记录全部题目的正确率。其他任务按题统计总体正确率。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
 
 #### 裁判 API 渠道
 

@@ -63,6 +63,7 @@ packages = ["src/latent_working_memory", "benchmarks"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:12:36 Asia/Shanghai
 
-最后修订时间：20261221 16:16:56 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 GMSA（Group Merging and Layer Semantic Alignment）先用因果编码器处理正文，再对连续 token 分组取均值。浅层 Transformer 将全部组向量映射到解码器的输入空间。训练、评估和探索实验共用[模型实现](modeling.py)。[上游来源、权重映射与实现差异](UPSTREAM.md)
 
@@ -58,10 +58,10 @@ train=(--model-path "$model" --merge-sizes 8,16 --enc-window 0 --max-len 2048
 
 ## 公共评估
 
-先准备[公共数据](../../benchmarks/README.md)。下例沿用官方目录，评估自训模型时先设 `checkpoint="$root/train/ft"`。LongMemEval 生成后自动调用主环境评分，需配置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余三项示例只计算官方指标。
+先准备[公共数据](../../benchmarks/README.md)。下例沿用官方目录，评估自训模型时先设 `checkpoint="$root/train/ft"`。LongMemEval 生成后自动调用主环境评分，需配置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余示例只计算官方指标。
 
 ```bash
-for task in locomo longmemeval qasper musique; do
+for task in locomo longmemeval qasper musique longbench_qa; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 args=(--model-path "$model" --checkpoint "$checkpoint" --merge-size 16 --enc-window 0
@@ -71,12 +71,13 @@ args=(--model-path "$model" --checkpoint "$checkpoint" --merge-size 16 --enc-win
 "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_s_cleaned
 "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
 "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
+"$scripts/eval_longbench_qa.sh" "${args[@]}" --no-llm-as-judge
 
 eval_dir="$root/eval/$(basename "$checkpoint" .bin)"
 "$scripts/dashboard.sh" --output-dir "$eval_dir"
 ```
 
-LoCoMo 统计类别 1–4 的 F1 和记忆用量，LongMemEval 比较 S 与 Oracle 的裁判准确率，QASPER test 使用 Answer F1。MuSiQue-Ans v1.0 的 test 没有公开标签，使用完整 dev 的 2,417 题计算 Answer F1 和 EM。
+LoCoMo 统计类别 1–4 的 F1 和记忆用量，LongMemEval 比较 S 与 Oracle 的裁判准确率，QASPER test 使用 Answer F1。MuSiQue-Ans v1.0 的 test 没有公开标签，使用完整 dev 的 2,417 题计算 Answer F1 和 EM。[LongBench-QA](../../benchmarks/longbench_qa/README.md) 默认评估六个英文 QA 子集，按子集等权平均 Answer F1。
 
 `--merge-size` 默认 16。长度为 N 的正文产生 `ceil(N / merge_size)` 个软槽，尾组按实际长度平均。`--enc-window 0` 表示整篇编码。正窗长须为组长的整数倍，满窗按 `--max-encode-batch-size` 分批（默认 32，0 表示一次处理全部满窗），尾窗单独编码。全部组向量拼接后只做一次语义对齐。解码器按 `--prefill-chunk-size` 分块预填共享前缀，默认 4096。
 

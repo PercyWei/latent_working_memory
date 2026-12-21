@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:42:37 Asia/Shanghai
 
-最后修订时间：20261221 16:42:37 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 PISCO 先用 Qwen3-0.6B 把正文压缩为记忆槽，再由两层 MLP 投影到 Qwen3-4B-Instruct-2507 的嵌入空间。同一段正文的多个问题共用记忆，问题只进入解码器。[上游来源与训练差异](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -66,10 +66,10 @@ train=(--model-path "$decoder" --compressor-max-length 128 --decoder-max-length 
 
 ## 公共评估
 
-准备[公共评测数据](../../benchmarks/README.md)与 [LongMemEval 裁判配置](../../benchmarks/longmemeval/README.md#问答评分)。LoCoMo 汇总类别 1–4 的 F1，LongMemEval 分别评估 Oracle 和 S，QASPER 用 test 评分。MuSiQue-Ans v1.0 的 test 未公开评分标签，按项目约定使用完整 dev 的 2,417 题计算 Answer F1 和 EM。
+准备[公共评测数据](../../benchmarks/README.md)与 [LongMemEval 裁判配置](../../benchmarks/longmemeval/README.md#问答评分)。LoCoMo 汇总类别 1–4 的 F1，LongMemEval 分别评估 Oracle 和 S，QASPER 用 test 评分。MuSiQue-Ans v1.0 的 test 未公开评分标签，按项目约定使用完整 dev 的 2,417 题计算 Answer F1 和 EM。[LongBench-QA](../../benchmarks/longbench_qa/README.md) 默认评估六个英文 QA 子集，按子集等权平均 Answer F1。
 
 ```bash
-for task in locomo longmemeval qasper musique; do
+for task in locomo longmemeval qasper musique longbench_qa; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 args=(--model-path "$decoder" --checkpoint "$checkpoint" --enc-window 128
@@ -79,6 +79,7 @@ args=(--model-path "$decoder" --checkpoint "$checkpoint" --enc-window 128
 "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_s_cleaned
 "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
 "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
+"$scripts/eval_longbench_qa.sh" "${args[@]}" --no-llm-as-judge
 
 eval_dir="$root/eval/$(basename "$checkpoint")"
 "$scripts/dashboard.sh" --output-dir "$eval_dir"

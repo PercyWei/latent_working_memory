@@ -1,4 +1,4 @@
-"""为已完成的 LoCoMo、QASPER 或 MuSiQue-Ans 运行补评 Judge Accuracy。"""
+"""为已完成的 LoCoMo、QASPER、MuSiQue-Ans 或 LongBench-QA 运行补评 Judge Accuracy。"""
 
 import argparse
 import hashlib
@@ -12,7 +12,9 @@ from benchmarks.judge_launch import add_judge_provider_argument
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, load_judgments, score_pending
 
 
-GROUP_FIELDS = {"locomo": "category", "qasper": "answer_type", "musique": "hops"}
+GROUP_FIELDS = {
+    "locomo": "category", "qasper": "answer_type", "musique": "hops", "longbench_qa": "dataset",
+}
 
 
 def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY, judge_provider=None):
@@ -75,12 +77,20 @@ def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY, judge_prov
         score_pending(total, rows, details_path, benchmark, concurrency, judge_row)
         for index, group in enumerate(group_values):
             groups[group].append(rows[index]["correct"])
+        group_rows = [
+            {group_field: group, "samples": len(values),
+             "score": sum(values) / len(values) if values else None}
+            for group, values in groups.items()
+        ]
+        micro_score = sum(row["correct"] for row in rows.values()) / total
         scores = {
-            "metric": "judge_accuracy", "score": sum(row["correct"] for row in rows.values()) / total,
-            "samples": total,
-            "groups": [{group_field: group, "samples": len(values), "score": sum(values) / len(values) if values else None}
-                       for group, values in groups.items()],
+            "metric": "judge_accuracy", "score": micro_score,
+            "samples": total, "groups": group_rows,
         }
+        if benchmark == "longbench_qa":
+            group_scores = [group["score"] for group in group_rows if group["samples"]]
+            scores.update(score=sum(group_scores) / len(group_scores), micro_score=micro_score,
+                          aggregation="macro_by_dataset")
         result = {**config, "metrics": scores}
         write_json(summary_path, result)
         return result

@@ -12,7 +12,7 @@ def resolve_generation_devices(args):
     """校验生成参数并确定可见设备，已完成生成的续跑允许没有 GPU。"""
     if args.batch_size_per_gpu < 1:
         raise ValueError("--batch-size-per-gpu must be positive")
-    if args.max_new_tokens < 1:
+    if args.max_new_tokens is not None and args.max_new_tokens < 1:
         raise ValueError("--max-new-tokens must be positive")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
     devices = visible.split(",") if visible else []

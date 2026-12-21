@@ -1,19 +1,19 @@
 # 论文复现
 
-最后修订时间：20261221 16:33:36 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
 | 方法 | 入口 | 范围 |
 |---|---|---|
-| ICAE | [icae](icae/README.md) | ICAE v2 预训练与指令微调（示例基座 Qwen3-4B-Instruct-2507），以及自训权重和 Mistral 公开权重的 LoCoMo、LongMemEval、QASPER 和 MuSiQue-Ans 评估 |
-| AutoCompressors | [autocompressors](autocompressors/README.md) | 官方 Llama-2-7B-6k 摘要向量在 LoCoMo、LongMemEval、QASPER 和 MuSiQue-Ans 上的评估 |
-| SDCC | [sdcc](sdcc/README.md) | 官方 Qwen3-4B 半动态压缩权重在 LoCoMo、LongMemEval、QASPER 和 MuSiQue-Ans 上的评估 |
-| LCLM | [lclm](lclm/README.md) | 4×、8×、16× 压缩及同一解码器的纯文本对照，支持四个公共 QA 评估和 v3.3 诊断 exp1–3 |
-| LatentPress | [latentpress](latentpress/README.md) | sourceqa 单卡训练、全历史均匀软槽压缩、四个公共 QA 评估和 v3.3 诊断 exp1–3、exp7 |
-| GMSA | [gmsa](gmsa/README.md) | 两阶段自编码与指令微调、官方及自训权重的四个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
-| COCOM | [cocom](cocom/README.md) | Qwen3 共享 LoRA 分窗压缩、两阶段训练、公开及自训权重的四个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
-| PISCO | [pisco](pisco/README.md) | Qwen3-0.6B 分窗压缩与 Qwen3-4B-Instruct-2507 读出，两阶段训练、四个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
+| ICAE | [icae](icae/README.md) | ICAE v2 预训练与指令微调（示例基座 Qwen3-4B-Instruct-2507），以及自训权重和 Mistral 公开权重的 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans 和 LongBench-QA 评估 |
+| AutoCompressors | [autocompressors](autocompressors/README.md) | 官方 Llama-2-7B-6k 摘要向量在 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans 和 LongBench-QA 上的评估 |
+| SDCC | [sdcc](sdcc/README.md) | 官方 Qwen3-4B 半动态压缩权重在 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans 和 LongBench-QA 上的评估 |
+| LCLM | [lclm](lclm/README.md) | 4×、8×、16× 压缩及同一解码器的纯文本对照，支持五个公共 QA 评估和 v3.3 诊断 exp1–3 |
+| LatentPress | [latentpress](latentpress/README.md) | sourceqa 单卡训练、全历史均匀软槽压缩、五个公共 QA 评估和 v3.3 诊断 exp1–3、exp7 |
+| GMSA | [gmsa](gmsa/README.md) | 两阶段自编码与指令微调、官方及自训权重的五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
+| COCOM | [cocom](cocom/README.md) | Qwen3 共享 LoRA 分窗压缩、两阶段训练、公开及自训权重的五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
+| PISCO | [pisco](pisco/README.md) | Qwen3-0.6B 分窗压缩与 Qwen3-4B-Instruct-2507 读出，两阶段训练、五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
 | C-DIC | [cdic](cdic/README.md) | 多轮记忆、MSC 训练与评估 |
 | LaCT | [lact](lact/README.md) | 760M 模型的 RULER、LoCoMo 和 LongMemEval 评估 |
 | E²-TTT | [e2_ttt](e2_ttt/README.md) | 1.3B 模型的 RULER、SQuAD completion、SWDE、LoCoMo 和 LongMemEval 评估 |
@@ -111,6 +111,12 @@ ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO �
 
 八种压缩方法通过各自的 `scripts/eval_musique.sh` 评估完整 dev，按总体和跳数汇总 Answer F1、EM。结果默认写入 `<output-root>/eval/<checkpoint_name>/<压缩设置>_musique_dev/`。用 `--output-id` 可指定末级目录，用相同命令加 `--resume` 可续评。[评估入口](../benchmarks/README.md#公共-musique-评估) · [MuSiQue 评估协议](../benchmarks/musique/README.md#评估约定) · [公共看板](../benchmarks/musique/README.md#跨运行比较)
 
+## LongBench-QA
+
+八种压缩方法通过各自的 `scripts/eval_longbench_qa.sh` 评估六个英文 QA 子集的 test 数据。用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longbench_qa` 准备数据。默认按子集使用官方生成预算，`--subsets` 可选取部分子集，`--max-new-tokens` 可统一指定上限。总体 Answer F1 与 Judge Accuracy 均按子集等权平均，`--no-llm-as-judge` 仅计算 F1。
+
+默认结果目录为 `<output-root>/eval/<checkpoint_name>/<压缩设置>_longbench_qa/`。不同子集组合用 `--output-id` 区分，原命令追加 `--resume` 可续评。[数据与评估协议](../benchmarks/longbench_qa/README.md)
+
 ## TTT 模型评估
 
 三个方法的既有评估进度与验证范围见[复现状态](20261110_ttt_reproduction_status.md)，LoCoMo 接入状态见各方法 README。评估使用各自的独立环境，命令均从项目根目录执行。
@@ -162,7 +168,7 @@ LaCT 的来源目录为 `source/lact/`、`source/flame/`；E²-TTT 为 `source/e
 
 ICAE 的 `pretrained` 排在 `finetuned` 前。参数能区分同一方法的不同 checkpoint 时，按参数升序使用同色系由深到浅的颜色。参数重叠时用不同色系区分 checkpoint。同一设置跨任务保持配色，筛选时颜色固定。
 
-跨方法比较可使用 [LoCoMo](../benchmarks/locomo/README.md#跨运行比较)、[LongMemEval](../benchmarks/longmemeval/README.md#跨运行比较)、[MuSiQue](../benchmarks/musique/README.md#跨运行比较) 和 [QASPER](../benchmarks/qasper/README.md#跨运行比较) 公共看板。用 `--run DIR [DIR...]` 指定直接包含 `summary.json` 和 `details.jsonl` 的结果目录，也可用 `--run-file` 读取每行一个目录的 UTF-8 清单。两种入口可合用，相对路径以项目根目录为基准，重复目录报错。
+跨方法比较可使用 [LoCoMo](../benchmarks/locomo/README.md#跨运行比较)、[LongMemEval](../benchmarks/longmemeval/README.md#跨运行比较)、[MuSiQue](../benchmarks/musique/README.md#跨运行比较)、[QASPER](../benchmarks/qasper/README.md#跨运行比较) 和 [LongBench-QA](../benchmarks/longbench_qa/README.md) 公共看板。用 `--run DIR [DIR...]` 指定直接包含 `summary.json` 和 `details.jsonl` 的结果目录，也可用 `--run-file` 读取每行一个目录的 UTF-8 清单。两种入口可合用，相对路径以项目根目录为基准，重复目录报错。
 
 ## 结果对比
 

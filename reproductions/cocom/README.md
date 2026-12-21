@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:27:12 Asia/Shanghai
 
-最后修订时间：20261221 16:27:12 Asia/Shanghai
+最后修订时间：20261221 20:28:16 Asia/Shanghai
 
 COCOM 用同一套 Qwen3 解码器和 LoRA 先压缩正文，再从连续记忆槽生成答案。可直接评估 janbakker 的 Qwen3 权重，也可用本地 JSONL 预训练并微调。[上游版本与因果顺序](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -59,7 +59,7 @@ train=(--model-path "$model" --enc-window 128 --grad-accum 4 --lr 1e-5
 先准备[公共数据](../../benchmarks/README.md)和 [LongMemEval 裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。以下命令使用上面的 4× 权重。若评估自训模型，先设 `checkpoint="$root/train/finetune"`。
 
 ```bash
-for task in locomo longmemeval qasper musique; do
+for task in locomo longmemeval qasper musique longbench_qa; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 args=(--model-path "$model" --checkpoint "$checkpoint" --enc-window 128
@@ -69,12 +69,13 @@ args=(--model-path "$model" --checkpoint "$checkpoint" --enc-window 128
 "$scripts/eval_longmemeval.sh" "${args[@]}" --split longmemeval_s_cleaned
 "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
 "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
+"$scripts/eval_longbench_qa.sh" "${args[@]}" --no-llm-as-judge
 
 eval_dir="$root/eval/$(basename "$checkpoint")"
 "$scripts/dashboard.sh" --output-dir "$eval_dir"
 ```
 
-LoCoMo 按类别 1–4 汇总 F1，LongMemEval 自动评分并展示 Oracle 与 S 的准确率，QASPER test 计算 Answer F1。MuSiQue-Ans v1.0 的 test 未公开评分标签，按项目约定使用完整 dev 的 2,417 题计算 Answer F1 和 EM。
+LoCoMo 按类别 1–4 汇总 F1，LongMemEval 自动评分并展示 Oracle 与 S 的准确率，QASPER test 计算 Answer F1。MuSiQue-Ans v1.0 的 test 未公开评分标签，按项目约定使用完整 dev 的 2,417 题计算 Answer F1 和 EM。[LongBench-QA](../../benchmarks/longbench_qa/README.md) 默认评估六个英文 QA 子集，按子集等权平均 Answer F1。
 
 `--enc-window` 默认 128，须为压缩倍率的正整数倍。等长满窗按 `--max-encode-batch-size` 分批，0 表示一起处理，短尾单独编码。长度为 N 的正文产生 `ceil(N / compr_rate)` 个记忆槽，`sep=true` 时还包括 `ceil(N / enc_window) - 1` 个分隔位置。系统提示与记忆槽按 `--prefill-chunk-size` 预填，同一正文的多个问题共享只读前缀。
 

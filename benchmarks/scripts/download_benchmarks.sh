@@ -22,6 +22,7 @@ data_root=data/benchmarks
 ruler_revision=c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a
 longmemeval_revision=98d7416c24c778c2fee6e6f3006e7a073259d48f
 musique_revision=a7d9f9adf6191604fc67cde318ee1a86fcf7babc
+longbench_revision=5e628be450b7e67fb7ae6e201bd6d8f7056f7672
 hf_endpoint="${HF_ENDPOINT:-https://hf-mirror.com}"
 
 while [[ $# -gt 0 ]]; do
@@ -34,8 +35,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$benchmark" in
-  all|ruler|locomo|longmemeval|qasper|musique) ;;
-  *) fail '--benchmark 只能为 all、ruler、locomo、longmemeval、qasper 或 musique' ;;
+  all|ruler|locomo|longmemeval|qasper|musique|longbench_qa) ;;
+  *) fail '--benchmark 只能为 all、ruler、locomo、longmemeval、qasper、musique 或 longbench_qa' ;;
 esac
 raw_root="$(expand_user_path "$raw_root")"
 data_root="$(expand_user_path "$data_root")"
@@ -165,4 +166,47 @@ if [[ $benchmark == all || $benchmark == musique ]]; then
   download_file "$base_url/musique_ans_v1.0_dev.jsonl" "$musique_file"
   link_benchmark_file "$musique_file" "$musique_link_dir"
   printf 'MuSiQue-Ans dev 数据已准备：%s/musique_ans_v1.0_dev.jsonl（源：%s）\n' "$musique_link_dir" "$musique_file"
+fi
+
+if [[ $benchmark == all || $benchmark == longbench_qa ]]; then
+  longbench_raw_dir="$raw_root/longbench"
+  longbench_zip="$raw_root/longbench/data.zip"
+  longbench_link_dir="$data_root/longbench_qa"
+  longbench_subsets=(narrativeqa qasper multifieldqa_en hotpotqa 2wikimqa musique)
+  mkdir -p "$longbench_raw_dir"
+  missing_files=()
+  for subset in "${longbench_subsets[@]}"; do
+    if [[ ! -s "$longbench_raw_dir/$subset.jsonl" ]]; then
+      missing_files+=("$subset.jsonl")
+    fi
+  done
+  if [[ ${#missing_files[@]} -gt 0 ]]; then
+    downloaded_zip=0
+    if [[ ! -s "$longbench_zip" ]]; then
+      download_file "${hf_endpoint%/}/datasets/THUDM/LongBench/resolve/$longbench_revision/data.zip" "$longbench_zip"
+      downloaded_zip=1
+    fi
+    uv run --frozen python - "$longbench_zip" "$longbench_raw_dir" "${missing_files[@]}" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+import zipfile
+
+archive, directory, *files = sys.argv[1:]
+with zipfile.ZipFile(archive) as package:
+    for filename in files:
+        path = Path(directory) / filename
+        temporary = path.with_suffix(".jsonl.tmp")
+        with package.open(f"data/{filename}") as source, temporary.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        temporary.replace(path)
+PY
+    if [[ $downloaded_zip == 1 ]]; then
+      rm -- "$longbench_zip"
+    fi
+  fi
+  for subset in "${longbench_subsets[@]}"; do
+    link_benchmark_file "$longbench_raw_dir/$subset.jsonl" "$longbench_link_dir"
+  done
+  printf 'LongBench-QA test 数据已准备：%s（源：%s）\n' "$longbench_link_dir" "$longbench_raw_dir"
 fi

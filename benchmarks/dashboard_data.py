@@ -7,6 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from benchmarks.data import LOCOMO_CATEGORIES
+from benchmarks.longbench_qa.data import SUBSET_LABELS as LONGBENCH_QA_SUBSET_LABELS
 
 
 QASPER_ANSWER_TYPE_LABELS = {
@@ -80,6 +81,8 @@ def judge_groups(judge):
             label = LOCOMO_CATEGORIES[group["category"]]
         elif benchmark == "qasper":
             label = QASPER_ANSWER_TYPE_LABELS[group["answer_type"]]
+        elif benchmark == "longbench_qa":
+            label = LONGBENCH_QA_SUBSET_LABELS[group["dataset"]]
         else:
             label = f"{group['hops']}-hop"
         yield label, group
@@ -99,8 +102,11 @@ def show_judge_statistics(runs):
     st.dataframe(rows, hide_index=True, width="stretch", column_config={
         "Judge Accuracy": st.column_config.NumberColumn(format="percent", step=0.0001),
     })
-    if completed[0]["judge"]["summary"]["benchmark"] == "qasper":
+    benchmark = completed[0]["judge"]["summary"]["benchmark"]
+    if benchmark == "qasper":
         st.caption("答案类型沿用每题 F1 最高的人工标注。裁判独立比较全部人工参考答案。")
+    elif benchmark == "longbench_qa":
+        st.caption("总体 Judge Accuracy 为各子集准确率的宏平均（等权平均）。")
 
 
 def show_judge_answer(judge, question_id):

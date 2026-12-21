@@ -62,6 +62,15 @@ When it asks for multiple items, require all requested items.
 Judge the final answer rather than the reasoning steps or supporting
 passages. An empty answer or abstention is incorrect on this answerable
 split.""",
+    "longbench_qa": """Grade the final answer against the human references. Accept
+equivalent wording, entity aliases, and formats that preserve the
+required precision. Require all requested items or facts.
+
+For hotpotqa, 2wikimqa, and musique, an intermediate-hop entity or a
+related entity is incorrect. When a reference says "unanswerable", as
+in qasper, accept a clear statement that the provided text does not
+contain enough information. For answerable references, an empty answer
+or abstention is incorrect.""",
 }
 
 
@@ -84,6 +93,8 @@ def judge_answer(benchmark, row, system_prompt, provider=None):
         question_id = row["question_id"]
         item = {key: row[key] for key in ("question", "references")}
         item["prediction"] = row["predicted_answer"]
+        if benchmark == "longbench_qa":
+            item["dataset"] = row["dataset"]
 
     messages = [
         {"role": "system", "content": system_prompt},

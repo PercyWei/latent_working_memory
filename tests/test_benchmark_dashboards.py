@@ -15,10 +15,13 @@ from streamlit.testing.v1 import AppTest
 from benchmarks.dashboard_data import file_signature
 from benchmarks.data import LOCOMO_COMMIT, RULER_TASKS
 from benchmarks.io import write_json, write_jsonl
+from benchmarks.judge_score import score_run
 from benchmarks.locomo.records import summarize
+from benchmarks.longbench_qa.evaluate import summarize_scores as longbench_scores
 from benchmarks.musique.evaluate import summarize_scores as musique_scores
 from benchmarks.qasper.evaluate import summarize_scores as qasper_scores
 from benchmarks.scoring import summarize_scores
+from benchmarks.vendor.longbench import score_answer as longbench_f1
 from benchmarks.vendor.qasper import ANSWER_TYPES
 from latent_working_memory.dashboard_charts import GROUPED_BAR_CONFIG
 
@@ -27,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TTT = ("e2_ttt", "lact", "in_place_ttt")
 ENTRIES = {
     "benchmarks/locomo": "compare",
-    **{f"benchmarks/{name}": "dashboard" for name in ("longmemeval", "musique", "qasper")},
+    **{f"benchmarks/{name}": "dashboard"
+       for name in ("longmemeval", "musique", "qasper", "longbench_qa")},
     **{f"reproductions/{name}": "evaluation/dashboard"
        for name in ("icae", "autocompressors", "sdcc", "lclm", "latentpress", "gmsa", "cocom", "pisco", *TTT)},
 }
@@ -394,6 +398,99 @@ def test_qasper_filters_and_cards(tmp_path):
     _widget(app.text_input, "关键词筛选").input("q2").run()
     _widget(app.selectbox, "答案类型").select("none").run()
     assert app.info and not app.code
+
+
+def test_longbench_qa_dashboard_and_checkpoint_integration(tmp_path, monkeypatch):
+    def chat_completion(model, messages, **kwargs):
+        item = json.loads(messages[1]["content"])
+        prediction = item["prediction"]
+        verdict = {"correct": prediction in [*item["references"], "NYC"],
+                   "reason": f"Verdict for {prediction}"}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(verdict)}}]}
+
+    monkeypatch.setattr("benchmarks.answer_judge.chat_completion", chat_completion)
+    subsets = ["qasper", "hotpotqa"]
+    paths = []
+    for scale, predictions in enumerate((("Paris", "Lima", "Boston"), ("Paris", "Rome", "NYC"))):
+        rows = []
+        for i, (prediction, reference) in enumerate(zip(
+            predictions, ("Paris", "Rome", "New York City"), strict=True,
+        )):
+            dataset = "qasper" if i == 0 else "hotpotqa"
+            rows.append({
+                "question_id": f"{dataset}:Q{i}", "dataset": dataset, "question": f"City {i}?",
+                "references": [reference], "predicted_answer": prediction,
+                "score": longbench_f1(prediction, [reference]),
+            })
+        directory = _write(tmp_path / f"scale{scale}", {
+            "benchmark": "longbench_qa", "split": "test", "subsets": subsets, "method": "sdcc",
+            "settings": {**SDCC, "compress_ratio_scale": scale},
+            "data": {"split": "test", "subsets": subsets, "samples": len(rows),
+                     "source_release": "tiny", "fingerprint": "tiny"},
+            "scoring": {"source_commit": "test"}, "metrics": longbench_scores(rows),
+        }, rows)
+        score_run(directory)
+        paths.append(directory)
+
+    app = _comparison("longbench_qa", *paths)
+    _overview(app, 3)
+    assert [box.subheader[0].value for box in _boxes(app.main)] == [
+        "LongBench-QA · Answer F1", "LongBench-QA · Judge Accuracy", "指标统计",
+    ]
+    f1, judge = app.get("vega_lite_chart")
+    palette, scores = _chart(f1)
+    judge_palette, verdicts = _chart(judge)
+    assert palette == judge_palette
+    assert [row["指标"] for row in scores] == ["总体 Answer F1", "QASPER", "HotpotQA"] * 2
+    assert [row["得分"] for row in scores] == [0.5, 1, 0, 0.75, 1, 0.5]
+    assert [row["指标"] for row in verdicts] == ["总体", "QASPER", "HotpotQA"] * 2
+    assert [row["Judge Accuracy"] for row in verdicts] == [0.5, 1, 0, 1, 1, 1]
+    totals, groups, judgments = [table.value for table in app.dataframe]
+    assert totals["宏平均 F1"].tolist() == [0.5, 0.75]
+    assert totals["微平均 F1"].tolist() == pytest.approx([1 / 3, 2 / 3])
+    assert groups["题数"].tolist() == [1, 2, 1, 2]
+    assert judgments["评估范围"].tolist() == ["总体", "QASPER", "HotpotQA"] * 2
+    _answers(app)
+    assert _widget(app.selectbox, "数据集").options == ["全部", "QASPER", "HotpotQA"]
+    _widget(app.selectbox, "数据集").select("hotpotqa").run()
+    assert _widget(app.selectbox, "问题").options == ["City 1?", "City 2?"]
+    _widget(app.selectbox, "判定筛选").select("全对").run()
+    assert app.info and not app.code
+    _widget(app.selectbox, "判定筛选").select("存在分歧").run()
+    _widget(app.text_input, "关键词筛选").input("cItY 2").run()
+    assert _widget(app.selectbox, "问题").options == ["City 2?"]
+    assert app.code[0].value == "New York City"
+    cards = [box for box in _boxes(app.main) if len(box.code) == 2]
+    assert [card.code[0].value for card in cards] == ["Boston", "NYC"]
+    assert all(any("Answer F1 0.00%" in c.value for c in card.caption) for card in cards)
+    assert ":red[错误]" in cards[0].markdown[1].value
+    assert ":green[正确]" in cards[1].markdown[1].value
+    assert cards[1].code[1].value == "Verdict for NYC"
+
+    _qa(tmp_path / "qasper", "qasper", SDCC, [{
+        "question_id": "Q", "paper_id": "P", "question": "Why?", "answer_type": "none",
+        "references": [{"answer": "Unanswerable", "type": "none"}],
+        "predicted_answer": "Unanswerable", "score": 1,
+    }])
+    checkpoint = _baseline(monkeypatch, "sdcc", tmp_path)
+    _overview(checkpoint, 4)
+    assert [box.label for box in checkpoint.sidebar.checkbox[:2]] == [
+        "QASPER · test", "LongBench-QA",
+    ]
+    _, f1, judge = checkpoint.get("vega_lite_chart")
+    assert [row["Answer F1"] for row in _chart(f1)[1]] == [row["得分"] for row in scores]
+    assert _chart(judge)[0] == _chart(f1)[0]
+    _answers(checkpoint)
+    _widget(checkpoint.selectbox, "评估任务").select("longbench_qa").run()
+    _widget(checkpoint.text_input, "关键词筛选").input("HOTpotqa:q2").run()
+    assert _widget(checkpoint.selectbox, "问题").options == ["City 2?"]
+    assert [code.value for code in checkpoint.code] == [code.value for code in app.code]
+
+    (paths[0] / "judge_summary.json").unlink()
+    partial = _comparison("longbench_qa", *paths)
+    _answers(partial)
+    _widget(partial.selectbox, "得分筛选").select("存在差异").run()
+    assert _widget(partial.selectbox, "问题").options == ["City 1?"]
 
 
 @pytest.mark.parametrize("method", ["lclm", "latentpress", "gmsa", "cocom", "pisco"])

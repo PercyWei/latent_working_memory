@@ -19,6 +19,7 @@ from benchmarks.dashboard_ui import (
     sidebar_view_card,
 )
 from benchmarks.locomo import compare as locomo
+from benchmarks.longbench_qa import dashboard as longbench_qa
 from benchmarks.longmemeval import dashboard as longmemeval
 from benchmarks.musique import dashboard as musique
 from benchmarks.qasper import dashboard as qasper
@@ -30,6 +31,7 @@ TASK_LABELS = {
     **longmemeval.SCOPE_TITLES,
     **qasper.TASK_LABELS,
     **musique.TASK_LABELS,
+    **longbench_qa.TASK_LABELS,
 }
 
 
@@ -66,6 +68,8 @@ def _load_task(task, items, signature):
         return qasper.load_runs(items)
     if task in musique.TASK_LABELS:
         return musique.load_runs(items)
+    if task == "longbench_qa":
+        return longbench_qa.load_runs(items)
     if task == "ruler":
         return ruler.load_runs(items)
     return longmemeval.load_runs(items)
@@ -81,6 +85,8 @@ def show_comparison_chart(runs, colors):
         scores, metric = locomo.comparison_scores, "F1"
     elif task == "qasper":
         scores, metric = qasper.comparison_scores, "Answer F1"
+    elif task == "longbench_qa":
+        scores, metric = longbench_qa.comparison_scores, "Answer F1"
     elif task == "ruler":
         scores, metric = ruler.comparison_scores, "准确率"
     else:
@@ -100,6 +106,8 @@ def _show_overview(task, runs, render_memory):
             qasper.show_scores(runs, show_chart=False)
         elif task in musique.TASK_LABELS:
             musique.show_scores(runs)
+        elif task == "longbench_qa":
+            longbench_qa.show_scores(runs, show_chart=False)
         elif task == "ruler":
             ruler.show_scores(runs)
         else:
@@ -116,6 +124,8 @@ def _show_answers(task, runs):
         qasper.show_answers(runs)
     elif task in musique.TASK_LABELS:
         musique.show_answers(runs)
+    elif task == "longbench_qa":
+        longbench_qa.show_answers(runs)
     elif task == "ruler":
         ruler.show_answers(runs)
     else:

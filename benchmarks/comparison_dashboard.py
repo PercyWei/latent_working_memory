@@ -82,6 +82,8 @@ def show_judge_accuracy_chart(runs, colors=None, color_labels=None, *, scope_tit
         st.caption(f"裁判模型 {config['model']} · 所选运行中 {len(scored)}/{len(runs)} 份已完成裁判评分")
         if config["benchmark"] == "qasper":
             st.caption("答案类型沿用各运行的 F1 归类。")
+        elif config["benchmark"] == "longbench_qa":
+            st.caption("总体为各子集的宏平均。")
         scores_by_label = {
             run[label_key]: {scope: group["score"] for scope, group in judge_groups(run["judge"])}
             for run in scored
