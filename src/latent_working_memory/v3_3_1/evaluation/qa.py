@@ -15,6 +15,7 @@ import time
 import torch
 import torch.distributed as dist
 
+from benchmarks.chat_api import resolve_credentials
 from benchmarks.judge_launch import add_judge_arguments
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY
 from benchmarks.musique.data import SPLIT_FILES, official_context
@@ -493,6 +494,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
         args.max_new_tokens = {"musique": 32, "locomo": 50, "qasper": 128}[args.benchmark]
     if args.benchmark in DOCUMENT_FILES and (args.compare_halting or args.halting_grid):
         parser.error("--compare-halting and --halting-grid are MuSiQue diagnostics")
+    run_judge = args.judge and os.environ.get("WORLD_SIZE") is None
+    if run_judge and args.judge_provider is not None:
+        resolve_credentials(args.judge_provider)
     checkpoint = resolve_checkpoint(args.checkpoint)
     default_path = DOCUMENT_FILES.get(args.benchmark, Path("data/benchmarks/musique") / SPLIT_FILES["dev"])
     data_path = Path(args.data or default_path).expanduser().resolve()
@@ -506,8 +510,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
     output = run_distributed_evaluation(
         args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate,
     )
-    if args.judge and os.environ.get("WORLD_SIZE") is None:
-        score_qa_run(output, concurrency=args.judge_concurrency)
+    if run_judge:
+        score_qa_run(output, concurrency=args.judge_concurrency, judge_provider=args.judge_provider)
     return output
 
 

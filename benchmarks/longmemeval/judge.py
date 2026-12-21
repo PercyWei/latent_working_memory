@@ -12,13 +12,15 @@ JUDGE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_t
 JUDGE_REVISION = "9e0b455f4ef0e2ab8f2e582289761153549043fc"
 
 
-def judge_answer(sample, hypothesis):
+def judge_answer(sample, hypothesis, provider=None):
     """返回作者 evaluate_qa.py 的 autoeval_label，仅发送题目、参考答案和回答。"""
     prompt = get_anscheck_prompt(
         sample.question_type, sample.input.question, sample.answer, hypothesis,
         abstention="_abs" in sample.id,
     )
-    response = chat_completion(JUDGE_MODEL, [{"role": "user", "content": prompt}], **JUDGE_OPTIONS)
+    response = chat_completion(
+        JUDGE_MODEL, [{"role": "user", "content": prompt}], provider=provider, **JUDGE_OPTIONS,
+    )
     choice = response["choices"][0]
     content = (choice["message"]["content"] or "").strip()
     if choice["finish_reason"] != "stop" or not content:

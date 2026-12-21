@@ -116,5 +116,5 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
     metrics = summary["metrics"]
     print(f"QASPER {args.split} | Answer F1 {metrics['score']:.2%} ({metrics['samples']} questions)", flush=True)
     if args.judge:
-        run_answer_judge(directory, args.resume)
+        run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

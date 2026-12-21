@@ -70,7 +70,7 @@ def judge_system_prompt(benchmark):
     return f"{_COMMON_PROMPT}\n\n{_BENCHMARK_RULES[benchmark]}"
 
 
-def judge_answer(benchmark, row, system_prompt):
+def judge_answer(benchmark, row, system_prompt, provider=None):
     """根据逐题产物请求裁判，返回可直接落盘的判定与理由。"""
     if benchmark == "locomo":
         question_id = row["id"]
@@ -89,7 +89,7 @@ def judge_answer(benchmark, row, system_prompt):
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(item, ensure_ascii=False)},
     ]
-    response = chat_completion(JUDGE_MODEL, messages, **JUDGE_OPTIONS)
+    response = chat_completion(JUDGE_MODEL, messages, provider=provider, **JUDGE_OPTIONS)
     try:
         choice = response["choices"][0]
         if choice["finish_reason"] != "stop":

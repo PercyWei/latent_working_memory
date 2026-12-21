@@ -152,5 +152,5 @@ def run_evaluation(args, method, settings, load_adapter, output_name, summarize_
             write_json(directory / "execution.json", execution)
 
     if args.judge:
-        run_answer_judge(directory, args.resume)
+        run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

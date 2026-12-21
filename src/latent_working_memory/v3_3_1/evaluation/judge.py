@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer, judge_system_prompt
+from benchmarks.chat_api import resolve_credentials
+from benchmarks.judge_launch import add_judge_provider_argument
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
@@ -111,13 +113,17 @@ def _print_halting_comparison(qa, judge, views):
         )
 
 
-def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_CONCURRENCY, reuse_from=()) -> dict:
+def score_qa_run(
+    run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_CONCURRENCY, reuse_from=(), judge_provider=None,
+) -> dict:
     """使用已保存的 QA 预测评分，支持补评中断的裁判任务。"""
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be a positive integer")
     if resume and overwrite:
         raise ValueError("--resume and --overwrite are mutually exclusive")
 
+    if judge_provider is not None:
+        resolve_credentials(judge_provider)
     directory = Path(run_dir).expanduser().resolve()
     with evaluation_lock(directory.parent, directory.name, "judge"):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
@@ -201,7 +207,8 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
                             "question_id": detail["id"], "question": detail["question"],
                             "references": detail["references"], "predicted_answer": prediction,
                         }
-                    judgments[prediction] = judge_answer(benchmark, item, system_prompt)
+                    judgments[prediction] = judge_answer(benchmark, item, system_prompt, provider=judge_provider)
+                    row["judge_provider"] = judge_provider or "default"
                 judgment = judgments[prediction]
                 row[f"{view}_judge_correct"] = judgment["correct"]
                 row[f"{view}_judge_reason"] = judgment["reason"]
@@ -227,6 +234,7 @@ def score_qa_run(run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_
 
 def main(argv=None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_judge_provider_argument(parser)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="联合诊断可复用的已评分 QA 目录")
@@ -240,7 +248,7 @@ def main(argv=None) -> Path:
     directory = args.run_dir.expanduser().resolve()
     summary = score_qa_run(
         directory, resume=args.resume, overwrite=args.overwrite, concurrency=args.concurrency,
-        reuse_from=args.reuse_judge_from,
+        reuse_from=args.reuse_judge_from, judge_provider=args.judge_provider,
     )
     if summary["task"] == "qa":
         overall = summary["overall"]

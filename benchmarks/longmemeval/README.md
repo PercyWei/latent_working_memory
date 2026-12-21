@@ -2,7 +2,7 @@
 
 创建时间：20261126 10:49:01 Asia/Shanghai
 
-最后修订时间：20261215 16:10:53 Asia/Shanghai
+最后修订时间：20261221 14:48:56 Asia/Shanghai
 
 本目录维护 LongMemEval 的数据读取、按题生成、问答评分和结果格式。[官方仓库](https://github.com/xiaowu0162/LongMemEval) · [清洗版数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f)
 
@@ -61,12 +61,7 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 - **判定规则**：`judge_answer(sample, hypothesis)` 使用 `reasoning_effort=none`、`temperature=0` 和 `max_completion_tokens=10` 请求裁判。按官方规则，裁判回复转为小写后包含 `yes` 即判为正确。[裁判实现](judge.py)
 - **独立评分**：`uv run -m benchmarks.longmemeval.score --run-dir <设置目录>` 读取该目录的 `evaluation_config.json` 和完整的 `predictions.jsonl`。`--benchmark-data` 可指定同一份数据的本地目录。`--resume` 在核对数据、预测和裁判配置一致后，只补评尚未保存判定的题目。[评分入口](score.py)
 
-评分脚本自动读取项目根目录的 `.env`，已导出的同名环境变量优先。`OPENAI_API_KEY` 必填；`OPENAI_BASE_URL` 默认使用官方地址。使用兼容服务时，基础地址须支持上述模型和请求参数，脚本会在地址后拼接 `/chat/completions`。
-
-```dotenv
-OPENAI_API_KEY=替换为你的密钥
-OPENAI_BASE_URL=https://api.openai.com/v1
-```
+完整评估和独立评分默认使用 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。加 `--judge-provider official` 可选用 `_OFFICIAL` 这组配置。切换渠道续评时同时加 `--resume`。[裁判 API 渠道](../README.md#裁判-api-渠道)
 
 ## 产物与指标
 
@@ -78,7 +73,7 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 | `progress/` | 多卡调度按题保存已生成的回答，汇总后保留各卡日志 |
 | `predictions.jsonl` | 按原始题序保存预测，每行包含 `question_id` 和 `hypothesis` |
 | `scoring_config.json` | 裁判模型与请求参数、官方评分代码版本、设置名、数据与预测指纹 |
-| `details.jsonl` | 每次判题成功后保存。每行包含预测、参考答案、题面元数据和 `autoeval_label`（裁判 `model` 和布尔判定 `label`） |
+| `details.jsonl` | 每次判题成功后保存。每行包含预测、参考答案、题面元数据、`judge_provider` 和 `autoeval_label`（裁判 `model` 和布尔判定 `label`） |
 | `summary.json` | 全部题目评分完成后的评估配置、裁判配置和汇总指标 `metrics` |
 
 `summarize_scores(records)` 汇总逐题判定，准确率按 0–1 保存。[官方指标汇总](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/print_qa_metrics.py)

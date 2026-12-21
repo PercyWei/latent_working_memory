@@ -43,7 +43,8 @@ def test_real_condition_output_with_official_concurrent_prompt_and_cli_resume(
     calls = []
     barrier = Barrier(2, timeout=5)
 
-    def mock_completion(model, messages, **options):
+    def mock_completion(model, messages, provider=None, **options):
+        assert provider is None
         assert model == judge.JUDGE_MODEL and options == judge.JUDGE_OPTIONS
         content = messages[0]["content"]
         assert "Private history." not in content

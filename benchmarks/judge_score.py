@@ -6,17 +6,21 @@ import json
 from pathlib import Path
 
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer, judge_system_prompt
+from benchmarks.chat_api import resolve_credentials
 from benchmarks.io import run_lock, write_json
+from benchmarks.judge_launch import add_judge_provider_argument
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, load_judgments, score_pending
 
 
 GROUP_FIELDS = {"locomo": "category", "qasper": "answer_type", "musique": "hops"}
 
 
-def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY):
+def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY, judge_provider=None):
     """使用现有逐题产物评分，保留原有 F1 和 EM 文件。"""
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be a positive integer")
+    if judge_provider is not None:
+        resolve_credentials(judge_provider)
     directory = Path(run_dir).expanduser().resolve()
     with run_lock(directory):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
@@ -65,8 +69,8 @@ def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY):
             write_json(config_path, config)
 
         def judge_row(index):
-            judgment = judge_answer(benchmark, details[index], system_prompt)
-            return {"question_id": question_ids[index], **judgment}
+            judgment = judge_answer(benchmark, details[index], system_prompt, provider=judge_provider)
+            return {"question_id": question_ids[index], "judge_provider": judge_provider or "default", **judgment}
 
         score_pending(total, rows, details_path, benchmark, concurrency, judge_row)
         for index, group in enumerate(group_values):
@@ -84,13 +88,14 @@ def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_judge_provider_argument(parser)
     parser.add_argument("--run-dir", required=True, type=Path,
                         help="包含 summary.json 和 details.jsonl 的结果目录")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                         help="并发裁判请求数，默认 %(default)s")
     parser.add_argument("--resume", action="store_true", help="沿用本次裁判配置，只补评缺少判定的题目")
     args = parser.parse_args(argv)
-    scores = score_run(args.run_dir, args.resume, args.concurrency)["metrics"]
+    scores = score_run(args.run_dir, args.resume, args.concurrency, judge_provider=args.judge_provider)["metrics"]
     print(f"Judge Accuracy {scores['score']:.2%} ({scores['samples']} questions)", flush=True)
 
 

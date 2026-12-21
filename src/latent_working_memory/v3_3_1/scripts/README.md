@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261220 16:29:35 Asia/Shanghai
+最后修订时间：20261221 14:48:56 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -618,6 +618,7 @@ LoCoMo 和 QASPER 复用公共评估的聊天模板、系统提示和题面。�
 - **停机**。逐题记录 `adaptive_expand_expansions`、`adaptive_expand_halt_probs` 和 `adaptive_expand_stop_reason`。汇总 `adaptive_expand_by_round` 的 `halt_rate` 为本轮 `m9_stops / decisions`，分母仅含可继续且 M9 决策生效的题。`stop_fraction` 为本轮结束题数 `stops` 除以全部题数，包含被迫终止。默认 R0–R3 可决策，R0–R4 均可结束。无决策时停机率留空。`adaptive_expand_stop_counts` 按原因计数。
 - **证据**。按逐题展开块并集计算召回率、精确率和完整覆盖率，再对有效题求平均。多组标注取召回率最高的一组，并列取第一组。覆盖任一完整集合即算全覆盖。缺证据时三项均为空，未展开时精确率为空。各指标的 `_samples` 记录有效题数。
 - **补充 Judge**。四套评估均默认调用对应 benchmark 的裁判规则。同一题预测文本相同只评一次。推理与评分分开调度时加 `--no-llm-as-judge`，之后运行 `bash "$scripts/eval_qa_judge.sh" --run-dir <结果目录>`，中断续评时加 `--resume`。评估结果保存到 `$run/eval/global_step_1600/<结果目录名>/`。
+- **裁判渠道**。`eval_qa.sh` 和 `eval_qa_judge.sh` 默认使用无后缀配置。加 `--judge-provider official` 可选用 `OPENAI_API_KEY_OFFICIAL` 和 `OPENAI_BASE_URL_OFFICIAL`。切换渠道补评时运行 `bash "$scripts/eval_qa_judge.sh" --run-dir "$result_dir" --resume --judge-provider official`，只对缺失判定发起请求。`judge_details.jsonl` 中的 `judge_provider` 记录该题新请求使用的渠道。[配置规则](../../../../benchmarks/README.md#裁判-api-渠道)
 
 ### 4.8 停机策略对比
 

@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261215 11:09:23 Asia/Shanghai
+最后修订时间：20261221 14:48:56 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER 和 MuSiQue 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -236,7 +236,20 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM 和 LatentPress 均通过
 
 LoCoMo、QASPER 和 MuSiQue-Ans 的公共评估脚本先生成答案并保存官方 F1／EM，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
 
-裁判评分默认并发 8 个请求。在环境变量或项目根目录的 `.env` 设置 `OPENAI_API_KEY`，需要自定义 API 地址时也可设置 `OPENAI_BASE_URL`。每题通过公共 API 提交问题、人工参考及模型预测。Judge Accuracy 为判对的题数占比。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
+裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、人工参考及模型预测。Judge Accuracy 为判对的题数占比。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
+
+#### 裁判 API 渠道
+
+完整评估和独立评分均支持 `--judge-provider`，LongMemEval 的官方评分也使用同一配置。项目根目录的 `.env` 和同名环境变量均可配置，环境变量优先。
+
+| 调用方式 | 密钥 | API 基础地址 |
+|---|---|---|
+| 省略参数 | `OPENAI_API_KEY` | `OPENAI_BASE_URL`，未设置时用 `https://api.openai.com/v1` |
+| `--judge-provider official` | `OPENAI_API_KEY_OFFICIAL` | `OPENAI_BASE_URL_OFFICIAL` |
+
+渠道名由英文字母、数字或下划线组成，读取配置时转为大写后缀。指定渠道的密钥和基础地址均须填写，缺项时直接报错。脚本在基础地址后拼接 `/chat/completions`。
+
+渠道只决定请求发往哪里。切换时保持裁判模型、提示词和生成参数一致，配合 `--resume` 只补缺失判定。新判定在逐题结果的 `judge_provider` 中记录渠道名，默认记为 `default`。评分产物不保存密钥或 API 地址。
 
 #### Judge Accuracy 补评
 
@@ -244,7 +257,7 @@ LoCoMo、QASPER 和 MuSiQue-Ans 的公共评估脚本先生成答案并保存官
 
 ```bash
 uv run --frozen python -m benchmarks.judge_score --run-dir path/to/run
-uv run --frozen python -m benchmarks.judge_score --run-dir path/to/run --resume --concurrency 4
+uv run --frozen python -m benchmarks.judge_score --run-dir path/to/run --resume --judge-provider official --concurrency 4
 ```
 
 裁判配置保存在 `judge_config.json`，判定和简短理由按原题序逐步写入 `judge_details.jsonl`，全部完成后生成 `judge_summary.json`。续评核对裁判配置和原逐题结果，只补缺失题目。看板单独展示裁判准确率，并可查看逐题理由。所选运行的裁判配置不同时，各运行的裁判分数可在详细统计中查看。

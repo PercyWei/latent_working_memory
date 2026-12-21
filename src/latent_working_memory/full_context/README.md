@@ -2,7 +2,7 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261213 11:17:22 Asia/Shanghai
+最后修订时间：20261221 14:48:56 Asia/Shanghai
 
 Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans 和 RULER。[公共数据准备](../../../benchmarks/README.md)
 
@@ -15,6 +15,7 @@ Full-context 基线用原始模型读取完整输入，贪心生成答案。支�
 | 完整评估脚本共同参数 | 用途与默认值 |
 |---|---|
 | `--resume` | 在原评估命令后添加即可续评，沿用原模型、输出根目录和自定义 ID |
+| `--judge-provider` | 默认用无后缀配置。指定 `official` 时读取 `_OFFICIAL` 这组配置，续评可切换[裁判 API 渠道](../../../benchmarks/README.md#裁判-api-渠道) |
 | `--model-path` | 本地基座模型目录，默认 `~/models/Qwen3-4B-Instruct-2507` |
 | `--dtype` | 权重精度，支持 `bf16`（默认）和 `fp32` |
 | `--attention-implementation` | 注意力实现，支持 `flash_attention_2`（默认）和 `sdpa`。FP32 权重使用 FlashAttention 2 时须开启 `--mixed-precision` |
@@ -62,7 +63,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 - **评估范围**：S 和 Oracle 使用相同的 500 道题。S 提供证据会话和干扰会话，Oracle 只提供证据会话。
 - **输入长度**：按示例模型 Qwen3-4B-Instruct-2507 的 tokenizer 统计，计入系统提示和聊天模板后，S 每题为 99,491–110,826 个 token，Oracle 为 259–22,567 个 token。
 - **推理方式**：相同的完整历史归到同一卡。模型按日期顺序读入会话历史，以最多 4,096 个 token 为一块并行预填新历史。各题从对应的前缀 KV 出发，读入提问日期和问题后并行作答。
-- **自动评分**：生成全部回答后，脚本调用 `gpt-6-luna`，按官方分题型提示词逐题判定正误，汇总准确率。裁判密钥 `OPENAI_API_KEY` 可在项目根目录的 `.env` 中配置。[裁判配置与评分口径](../../../benchmarks/longmemeval/README.md#问答评分)
+- **自动评分**：生成全部回答后，脚本调用 `gpt-6-luna`，按官方分题型提示词逐题判定正误，汇总准确率。[裁判配置与评分口径](../../../benchmarks/longmemeval/README.md#问答评分)
 - **产物保存**：评估结果默认写入 `<output_root>/eval/<model_name>/<split>/`。
 
 ```bash

@@ -470,7 +470,8 @@ def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_
 
     calls = []
 
-    def judge_answer(benchmark, item, prompt):
+    def judge_answer(benchmark, item, prompt, provider=None):
+        assert provider is None
         index = question_ids.index(item["question_id"])
         assert benchmark == "musique"
         assert prompt == judge_system_prompt("musique")
@@ -550,9 +551,9 @@ def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monke
     fail = True
     correct = True
 
-    def judge_answer(benchmark, item, prompt):
+    def judge_answer(benchmark, item, prompt, provider=None):
         question_id = item["question_id"]
-        calls.append(question_id)
+        calls.append((question_id, provider))
         if fail and question_id == "qa-1":
             raise RuntimeError("judge request failed")
         return {"correct": correct, "reason": "Cairo was assessed."}
@@ -560,7 +561,7 @@ def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monke
     monkeypatch.setattr(judge, "judge_answer", judge_answer)
     with pytest.raises(RuntimeError, match="judge request failed"):
         judge.main(argv)
-    assert calls == ["qa-0", "qa-1"]
+    assert calls == [("qa-0", None), ("qa-1", None)]
     saved, = read_rows(details_path)
     assert saved["id"] == "qa-0"
     assert (stored_qa_run / "judge_config.json").is_file()
@@ -570,10 +571,13 @@ def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monke
 
     fail = False
     calls.clear()
-    assert judge.main([*argv, "--resume"]) == summary_path
-    assert calls == ["qa-1", "qa-2"]
+    monkeypatch.setenv("OPENAI_API_KEY_OFFICIAL", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL_OFFICIAL", "https://judge.invalid/v1")
+    assert judge.main([*argv, "--resume", "--judge-provider", "official"]) == summary_path
+    assert calls == [("qa-1", "official"), ("qa-2", "official")]
     details = read_rows(details_path)
     assert details[0] == saved
+    assert [row["judge_provider"] for row in details] == ["default", "official", "official"]
     assert [row["id"] for row in details] == ["qa-0", "qa-1", "qa-2"]
     assert "Judge Accuracy" in capsys.readouterr().out
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -583,7 +587,7 @@ def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monke
     correct = False
     calls.clear()
     assert judge.main([*argv, "--overwrite"]) == summary_path
-    assert calls == ["qa-0", "qa-1", "qa-2"]
+    assert calls == [("qa-0", None), ("qa-1", None), ("qa-2", None)]
     assert all(row["zero_expand_judge_correct"] is False for row in read_rows(details_path))
     assert json.loads(summary_path.read_text(encoding="utf-8"))["overall"]["zero_expand_judge_acc"] == 0.0
     assert {name: (stored_qa_run / name).read_bytes() for name in original} == original
@@ -592,7 +596,8 @@ def test_judge_main_resumes_partial_backfill_and_overwrites(stored_qa_run, monke
 def test_judge_main_rejects_stale_details_on_resume(stored_qa_run, monkeypatch):
     calls = []
 
-    def judge_answer(benchmark, item, prompt):
+    def judge_answer(benchmark, item, prompt, provider=None):
+        assert provider is None
         calls.append(item["question_id"])
         return {"correct": True, "reason": "Matches the reference."}
 
