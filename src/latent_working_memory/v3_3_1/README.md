@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261221 00:08:28 Asia/Shanghai
+最后修订时间：20261221 15:51:41 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -30,7 +30,7 @@
 | [training/data.py](training/data.py) | `MixedSampleCursor` 管理任务配额、全局抽样顺序、各卡样本位置和断点恢复。各卡推进相同的采样随机流。 |
 | [training/sampling.py](training/sampling.py) | 按阶段选择采样组，控制 Stage 0 监督 token 比例、Stage A 超窗递延及 Stage B/C 的来源、长度与展开策略。 |
 | [training/samples.py](training/samples.py) | 将原始记录和选定的段落顺序转换为分块、输入 token、答案与证据标注。 |
-| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`equal_ecr` 对齐 B/C 的平均上下文压缩率，`writer_swap` 交叉替换 M1 与 M3，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh`、`prepare_singlehop.sh`、`prepare_loo.sh`、`prepare_expand_gain.sh` 和 `prepare_ecot.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
@@ -185,6 +185,8 @@ R0 是尚未展开的自主状态。第 `t` 轮的主动停机率分母为该轮
 在两种 MuSiQue 输入上，Stage B 和 C 可用 `--compare-halting` 单独[对比停机策略](scripts/README.md#48-停机策略对比)。同一题分别按原阈值停机、只忽略首轮停机信号、全程忽略停机信号。三组沿用相同的 M8 选块规则和展开预算，记录逐轮 M9 概率、实际停机原因及作答结果。
 
 在 MuSiQue 上用 `--halting-grid` [联合诊断停机阈值与展开预算](scripts/README.md#410-停机阈值与展开预算联合诊断)时，每题只运行一条完整的 M8 轨迹。保存各轮的作答、停机概率和压缩率后，可在 CPU 上调整 M9 阈值并比较不同展开轮数上限，复用同轮答案和 Judge 评分。
+
+[等 ECR 对照](scripts/README.md#411-第三版-bc-等-ecr-对照)固定连续收益版 Stage C，只调低其初始化所用 Stage B 的停机阈值。按实际块长在 CPU 上匹配平均 ECR，仅重放需要提前作答的轨迹前缀。比较同题问答质量、完整证据召回率和每轮停机率，复用各阶段与全文基线的同题同答案 Judge 判定。
 
 [首轮停机长度对照](scripts/README.md#49-首轮停机长度对照)将 Stage C Dense Hard 与其初始化所用的 Stage B 配对。固定 MuSiQue 官方候选和分块，只在末尾追加干扰文本，测量原长、4K、8K、16K 和 32K 下的 M9 概率与停机率。每个阶段独立编码最长输入，五档共享粗块 KV，按实际前缀长度计算首轮判断。
 

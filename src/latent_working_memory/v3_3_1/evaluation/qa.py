@@ -147,6 +147,55 @@ def _qa_ecr(sample, expanded, config):
     )
 
 
+def _prepare_musique(item, tokenizer, config, max_tokens):
+    index, row = item
+    row = _normalize_qa_row(row)
+    if "official_context" in row:
+        text, spans = row["official_context"]
+        enc = config.model.encoding
+        chunks = chunk_text(
+            text, tokenizer, max_chunk_tokens=enc.max_chunk_tokens, min_chunk_tokens=enc.min_chunk_tokens,
+        )
+        length = sum(len(chunk.token_ids) for chunk in chunks)
+        if length > max_tokens:
+            raise ContextBudgetError(
+                f"{row['id']}: official MuSiQue context ({length}) exceeds --max-tokens {max_tokens}"
+            )
+        sample = qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+    else:
+        sample = pack_qa(
+            row, tokenizer, config, max_tokens,
+            seed=config.seed + index, dispersion_ratio=DISPERSION_RATIO,
+        )
+    if "official_context" in row or row["source"] == "musique-dev-ext":
+        # 两种 MuSiQue 输入同一题均只有一组支撑段。
+        sample["evidence_sets"] = [sorted(sample["evidence"])] if sample["evidence"] else []
+    return index, row, sample
+
+
+def musique_batches(shard, args, tokenizer, config):
+    prepare = partial(_prepare_musique, tokenizer=tokenizer, config=config, max_tokens=args.max_tokens)
+    window = max(args.batch_size * 4, 16)
+    for packed in batches(prefetch(shard, prepare, window), window):
+        yield from batches(sorted(packed, key=lambda item: len(item[2]["chunks"])), args.batch_size)
+
+
+def add_expansion_metrics(detail, view, result):
+    trace = result["expansions"]
+    selected = set(chain.from_iterable(trace))
+    # 多份独立标注择覆盖率最高的一组，精确率也使用同一组。
+    choices = detail.get("evidence_sets", [detail["evidence_chunks"]] if detail["evidence_chunks"] else [])
+    best = max(choices, key=lambda group: len(selected.intersection(group)) / len(group), default=())
+    hits = len(selected.intersection(best))
+    detail[f"{view}_ecr"] = result["ecr"]
+    detail[f"{view}_expansions"] = trace
+    detail[f"{view}_evidence_recall"] = hits / len(best) if best else None
+    detail[f"{view}_evidence_precision"] = hits / len(selected) if selected and best else None
+    detail[f"{view}_all_evidence_recall"] = int(hits == len(best)) if best else None
+    detail[f"{view}_halt_probs"] = result["halt_probs"]
+    detail[f"{view}_stop_reason"] = result["stop_reason"]
+
+
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=None, halting_grid=False, prepared=None):
     samples = [sample for _, _, sample in batch]
     if prepared is None:
@@ -241,19 +290,7 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
                 result["token_ids"], result["logps"], result["margins"],
                 eos_ids, view,
             ))
-            trace = result["expansions"]
-            selected = set(chain.from_iterable(trace))
-            # 多份独立标注择覆盖率最高的一组，精确率也使用同一组。
-            choices = sample.get("evidence_sets", [evidence] if evidence else [])
-            best = max(choices, key=lambda group: len(selected.intersection(group)) / len(group), default=())
-            hits = len(selected.intersection(best))
-            detail[f"{view}_ecr"] = result["ecr"]
-            detail[f"{view}_expansions"] = trace
-            detail[f"{view}_evidence_recall"] = hits / len(best) if best else None
-            detail[f"{view}_evidence_precision"] = hits / len(selected) if selected and best else None
-            detail[f"{view}_all_evidence_recall"] = int(hits == len(best)) if best else None
-            detail[f"{view}_halt_probs"] = result["halt_probs"]
-            detail[f"{view}_stop_reason"] = result["stop_reason"]
+            add_expansion_metrics(detail, view, result)
         yield detail
 
 
@@ -331,31 +368,6 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         evaluate_batch = _evaluate_qa_batch
     read_mode = "causal" if config.stage == "stage0" else "block_prefill"
 
-    def prepare(item):
-        index, row = item
-        row = _normalize_qa_row(row)
-        if "official_context" in row:
-            text, spans = row["official_context"]
-            enc = config.model.encoding
-            chunks = chunk_text(
-                text, tokenizer, max_chunk_tokens=enc.max_chunk_tokens, min_chunk_tokens=enc.min_chunk_tokens,
-            )
-            length = sum(len(chunk.token_ids) for chunk in chunks)
-            if length > args.max_tokens:
-                raise ContextBudgetError(
-                    f"{row['id']}: official MuSiQue context ({length}) exceeds --max-tokens {args.max_tokens}"
-                )
-            sample = qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
-        else:
-            sample = pack_qa(
-                row, tokenizer, config, args.max_tokens,
-                seed=config.seed + index, dispersion_ratio=DISPERSION_RATIO,
-            )
-        if "official_context" in row or row["source"] == "musique-dev-ext":
-            # 两种 MuSiQue 输入同一题均只有一组支撑段。
-            sample["evidence_sets"] = [sorted(sample["evidence"])] if sample["evidence"] else []
-        return index, row, sample
-
     # 每批写入逐题结果。各进程均完成后，才按输入顺序合并并发布汇总。
     if rank == 0:
         prepare_output_dir(output, [checkpoint, data_path], args.overwrite)
@@ -368,11 +380,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         if args.benchmark in DOCUMENT_FILES:
             work = document_batches(args, data_path, model, tokenizer, rank, world)
         else:
-            work = (
-                (batch, None)
-                for packed in batches(prefetch(shard, prepare, window), window)
-                for batch in batches(sorted(packed, key=lambda item: len(item[2]["chunks"])), args.batch_size)
-            )
+            work = ((batch, None) for batch in musique_batches(shard, args, tokenizer, config))
         for batch, prepared in work:
             options = {"prepared": prepared} if prepared is not None else {}
             for row in evaluate_batch(model, tokenizer, batch, args.max_new_tokens, **options):

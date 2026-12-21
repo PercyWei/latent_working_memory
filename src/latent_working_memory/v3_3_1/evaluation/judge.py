@@ -8,6 +8,7 @@ from pathlib import Path
 
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer, judge_system_prompt
 from benchmarks.chat_api import resolve_credentials
+from benchmarks.io import write_jsonl
 from benchmarks.judge_launch import add_judge_provider_argument
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
@@ -51,7 +52,10 @@ def _load_judgments(path, details, config):
 
 
 def _question_key(detail):
-    return detail["source"], detail["id"], detail["question"], tuple(detail["references"])
+    # QASPER 的每条参考答案还包含类型等结构化信息，LoCoMo 的类别参与 Judge 提示。
+    references = json.dumps(detail["references"], ensure_ascii=False, sort_keys=True)
+    category = detail.get("group") if detail["source"] == "locomo" else None
+    return detail["source"], detail["id"], detail["question"], references, category
 
 
 def _cached_judgments(directories, config):
@@ -113,6 +117,37 @@ def _print_halting_comparison(qa, judge, views):
         )
 
 
+def _equal_ecr_comparison(summary, graded, overall):
+    matched = {
+        "judge_acc": overall["adaptive_expand_judge_acc"],
+        **{k.removeprefix("adaptive_expand_"): v for k, v in summary["overall"].items()
+           if k.startswith("adaptive_expand_")},
+    }
+    baselines = summary["baselines"]
+    scores = {
+        "full_context": baselines["full_context"], "stage_b": baselines["stage_b"],
+        "matched_b": matched, "stage_c": baselines["stage_c"],
+    }
+    changes = {}
+    for stage in ("stage_b", "stage_c"):
+        delta = [row[f"{stage}_correct"] - row["adaptive_expand_judge_correct"] for row in graded]
+        changes[stage] = {"gains": delta.count(1), "losses": delta.count(-1), "delta": sum(delta) / len(delta)}
+    print("method          Judge      F1    ECR   rounds  all evidence   M9 halt R0–R3   end R4")
+    for name, row in scores.items():
+        stats = row.get("by_round", [])
+        rates = " ".join("-" if r["halt_rate"] is None else f"{r['halt_rate']:.1%}"
+                         for r in stats[:-1])
+        rounds = f"{row['avg_rounds']:.2f}" if "avg_rounds" in row else "-"
+        coverage = row.get("all_evidence_recall")
+        recall = "-" if coverage is None else f"{coverage:.2%}"
+        end = f"{stats[-1]['stop_fraction']:.1%}" if stats else "-"
+        print(f"{name:14} {row['judge_acc']:7.2%} {row['f1']:7.2%} {row['ecr']:6.3f} "
+              f"{rounds:>7} {recall:>10}      {rates or '-':22} {end:>6}")
+    for stage, change in changes.items():
+        print(f"{stage} vs matched_b Judge {change['delta']:+.2%} (+{change['gains']}/-{change['losses']})")
+    return {"scores": scores, "vs_matched_b": changes}
+
+
 def score_qa_run(
     run_dir, *, resume=False, overwrite=False, concurrency=DEFAULT_CONCURRENCY, reuse_from=(), judge_provider=None,
 ) -> dict:
@@ -122,13 +157,14 @@ def score_qa_run(
     if resume and overwrite:
         raise ValueError("--resume and --overwrite are mutually exclusive")
 
-    if judge_provider is not None:
-        resolve_credentials(judge_provider)
     directory = Path(run_dir).expanduser().resolve()
     with evaluation_lock(directory.parent, directory.name, "judge"):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-        if summary.get("task") not in ("qa", "qa_halting", "qa_halting_grid"):
+        if summary.get("task") not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr"):
             raise ValueError(f"{directory}: expected a QA evaluation summary")
+        matched = summary["task"] == "qa_equal_ecr"
+        if not matched and judge_provider is not None:
+            resolve_credentials(judge_provider)
         content = (directory / "details.jsonl").read_bytes()
         details_sha256 = hashlib.sha256(content).hexdigest()
         details = [json.loads(line) for line in content.splitlines()]
@@ -142,7 +178,9 @@ def score_qa_run(
 
         compare_halting = summary["task"] == "qa_halting"
         grid = summary["task"] == "qa_halting_grid"
-        if grid:
+        if matched:
+            views = ("adaptive_expand",)
+        elif grid:
             views = round_views(summary["config"]["expansion"]["max_rounds"])
         elif compare_halting:
             views = tuple(summary["inputs"]["ignore_halt_rounds"])
@@ -159,6 +197,8 @@ def score_qa_run(
             "model": JUDGE_MODEL, **JUDGE_OPTIONS, "system_prompt": system_prompt,
             "details_sha256": details_sha256,
         }
+        if matched and summary["judge_protocol"] != {k: config[k] for k in ("model", "system_prompt", *JUDGE_OPTIONS)}:
+            raise ValueError("equal ECR Judge settings changed since replay")
         for row in details:
             for view in _question_views(config, row):
                 if f"{view}_prediction" not in row:
@@ -188,6 +228,20 @@ def score_qa_run(
             if details_path.exists() or summary_path.exists():
                 raise FileNotFoundError(f"existing judge results require {config_path}")
             write_json(config_path, config)
+
+        if matched:
+            for index, detail in enumerate(details):
+                judgment = detail.get("cached_judge")
+                if judgment is not None and index not in rows:
+                    rows[index] = {
+                        **{k: detail[k] for k in ("index", "id", "source")},
+                        "adaptive_expand_judge_correct": judgment["correct"],
+                        "adaptive_expand_judge_reason": judgment["reason"],
+                        "reused_from": judgment["source"],
+                    }
+            write_jsonl(details_path, (rows[i] for i in sorted(rows)))
+            if len(rows) < total and judge_provider is not None:
+                resolve_credentials(judge_provider)
 
         def judge_row(index):
             detail = details[index]
@@ -226,6 +280,9 @@ def score_qa_run(
             summarize = partial(_summarize, views=views, compare_halting=compare_halting)
             graded = [{**detail, **rows[i]} for i, detail in enumerate(details)]
             result = {**config, **summarize_qa_groups(graded, summarize)}
+            if matched:
+                result["judge_cache"] = summary["judge_cache"]
+                result["comparison"] = _equal_ecr_comparison(summary, graded, result["overall"])
         write_json(summary_path, result)
         if compare_halting:
             _print_halting_comparison(summary["overall"], result["overall"], views)

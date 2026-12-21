@@ -136,35 +136,41 @@ def run_distributed_evaluation(args, module_name, argv, checkpoint, data_path, o
     inputs = [checkpoint, data_path]
     ensure_safe_output(target.output, inputs, args.overwrite)
 
+    with acquire_eval_locks(target, output_id):
+        ensure_safe_output(target.output, inputs, args.overwrite)
+        # 子进程必须沿用父进程已加锁的 checkpoint 步数。
+        forwarded = sys.argv[1:] if argv is None else list(argv)
+        run_on_devices(
+            args.device, module_name, [*forwarded, "--checkpoint", str(checkpoint)],
+            lambda device: evaluate_fn(args, checkpoint, data_path, target.output, output_id, device),
+        )
+    return target.output
+
+
+def run_on_devices(device_name, module_name, argv, evaluate):
+    """由持锁父进程发起单进程推理或 torchrun，多卡子进程只执行本地分片。"""
     devices = []
-    if torch.device(args.device).type == "cuda":
+    if torch.device(device_name).type == "cuda":
         devices = visible_devices()
         allowed = {value.strip() for value in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")}
         if not set(devices) <= allowed:
             raise ValueError(f"use physical GPUs from {sorted(allowed)} for this project")
 
-    with acquire_eval_locks(target, output_id):
-        ensure_safe_output(target.output, inputs, args.overwrite)
-        if len(devices) > 1 and os.environ.get("WORLD_SIZE") is None:
-            forwarded = sys.argv[1:] if argv is None else list(argv)
-            # 子进程必须沿用父进程已加锁的 checkpoint 步数。
-            subprocess.run(
-                [
-                    sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
-                    f"--nproc-per-node={len(devices)}", "-m", module_name, *forwarded,
-                    "--checkpoint", str(checkpoint),
-                ],
-                check=True,
-                env={**os.environ, "_LWM_EVAL_LOCKED": "1"},
-            )
-        else:
-            try:
-                device = initialize_device(args.device)
-                evaluate_fn(args, checkpoint, data_path, target.output, output_id, device)
-            finally:
-                if dist.is_initialized():
-                    dist.destroy_process_group()
-    return target.output
+    if len(devices) > 1 and os.environ.get("WORLD_SIZE") is None:
+        subprocess.run(
+            [
+                sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
+                f"--nproc-per-node={len(devices)}", "-m", module_name, *argv,
+            ],
+            check=True,
+            env={**os.environ, "_LWM_EVAL_LOCKED": "1"},
+        )
+    else:
+        try:
+            evaluate(initialize_device(device_name))
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 def load_eval_model(checkpoint, device, allowed_stages=("stage0",)):

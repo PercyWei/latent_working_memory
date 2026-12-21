@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261221 14:48:56 Asia/Shanghai
+最后修订时间：20261221 15:56:39 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -24,6 +24,7 @@
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B / B-Explicit → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
+| `eval_equal_ecr.sh` | `evaluation.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
 | `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
@@ -704,3 +705,58 @@ bash "$scripts/eval_qa_judge.sh" --run-dir "$out/musique-dev-ext_halting_grid" \
 uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
   --run-dir "$out/musique_dev_halting_grid" "$out/musique-dev-ext_halting_grid"
 ```
+
+### 4.11 第三版 B/C 等 ECR 对照
+
+固定第三版 Stage C Dense Hard 的自主展开结果，在每个 benchmark 上单独降低配对 Stage B 的 M9 阈值。比较全量同题的平均 ECR，保留 M8 选块规则、最多四轮展开、生成预算和评分协议。阈值只用已有轨迹和实际上下文长度选取，不以正确率或证据标注选参。它用于本次评估集上的诊断。
+
+#### 生成计划
+
+`plan` 在 CPU 上读取 B/C 和同预算 Full Context 已完成的评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(B / C - 1)` 计算。差距已在 0.5% 内时沿用原 B。其余情况按原始行号和种子重建分块，以真实 token 长度计算各个前缀的 ECR。在所有可达的停机概率断点上取最接近 C 的阈值，同一概率同时生效。下调阈值无法匹配时直接报错。
+
+下面的 Bash 命令使用第三版四套结果。`--reuse-judge-from` 可选，示例额外复用第二版 B、MuSiQue 联合诊断及全文 128 tokens 的判定。MuSiQue 的对照基线始终采用 `--full-context` 指定的 32 tokens 结果。
+
+```bash
+scripts=src/latent_working_memory/v3_3_1/scripts
+root=artifacts/v3-3-1
+b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
+c=$root/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_40k-batched_20261220/eval/global_step_1000
+old=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_20261218/eval/global_step_1600
+fc=artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507
+out=$root/compare/continuous-gain_equal-ecr_b1600-c1000
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  reuse=("$old/$ds")
+  if [[ $ds == musique* ]]; then
+    reuse+=("$old/${ds}_halting_grid" "$fc/${ds}_gen128")
+  fi
+  CUDA_VISIBLE_DEVICES="" bash "$scripts/eval_equal_ecr.sh" plan \
+    --stage-b "$b/$ds" --stage-c "$c/$ds" --full-context "$fc/$ds" \
+    --run-dir "$out/$ds" --reuse-judge-from "${reuse[@]}"
+done
+```
+
+每套评估使用独立空目录。`plan.json` 保存目标与匹配 ECR、阈值、来源和需要提前停机的题号、目标轮次及 ECR。`changes` 为空时，下一步只合并结果，无需 GPU。
+
+#### 只重放受影响的题目
+
+```bash
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_equal_ecr.sh" replay --run-dir "$out/$ds"
+done
+```
+
+`replay` 默认沿用各套 Stage B 的每卡批量，可用 `--batch-size` 调整。发生重放时，`plan.json` 会记录实际使用的 `replay_batch_size`。按原 M8 轨迹逐轮重建 latent，只在新停机轮生成一次。R0 保留自主循环的 latent 前缀。LoCoMo 和 QASPER 按文档分卡，文档内共享预填结果。`replayed.jsonl` 保存已全部生成的增量答案。合并中断后可重新执行 `replay` 复用该文件。
+
+`details.jsonl` 按 Stage B 原顺序保留全量结果和匹配到的 Judge 判定。`summary.json` 的 `judge_cache` 报告复用数、冲突数和待请求数。答案与原自主展开相同时保留 B 原判。新答案只复用相同评分协议、来源、题号、问题、参考答案和预测文本的判定，LoCoMo 还核对类别。多个来源的正误判定冲突时标记 `judge_conflict` 并重新判分。
+
+#### 补评并查看对照
+
+```bash
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  bash "$scripts/eval_qa_judge.sh" --run-dir "$out/$ds" --resume --judge-provider official
+done
+```
+
+异机评分只需同步各诊断目录的 `summary.json` 和 `details.jsonl`。在已有评分的机器上用 `--resume` 续评，将 `judge_config.json`、`judge_details.jsonl`、`judge_summary.json` 回传同一诊断目录。全部命中缓存时也执行评分命令以生成对照表，此时无需 API 凭据，也不会发出请求。
+
+`judge_summary.json` 的 `comparison.scores` 合并全文、原 B、等 ECR 的 B 和原 C。`comparison.vs_matched_b` 以等 ECR 的 B 为参照，分别统计切换到原 B、原 C 时由错转对、由对转错的题数及 Judge 差值。各轮 `halt_rate` 只统计有决策权的样本，R4 展示全量结束占比。诊断结果与正式 QA 目录分开保存。

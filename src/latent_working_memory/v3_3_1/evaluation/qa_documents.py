@@ -77,47 +77,60 @@ def _evidence_sets(chunks, alternatives):
     return sets
 
 
-def document_batches(args, path, model, tokenizer, rank, world):
-    """整篇分卡。只跨批保留末篇的只读粗表示，每题单独持有展开缓存。"""
+def document_sample_batches(args, path, config, tokenizer, rank, world, indices=None):
+    """按原始题号筛选，再整篇分卡。CPU 匹配与 GPU 推理共享分块和问题提示。"""
     rows = _locomo_rows(path) if args.benchmark == "locomo" else _qasper_rows(path)
-    groups = group_by_document(enumerate(islice(rows, args.max_samples)), lambda item: item[1]["document_id"])
+    items = enumerate(islice(rows, args.max_samples))
+    if indices is not None:
+        items = ((i, row) for i, row in items if i in indices)
+    groups = group_by_document(items, lambda item: item[1]["document_id"])
     shards = shard_groups(groups, world)
     if rank >= len(shards):
         return
     system = QA_SYSTEM_PROMPT if args.benchmark == "locomo" else SYSTEM_PROMPT
     parts = QAInputBuilder(tokenizer, qa_input_format(tokenizer), system).parts()
     system_ids = tokenizer.encode(parts.prefix, add_special_tokens=False)
-    enc = model.config.model.encoding
-    contexts = {}
+    enc = config.model.encoding
+    previous = None
     for items in batches(shards[rank], args.batch_size):
-        new = {}
-        for _, row in items:
-            key = row["document_id"]
-            if key in contexts or key in new:
-                continue
-            chunks = chunk_text(row["history"], tokenizer, enc.max_chunk_tokens, enc.min_chunk_tokens)
-            length = sum(len(c.token_ids) for c in chunks)
-            if length > args.max_tokens:
-                raise ContextBudgetError(f"{key}: context ({length}) exceeds --max-tokens {args.max_tokens}")
-            new[key] = {"chunks": chunks, "system_ids": system_ids}
-        if new:
-            states = model.encode_chunks_batch([s["chunks"] for s in new.values()])
-            if model.config.stage != "stage0":
-                states = model.prefill_memory_batch(list(new.values()), states)
-            contexts.update((key, (new[key], state)) for key, state in zip(new, states, strict=True))
-            del states
-
-        batch, prepared = [], []
+        batch = []
         for index, row in items:
             key = row["document_id"]
-            context, state = contexts[key]
-            evidence = _evidence_sets(context["chunks"], row["evidence_spans"])
+            if key != previous:
+                chunks = chunk_text(row["history"], tokenizer, enc.max_chunk_tokens, enc.min_chunk_tokens)
+                length = sum(len(c.token_ids) for c in chunks)
+                if length > args.max_tokens:
+                    raise ContextBudgetError(f"{key}: context ({length}) exceeds --max-tokens {args.max_tokens}")
+                previous = key
+            evidence = _evidence_sets(chunks, row["evidence_spans"])
             sample = {
-                **context,
+                "chunks": chunks, "system_ids": system_ids,
                 "question_ids": tokenizer.encode(row["suffix"] + parts.suffix, add_special_tokens=False),
                 "evidence": evidence[0] if evidence else [], "evidence_sets": evidence,
             }
             batch.append((index, row, sample))
+        yield batch
+
+
+def document_batches(args, path, model, tokenizer, rank, world, indices=None):
+    """只跨批保留末篇的只读粗表示，每题单独持有展开缓存。"""
+    contexts = {}
+    for batch in document_sample_batches(args, path, model.config, tokenizer, rank, world, indices):
+        new = {}
+        for _, row, sample in batch:
+            key = row["document_id"]
+            if key not in contexts:
+                new.setdefault(key, sample)
+        if new:
+            states = model.encode_chunks_batch([s["chunks"] for s in new.values()])
+            if model.config.stage != "stage0":
+                states = model.prefill_memory_batch(list(new.values()), states)
+            contexts.update(zip(new, states, strict=True))
+            del states
+        prepared = []
+        for _, row, _ in batch:
+            key = row["document_id"]
+            state = contexts[key]
             prepared.append(state if model.config.stage == "stage0" else replace(state, expanded_kv=OrderedDict()))
         contexts = {key: contexts[key]}
         yield batch, prepared
