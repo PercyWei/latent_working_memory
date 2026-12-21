@@ -11,7 +11,7 @@ from benchmarks.io import write_json
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
 from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
-from ..backends import load_backend
+from ..backends import backend_kwargs, load_backend
 from ..build_subset import assemble_sessions
 from ..probe import _region_map
 from . import EXPERIMENT_ARTIFACT_ROOT
@@ -62,7 +62,8 @@ def run(args):
     print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"))
+                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"),
+                           **backend_kwargs(settings))
     levels = [0, *dict.fromkeys(distractors for distractors, _ in conditions if distractors != 0)]
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):

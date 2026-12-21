@@ -70,3 +70,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 extend-select = ["PLC0415"]
+
+[tool.ruff.lint.per-file-ignores]
+# Preserve the pinned upstream import of peft.TaskType.
+"reproductions/cocom/source/cocom/modeling_cocom.py" = ["F401"]
+# Keep the pinned PISCO sources unchanged.
+"reproductions/pisco/source/pisco/pisco/metrics.py" = ["E722"]
+"reproductions/pisco/source/pisco/pisco/model.py" = ["F401"]

@@ -29,7 +29,7 @@ ENTRIES = {
     "benchmarks/locomo": "compare",
     **{f"benchmarks/{name}": "dashboard" for name in ("longmemeval", "musique", "qasper")},
     **{f"reproductions/{name}": "evaluation/dashboard"
-       for name in ("icae", "autocompressors", "sdcc", "lclm", "latentpress", *TTT)},
+       for name in ("icae", "autocompressors", "sdcc", "lclm", "latentpress", "gmsa", "cocom", "pisco", *TTT)},
 }
 SDCC = {"checkpoint": "/models/sdcc", "compress_ratio_scale": 1}
 FULL = {"model": {"model_name_or_path": "/models/Qwen"}}
@@ -396,7 +396,7 @@ def test_qasper_filters_and_cards(tmp_path):
     assert app.info and not app.code
 
 
-@pytest.mark.parametrize("method", ["lclm", "latentpress"])
+@pytest.mark.parametrize("method", ["lclm", "latentpress", "gmsa", "cocom", "pisco"])
 def test_multicheckpoint_shades_and_memory(tmp_path, monkeypatch, method):
     first, second = tmp_path / "model10", tmp_path / "model2"
     if method == "lclm":
@@ -407,12 +407,15 @@ def test_multicheckpoint_shades_and_memory(tmp_path, monkeypatch, method):
         ]
         labels = ["cr4", "cr8", "full_context"]
     else:
+        factor = {"gmsa": "merge_size", "latentpress": "factor",
+                  "cocom": "compr_rate", "pisco": "compr_rate"}[method]
+        window = 128 if method in ("cocom", "pisco") else 0
         settings = [
-            (first, 4, {"factor": 4, "enc_window": 0}),
-            (first, 4, {"factor": 4, "enc_window": 512}),
-            (second, 8, {"factor": 8, "enc_window": 512}),
+            (first, 4, {factor: 4, "enc_window": window}),
+            (first, 4, {factor: 4, "enc_window": 512}),
+            (second, 8, {factor: 8, "enc_window": 512}),
         ]
-        labels = ["cr4_w0", "cr4_w512", "cr8_w512"]
+        labels = [f"cr4_w{window}", "cr4_w512", "cr8_w512"]
     for i, (path, ratio, config) in enumerate(settings):
         _locomo(path / f"run{3-i}", method, {"checkpoint": str(path), **config}, ratio=ratio)
     app = _baseline(monkeypatch, method, second, first)

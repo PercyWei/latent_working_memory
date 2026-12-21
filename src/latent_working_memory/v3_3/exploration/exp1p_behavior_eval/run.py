@@ -16,7 +16,7 @@ import torch
 from benchmarks.io import write_json, write_jsonl
 
 from .. import DiagnosticParser, diagnostic_settings
-from ..backends import load_backend
+from ..backends import backend_kwargs, load_backend
 from ..exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
     prepare_session_aligned_text_control,
@@ -114,7 +114,8 @@ def _prepare(backend, job, sample, history, variants, baseline, rows):
             prefix, suffix, regions = prepare_session_aligned_text_control(
                 history, sample.texts, sample.order, sample.core, backend.tokenizer,
                 backend.special_ids, embed, prefix[:regions["sink_or_system"][0][1]], suffix,
-                spans, vocab_size=backend.vocab_size if job["method"] == "lclm" else None,
+                spans, vocab_size=backend.vocab_size
+                if job["method"] in {"lclm", "gmsa", "cocom", "pisco"} else None,
             )
         elif variant == "slice":
             view = isolate_evidence(history)
@@ -168,7 +169,7 @@ def _run_shard(job):
     benchmark = get_benchmark(job["benchmark"])
     load = benchmark.build_loader(job)
     backend = load_backend(job["method"], args["model_path"], args["checkpoint"],
-                           args["lclm_mode"], job.get("enc_window"))
+                           args["lclm_mode"], job.get("enc_window"), **backend_kwargs(job))
     weight = backend.decoder.get_input_embeddings().weight
     max_size = args["max_batch_size"]
     max_tokens = args["max_batch_tokens"] or _token_budget(weight.device)

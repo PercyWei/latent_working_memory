@@ -214,15 +214,27 @@ def _run_child_label(run, label, method):
 
 def _series_color(c):
     method, comp, d = c["method"], c["compression"], c["distractors"]
-    if method in ("lclm", "latentpress", "sdcc"):
+    if method in ("lclm", "latentpress", "sdcc", "gmsa", "cocom", "pisco"):
         if method == "sdcc":
             hue = 0.08
             lightness = {
                 "dynamic": 0.28, "ratio0.25": 0.38, "ratio0.125": 0.49, "ratio0.0625": 0.60,
             }.get(comp, 0.45)
+        elif method == "gmsa":
+            hue = 0.72
+            lightness = {
+                "cr4": 0.30, "cr8": 0.40, "cr16": 0.50, "cr32": 0.60,
+            }.get(comp.partition("_w")[0], 0.45)
+        elif method == "cocom":
+            hue = 0.28
+            lightness = {
+                "cr4": 0.30, "cr8": 0.40, "cr16": 0.50, "cr128": 0.60,
+            }.get(comp.partition("_w")[0], 0.45)
         else:
-            hue = (0.50 if method == "latentpress"
-                   else _series_hue("lclm", "0.6b-4b-LCLM-16x", "cr16"))
+            if method == "lclm":
+                hue = _series_hue("lclm", "0.6b-4b-LCLM-16x", "cr16")
+            else:
+                hue = {"latentpress": 0.50, "pisco": 0.92}[method]
             lightness = {"cr4": 0.33, "cr8": 0.47, "cr16": 0.60}.get(comp.partition("_w")[0], 0.45)
         lightness += {0: -0.10, 8: -0.04, "all": 0.0}[d]
         if c["variant"] == "text":

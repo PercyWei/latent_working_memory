@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261216 16:39:21 Asia/Shanghai
+最后修订时间：20261221 16:35:07 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入构造、探针和题池管理代码。各实验按 `exp<编号>_<缩减名>` 建立独立子目录，编号可带 `p` 后缀。专属入口、汇总与说明放在目录内，产物放在 `artifacts/v3-3/exploration/<实验目录名>/`，新实验的测试放在 `tests/v3_3/test_<实验目录名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -21,7 +21,7 @@
 | 模块 | 职责 |
 |---|---|
 | `__init__.py` | 定义四个物理区域，解析模型和目录名，读取并校验 LongMemEval 对齐文件与题池 |
-| `backends.py` | 加载原生纯文本基线、ICAE、SDCC、LCLM 和 LatentPress，封装各自的编码与解码协议 |
+| `backends.py` | 加载原生纯文本基线、ICAE、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO，封装各自的编码与解码协议 |
 | `soft_inputs.py` | 映射正文与软槽区间，按需剥离证据切片或等长替换干扰区 |
 | `build_subset.py` | 对齐 Oracle 与 S 的全部题目，生成共用护栏与干扰顺序，按 checkpoint 分层抽取可答题，按来源组装历史 |
 | `probe.py` | 预填前缀 KV 缓存，提供注意力读出、校准与生成，以及共用几何统计 |
@@ -33,13 +33,25 @@
 
 exp7、exp1p 和 exp7p 的原生纯文本基线在项目根目录的 `.venv/` 中运行。用 `--method full_context --model-path <基座目录> --pool-checkpoint <题池名>` 直接加载基座模型并复用指定题池，不传 `--checkpoint`。各干扰级别只运行 `full`。运行目录中的 checkpoint 和默认题池名均取基座目录名。
 
-`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE、SDCC 和 LatentPress 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
+`--method lclm` 从 `--checkpoint` 指定的自包含目录加载模型。`--lclm-mode compressed` 使用权重固定的压缩倍率，`full_context` 直接使用该解码器读正文，只运行 `full` 条件。ICAE、SDCC、LatentPress、GMSA、COCOM 和 PISCO 需额外传入 `--model-path`，固定保留比例 `--ratio` 仅适用于 SDCC。[LCLM 环境、分区与运行示例](../../../../reproductions/lclm/README.md#统一诊断)
 
-`--method latentpress` 从 `--checkpoint` 目录的 `config.json` 读取压缩倍率 `factor`。全部历史在拼接后统一分词，每组 `factor` 个 token 产生一个软槽，末组不足时右侧补零。仅此方法接受 `--enc-window`，默认 512，正数须为 `factor` 的整数倍，0 表示整篇编码。默认窗长的诊断目录使用 `cr<factor>`，其他窗长使用 `cr<factor>_w<enc_window>`。例如 8× 整篇编码对应 `cr8_w0`。[LatentPress 训练、题池与诊断命令](../../../../reproductions/latentpress/README.md#统一诊断)
+`--method latentpress` 从 `--checkpoint` 目录的 `config.json` 读取压缩倍率 `factor`。全部历史在拼接后统一分词，每组 `factor` 个 token 产生一个软槽，末组不足时右侧补零。`--enc-window` 默认 512，正数须为 `factor` 的整数倍，0 表示整篇编码。默认窗长的诊断目录使用 `cr<factor>`，其他窗长使用 `cr<factor>_w<enc_window>`。例如 8× 整篇编码对应 `cr8_w0`。[LatentPress 训练、题池与诊断命令](../../../../reproductions/latentpress/README.md#统一诊断)
 
-LatentPress 的 `full` 条件将完整软槽序列放在系统前缀和问题后缀之间。存在干扰时，exp1 Step 2、exp2、exp3、exp7、exp1p 和 exp7p 默认另测 `text`，仅将干扰槽等长替换为普通文本嵌入。核心与干扰会话的共用边界槽归核心。
+`--method gmsa` 接受官方 `pytorch_model.bin` 所在目录、该文件路径或自训 checkpoint 目录。官方权重的编码器 LoRA 默认使用 alpha 32，可用 `--gmsa-lora-alpha` 指定。自训权重按配置加载，显式指定的 alpha 必须与配置一致。[GMSA 训练与评估](../../../../reproductions/gmsa/README.md)
 
-LongMemEval 默认读取当前 checkpoint 的可答题池。ICAE 取权重文件名去掉扩展名，SDCC、LCLM 和 LatentPress 取 checkpoint 目录名。用 `--pool-checkpoint <名称>` 可让不同模型共用指定题池，运行目录仍按实际 checkpoint 与压缩设置命名。
+GMSA 对拼接历史统一分词，每 `--merge-size` 个 token 取一次均值，末组按实际长度取均值。默认每组 16 个 token，`--enc-window 0` 整篇编码，运行目录使用 `cr16`。正窗长须为组宽的整数倍，逐窗编码、组内池化后，拼接所有软槽并统一融合。例如 `--merge-size 8 --enc-window 512` 对应 `cr8_w512`，exp7 和 exp7p 记录 `gmsa_window` 相位，每 64 个槽为一个周期。整篇编码不统计周期相位。
+
+`--method cocom` 从 `--checkpoint` 目录的 `config.json` 读取压缩倍率 `compr_rate` 和窗间分隔开关 `sep`。`--enc-window` 默认 128，须为压缩倍率的正整数倍。默认窗长的诊断目录使用 `cr<compr_rate>`，其他窗长使用 `cr<compr_rate>_w<enc_window>`。[COCOM 训练与评估](../../../../reproductions/cocom/README.md)
+
+COCOM 对拼接历史统一分词，各窗独立压缩。每个 `<MEM>` 都可见整窗正文，因此共享窗口中的全部记忆槽都归入相交会话，末窗按实际长度向上取整。`sep=true` 时相邻窗口之间插入一个 `<SEP>`，末窗之后不插入。exp7 和 exp7p 的 `cocom_window` 相位从历史首槽起算，周期为窗长除以压缩倍率，启用分隔时再加 1。例如 128 个 token 的窗口按 4× 压缩，其周期分别为 32 和 33。生成、文本对照与词表基线使用基座词表。
+
+`--method pisco` 使用 `--model-path` 指定的基座解码器，从 `--checkpoint` 加载压缩器、连接层和解码器适配器，并读取 `config.json` 中的正整数 `compr_rate`。`--enc-window` 默认 128，须大于或等于 `compr_rate`，允许不能整除的窗长。诊断目录沿用 `cr<compr_rate>`，非默认窗长追加 `_w<enc_window>`。[PISCO 训练与评估](../../../../reproductions/pisco/README.md)
+
+PISCO 用压缩器对双换行拼接的历史分词，问题只传给解码器。每窗按实际长度 `L` 产生 `L // compr_rate + 1` 个槽，跨会话窗口的全部槽归各相交会话。exp7 和 exp7p 的 `pisco_window` 相位以历史首槽为起点，周期为 `enc_window // compr_rate + 1`。例如 128 个 token 按 16× 压缩时，每个完整窗口有 9 个槽。生成、文本对照和词表基线以解码器扩展前的词表为准。
+
+LatentPress、GMSA、COCOM 和 PISCO 的 `full` 条件将完整软槽序列放在系统前缀和问题后缀之间。存在干扰时，exp1 Step 2、exp2、exp3、exp7、exp1p 和 exp7p 默认另测 `text`，仅将干扰槽等长替换为普通文本嵌入。核心与干扰会话的共用边界槽归核心。
+
+LongMemEval 默认读取当前 checkpoint 的可答题池。ICAE 取权重文件名去掉扩展名，SDCC、LCLM、LatentPress、COCOM 和 PISCO 取 checkpoint 目录名。GMSA 取目录名，直接传 `.bin` 文件时取去掉扩展名的文件名。用 `--pool-checkpoint <名称>` 可让不同模型共用指定题池，运行目录仍按实际 checkpoint 与压缩设置命名。
 
 ## 构造 LongMemEval 对齐文件与题池
 

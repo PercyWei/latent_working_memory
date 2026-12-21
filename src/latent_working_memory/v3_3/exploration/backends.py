@@ -1,4 +1,4 @@
-"""ICAE-ft、SDCC、LCLM、LatentPress 与原生纯文本的历史编码和读端输入。"""
+"""ICAE-ft、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO 与原生纯文本的历史编码和读端输入。"""
 
 from contextlib import nullcontext
 from importlib import import_module
@@ -9,8 +9,11 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
+from reproductions.cocom.modeling import chunk_session_slot_spans as cocom_slot_spans
+from reproductions.pisco.modeling import chunk_session_slot_spans as pisco_slot_spans
 from reproductions.sdcc.evaluation.locomo_adapter import sdcc_input_format
 
+from . import METHOD_ORDER
 from .soft_inputs import SoftHistory, assemble_input, session_slot_spans, session_tokenization
 
 
@@ -334,37 +337,47 @@ class LCLMBackend:
         return assemble_input(history, sink, suffix, embed, control)
 
 
-class LatentPressBackend:
-    def __init__(self, adapter):
+class _GroupedBackend:
+    """整篇分词、从左端固定分组，按各方法的编码单元映射会话区间。"""
+
+    def __init__(self, adapter, factor, mode, vocab_size, tokenizer):
         self.adapter = adapter
+        self.factor = factor
+        self.mode = mode
         self.decoder = adapter.decoder
-        self.tokenizer = adapter.tokenizer
+        self.tokenizer = tokenizer
         self.eos_id = self.tokenizer.eos_token_id
-        self.vocab_size = None
+        self.vocab_size = vocab_size
         self.special_ids = set(self.tokenizer.all_special_ids)
 
     def read_mode(self):
         return nullcontext()
 
+    def _slot_spans(self, bodies, length):
+        return session_slot_spans(bodies, length, self.factor, left_padded=False), {}
+
+    def _tokenize(self, sessions, order, core):
+        ids, bodies = session_tokenization(self.tokenizer, [sessions[i] for i in order])
+        distractors = [i for key, (a, b) in zip(order, bodies, strict=True) if key not in core
+                       for i in ids[a:b] if i not in self.special_ids]
+        return ids, bodies, distractors
+
     @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
         if ratio is not None:
-            raise ValueError("LatentPress compression factor is fixed by the checkpoint")
-        ids, bodies = session_tokenization(self.tokenizer, [sessions[i] for i in order])
+            raise ValueError("fixed compression factor (merge size) does not accept --ratio")
+        ids, bodies, distractor_ids = self._tokenize(sessions, order, core)
         slots = self.adapter.encode_history_ids(ids)
-        factor = self.adapter.factor
-        if len(slots) != (len(ids) + factor - 1) // factor:
-            raise ValueError("LatentPress slot count disagrees with its pooling geometry")
-        # 满窗均在池化组边界结束，只有整篇的最后一组可能需要右侧补零。
-        ranges = session_slot_spans(bodies, len(ids), factor, left_padded=False)
+        ranges, slot_metadata = self._slot_spans(bodies, len(ids))
+        if len(slots) != ranges[-1][1]:
+            raise ValueError("slot count disagrees with the session spans")
         spans = dict(zip(order, ranges, strict=True))
         token_spans = dict(zip(order, bodies, strict=True))
-        distractor_ids = [i for key, (a, b) in token_spans.items() if key not in core
-                          for i in ids[a:b] if i not in self.special_ids]
         metadata = {
+            **slot_metadata,
             "memory_tokens": len(slots), "encoder_tokens": len(ids),
-            "compression_ratio": factor, "encoder_window_size": self.adapter.enc_window,
-            "mode": "simple", "session_token_spans": token_spans, "session_slot_spans": spans,
+            "compression_ratio": self.factor, "encoder_window_size": self.adapter.enc_window,
+            "mode": self.mode, "session_token_spans": token_spans, "session_slot_spans": spans,
         }
         return SoftHistory(slots, {k: spans[k] for k in order if k in core},
                            distractor_ids, metadata)
@@ -378,6 +391,48 @@ class LatentPressBackend:
         sink = embed(torch.tensor(sink_ids, device=self.decoder.device))
         suffix = embed(torch.tensor(suffix_ids, device=self.decoder.device))
         return assemble_input(history, sink, suffix, embed, control)
+
+
+class LatentPressBackend(_GroupedBackend):
+    def __init__(self, adapter):
+        super().__init__(adapter, adapter.factor, "simple", None, adapter.tokenizer)
+
+
+class GMSABackend(_GroupedBackend):
+    def __init__(self, adapter):
+        super().__init__(adapter, adapter.merge_size, "gmsa", adapter.vocab_size, adapter.tokenizer)
+
+
+class COCOMBackend(_GroupedBackend):
+    def __init__(self, adapter):
+        super().__init__(adapter, adapter.compr_rate, "cocom", adapter.vocab_size, adapter.tokenizer)
+
+    def _slot_spans(self, bodies, length):
+        # 每个 MEM 都看到完整窗口，跨会话窗口的所有槽均为共享槽。
+        sep = self.adapter.model.sep
+        ranges = cocom_slot_spans(bodies, length, self.adapter.enc_window, self.factor, sep)
+        return ranges, {"sep": sep}
+
+
+class PISCOBackend(_GroupedBackend):
+    def __init__(self, adapter):
+        super().__init__(adapter, adapter.compr_rate, "pisco", adapter.vocab_size,
+                         adapter.decoder_tokenizer)
+
+    def _tokenize(self, sessions, order, core):
+        ids, bodies = session_tokenization(
+            self.adapter.compressor_tokenizer, [sessions[i] for i in order],
+        )
+        # 会话位置以写端分词为准，文本对照仅使用读端基座词表中的普通 token。
+        distractors = [
+            token for key in order if key not in core
+            for token in self.tokenizer.encode(sessions[key], add_special_tokens=False)
+            if token < self.vocab_size and token not in self.special_ids
+        ]
+        return ids, bodies, distractors
+
+    def _slot_spans(self, bodies, length):
+        return pisco_slot_spans(bodies, length, self.adapter.enc_window, self.factor), {}
 
 
 class FullContextBackend:
@@ -430,8 +485,13 @@ class FullContextBackend:
         return assemble_input(history, sink, suffix, embed, control=False)
 
 
-def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None):
-    if method not in {"icae", "sdcc", "lclm", "latentpress", "full_context"}:
+def backend_kwargs(settings):
+    return {k: settings[k] for k in ("merge_size", "lora_alpha") if k in settings}
+
+
+def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None, *,
+                 merge_size=None, lora_alpha=None):
+    if method not in METHOD_ORDER:
         raise ValueError(f"unknown diagnostic method: {method}")
     if method == "full_context":
         if not torch.cuda.is_available():
@@ -454,6 +514,17 @@ def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_win
         window = 512 if enc_window is None else enc_window
         settings = model.checkpoint_settings(model_path, checkpoint, window)
         return LatentPressBackend(model.load_adapter(settings))
+    if method == "gmsa":
+        settings = model.checkpoint_settings(
+            model_path, checkpoint, merge_size=16 if merge_size is None else merge_size,
+            enc_window=0 if enc_window is None else enc_window, lora_alpha=lora_alpha,
+        )
+        return GMSABackend(model.load_adapter(settings))
+    if method in {"cocom", "pisco"}:
+        window = 128 if enc_window is None else enc_window
+        settings = model.checkpoint_settings(model_path, checkpoint, enc_window=window)
+        backend = PISCOBackend if method == "pisco" else COCOMBackend
+        return backend(model.load_adapter(settings))
     if method == "icae":
         return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", 4, 128))
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))

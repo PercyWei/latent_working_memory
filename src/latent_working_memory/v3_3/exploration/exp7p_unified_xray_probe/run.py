@@ -19,7 +19,7 @@ from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval.data import format_history, format_question
 
 from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
-from ..backends import load_backend
+from ..backends import backend_kwargs, load_backend
 from ..exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
     prepare_session_aligned_text_control,
@@ -114,7 +114,7 @@ def run(args):
         "model_path": str(args.model_path) if args.model_path else None,
         "checkpoint": str(args.checkpoint) if args.checkpoint is not None else None,
         "lclm_mode": settings.get("lclm_mode", "compressed"),
-        "enc_window": settings.get("enc_window"),
+        "enc_window": settings.get("enc_window"), "backend_kwargs": backend_kwargs(settings),
         "ratio": args.ratio, "chunk_size": args.chunk_size, "source": args.source,
         "conditions": conditions, "questions": questions, "cohorts": cohorts, "fold_by_id": fold_by_id,
         "overlap": plan["overlap_hashes"], "hashes": hashes,
@@ -128,7 +128,7 @@ def run(args):
         plan.update(workers=len(active_devices), devices=active_devices)
     else:
         backend = load_backend(args.method, args.model_path, args.checkpoint,
-                               job["lclm_mode"], job["enc_window"])
+                               job["lclm_mode"], job["enc_window"], **job["backend_kwargs"])
         plan.update(backend_info(backend))
     write_json(directory / "plan.json", plan)
     for name, condition in metadata.items():
@@ -250,7 +250,8 @@ def _scan_shard(backend, question_ids, assemble, job, started, device=None):
             control = prepare_session_aligned_text_control(
                 history, texts, order, core, backend.tokenizer, backend.special_ids,
                 embed, prefix[:regions["sink_or_system"][0][1]], suffix, spans,
-                vocab_size=backend.vocab_size if job["method"] == "lclm" else None,
+                vocab_size=backend.vocab_size
+                if job["method"] in {"lclm", "gmsa", "cocom", "pisco"} else None,
             )
             del prefix
             collect("text", control, [], paired_full=(full, mlp_writes))
@@ -286,7 +287,7 @@ def _run_worker(directory, rank):
     questions = {qid: job["questions"][qid] for qid in shard}
     assemble = longmemeval_assembler(job["benchmark_data"], questions, job["source"])
     backend = load_backend(job["method"], job["model_path"], job["checkpoint"],
-                           job["lclm_mode"], job["enc_window"])
+                           job["lclm_mode"], job["enc_window"], **job["backend_kwargs"])
     records, oos, geometry = _scan_shard(backend, shard, assemble, job, started, device)
 
     partial = {

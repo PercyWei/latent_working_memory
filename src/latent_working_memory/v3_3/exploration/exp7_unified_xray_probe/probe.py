@@ -18,19 +18,26 @@ from .. import REGIONS
 from ..exp3_soft_token_geometry.probe import SOFT_REGIONS, inverse_prefix_rope, mean_cosine
 from ..probe import _lm, _region_map, prefill
 
+_WINDOW_PHASES = {
+    "compressed": "lclm_window", "simple": "latentpress_window", "gmsa": "gmsa_window",
+    "cocom": "cocom_window", "pisco": "pisco_window",
+}
+
 
 def distractor_phase_indices(history, session_spans, regions):
     """返回周期类型、周期及按解码器绝对位置索引的相位，非干扰位置填 -1。"""
     meta = history.metadata
     if "session_encoder_tokens" in meta:
         kind, period = "icae_segment", 128
-    elif meta.get("mode") in {"compressed", "simple"}:
+    elif meta.get("mode") in _WINDOW_PHASES:
+        kind = _WINDOW_PHASES[meta["mode"]]
         window, ratio = meta.get("encoder_window_size"), meta.get("compression_ratio")
         if (type(window) is not int or type(ratio) is not int
-                or window < 1 or ratio < 1 or window % ratio):
+                or ratio < 1 or window < ratio or (kind != "pisco_window" and window % ratio)):
             return None, None, None
-        kind = "latentpress_window" if meta["mode"] == "simple" else "lclm_window"
         period = window // ratio
+        if kind == "pisco_window" or (kind == "cocom_window" and meta.get("sep")):
+            period += 1
     else:
         return None, None, None
 

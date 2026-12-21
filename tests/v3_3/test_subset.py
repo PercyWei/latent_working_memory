@@ -305,7 +305,7 @@ def test_full_context_requires_model_path_and_rejects_checkpoint(capsys):
     assert "--checkpoint is not used with --method full_context" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("method", ["icae", "sdcc", "lclm", "latentpress"])
+@pytest.mark.parametrize("method", ["icae", "sdcc", "lclm", "latentpress", "gmsa", "cocom", "pisco"])
 def test_compression_methods_require_checkpoint(method, capsys):
     with pytest.raises(SystemExit):
         DiagnosticParser("test").parse_args(["--method", method, "--model-path", "base"])

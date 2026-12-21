@@ -13,7 +13,7 @@ from benchmarks.scoring import score_sample
 
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool
-from ..backends import load_backend
+from ..backends import backend_kwargs, load_backend
 from ..build_subset import SINGLE_SESSION_TYPES, assemble_sessions
 from ..probe import decode, prefill
 from ..results import RunOutput, generation_metrics
@@ -203,7 +203,8 @@ def run_longmemeval(args):
         source_levels.append(("s", ["all"]))
     output = _output(args, settings, data, ids)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           args.lclm_mode, settings.get("enc_window"))
+                           args.lclm_mode, settings.get("enc_window"),
+                           **backend_kwargs(settings))
     with torch.autocast("cuda", enabled=False):
         for n, qid in enumerate(ids, 1):
             entry = alignment["questions"][qid]
@@ -255,7 +256,8 @@ def run_locomo(args):
     samples = load_samples("locomo", data)
     output = _output(args, settings, data, [s.id for s in samples])
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           args.lclm_mode, settings.get("enc_window"))
+                           args.lclm_mode, settings.get("enc_window"),
+                           **backend_kwargs(settings))
     m0 = args.m0 or (128 if args.method == "icae" else 256)
     with torch.autocast("cuda", enabled=False):
         for group in conversations(samples):

@@ -55,6 +55,14 @@ def run_identity(summary):
         checkpoint = settings["checkpoint"]
         values = (settings["factor"], settings["enc_window"])
         setting = f"cr{values[0]}_w{values[1]}"
+    elif method == "gmsa":
+        checkpoint = settings["checkpoint"]
+        values = (settings["merge_size"], settings["enc_window"])
+        setting = f"cr{values[0]}_w{values[1]}"
+    elif method in ("cocom", "pisco"):
+        checkpoint = settings["checkpoint"]
+        values = (settings["compr_rate"], settings["enc_window"])
+        setting = f"cr{values[0]}_w{values[1]}"
     elif method in ("lact", "e2-ttt"):
         checkpoint = settings["checkpoint"]
         values, setting = (), ""

@@ -2,9 +2,9 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261215 12:14:00 Asia/Shanghai
+最后修订时间：20261221 15:59:20 Asia/Shanghai
 
-[LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目复现 §4.2 的 `sourceqa` 训练和 `simple` 均匀压缩。用户与助手的全部历史都经过压缩，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
+[LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目用 `simple` 均匀压缩，支持 §4.2 的问答监督（`sourceqa`）和 UltraChat 重构与蒸馏（`uniform_fkl`）。评估时压缩用户与助手的全部历史，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
 ## 环境与数据
 
@@ -13,24 +13,35 @@
 ```bash
 bash reproductions/setup_eval_env.sh latentpress
 source ~/envs/latentpress/bin/activate
-export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}" TOKENIZERS_PARALLELISM=false
 
 model="$HOME/models/Qwen3-4B-Instruct-2507"
 scripts=reproductions/latentpress/scripts
 root=artifacts/reproductions/latentpress
 ```
 
-基座目录须含 Hugging Face 模型、带聊天模板和 EOS 的 tokenizer。也可以用其他提供 `model.embed_tokens`、`model.rotary_emb` 和同类因果层接口的本地 CausalLM。训练与读出使用同一基座。需要准备示例模型时运行 `hf download Qwen/Qwen3-4B-Instruct-2507 --local-dir "$model"`。
+基座目录须含 Hugging Face 模型和 tokenizer。SourceQA 训练与公共评估需要聊天模板和 EOS。也可以用其他提供 `model.embed_tokens`、`model.rotary_emb` 和同类因果层接口的本地 CausalLM。训练与读出使用同一基座。需要准备示例模型时运行 `hf download Qwen/Qwen3-4B-Instruct-2507 --local-dir "$model"`。
 
-脚本从固定提交下载训练数据，默认保存到 `data/reproductions/latentpress/longbench_sourceqa_train_balanced.json`。可用 `--output-dir PATH` 指定保存目录，训练时用 `--train-file` 指向对应文件。
+下载脚本从上游固定提交取数，默认保存到 `data/reproductions/latentpress/`，跳过已有的非空文件。按需选择 `--dataset sourceqa|ultrachat|all`。省略该参数时只下载 SourceQA，`all` 下载下表两份文件。
+
+| 下载参数 | 训练目标 | 省略 `--train-file` 时使用的文件 |
+|---|---|---|
+| `--dataset sourceqa` | `--objective sourceqa`（默认） | `longbench_sourceqa_train_balanced.json` |
+| `--dataset ultrachat` | `--objective uniform_fkl` | `ultrachat_train.json` |
 
 ```bash
-bash reproductions/latentpress/scripts/download_data.sh
+bash "$scripts/download_data.sh" --dataset all
 ```
+
+若下载时指定 `--output-dir PATH`，训练时用 `--train-file` 指向相应文件。为避免 LongMemEval Oracle 评估数据泄漏，两种训练均不使用上游的 `longmemeval_qa_train.json`，下载选项 `all` 也不包含它。
 
 ## 单卡训练
 
-输入为 JSON 数组，每项含 `passage` 和 `qas`，每条问答含 `q`、`a`。训练文件必需，省略 `--train-file` 时使用上面的默认路径。每个倍率单独训练，以下命令依次运行 4×、8×、16×。
+[训练入口](training.py) 也可用 `python -u -m reproductions.latentpress.training` 加相同参数启动。两种目标都使用 AdamW，仅更新投影和门控。默认倍率为 8×，下面两组命令各自依次训练 4×、8×、16×，分别保存 checkpoint。
+
+### SourceQA 问答监督
+
+输入为 JSON 数组，每项含 `passage` 和 `qas`，每条问答含 `q`、`a`。
 
 ```bash
 for factor in 4 8 16; do
@@ -41,18 +52,38 @@ for factor in 4 8 16; do
 done
 ```
 
-[训练入口](training.py) 也可用 `python -u -m reproductions.latentpress.training` 加相同参数启动。默认倍率为 8。正文截断后整段编码，每步随机有放回抽取 8 条问答。聊天模板关闭思考，默认提示含 `Give a short answer.`，`--abstain` 改为允许回答 `NOT MENTIONED`。仅对答案和 EOS 计算 FP32 交叉熵，AdamW 只更新投影和门控。小规模试跑可另设输出目录并加 `--max-samples 8 --steps 2 --qa-accum 2`。
+正文截断后整段编码，每步随机有放回抽取 8 条问答。聊天模板关闭思考，默认提示含 `Give a short answer.`，`--abstain` 改为允许回答 `NOT MENTIONED`。仅对答案和 EOS 计算 FP32 交叉熵。小规模试跑可另设输出目录并加 `--max-samples 8 --steps 2 --qa-accum 2`，这里 `--max-samples` 限制展平后的问答条数。
+
+### UltraChat 重构与前向 KL 蒸馏
+
+```bash
+for factor in 4 8 16; do
+  bash "$scripts/train.sh" --model-path "$model" --objective uniform_fkl \
+    --output-dir "$root/train/qwen3-4b-instruct-2507_uniform-fkl-2048_cr$factor" --factor "$factor" \
+    --enc-layers 2 --max-len 2048 --steps 1000 --n-chunks 400 \
+    --batch-size 1 --grad-accum 1 --fkl-weight 1.0 \
+    --lr 1e-4 --max-grad-norm 1.0 --seed 0
+done
+```
+
+每个 JSON 数组元素是一段对话。从 `turns` 或 `messages` 逐轮读取，按 `role: content` 每轮一行拼接后分词。`--max-samples` 在切块前限制读取的对话数。短对话右侧补齐至 `--max-len`，长对话按该长度切成不重叠的整块，丢弃不足一块的尾段。按文件顺序最多保留 `--n-chunks` 块。
+
+每步累积 `--grad-accum` 个批次，每批有放回均匀抽取 `--batch-size` 块。冻结解码器以软槽和原文为输入做下一词元预测，教师分布来自同一解码器只读原文的前向计算。重构交叉熵与前向 KL 散度先在每批有效目标位置上取平均，再对各批次等权平均。总损失为 `loss = recon_loss + fkl_weight × fkl_loss`，设 `--fkl-weight 0` 可跳过教师前向，只训练重构。
+
+### 训练产物
+
+两个目标共用 checkpoint 格式。`config.json` 和 `training_summary.json` 中的 `num_samples` 记录实际问答条数或实际对话块数。`uniform_fkl` 的 `n_chunks` 记录块数上限。
 
 | 输出 | 用途 |
 |---|---|
 | `config.json`、`adapter.safetensors` | 评估和诊断所需的 checkpoint。三个 FP32 张量为 `adapter.weight`、`gate.weight`、`gate.bias` |
-| `metrics.jsonl` | 每步的平均损失、指数移动平均（EMA）、裁剪前梯度范数、显存峰值、耗时和跳步标志。终端默认每 10 步输出一次，间隔由 `--logging-steps` 指定 |
+| `metrics.jsonl` | 每步的平均损失、指数移动平均（EMA）、裁剪前梯度范数、显存峰值、耗时和跳步标志。`uniform_fkl` 另记 `recon_loss` 和未加权的 `fkl_loss`。终端默认每 10 步输出一次，间隔由 `--logging-steps` 指定 |
 | `training_summary.json` | 数据规模、超参数、实际更新步数、非有限值跳步数和总耗时 |
 | `checkpoint-<step>/` | `--save-steps` 为正时按间隔保存的中间权重，默认 0，仅在根目录保存最终权重 |
 
 ## 公共评估
 
-先准备[公共数据](../../benchmarks/README.md)。示例使用 8× checkpoint。LongMemEval 生成后自动调用项目主环境评分，需预先设置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余三个任务示例只计算官方指标，去掉 `--no-llm-as-judge` 可同时计算裁判准确率。
+先准备[公共数据](../../benchmarks/README.md)。示例使用 SourceQA 8× checkpoint。评估和诊断 UltraChat 8× 时将 `name` 设为 `qwen3-4b-instruct-2507_uniform-fkl-2048_cr8`。LongMemEval 生成后自动调用项目主环境评分，需预先设置[裁判凭据](../../benchmarks/longmemeval/README.md#问答评分)。其余三个任务示例只计算官方指标，去掉 `--no-llm-as-judge` 可同时计算裁判准确率。
 
 ```bash
 for task in locomo longmemeval qasper musique; do
@@ -133,7 +164,7 @@ uv run --frozen python -m "$pkg.exp7_unified_xray_probe.summarize" \
 
 ## CPU 验证
 
-从项目根目录用主环境运行。测试在临时目录生成微型 Qwen3、tokenizer、合成问答和诊断题池，无需下载权重、训练集或调用裁判。
+从项目根目录用主环境运行。测试在临时目录生成微型 Qwen3、tokenizer、合成问答、对话和诊断题池，无需下载权重、训练集或调用裁判。
 
 ```bash
 uv run --frozen pytest tests/test_latentpress_reproduction.py tests/v3_3/test_latentpress_exploration.py -q

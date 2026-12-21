@@ -14,7 +14,7 @@ from benchmarks.io import write_json
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
 from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
-from ..backends import load_backend
+from ..backends import backend_kwargs, load_backend
 from ..build_subset import assemble_sessions
 from ..probe import _lm
 from . import EXPERIMENT_ARTIFACT_ROOT
@@ -240,7 +240,8 @@ def run(args):
           flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)}", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
-                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"))
+                           settings.get("lclm_mode", "compressed"), settings.get("enc_window"),
+                           **backend_kwargs(settings))
     decoder = backend.decoder
     lm = _lm(decoder)
     embed = decoder.get_input_embeddings()
@@ -312,7 +313,8 @@ def run(args):
                     control_prefix, _, _ = prepare_session_aligned_text_control(
                         history, texts, order, core, backend.tokenizer, backend.special_ids,
                         embed, prefix[:regions["sink_or_system"][0][1]], suffix, spans,
-                        vocab_size=backend.vocab_size if args.method == "lclm" else None,
+                        vocab_size=backend.vocab_size
+                        if args.method in {"lclm", "gmsa", "cocom", "pisco"} else None,
                     )
                 with backend.read_mode():
                     rows = analyze_single_step(

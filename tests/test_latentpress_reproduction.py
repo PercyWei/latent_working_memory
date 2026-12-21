@@ -14,6 +14,7 @@ from safetensors.torch import load_file, save_file
 from streamlit.testing.v1 import AppTest
 from tokenizers import Tokenizer, decoders, models, processors
 import torch
+from torch.nn import functional as F
 from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,6 +24,7 @@ from benchmarks.data import LOCOMO_COMMIT
 from benchmarks.documents import QuestionInput
 from benchmarks.locomo.records import summarize
 from latent_working_memory.prompts import qa_input_format
+from latent_working_memory.v3_3.exploration.backends import LatentPressBackend, load_backend
 from reproductions.latentpress import training
 from reproductions.latentpress.evaluation import dashboard, model
 from reproductions.latentpress.evaluation.locomo_adapter import summarize_metrics
@@ -54,6 +56,27 @@ def test_download_skips_existing_train_file(tmp_path, download_command):
     destination.write_text("[]")
     result = subprocess.run(download_command, check=True, capture_output=True, text=True)
     assert f"已存在，跳过下载：{destination}" in result.stdout
+
+
+@pytest.mark.parametrize("dataset", ["ultrachat", "all"])
+def test_download_skips_selected_datasets(tmp_path, download_command, dataset):
+    assert training.ULTRACHAT_TRAIN_FILE == Path("data/reproductions/latentpress/ultrachat_train.json")
+    output = tmp_path / "out"
+    output.mkdir()
+    files = [output / training.ULTRACHAT_TRAIN_FILE.name]
+    if dataset == "all":
+        files.append(output / training.TRAIN_FILE.name)
+    for path in files:
+        path.write_text("[]")
+    result = subprocess.run([*download_command, "--dataset", dataset], check=True,
+                            capture_output=True, text=True)
+    for path in files:
+        assert f"已存在，跳过下载：{path}" in result.stdout
+
+
+def test_download_rejects_unknown_dataset(download_command):
+    result = subprocess.run([*download_command, "--dataset", "unknown"], capture_output=True)
+    assert result.returncode == 2
 
 
 @torch.random.fork_rng(devices=[])
@@ -273,6 +296,96 @@ def test_two_steps_sourceqa_and_checkpoint_roundtrip(tmp_path, local_model):
         assert saved.dtype == torch.float32
         assert torch.equal(saved, restored.get_parameter(name))
         assert torch.equal(saved, reader.compressor.get_parameter(name))
+
+
+@torch.inference_mode()
+def upstream_uniform_losses(decoder, batch, mask, fkl_weight):
+    upstream = SoftTokenCompressor(decoder, factor=4)
+    soft = upstream.encode(batch, mask)
+    valid = mask[:, 1:].bool()
+    logits = upstream.forward_with_soft(soft, batch, mask)[:, :-1][valid].float()
+    recon = F.cross_entropy(logits, batch[:, 1:][valid])
+    fkl = recon.new_zeros(())
+    if fkl_weight:
+        full = decoder(input_ids=batch, attention_mask=mask, use_cache=False).logits
+        teacher = full[:, :-1][valid].float()
+        fkl = F.kl_div(logits.log_softmax(-1), teacher.log_softmax(-1),
+                       log_target=True, reduction="batchmean")
+    return recon + fkl_weight * fkl, recon, fkl
+
+
+@pytest.mark.parametrize("padding", [False, True])
+@pytest.mark.parametrize("fkl_weight", [0.0, 1.0])
+@torch.inference_mode()
+def test_uniform_fkl_loss_matches_upstream(padding, fkl_weight):
+    decoder, _ = tiny_decoder()
+    decoder.bfloat16()
+    # 放大微型模型的 logit 差异，使正向和反向 KL 在测试精度下可区分。
+    decoder.lm_head.weight.mul_(8)
+    comp = LatentPressCompressor(decoder, factor=4)
+    batch = torch.arange(2, 24).reshape(2, 11)
+    mask = torch.ones_like(batch)
+    if padding:
+        batch[1, -4:] = 0
+        mask[1, -4:] = 0
+    expected = upstream_uniform_losses(decoder, batch, mask, fkl_weight)
+    actual = training.uniform_fkl_loss(comp, batch, mask, fkl_weight)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_two_steps_uniform_fkl_and_checkpoint_roundtrip(tmp_path, local_model, monkeypatch):
+    path, decoder, tokenizer = local_model
+    monkeypatch.chdir(tmp_path)
+    data = training.ULTRACHAT_TRAIN_FILE
+    data.parent.mkdir(parents=True)
+    data.write_text(json.dumps([
+        {"turns": [{"content": "Hi"}]},
+        {"messages": [
+            {"role": "user", "content": "Where?"}, {"role": "assistant", "content": "Oslo, Norway."},
+        ]},
+        {"turns": [{"content": "Excluded"}]},
+    ]))
+    output = tmp_path / "trained"
+    training.main([
+        "--model-path", str(path), "--output-dir", str(output), "--objective", "uniform_fkl",
+        "--steps", "2", "--save-steps", "1", "--seed", "4", "--factor", "4",
+        "--max-len", "16", "--max-samples", "2", "--n-chunks", "4",
+        "--batch-size", "2", "--grad-accum", "2", "--fkl-weight", "0.5",
+    ])
+    rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows] == [1, 2]
+    for row in rows:
+        assert not row["skipped"] and row["grad_norm"] > 0
+        assert row["loss"] == pytest.approx(row["recon_loss"] + 0.5 * row["fkl_loss"])
+    assert rows[1]["ema"] == pytest.approx(0.9 * rows[0]["loss"] + 0.1 * rows[1]["loss"])
+
+    # 短对话右补齐，长对话保留两个完整块。seed 4 首步依次抽取 [0, 1] 和 [0, 2]。
+    short = tokenizer("user: Hi", padding="max_length", max_length=16, return_tensors="pt").input_ids[0]
+    long = tokenizer("user: Where?\nassistant: Oslo, Norway.", return_tensors="pt").input_ids[0]
+    expected = []
+    for chunk in (long[:16], long[16:32]):
+        batch = torch.stack([short, chunk])
+        mask = (batch != tokenizer.pad_token_id).long()
+        expected.append(torch.stack(upstream_uniform_losses(decoder, batch, mask, 0.5)))
+    actual = torch.tensor([rows[0][key] for key in ("loss", "recon_loss", "fkl_loss")])
+    torch.testing.assert_close(actual, torch.stack(expected).mean(0), rtol=1e-5, atol=1e-5)
+
+    cfg = json.loads((output / "config.json").read_text())
+    assert cfg["objective"] == "uniform_fkl" and cfg["train_file"] == str(data.resolve())
+    assert cfg["n_chunks"] == 4 and cfg["num_samples"] == 3
+    assert cfg["batch_size"] == cfg["grad_accum"] == 2 and cfg["fkl_weight"] == 0.5
+    intermediate = LatentPressCompressor.load_checkpoint(output / "checkpoint-1", decoder)
+    reader = model.load_adapter(model.checkpoint_settings(path, output))
+    backend = load_backend("latentpress", path, output)
+    assert isinstance(backend, LatentPressBackend)
+    assert not torch.equal(intermediate.adapter.weight, reader.compressor.adapter.weight)
+    for name, weight in load_file(output / "adapter.safetensors").items():
+        assert torch.equal(weight, reader.compressor.get_parameter(name))
+        assert torch.equal(weight, backend.adapter.compressor.get_parameter(name))
+    text = "Ed lives in Oslo."
+    history = backend.encode({0: text}, [0], {0}, {})
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    torch.testing.assert_close(history.slots, reader.encode_history_ids(ids))
 
 
 @pytest.mark.parametrize("key,value", [

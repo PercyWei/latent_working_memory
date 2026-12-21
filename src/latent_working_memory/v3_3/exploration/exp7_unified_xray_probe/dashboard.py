@@ -491,7 +491,7 @@ def _phase(entries, layer_range):
             choices[entry["label"]] = (entry, phase, layers)
     if not choices:
         st.info("当前选中条件无周期槽位相位数据。原生纯文本（full_context）、SDCC、LCLM full_context "
-                "和整篇编码的 LatentPress 均无固定槽位周期。")
+                "和整篇编码的 LatentPress、GMSA 均无固定槽位周期。")
         return
 
     left, right = st.columns([2, 1])
@@ -567,7 +567,10 @@ def _micro(entries, layer_range):
         with right:
             _chart("Top-10 相对问题区末位距离 (T − j) · token", entries, {"top10_mean_rel_distance": ""})
     methods = {entry["condition"]["method"] for entry in entries}
-    sources = {"icae": "ICAE", "lclm": "LCLM 压缩模式", "latentpress": "LatentPress 分窗"}
+    sources = {
+        "icae": "ICAE", "lclm": "LCLM 压缩模式", "latentpress": "LatentPress 分窗",
+        "gmsa": "GMSA 分窗", "cocom": "COCOM 分窗", "pisco": "PISCO 分窗",
+    }
     labels = " / ".join(label for method, label in sources.items() if method in methods)
     with dashboard_section(f"周期槽位相位分布（{labels}）" if labels else "周期槽位相位分布"):
         _phase(entries, layer_range)

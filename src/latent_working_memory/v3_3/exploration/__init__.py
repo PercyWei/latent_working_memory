@@ -2,13 +2,14 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 ARTIFACT_ROOT = Path("artifacts/v3-3/exploration")
 DEFAULT_ALIGNMENT = ARTIFACT_ROOT / "longmemeval_alignment.json"
 DEFAULT_POOLS_DIR = ARTIFACT_ROOT / "pools"
 REGIONS = ("sink_or_system", "evidence_soft", "distractor_soft", "question_suffix")
-METHOD_ORDER = ("full_context", "lclm", "icae", "sdcc")
+METHOD_ORDER = ("full_context", "lclm", "icae", "sdcc", "latentpress", "gmsa", "cocom", "pisco")
 _METHOD_RANK = {method: index for index, method in enumerate(METHOD_ORDER)}
 
 
@@ -48,7 +49,9 @@ def checkpoint_name(method: str, checkpoint: str | Path) -> str:
     path = Path(checkpoint).expanduser()
     if method == "icae":
         return validate_name(path.stem)
-    if method in {"sdcc", "lclm", "latentpress", "full_context"}:
+    if method == "gmsa":
+        return validate_name(path.stem if path.suffix in {".bin", ".pt", ".safetensors"} else path.name)
+    if method in {"sdcc", "lclm", "latentpress", "cocom", "pisco", "full_context"}:
         return validate_name(path.name)
     raise ValueError(f"unknown diagnostic method: {method}")
 
@@ -71,15 +74,16 @@ class DiagnosticParser(argparse.ArgumentParser):
 
     def __init__(self, description):
         super().__init__(description=description, allow_abbrev=False)
+        self.add_argument("--method", required=True, choices=METHOD_ORDER)
         self.add_argument(
-            "--method", required=True, choices=["icae", "sdcc", "lclm", "latentpress", "full_context"],
-        )
-        self.add_argument(
-            "--model-path", type=Path, help="ICAE、SDCC、LatentPress 和 full_context 必填，LCLM 自带解码器",
+            "--model-path", type=Path, help="除自带解码器的 LCLM 外均必填",
         )
         self.add_argument("--checkpoint", type=Path)
         self.add_argument("--lclm-mode", choices=["compressed", "full_context"], default="compressed")
-        self.add_argument("--enc-window", type=int, help="LatentPress 编码窗长，默认 512，0 表示整篇编码")
+        self.add_argument("--enc-window", type=int,
+                          help="编码窗长，LatentPress 默认 512，GMSA 默认 0（整篇），COCOM 和 PISCO 默认 128")
+        self.add_argument("--merge-size", type=int, help="GMSA 每组 token 数，默认 16")
+        self.add_argument("--gmsa-lora-alpha", type=float, help="GMSA 编码器 LoRA 的 alpha")
         add_longmemeval_pool_args(self)
         self.add_argument("--pool-checkpoint", help="LongMemEval 可答题池名称，默认使用当前 checkpoint")
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
@@ -98,8 +102,15 @@ class DiagnosticParser(argparse.ArgumentParser):
             self.error(f"--checkpoint is required for {args.method}")
         if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
             self.error("--ratio requires SDCC and a retention fraction in (0, 1]")
-        if args.enc_window is not None and (args.method != "latentpress" or args.enc_window < 0):
-            self.error("--enc-window requires --method latentpress and a nonnegative integer")
+        if args.enc_window is not None and (
+            args.method not in {"latentpress", "gmsa", "cocom", "pisco"} or args.enc_window < 0
+        ):
+            self.error("--enc-window requires LatentPress, GMSA, COCOM or PISCO and a nonnegative integer")
+        if args.merge_size is not None and (args.method != "gmsa" or args.merge_size < 1):
+            self.error("--merge-size requires --method gmsa and a positive integer")
+        alpha = args.gmsa_lora_alpha
+        if alpha is not None and (args.method != "gmsa" or not math.isfinite(alpha) or alpha <= 0):
+            self.error("--gmsa-lora-alpha requires --method gmsa and a finite positive value")
         return args
 
 
@@ -135,6 +146,30 @@ def diagnostic_settings(args):
             raise ValueError("--enc-window must be zero or a positive multiple of factor")
         settings["enc_window"] = enc_window
         compression = f"cr{factor}" if enc_window == 512 else f"cr{factor}_w{enc_window}"
+    elif args.method == "gmsa":
+        merge_size = 16 if args.merge_size is None else args.merge_size
+        enc_window = 0 if args.enc_window is None else args.enc_window
+        if type(merge_size) is not int or merge_size < 1:
+            raise ValueError("--merge-size must be a positive integer")
+        if type(enc_window) is not int or enc_window < 0 or enc_window % merge_size:
+            raise ValueError("--enc-window must be zero or a positive multiple of --merge-size")
+        settings.update(merge_size=merge_size, enc_window=enc_window)
+        if args.gmsa_lora_alpha is not None:
+            settings["lora_alpha"] = args.gmsa_lora_alpha
+        compression = f"cr{merge_size}" if enc_window == 0 else f"cr{merge_size}_w{enc_window}"
+    elif args.method in {"cocom", "pisco"}:
+        config = args.checkpoint.expanduser() / "config.json"
+        compr_rate = json.loads(config.read_text(encoding="utf-8")).get("compr_rate")
+        if type(compr_rate) is not int or compr_rate < 1:
+            raise ValueError(f"{config}: compr_rate must be a positive integer")
+        enc_window = 128 if args.enc_window is None else args.enc_window
+        if args.method == "pisco":
+            if type(enc_window) is not int or enc_window < compr_rate:
+                raise ValueError("--enc-window must be an integer >= compr_rate")
+        elif type(enc_window) is not int or enc_window < 1 or enc_window % compr_rate:
+            raise ValueError("--enc-window must be a positive multiple of compr_rate")
+        settings.update(compr_rate=compr_rate, enc_window=enc_window)
+        compression = f"cr{compr_rate}" if enc_window == 128 else f"cr{compr_rate}_w{enc_window}"
     elif args.method == "icae":
         compression = "cr4"
     else:
