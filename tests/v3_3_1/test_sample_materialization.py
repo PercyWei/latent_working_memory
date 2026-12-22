@@ -7,6 +7,7 @@ import random
 
 import pytest
 
+from benchmarks.qa_extension.ordering import ContextBudgetError, paragraph_text, supporting_lengths
 from latent_working_memory.v3_3_1 import (
     STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig,
     OnlineStageCObjectiveConfig, StageAObjectiveConfig, TrainingConfig, TrainingDataConfig,
@@ -14,11 +15,10 @@ from latent_working_memory.v3_3_1 import (
 )
 from latent_working_memory.v3_3_1.chunking import Chunk, chunk_text
 from latent_working_memory.v3_3_1.config import MULTIHOP_SOURCES, QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
-from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.training import sampling
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.samples import (
-    AE_PROMPTS, DEFAULT_SYSTEM_PROMPT, QA_SYSTEM_PROMPT, ContextBudgetError, _supporting_lengths,
+    AE_PROMPTS, DEFAULT_SYSTEM_PROMPT, QA_SYSTEM_PROMPT,
     chat_prompt, compressed_instruct_sample, continuation_sample, instruct_ids,
     interleaved_lm_sample, lm_chunks, memory_prompt, ntp_span_indices, pack_qa, qa_ids,
     reconstruction_sample,
@@ -153,7 +153,7 @@ def test_pack_counts_unique_support_before_distractors():
     distractor = {"title": "map", "text": "short"}
     row = qa_row([evidence, distractor], [0, 0])
     rendered = paragraph_text(evidence)
-    assert _supporting_lengths(row, tokenizer, len(rendered)) == ({0: len(rendered)}, len(rendered))
+    assert supporting_lengths(row, tokenizer, len(rendered)) == ({0: len(rendered)}, len(rendered))
     with pytest.raises(ContextBudgetError, match="supporting paragraphs"):
         pack_qa(row, tokenizer, ExperimentConfig(stage="stage_a"), len(rendered) - 1)
     assert tokenizer.batches == [[rendered], [rendered]]
@@ -380,7 +380,7 @@ def test_cursor_rank_materialization_matches_global_cursor(pool, stage, monkeypa
                     raise
             return checked
 
-        for name in ("_supporting_lengths", "_select_qa_paragraphs"):
+        for name in ("supporting_lengths", "select_qa_paragraphs"):
             monkeypatch.setattr(sampling, name, record_deferral(getattr(sampling, name)))
     cfg = ExperimentConfig(
         stage=stage,

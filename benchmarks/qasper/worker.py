@@ -5,11 +5,11 @@ from importlib import import_module
 import json
 from pathlib import Path
 
-from benchmarks.documents import QuestionInput, evaluate_documents
+from benchmarks.documents import QuestionInput, answer_fields, evaluate_documents
 from benchmarks.io import write_json
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.qasper import score_answer
-from .data import QUESTION_FORMAT, load_qasper, qasper_data_identity
+from .data import QUESTION_FORMAT, answerability_group, load_qasper, qasper_data_identity
 
 
 def main():
@@ -46,13 +46,16 @@ def main():
 
     def commit(sample, answer, statistics):
         prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{sample.id}: adapter must return a string prediction")
         paper_id, question, path = pending.pop(sample.id)
-        score, answer_type = score_answer(prediction, question.references)
+        if prediction is None:
+            score, answer_type = None, question.references[0]["type"]
+        else:
+            score, answer_type = score_answer(prediction, question.references)
         write_json(path, {
+            **answer_fields(answer, statistics),
             "paper_id": paper_id, "question_id": sample.id, "question": question.question,
             "predicted_answer": prediction, "references": question.references,
+            "answerability": answerability_group(question.references),
             "answer_type": answer_type, "score": score,
         })
         completed = total - len(pending)

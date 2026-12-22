@@ -4,8 +4,11 @@ import json
 from pathlib import Path
 import time
 
-from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.documents import (
+    coverage, finish_qa_results, format_percent, group_by_document, mean_score,
+    shard_groups,
+)
+from benchmarks.io import run_lock, write_json
 from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
@@ -42,17 +45,17 @@ def summarize_scores(rows, subsets=None):
         subsets = {row["dataset"] for row in rows}
     groups = []
     for subset in normalize_subsets(subsets):
-        scores = [row["score"] for row in rows if row["dataset"] == subset]
+        group = [row for row in rows if row["dataset"] == subset]
         groups.append({
-            "dataset": subset, "task_type": SUBSET_TASK_TYPES[subset], "samples": len(scores),
-            "score": sum(scores) / len(scores) if scores else None,
+            "dataset": subset, "task_type": SUBSET_TASK_TYPES[subset],
+            **coverage(group), "score": mean_score(group),
         })
-    group_scores = [group["score"] for group in groups if group["samples"]]
+    covered = [group for group in groups if group["answered_samples"]]
+    counts = coverage(rows)
     return {
-        "metric": "answer_f1", "score": sum(group_scores) / len(group_scores),
-        "micro_score": sum(row["score"] for row in rows) / len(rows),
-        "aggregation": "macro_by_dataset", "samples": len(rows),
-        "missing_predictions": 0, "groups": groups,
+        "metric": "answer_f1", "score": mean_score(covered), "micro_score": mean_score(rows),
+        "aggregation": "macro_by_dataset", **counts,
+        "missing_predictions": counts["skipped_samples"], "groups": groups,
     }
 
 
@@ -89,7 +92,8 @@ def evaluate_samples(directory, samples, devices, batch_size, lock):
     return rows
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
+def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None,
+                   summarize_method=None):
     devices = resolve_generation_devices(args)
     subsets = normalize_subsets(args.subsets)
     budgets = args.max_new_tokens
@@ -117,24 +121,20 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
                 raise ValueError("saved LongBench-QA settings or data differ")
         else:
             write_json(config_path, config)
-        summary_path = directory / "summary.json"
-        if summary_path.exists():
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        else:
-            rows = evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock)
-            summary = {**config, "metrics": summarize_scores(rows, subsets)}
-            write_jsonl(directory / "details.jsonl", rows)
-            write_jsonl(directory / "predictions.jsonl", (
-                {"question_id": row["question_id"], "predicted_answer": row["predicted_answer"]}
-                for row in rows
-            ))
-            write_json(summary_path, summary)
+        summary = finish_qa_results(
+            directory, config,
+            lambda: evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock),
+            lambda rows: summarize_scores(rows, subsets),
+            (s.document_id for s in samples), summarize_method,
+        )
         for path in (directory / "progress").glob("[0-9]*.json"):
             path.unlink()
 
     metrics = summary["metrics"]
-    print(f"LongBench-QA | Macro F1 {metrics['score']:.2%} | Micro F1 {metrics['micro_score']:.2%} "
-          f"({metrics['samples']} questions, {len(subsets)} subsets)", flush=True)
+    print(f"LongBench-QA | Macro F1 {format_percent(metrics['score'])} | "
+          f"Micro F1 {format_percent(metrics['micro_score'])} "
+          f"({metrics['answered_samples']}/{metrics['samples']} answered, {len(subsets)} subsets)",
+          flush=True)
     if args.judge:
         run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

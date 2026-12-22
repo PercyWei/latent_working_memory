@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from benchmarks.data import LOCOMO_CATEGORIES, RULER_TASKS
+from benchmarks.documents import coverage, mean_score
 from benchmarks.vendor.locomo import f1, f1_score
 from benchmarks.vendor.ruler import (
     postprocess_pred,
@@ -67,17 +68,14 @@ def summarize_scores(benchmark, records):
     if benchmark == "locomo":
         grouped = defaultdict(list)
         for row in records:
-            grouped[row["metadata"]["category"]].append(row["score"])
+            grouped[row["metadata"]["category"]].append(row)
         return {
-            "score": sum(row["score"] for row in records) / len(records),
-            "metric": "f1",
-            "samples": len(records),
+            "metric": "f1", "score": mean_score(records), **coverage(records),
             "groups": [
                 {
                     "category": category,
                     "category_name": LOCOMO_CATEGORIES[category],
-                    "samples": len(values),
-                    "score": sum(values) / len(values),
+                    **coverage(values), "score": mean_score(values),
                 }
                 for category, values in sorted(grouped.items())
             ],

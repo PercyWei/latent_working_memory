@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:24:00 Asia/Shanghai
 
-最后修订时间：20261219 16:13:29 Asia/Shanghai
+最后修订时间：20261222 20:59:06 Asia/Shanghai
 
 本文档介绍路线二（`v3.3.1`）的基础数据原则、各训练阶段的数据构造逻辑，以及各阶段训练数据集的数据结构与特征，不涉及底层代码实现。设计动机与训练公式衔接见[训练方案 §4](../../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md#4-训练数据体系与数据构造流程)，原始语料下载指令、目录布局及具体执行命令见[运行指南](../scripts/README.md)，整体模块分工见[包说明](../README.md)。
 
@@ -24,10 +24,11 @@
   - 独立测试集默认从相同分片各抽取 500 篇 FineWeb 和 Wikipedia 文档，采用相同长度配额。Wikipedia 候选来自按标题预留的 10% 文章。测试集根据 `lm/{train,dev}.jsonl` 排除训练与在线验证使用的 FineWeb 文档 ID 和 Wikipedia 归一化标题。
   - `--exclude-qa-titles` 可排除指定 QA 评估文件中出现的 Wikipedia 标题。支持顶层 `title`、`paragraphs` 中的段落标题（如 MuSiQue）和 `context` 中的文档标题（如 HotpotQA 或 2Wiki）。Parquet 模式将来源、长度桶配额的实际计数及排除统计写入 `lm/preparation-{train,test}.json`。已有 JSONL 文档也可直接构造训练语料，单篇可生成多个片段。
 * **多跳问答过滤与扩长（`multihop-gold-qa/{train,dev}.jsonl`）**
-  * **Step 1：离线去裸答（参数记忆过滤）**：训练集可选开启冻结基座 `Qwen3-4B-Instruct-2507` 无上下文批量零样本贪心过滤，剔除无需上下文即可规范化命中的题（保留二元 `yes`/`no` 题不因盲猜丢弃）；正式评测集 `MuSiQue-dev-ext` 严禁过滤。
-  * **Step 2：离线同源扩长（`qa_pool.py`）**：保留 `MuSiQue`、`HotpotQA`、`2WikiMultihopQA`（或无标注问答）的原题段落，干扰池由同源 `Wikipedia`（单段上限放宽至 `≤ 2048` tokens，按标题哈希约半数取紧凑首段、半数连续拼接多段以兼含短段与跨块长段）与同划分其他 QA 的去重原生段落均衡组成，默认按 **1:1（50% BM25 高相关干扰段 + 50% 随机干扰段）** 扩长至 `16K–32K`（高相关候选耗尽时自动回退至随机候选）。高相关干扰段以“问题 + 支撑/桥接实体”检索，答案泄漏过滤仅排除原题已有标题及正文包含非二元最终答案或别名的段落，不再排除支撑实体；磁盘仅保存段落级结构与标注。
+  * **候选池**由 [benchmarks.qa_extension](../../../../benchmarks/qa_extension/README.md) 从 Wikipedia 和同划分全部原题的去重段落构建。按标题哈希为 Wikipedia 分配 512 或 2,048 token 的拼接上限。先建立候选池，再对各来源的训练题做筛选或抽样。
+  * **训练题筛选**由 `qa_pool.py` 控制。可选用冻结基座 `Qwen3-4B-Instruct-2507` 无上下文贪心作答，剔除规范化后命中答案的题，保留二元 `yes`/`no` 题。正式评估集 MuSiQue-dev-ext 保留全部问题。
+  * **同源扩长**保留 MuSiQue、HotpotQA、2WikiMultihopQA 或无标注问答的原题段落。以问题和支撑、桥接实体检索，按约 1∶1 混合 BM25 高相关和随机干扰段，扩长至 16K–32K tokens。新增段落排除原题已有标题及正文含非二元最终答案或别名的候选。高相关候选耗尽时继续随机抽取。
   * **训练与推理共用切块规则**。Stage A 按课程选段，B/C 覆盖停机版读取增益旁表的段号，两种在线收益版在采样时确定段号。各阶段拼接纯文本后按 `[448, 512]` 边界回退切块，再按不含末尾 `\n\n` 的字符区间交叠反推块级证据与 `E-CoT` 动作。
-  * Gold QA 扩长后由 `split-qa` 划分训练集和在线验证集。切分成功后删除临时输入 `multihop-gold-qa/all.jsonl`，保留 `multihop-gold-qa/preparation.json`。MuSiQue-dev-ext 直接写入 `musique-dev-ext/dev.jsonl`，构造记录保存在 `musique-dev-ext/preparation.json`。
+  * Gold QA 扩长后由 `split-qa` 划分训练集和在线验证集。切分成功后删除临时输入 `multihop-gold-qa/all.jsonl`，保留 `multihop-gold-qa/preparation.json`。MuSiQue-dev-ext 直接写入 `musique-dev-ext/dev.jsonl`，构造记录保存在 `musique-dev-ext/preparation.json`。公共评估用 `uv run --frozen -m benchmarks.musique.extend` 从该池生成固定正文及按正文顺序排列的支撑段字符区间。推理输入不含证据标注，分析时可[单独读取证据](../../../../benchmarks/musique/README.md#公共接口)。
 * **单跳问答（`singlehop-gold-qa/{train,dev}.jsonl`）**仅供连续收益版 B/C 使用。
   * SQuAD 1.1 采用 train 中答案字符区间与正文一致的题。Natural Questions 采用官方 simplified train，按原始 token 下标取出一个段落型长答案和其内部的唯一短答案，排除无答案、是非题、列表、表格及多段答案。单跳指只有一个标注支撑段，切块后可能对应多个真值块。
   * 按归一化问题去重，排除已有多跳问题、MuSiQue 正式评估题及其拆解子问题（含代入前跳答案的形式）。排除 MuSiQue 正式评估和多跳内部验证的支撑标题、支撑段正文及预留 Wikipedia 标题。沿用冻结基座的裸答过滤。每个来源默认最多保留 20,000 道题。

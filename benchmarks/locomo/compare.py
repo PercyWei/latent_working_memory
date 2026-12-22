@@ -5,7 +5,14 @@ import json
 import streamlit as st
 
 from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart, show_score_chart
-from benchmarks.dashboard_data import load_details, load_judge_results, show_judge_answer, show_judge_statistics
+from benchmarks.dashboard_data import (
+    load_details,
+    load_judge_results,
+    sample_counts,
+    show_judge_answer,
+    show_judge_statistics,
+    show_skipped,
+)
 from benchmarks.dashboard_ui import (
     matches_scores,
     percent_columns,
@@ -80,10 +87,11 @@ def show_comparison(runs, all_labels, colors=None, show_chart=True):
     if show_chart:
         show_score_chart(runs, scores, colors, all_labels, title_label="F1", y_field="F1")
     st.dataframe([
-        {**run_columns(run), "题数": run["summary"]["metrics"]["samples"], **scores[run["label"]]}
+        {**run_columns(run), **sample_counts(run["summary"]["metrics"]), **scores[run["label"]]}
         for run in runs
-    ], hide_index=True, width="stretch", column_config=percent_columns(scores[runs[0]["label"]]))
-    st.caption("总体及各题型 F1 均按题平均。")
+    ], hide_index=True, width="stretch",
+       column_config=percent_columns(["覆盖率", *scores[runs[0]["label"]]]))
+    st.caption("总体及各题型 F1 均按已答题平均。")
     category_counts = [
         {"题型": group["category_name"], "题数": group["samples"]}
         for group in runs[0]["summary"]["metrics"]["groups"]
@@ -149,6 +157,8 @@ def show_answer_comparison(runs):
 
     def render_body(run):
         row = run["records"][sample_id]
+        if show_skipped(row):
+            return
         st.caption(f"F1 {row['score']:.2%}")
         st.code(row["prediction"], language=None, wrap_lines=True)
         show_judge_answer(run.get("judge"), sample_id)

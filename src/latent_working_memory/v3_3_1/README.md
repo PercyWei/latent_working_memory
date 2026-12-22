@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261222 17:45:08 Asia/Shanghai
+最后修订时间：20261222 20:59:06 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -25,7 +25,7 @@
 | [training/balancing.py](training/balancing.py) | 估计样本计算量并分配多卡负载。Stage 0 按成本稳定降序调用 verl 的 `greedy_partition`，再恢复卡内原始顺序。连续收益版 Stage B/C 只在同一微批的对应位置换卡。 |
 | [training/coverage.py](training/coverage.py)、[training/online_gain.py](training/online_gain.py) | Stage B/C 主 QA 分别按证据覆盖和在线收益监督。在线二值与连续收益共用展开轨迹，连续质量函数和多成本统计见 [continuous_gain.py](training/continuous_gain.py)。 |
 | [training/grad_cache.py](training/grad_cache.py)、[training/writer_grad.py](training/writer_grad.py) | Stage C 的选块重算与独立写入端梯度诊断共用选块规则。Dense 训练在首次编码图上直接反传。 |
-| `preparation/` | 构造 LM 与 QA 数据、无上下文裸答过滤、BM25 高相关/随机干扰段召回、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。 |
+| `preparation/` | 构造 LM 与 QA 数据，执行无上下文裸答过滤、Pure-LOO 教师归因、展开增益打分与 E-CoT 动作校验。干扰段检索、扩长及证据排段复用 [benchmarks.qa_extension](../../../benchmarks/qa_extension/README.md)。 |
 | [training/pools.py](training/pools.py) | 索引训练和验证 JSONL，登记文档标识、离线评分和段落顺序，按字节偏移读取原始行。 |
 | [training/data.py](training/data.py) | `MixedSampleCursor` 管理任务配额、全局抽样顺序、各卡样本位置和断点恢复。各卡推进相同的采样随机流。 |
 | [training/sampling.py](training/sampling.py) | 按阶段选择采样组，控制 Stage 0 监督 token 比例、Stage A 超窗递延及 Stage B/C 的来源、长度与展开策略。 |
@@ -41,6 +41,8 @@
 - **QA** 使用 `multihop-gold-qa/{train,dev}.jsonl`，构造记录保存在 `multihop-gold-qa/preparation.json`。`split-qa` 成功后删除临时文件 `multihop-gold-qa/all.jsonl`。样本保存原生段落和额外干扰段的 `{title, text}`、问题、答案与别名、原生段落数、从零编号的 `supporting_indices` 和 `hop_order`。构造阶段保留段落级标注，训练时再按长度课程打包、分散多跳证据并映射块号。独立评估数据 `musique-dev-ext/dev.jsonl` 使用按标题预留的 10% Wikipedia 文档扩长，构造记录保存在 `musique-dev-ext/preparation.json`。可重复传入 `--train-pool` 指定 Gold QA 的 `train.jsonl` 和 `dev.jsonl`，从新增干扰段排除两份文件中的段落标题，并核对题目 ID。
 - **单跳 QA** 仅供连续收益版使用。`singlehop-gold-qa/{train,dev}.jsonl` 与多跳池采用相同的段落级格式，两池独立存储，在训练时混合。
 - **通用指令数据** 使用 `instruct/{train,dev}.jsonl`。每行含 `split`、`question`、`answer`，可附 `id`、`answer_aliases`。有上下文时将正文保存到 `context`。
+
+独立 QA 评估直接读取 `musique-dev-ext/dev.jsonl` 的段落与跳序。公共基线使用 `uv run --frozen -m benchmarks.musique.extend` 将同一段落池固定为 `data/benchmarks/musique/musique_dev_ext.jsonl`。从官方 dev 与 Wikipedia 一步构建的用法见 [MuSiQue 扩长版](../../../benchmarks/musique/README.md#生成扩长版)。
 
 无标注 QA 通过 `prepare_qa_pool.sh --source unlabeled` 准备，原生段落为 `{title, text}`。`prepare_loo.sh` 在 2K–16K 窗口内生成段落级 `loo_scores`、证据与推断的 `hop_order`（具体注意力排名与成对屏蔽规则见[数据构造说明](preparation/README.md#2-基础语料与监督信号构造)）；多卡下自动通过 `torchrun` 分片并合并，中断后用相同命令恢复。
 

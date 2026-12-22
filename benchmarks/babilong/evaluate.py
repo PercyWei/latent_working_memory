@@ -5,8 +5,11 @@ from pathlib import Path
 from statistics import fmean
 import time
 
-from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.documents import (
+    coverage, document_id, finish_qa_results, format_percent, group_by_document, mean_score,
+    shard_groups,
+)
+from benchmarks.io import run_lock, write_json
 from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
@@ -45,29 +48,30 @@ def summarize_scores(rows, tasks=None, lengths=None) -> dict:
     lengths = normalize_lengths(lengths if lengths is not None else {row["length"] for row in rows})
     cells = {(task, length): [] for task in tasks for length in lengths}
     for row in rows:
-        cells[row["task"], row["length"]].append(row["score"])
+        cells[row["task"], row["length"]].append(row)
 
     groups = [
-        {"task": task, "length": length, "samples": len(scores),
-         "score": fmean(scores) if scores else None}
-        for (task, length), scores in cells.items()
+        {"task": task, "length": length, **coverage(group), "score": mean_score(group)}
+        for (task, length), group in cells.items()
     ]
 
     def by_dimension(key, values):
         results = []
         for value in values:
-            scores = [g["score"] for g in groups if g[key] == value and g["samples"]]
-            samples = [row["score"] for row in rows if row[key] == value]
+            scores = [g["score"] for g in groups if g[key] == value and g["answered_samples"]]
+            samples = [row for row in rows if row[key] == value]
             results.append({
-                key: value, "samples": len(samples), "score": fmean(scores) if scores else None,
-                "micro_score": fmean(samples) if samples else None,
+                key: value, **coverage(samples), "score": fmean(scores) if scores else None,
+                "micro_score": mean_score(samples),
             })
         return results
 
+    counts = coverage(rows)
+    scores = [g["score"] for g in groups if g["answered_samples"]]
     return {
-        "metric": "accuracy", "score": fmean(g["score"] for g in groups if g["samples"]),
-        "micro_score": fmean(row["score"] for row in rows), "aggregation": "macro_by_task_length",
-        "samples": len(rows), "missing_predictions": 0, "groups": groups,
+        "metric": "accuracy", "score": fmean(scores) if scores else None,
+        "micro_score": mean_score(rows), "aggregation": "macro_by_task_length",
+        **counts, "missing_predictions": counts["skipped_samples"], "groups": groups,
         "by_task": by_dimension("task", tasks), "by_length": by_dimension("length", lengths),
     }
 
@@ -105,7 +109,8 @@ def evaluate_samples(directory, samples, devices, batch_size, lock):
     return rows
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
+def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None,
+                   summarize_method=None):
     devices = resolve_generation_devices(args)
     tasks, lengths = normalize_tasks(args.tasks), normalize_lengths(args.lengths)
     directory = evaluation_directory(args, "babilong", output_name, checkpoint_name)
@@ -130,25 +135,19 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
                 raise ValueError("saved BABILong settings or data differ")
         else:
             write_json(config_path, config)
-        summary_path = directory / "summary.json"
-        if summary_path.exists():
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        else:
-            rows = evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock)
-            summary = {**config, "metrics": summarize_scores(rows, tasks, lengths)}
-            write_jsonl(directory / "details.jsonl", rows)
-            write_jsonl(directory / "predictions.jsonl", (
-                {"question_id": row["question_id"], "predicted_answer": row["predicted_answer"]}
-                for row in rows
-            ))
-            write_json(summary_path, summary)
+        summary = finish_qa_results(
+            directory, config,
+            lambda: evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock),
+            lambda rows: summarize_scores(rows, tasks, lengths),
+            (document_id(s.history) for s in samples), summarize_method,
+        )
         for path in (directory / "progress").glob("[0-9]*.json"):
             path.unlink()
 
     metrics = summary["metrics"]
-    print(f"BABILong | Macro accuracy {metrics['score']:.2%} | "
-          f"Micro accuracy {metrics['micro_score']:.2%} ({metrics['samples']} questions)",
-          flush=True)
+    print(f"BABILong | Macro accuracy {format_percent(metrics['score'])} | "
+          f"Micro accuracy {format_percent(metrics['micro_score'])} "
+          f"({metrics['answered_samples']}/{metrics['samples']} answered)", flush=True)
     if args.judge:
         run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

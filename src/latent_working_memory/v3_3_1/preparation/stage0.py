@@ -13,19 +13,14 @@ import time
 
 from transformers import AutoTokenizer
 
+from benchmarks.qa_extension import (
+    atomic_output, normalized, read_qa_rows, reserved_wiki_title, separate_output, wikipedia_row,
+    write_row,
+)
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import DEFAULT_MODEL_PATH
-from .bm25 import normalized
 from .corpus import iter_fineweb_docs, iter_wikipedia_docs
-from .records import (
-    atomic_output,
-    read_rows,
-    reserved_wiki_title,
-    separate_output,
-    wikipedia_row,
-    write_row,
-)
 
 
 _BUCKET_EDGES = (4096, 6144)
@@ -128,7 +123,7 @@ def build_stage0(
     counts = Counter()
     with atomic_output(output) as stream:
         for source, path in (("fineweb", fineweb_path), ("wikipedia", wikipedia_path)):
-            for row in read_rows(path, split="train"):
+            for row in read_qa_rows(path, split="train"):
                 if any(key in row for key in ("question", "answer", "supporting_facts")):
                     raise ValueError("stage0 requires unlabeled documents")
                 doc = wikipedia_row(row) if source == "wikipedia" else row
@@ -177,7 +172,7 @@ def build_stage0(
 def _excluded_fineweb_ids(paths):
     excluded = set()
     for path in paths:
-        for row in read_rows(path):
+        for row in read_qa_rows(path):
             if row.get("source", "fineweb") != "fineweb" or row.get("id") is None:
                 continue
             key = str(row["id"]).strip()
@@ -195,7 +190,7 @@ def _excluded_fineweb_ids(paths):
 def _excluded_wiki_titles(paths):
     excluded = set()
     for path in paths:
-        for row in read_rows(path):
+        for row in read_qa_rows(path):
             titles = [row.get("title")]
             titles.extend(
                 p.get("title") for p in (row.get("paragraphs") or ()) if isinstance(p, dict)

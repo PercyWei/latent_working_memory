@@ -85,7 +85,7 @@ def scope_name(summary):
         return "S"
     if benchmark == "longmemeval_oracle":
         return "Oracle"
-    if benchmark == "musique" and summary["settings"].get("input_variant") == "v331-ext":
+    if benchmark == "musique" and summary["settings"].get("input_variant") == "ext":
         return "dev-ext"
     if benchmark in ("qasper", "musique"):
         return summary["split"]

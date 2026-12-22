@@ -5,7 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 
-from benchmarks.documents import QuestionInput, evaluate_documents
+from benchmarks.documents import QuestionInput, answer_fields, evaluate_documents
 from benchmarks.io import write_json
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.babilong import score_answer
@@ -49,16 +49,17 @@ def main():
 
     def commit(question, answer, statistics):
         prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{question.id}: adapter must return a string prediction")
-        prediction = prediction.strip()
         item, path = pending.pop(question.id)
-        correct = score_answer(item.task, item.target, prediction, item.question)
+        correct = None
+        if prediction is not None:
+            prediction = prediction.strip()
+            correct = score_answer(item.task, item.target, prediction, item.question)
         write_json(path, {
+            **answer_fields(answer, statistics),
             "question_id": item.id, "task": item.task, "length": item.length,
             "sample_index": item.sample_index, "question": item.question,
             "predicted_answer": prediction, "target": item.target,
-            "correct": correct, "score": float(correct),
+            "correct": correct, "score": float(correct) if correct is not None else None,
         })
         completed = total - len(pending)
         print(f"BABILong | {completed}/{total} | {item.id} | {timer.format_rate(completed)}",

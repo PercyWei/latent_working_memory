@@ -3,11 +3,15 @@
 import math
 import random
 
+from benchmarks.qa_extension.bm25 import BM25Text
+from benchmarks.qa_extension.ordering import (
+    ContextBudgetError, select_qa_paragraphs, supporting_lengths,
+)
+
 from ..config import QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
-from ..preparation.bm25 import BM25Text
 from .samples import (
-    ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
-    continuation_sample, draw_reconstruction, interleaved_lm_sample, lm_chunks,
+    compressed_instruct_sample, continuation_sample, draw_reconstruction,
+    interleaved_lm_sample, lm_chunks,
     ntp_layout, pack_qa, pack_reconstruction, qa_length_orders,
 )
 from .schedule import stage_b_schedule
@@ -278,10 +282,10 @@ def _sample_qa(cursor, kind, cap, materialize):
             if materialize:
                 sample = pack_qa(row, tok, cfg, cap, cursor.multihop_index, sample_seed)
             elif row["supporting_indices"]:
-                _supporting_lengths(row, tok, cap)
+                supporting_lengths(row, tok, cap)
             else:
                 # 无支撑标注时，至少一个完整段落能否放入决定是否递延。
-                _select_qa_paragraphs(row, tok, cap, sample_seed + cursor.multihop_index)
+                select_qa_paragraphs(row, tok, cap, sample_seed + cursor.multihop_index)
             break
         except ContextBudgetError:
             if not defer:

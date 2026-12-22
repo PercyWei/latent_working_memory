@@ -91,6 +91,35 @@ def test_full_context_matches_independent_generation(setup):
     assert all(torch.equal(old, layer.keys) for old, layer in zip(original, prepared.state[0].layers))
 
 
+def test_full_context_skips_before_prefill_and_handles_mixed_batches(setup):
+    _, model, tokenizer, samples, device = setup
+    short, _, long = samples
+    window = len(encode_prompt(short, tokenizer, 2048, "locomo", True)) + short.max_new_tokens
+    adapter = FullContextLoCoMo(tokenizer, model, GenerationConfig(eos_token_id=1), window, device)
+    calls = []
+    handle = model.base_model.register_forward_pre_hook(lambda *_: calls.append(1))
+    results = {}
+
+    def commit(sample, answer, stats):
+        results[sample.id] = answer
+
+    try:
+        evaluate_conversations([long], adapter, 1, commit)
+        assert calls == []
+        assert results[long.id] == {
+            "prediction": None, "status": "skipped", "skip_reason": "model_window_exceeded",
+            "model_window": window, "prompt_tokens": window + 1 - long.max_new_tokens,
+            "max_new_tokens": long.max_new_tokens,
+        }
+        results.clear()
+        evaluate_conversations([short, long], adapter, 2, commit)
+        assert calls and results[short.id]["decode_batch_size"] == 1
+        assert results[short.id]["prompt_tokens"] + short.max_new_tokens == window
+        assert results[long.id]["status"] == "skipped"
+    finally:
+        handle.remove()
+
+
 def test_memory_reader_matches_full_reprefill(setup):
     folder, _, _, samples, device = setup
     model_config = ModelConfig(

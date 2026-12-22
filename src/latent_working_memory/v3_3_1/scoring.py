@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 import re
 import string
 
-from benchmarks.qasper.evaluate import summarize_scores as summarize_qasper
+from benchmarks.qasper.evaluate import answer_type_groups
 
 
 def _words(text):
@@ -115,10 +115,10 @@ def summarize_block_prefill(rows, judged=False):
                 for name, suffix in averages.items()
             }
             if f"{view}_answer_type" in group[0]:
-                scores[view]["by_answer_type"] = summarize_qasper([
+                scores[view]["by_answer_type"] = answer_type_groups([
                     {"score": row[f"{view}_f1"], "answer_type": row[f"{view}_answer_type"]}
                     for row in group
-                ])["groups"]
+                ])
         effects = {
             name: {f"{new}-{old}": scores[new][name] - scores[old][name] for new, old in _PREFILL_PAIRS}
             for name in metrics

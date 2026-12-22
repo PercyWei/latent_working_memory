@@ -8,9 +8,11 @@ from pathlib import Path
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer, judge_system_prompt
 from benchmarks.babilong.evaluate import summarize_scores as summarize_babilong
 from benchmarks.chat_api import resolve_credentials
+from benchmarks.documents import coverage, format_percent, mean_score
 from benchmarks.io import run_lock, write_json
 from benchmarks.judge_launch import add_judge_provider_argument
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY, load_judgments, score_pending
+from benchmarks.qasper.evaluate import answerability_groups
 
 
 GROUP_FIELDS = {
@@ -22,8 +24,6 @@ def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY, judge_prov
     """使用现有逐题产物评分，保留原有官方评分文件。"""
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be a positive integer")
-    if judge_provider is not None:
-        resolve_credentials(judge_provider)
     directory = Path(run_dir).expanduser().resolve()
     with run_lock(directory):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
@@ -74,41 +74,53 @@ def score_run(run_dir, resume=False, concurrency=DEFAULT_CONCURRENCY, judge_prov
             if json.loads(config_path.read_text(encoding="utf-8")) != config:
                 raise ValueError("saved judge settings, evaluated data or details differ")
             rows = load_judgments(details_path, question_ids)
-        else:
-            if details_path.exists() or summary_path.exists():
-                raise FileNotFoundError(f"existing judge results require {config_path}")
+        elif details_path.exists() or summary_path.exists():
+            raise FileNotFoundError(f"existing judge results require {config_path}")
+
+        skipped = {
+            i: {
+                "question_id": question_ids[i], "status": "skipped",
+                "skip_reason": row["skip_reason"], "correct": None,
+            }
+            for i, row in enumerate(details) if row.get("status") == "skipped"
+        }
+        if judge_provider is not None and len(rows.keys() | skipped.keys()) < total:
+            resolve_credentials(judge_provider)
+        if not config_path.exists():
             write_json(config_path, config)
 
         def judge_row(index):
             judgment = judge_answer(benchmark, details[index], system_prompt, provider=judge_provider)
-            return {"question_id": question_ids[index], "judge_provider": judge_provider or "default", **judgment}
+            return {
+                "question_id": question_ids[index], "judge_provider": judge_provider or "default",
+                **judgment,
+            }
 
-        score_pending(total, rows, details_path, benchmark, concurrency, judge_row)
+        score_pending(total, rows, details_path, benchmark, concurrency, judge_row, skipped)
+        scored_rows = [{**row, "score": rows[i]["correct"]} for i, row in enumerate(details)]
         if benchmark == "babilong":
-            scored_rows = [
-                {**details[i], "score": float(rows[i]["correct"])} for i in range(total)
-            ]
             scores = summarize_babilong(
                 scored_rows, tasks=summary["tasks"], lengths=summary["lengths"]
             )
             scores["metric"] = "judge_accuracy"
             del scores["missing_predictions"]
         else:
-            for index, group in enumerate(group_values):
-                groups[group].append(rows[index]["correct"])
+            for row, group in zip(scored_rows, group_values, strict=True):
+                groups[group].append(row)
             group_rows = [
-                {group_field: group, "samples": len(values),
-                 "score": sum(values) / len(values) if values else None}
+                {group_field: group, **coverage(values), "score": mean_score(values)}
                 for group, values in groups.items()
             ]
-            micro_score = sum(row["correct"] for row in rows.values()) / total
+            micro_score = mean_score(scored_rows)
             scores = {
                 "metric": "judge_accuracy", "score": micro_score,
-                "samples": total, "groups": group_rows,
+                **coverage(scored_rows), "groups": group_rows,
             }
-            if benchmark == "longbench_qa":
-                group_scores = [group["score"] for group in group_rows if group["samples"]]
-                scores.update(score=sum(group_scores) / len(group_scores), micro_score=micro_score,
+            if benchmark == "qasper":
+                scores["by_answerability"] = answerability_groups(scored_rows)
+            elif benchmark == "longbench_qa":
+                covered = [group for group in group_rows if group["answered_samples"]]
+                scores.update(score=mean_score(covered), micro_score=micro_score,
                               aggregation="macro_by_dataset")
         result = {**config, "metrics": scores}
         write_json(summary_path, result)
@@ -125,7 +137,8 @@ def main(argv=None):
     parser.add_argument("--resume", action="store_true", help="沿用本次裁判配置，只补评缺少判定的题目")
     args = parser.parse_args(argv)
     scores = score_run(args.run_dir, args.resume, args.concurrency, judge_provider=args.judge_provider)["metrics"]
-    print(f"Judge Accuracy {scores['score']:.2%} ({scores['samples']} questions)", flush=True)
+    print(f"Judge Accuracy {format_percent(scores['score'])} "
+          f"({scores['answered_samples']}/{scores['samples']} answered)", flush=True)
 
 
 if __name__ == "__main__":

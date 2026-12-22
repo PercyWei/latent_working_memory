@@ -12,7 +12,6 @@ import math
 
 EVALUATOR_REVISION = "49ee3192bd2f9176515444370348aa55db5348ce"
 DATASET_REVISION = "4996884deae51f5e5d23c88da9d857fc54e5fa15"
-DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
 LANGUAGES = ("English", "Chinese")
 DEFAULT_LANGUAGES = ("English",)
 TOKEN_LENGTHS = ("8k", "16k", "32k", "64k", "128k", "256k")

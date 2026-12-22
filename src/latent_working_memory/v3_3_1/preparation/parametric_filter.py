@@ -13,12 +13,12 @@ import torch
 import torch.distributed as dist
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
+from benchmarks.qa_extension import atomic_output, separate_output, write_row
 from latent_working_memory.devices import visible_devices
 from latent_working_memory.runtime import initialize_device
 
 from ..config import DEFAULT_MODEL_PATH
 from ..scoring import _words
-from .records import atomic_output, separate_output, write_row
 
 
 def parametric_prompt(question: str) -> str:

@@ -13,6 +13,26 @@ from benchmarks.longbench_qa.data import SUBSET_LABELS as LONGBENCH_QA_SUBSET_LA
 QASPER_ANSWER_TYPE_LABELS = {
     "extractive": "抽取", "abstractive": "自由文本", "boolean": "是非", "none": "不可回答",
 }
+QASPER_ANSWERABILITY_LABELS = {
+    "answerable": "一致可答", "unanswerable": "一致不可答", "mixed": "标注分歧",
+}
+
+
+def sample_counts(metrics):
+    counts = {"题数": metrics["samples"]}
+    if "coverage" in metrics:
+        counts.update({
+            "已答": metrics["answered_samples"], "跳过": metrics["skipped_samples"],
+            "覆盖率": metrics["coverage"],
+        })
+    return counts
+
+
+def show_skipped(row):
+    if row.get("status") != "skipped":
+        return False
+    st.caption(f"已跳过 · {row['skip_reason']}")
+    return True
 
 
 def file_signature(directories, filenames=("summary.json", "details.jsonl",
@@ -88,6 +108,9 @@ def judge_groups(judge):
         else:
             label = f"{group['hops']}-hop"
         yield label, group
+    if benchmark == "qasper":
+        for group in metrics.get("by_answerability", ()):
+            yield QASPER_ANSWERABILITY_LABELS[group["answerability"]], group
 
 
 def show_judge_statistics(runs):
@@ -96,17 +119,18 @@ def show_judge_statistics(runs):
         return
     rows = [
         {"运行": run["label"], "裁判": run["judge"]["summary"]["model"],
-         "评估范围": scope, "题数": group["samples"], "Judge Accuracy": group["score"]}
+         "评估范围": scope, **sample_counts(group), "Judge Accuracy": group["score"]}
         for run in completed
         for scope, group in judge_groups(run["judge"])
     ]
     st.subheader("Judge Accuracy 统计")
     st.dataframe(rows, hide_index=True, width="stretch", column_config={
         "Judge Accuracy": st.column_config.NumberColumn(format="percent", step=0.0001),
+        "覆盖率": st.column_config.NumberColumn(format="percent", step=0.0001),
     })
     benchmark = completed[0]["judge"]["summary"]["benchmark"]
     if benchmark == "qasper":
-        st.caption("答案类型沿用每题 F1 最高的人工标注。裁判独立比较全部人工参考答案。")
+        st.caption("答案类型沿用 F1 归类。可答性由全部人工标注决定。裁判独立比较全部参考答案。")
     elif benchmark == "longbench_qa":
         st.caption("总体 Judge Accuracy 为各子集准确率的宏平均（等权平均）。")
 
@@ -115,6 +139,8 @@ def show_judge_answer(judge, question_id):
     if judge is None:
         return
     verdict = judge["records"][question_id]
+    if show_skipped(verdict):
+        return
     label = ":green[正确]" if verdict["correct"] else ":red[错误]"
     st.markdown(f"裁判判定 {label} · {judge['summary']['model']}")
     st.code(verdict["reason"], language=None, wrap_lines=True)

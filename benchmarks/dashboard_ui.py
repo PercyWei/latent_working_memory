@@ -106,6 +106,8 @@ def matches_scores(scores, choice):
     """F1 比较原始得分，判定筛选比较各运行的正误。"""
     if choice == "全部":
         return True
+    if None in scores:
+        return False
     if choice in ("存在差异", "存在分歧", "裁判分歧"):
         return len(set(scores)) > 1
     if choice == "非满分":

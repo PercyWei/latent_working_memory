@@ -19,16 +19,19 @@ from benchmarks.chat_api import resolve_credentials
 from benchmarks.judge_launch import add_judge_arguments
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY
 from benchmarks.musique.data import SPLIT_FILES, official_context
-from benchmarks.qasper.evaluate import summarize_scores as summarize_qasper
+from benchmarks.qa_extension import (
+    ContextBudgetError, atomic_output, extract_native_qa, read_qa_rows, write_row,
+)
+from benchmarks.qa_extension.pool import DISPERSION_RATIO, MAX_CONTEXT_TOKENS
+from benchmarks.qasper.evaluate import answer_type_groups
 from benchmarks.scoring import score_locomo
 from benchmarks.vendor.qasper import score_answer as score_qasper
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..chunking import chunk_text, honest_ecr
-from ..preparation.qa_pool import _native
-from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
+from ..preparation.records import batches, prefetch
 from ..scoring import score_answer, summarize_qa_groups
-from ..training.samples import ContextBudgetError, chat_prompt, pack_qa, qa_context_chunks, qa_sample_from_chunks
+from ..training.samples import pack_qa, qa_sample_from_chunks
 from ._common import (
     add_common_arguments,
     base_summary,
@@ -44,9 +47,6 @@ from .judge import VIEW_ORDER, score_qa_run
 from .qa_documents import DOCUMENT_FILES, document_batches
 
 
-MAX_CONTEXT_TOKENS = 32768
-FULL_CONTEXT_CHUNK_TOKENS = 512
-DISPERSION_RATIO = 0.9
 _ADAPTIVE_STAGES = ("stage_b", "stage_c")
 _VIEW_LABELS = {
     "zero_expand": "零展开",
@@ -79,7 +79,7 @@ def _normalize_qa_row(row):
     if row.get("answerable") is False:
         raise ValueError(f"{row.get('id', '<unknown>')}: unanswerable MuSiQue question")
     context = official_context(paragraphs)
-    _, supports, hops, _ = _native(row, "musique")
+    _, supports, hops, _ = extract_native_qa(row, "musique")
     return {
         "id": str(row["id"]),
         "source": str(row.get("source") or "musique"),
@@ -90,19 +90,6 @@ def _normalize_qa_row(row):
         "supporting_indices": supports,
         "hop_order": hops,
     }
-
-
-def extended_context_qa_ids(row, tokenizer, index, seed=42):
-    """扩长版按原始零基行号排段，返回系统提示与全文前缀、问题后缀。"""
-    chunks, _ = qa_context_chunks(
-        row, tokenizer, MAX_CONTEXT_TOKENS, seed + index, DISPERSION_RATIO,
-        max_chunk_tokens=FULL_CONTEXT_CHUNK_TOKENS,
-    )
-    prompt = chat_prompt(tokenizer, row["question"])
-    prefix = prompt["system_ids"]
-    for chunk in chunks:
-        prefix.extend(chunk.token_ids)
-    return prefix, prompt["question_ids"]
 
 
 def _score_prediction(tokenizer, references, generated, logps, margins, eos_ids, prefix, source="musique", category=None):
@@ -308,10 +295,10 @@ def _summarize_qa(rows, config, views, ignore_rounds=None):
             if metric != "em" or (eligible and key in eligible[0]):
                 summary[key] = mean(eligible, key)
         if eligible and f"{view}_answer_type" in eligible[0]:
-            summary[f"{view}_by_answer_type"] = summarize_qasper([
+            summary[f"{view}_by_answer_type"] = answer_type_groups([
                 {"score": row[f"{view}_f1"], "answer_type": row[f"{view}_answer_type"]}
                 for row in eligible
-            ])["groups"]
+            ])
         if f"{view}_expansions" not in rows[0]:
             continue
         for metric in ("evidence_recall", "evidence_precision", "all_evidence_recall"):
@@ -341,7 +328,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         )
 
     if args.benchmark == "musique":
-        rows = islice(read_rows(data_path), args.max_samples)
+        rows = islice(read_qa_rows(data_path), args.max_samples)
         first_row = next(rows, None)
         if first_row is None:
             raise ValueError(f"no QA samples in {data_path}")
@@ -401,7 +388,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     if rank != 0:
         return
 
-    results = sorted(chain.from_iterable(map(read_rows, parts)), key=lambda row: row["index"])
+    results = sorted(chain.from_iterable(map(read_qa_rows, parts)), key=lambda row: row["index"])
     if not results or any(row["index"] != i for i, row in enumerate(results)):
         raise ValueError("QA results must cover consecutive input indices")
     summary = base_summary(task, output_id, checkpoint, step, config, model, {

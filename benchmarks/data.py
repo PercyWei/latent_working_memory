@@ -6,11 +6,11 @@ from pathlib import Path
 import re
 
 from benchmarks.longmemeval.data import LONGMEMEVAL_FILES, load_longmemeval
+from latent_working_memory.benchmark_defaults import DEFAULT_RULER_LENGTHS
 
 
 RULER_COMMIT = "c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a"
 LOCOMO_COMMIT = "3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376"
-DEFAULT_RULER_LENGTHS = (8192, 16384, 32768)
 RULER_TASKS = (
     "niah_single_1",
     "niah_single_2",

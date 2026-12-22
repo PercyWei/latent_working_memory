@@ -5,7 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 
-from benchmarks.documents import QuestionInput, evaluate_documents
+from benchmarks.documents import QuestionInput, answer_fields, evaluate_documents
 from benchmarks.io import write_json
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.longbench import score_answer
@@ -52,13 +52,15 @@ def main():
 
     def commit(sample, answer, statistics):
         prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{sample.id}: adapter must return a string prediction")
-        prediction = prediction.strip()
         item, path = pending.pop(sample.id)
-        score = score_answer(prediction, item.references)
+        score = None
+        if prediction is not None:
+            prediction = prediction.strip()
+            score = score_answer(prediction, item.references)
         write_json(path, {
+            **answer_fields(answer, statistics),
             "question_id": item.id, "source_id": item.source_id, "dataset": item.dataset,
+            "document_id": item.document_id, "context_chars": item.context_chars,
             "task_type": item.task_type, "question": item.question,
             "predicted_answer": prediction, "references": list(item.references),
             "length": item.length, "score": score,

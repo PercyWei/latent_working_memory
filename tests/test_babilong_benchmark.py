@@ -109,6 +109,13 @@ def test_invalid_data(tmp_path, records, message):
         load_babilong(tmp_path, ["qa1"], ["0k"])
 
 
+def _fully_covered(count):
+    return {
+        "samples": count, "answered_samples": count, "skipped_samples": 0,
+        "coverage": 1 if count else None,
+    }
+
+
 def test_macro_micro_and_empty_cells():
     with pytest.raises(ValueError, match="empty"):
         summarize_scores([])
@@ -123,7 +130,7 @@ def test_macro_micro_and_empty_cells():
     assert result["samples"] == 4 and result["missing_predictions"] == 0
     assert result["score"] == 1 / 3 and result["micro_score"] == 1 / 2
     assert result["groups"] == [
-        {"task": task, "length": length, "samples": count, "score": score}
+        {"task": task, "length": length, **_fully_covered(count), "score": score}
         for (task, length), (count, score) in zip(
             [(t, length) for t in DEFAULT_TASKS for length in DEFAULT_LENGTHS],
             [(2, 1), (1, 0), (0, None), (1, 0)] + [(0, None)] * 5,
@@ -131,14 +138,14 @@ def test_macro_micro_and_empty_cells():
         )
     ]
     assert result["by_task"] == [
-        {"task": "qa1", "samples": 3, "score": 0.5, "micro_score": 2 / 3},
-        {"task": "qa2", "samples": 1, "score": 0.0, "micro_score": 0.0},
-        {"task": "qa3", "samples": 0, "score": None, "micro_score": None},
+        {"task": "qa1", **_fully_covered(3), "score": 0.5, "micro_score": 2 / 3},
+        {"task": "qa2", **_fully_covered(1), "score": 0.0, "micro_score": 0.0},
+        {"task": "qa3", **_fully_covered(0), "score": None, "micro_score": None},
     ]
     assert result["by_length"] == [
-        {"length": "0k", "samples": 3, "score": 0.5, "micro_score": 2 / 3},
-        {"length": "8k", "samples": 1, "score": 0.0, "micro_score": 0.0},
-        {"length": "16k", "samples": 0, "score": None, "micro_score": None},
+        {"length": "0k", **_fully_covered(3), "score": 0.5, "micro_score": 2 / 3},
+        {"length": "8k", **_fully_covered(1), "score": 0.0, "micro_score": 0.0},
+        {"length": "16k", **_fully_covered(0), "score": None, "micro_score": None},
     ]
 
 
@@ -336,20 +343,20 @@ def test_judge_score_macro_micro_and_resume(tmp_path, monkeypatch):
     judge = json.loads((tmp_path / "judge_summary.json").read_text())
     assert judge["metrics"] == {
         "metric": "judge_accuracy", "aggregation": "macro_by_task_length",
-        "score": 1 / 3, "micro_score": 1 / 2, "samples": 4,
+        "score": 1 / 3, "micro_score": 1 / 2, **_fully_covered(4),
         "groups": [
-            {"task": "qa1", "length": "0k", "samples": 2, "score": 1.0},
-            {"task": "qa1", "length": "8k", "samples": 1, "score": 0.0},
-            {"task": "qa8", "length": "0k", "samples": 0, "score": None},
-            {"task": "qa8", "length": "8k", "samples": 1, "score": 0.0},
+            {"task": "qa1", "length": "0k", **_fully_covered(2), "score": 1.0},
+            {"task": "qa1", "length": "8k", **_fully_covered(1), "score": 0.0},
+            {"task": "qa8", "length": "0k", **_fully_covered(0), "score": None},
+            {"task": "qa8", "length": "8k", **_fully_covered(1), "score": 0.0},
         ],
         "by_task": [
-            {"task": "qa1", "samples": 3, "score": 0.5, "micro_score": 2 / 3},
-            {"task": "qa8", "samples": 1, "score": 0.0, "micro_score": 0.0},
+            {"task": "qa1", **_fully_covered(3), "score": 0.5, "micro_score": 2 / 3},
+            {"task": "qa8", **_fully_covered(1), "score": 0.0, "micro_score": 0.0},
         ],
         "by_length": [
-            {"length": "0k", "samples": 2, "score": 1.0, "micro_score": 1.0},
-            {"length": "8k", "samples": 2, "score": 0.0, "micro_score": 0.0},
+            {"length": "0k", **_fully_covered(2), "score": 1.0, "micro_score": 1.0},
+            {"length": "8k", **_fully_covered(2), "score": 0.0, "micro_score": 0.0},
         ],
     }
     assert [label for label, _ in judge_groups({"summary": judge})] == [

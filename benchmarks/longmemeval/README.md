@@ -2,7 +2,7 @@
 
 创建时间：20261126 10:49:01 Asia/Shanghai
 
-最后修订时间：20261221 14:48:56 Asia/Shanghai
+最后修订时间：20261222 20:12:10 Asia/Shanghai
 
 本目录维护 LongMemEval 的数据读取、按题生成、问答评分和结果格式。[官方仓库](https://github.com/xiaowu0162/LongMemEval) · [清洗版数据](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/tree/98d7416c24c778c2fee6e6f3006e7a073259d48f)
 
@@ -17,7 +17,7 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 
 - **输入范围**：每题使用所选设置的完整会话历史、问题和提问日期。参考答案、题型、问题 ID 和证据标注不进入模型输入。
 - **答案生成**：同一完整历史的题目分在同一卡，历史只准备一次。按组取题，不足一批时加入其他历史；新历史一起准备，各题独立贪心解码，每题默认最多生成 128 个新 token。S 和 Oracle 使用相同的模型及生成设置。
-- **评分与续评**：回答齐全后，裁判逐题判定正误。续评沿用原数据和配置，补齐缺失的回答与判定。
+- **评分与续评**：生成完成后，裁判仅对已回答的题目判定正误。续评沿用原数据和配置，补齐缺失的回答与判定。
 
 ## 公共接口
 
@@ -33,6 +33,14 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 
 `format_history(item)` 以 `Session date: <日期>` 开始每场会话，按原始轮次逐行写入 `user: <正文>` 或 `assistant: <正文>`。`format_question(item)` 依次写入 `Question date:` 和 `Question:`。两部分的顺序固定为历史在前、提问在后。
 
+### 证据诊断
+
+常规入口 `load_longmemeval(benchmark, data_dir)` 返回不含证据字段的样本。离线分析可显式调用 `load_longmemeval_with_evidence(benchmark, data_dir)`，逐题取得 `(sample, evidence)`。区间均以 `format_history(sample.input)` 的字符为单位，可直接用 `history[start:end]` 切片，按日期稳定排序，不含相邻记录间的分隔符。
+
+- `evidence.sessions` 逐场提供 `session_id`、`date`、`char_span`、`is_answer_session`。`answer_session_spans` 根据 `answer_session_ids` 选取整场会话，包含日期标题。
+- `answer_turn_spans` 只覆盖 `has_answer is True` 的轮次，包含角色前缀和完整正文。`has_answer_session_ids` 按历史顺序记录含这些轮次的会话 ID。非拒答题中有 32 题的两种标注指向不同会话，计算会话召回与轮次命中时须分开使用。
+- `load_s_evidence_only(data_dir)` 仅从 S 文件选取 `answer_session_ids` 指向的会话，保留 S 的问题、提问日期及答案。该诊断与官方 Oracle 分开报告。
+
 ### 生成与调度
 
 | 接口 | 约定 |
@@ -43,7 +51,7 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 | `run_generation(...)` | 按原始题序汇总回答并返回 `predictions.jsonl` 的路径 |
 | `run_evaluation(...)` | 按完整历史分配生成任务，在全部回答保存后启动公共评分，输出总体准确率 |
 
-`add_evaluation_arguments(parser, output_root, checkpoint_layout=False)` 定义公共参数。按模型或 checkpoint 组织结果的方法传入 `checkpoint_layout=True`，并向 `run_evaluation` 传入 `checkpoint_name` 和评估设置前缀 `output_name`。Full-context 使用模型目录名作为 `checkpoint_name`，`output_name=""` 时默认结果目录名仅含所选 split。分词、模型窗口检查和生成由适配器负责；输入超出窗口时应报告错误。[生成接口](generate.py) · [调度入口](evaluate.py)
+`add_evaluation_arguments(parser, output_root, checkpoint_layout=False)` 定义公共参数。按模型或 checkpoint 组织结果的方法传入 `checkpoint_layout=True`，并向 `run_evaluation` 传入 `checkpoint_name` 和评估设置前缀 `output_name`。Full-context 使用模型目录名作为 `checkpoint_name`，`output_name=""` 时默认结果目录名仅含所选 split。分词、模型窗口检查和生成由适配器负责。超窗时可自行压缩、检索、截断后作答，或回调 `complete(question, skipped_answer(reason, **extra))` 跳过该题。[生成接口](generate.py) · [调度入口](evaluate.py)
 
 | 参数 | 含义与默认值 |
 |---|---|
@@ -57,9 +65,9 @@ S 和 Oracle 使用相同的 500 道题，各自保存预测和分数，通过�
 
 ## 问答评分
 
-- **裁判输入**：项目使用 `gpt-6-luna`。按题型选用官方提示词，将问题、参考答案和模型回答放入一条 user 消息。偏好题的参考答案是评分标准；问题 ID 含 `_abs` 时优先使用不可回答题的提示词。[官方判题脚本](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py)
+- **裁判输入**采用[项目指定的模型](../../src/latent_working_memory/benchmark_defaults.py)。按题型选用官方提示词，将问题、参考答案和模型回答放入一条 user 消息。偏好题的参考答案是评分标准；问题 ID 含 `_abs` 时优先使用不可回答题的提示词。[官方判题脚本](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py)
 - **判定规则**：`judge_answer(sample, hypothesis)` 使用 `reasoning_effort=none`、`temperature=0` 和 `max_completion_tokens=10` 请求裁判。按官方规则，裁判回复转为小写后包含 `yes` 即判为正确。[裁判实现](judge.py)
-- **独立评分**：`uv run -m benchmarks.longmemeval.score --run-dir <设置目录>` 读取该目录的 `evaluation_config.json` 和完整的 `predictions.jsonl`。`--benchmark-data` 可指定同一份数据的本地目录。`--resume` 在核对数据、预测和裁判配置一致后，只补评尚未保存判定的题目。[评分入口](score.py)
+- **独立评分**：`uv run -m benchmarks.longmemeval.score --run-dir <设置目录>` 读取该目录的 `evaluation_config.json`、`predictions.jsonl` 和 `generation_stats.jsonl`。`--benchmark-data` 可指定同一份数据的本地目录。`--resume` 在核对数据、预测、生成统计和裁判配置一致后，只补评尚未保存判定的题目。[评分入口](score.py)
 
 完整评估和独立评分默认使用 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。加 `--judge-provider official` 可选用 `_OFFICIAL` 这组配置。切换渠道续评时同时加 `--resume`。[裁判 API 渠道](../README.md#裁判-api-渠道)
 
@@ -71,19 +79,25 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 |---|---|
 | `evaluation_config.json` | 方法、适配器、推理配置、设置名，以及数据目录、文件名、来源版本、题数和内容指纹 |
 | `progress/` | 多卡调度按题保存已生成的回答，汇总后保留各卡日志 |
-| `predictions.jsonl` | 按原始题序保存预测，每行包含 `question_id` 和 `hypothesis` |
+| `predictions.jsonl` | 按原始题序保存预测，每行包含 `question_id` 和 `hypothesis`，跳过时用空串占位 |
+| `generation_stats.jsonl` | 按相同题序保存题号、方法返回的附加字段、正文统计 `context` 和显式跳过标记及原因 |
 | `scoring_config.json` | 裁判模型与请求参数、官方评分代码版本、设置名、数据与预测指纹 |
-| `details.jsonl` | 每次判题成功后保存。每行包含预测、参考答案、题面元数据、`judge_provider` 和 `autoeval_label`（裁判 `model` 和布尔判定 `label`） |
+| `details.jsonl` | 按题合并预测、生成统计、正文 ID、参考答案、题面元数据、`judge_provider` 和 `autoeval_label`（裁判 `model` 和布尔判定 `label`）。跳过时 `hypothesis` 和 `autoeval_label` 均为 `null`，不调用裁判 |
 | `summary.json` | 全部题目评分完成后的评估配置、裁判配置和汇总指标 `metrics` |
 
 `summarize_scores(records)` 汇总逐题判定，准确率按 0–1 保存。[官方指标汇总](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/print_qa_metrics.py)
 
 | `metrics` 字段 | 统计口径 |
 |---|---|
-| `score` | 全部 500 道题中判为正确的比例，每题权重相同 |
+| `score` | 已回答题中判为正确的比例，零回答时为 `null` |
+| `samples`、`answered_samples`、`skipped_samples`、`coverage` | 总题数、已回答题数、跳过题数、已回答题占比 |
 | `groups` | 六个 `question_type` 各自的题数与准确率 |
-| `task_averaged_accuracy` | 六个题型准确率的算术平均，每类权重相同 |
+| `task_averaged_accuracy` | 六个题型准确率的算术平均，每类权重相同。有题型无人作答时为 `null` |
 | `abstention` | 30 道不可回答题（Abstention）的题数与准确率。它们是历史证据不足的跨题型子集，仍计入所属题型和总体分数 |
+
+各分组保留总题数，准确率只统计已回答题。已作答的空串仍需裁判判定。
+
+`run_evaluation` 和 `score_run` 可传入 `summarize_method(rows, contexts)`，收到原题序的全部评分记录及按完整历史的 `document_id` 去重的统计。非空返回值写入 `summary.json` 的 `method_metrics`。
 
 ## 结果展示
 
@@ -106,7 +120,7 @@ bash benchmarks/longmemeval/scripts/dashboard.sh --run-file configs/reproduction
 侧边栏默认全选，各模块加边框分组显示。加载两种设置时可分别勾选 S 和 Oracle。可按方法批量选择配置，多配置方法默认折叠子项，也可按需展开单独勾选。同一配置在两种设置下共用一个勾选项和一种颜色。切换「看板视图」可查看同一批已选结果。
 
 - **总览与准确率对比**分别展示 S 和 Oracle 的总体、六类题型和不可回答题准确率。悬停图例可高亮对应序列，单击可切换显隐。统计表另列题型宏平均、题数和裁判信息，可展开「运行配置」查看详情。
-- 同时选中两种设置时，若同一配置有两份结果，总览会展示逐指标的 **S − Oracle** 准确率差值。配对表按 `question_id` 统计同对、仅 Oracle 对、仅 S 对和同错的题数。配对要求方法、checkpoint／模型、评估参数和裁判模型一致，重复运行按各设置内的顺序一一对应。
+- 同时选中两种设置时，若同一配置有两份结果，总览会展示逐指标的 **S − Oracle** 准确率差值。配对表仅对双方均作答的题目按 `question_id` 统计同对、仅 Oracle 对、仅 S 对和同错的题数。配对要求方法、checkpoint／模型、评估参数和裁判模型一致，重复运行按各设置内的顺序一一对应。
 - **逐题回答对照**可按题型、可答性和判定筛选，也可搜索题号或问题关键词。多份结果可筛出判定存在分歧、全部错误或全部正确的题目，单份结果可按正误筛选。选题后可对照参考答案、各运行回答、判定和提问日期。
 
 ### 方法看板接入

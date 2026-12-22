@@ -5,7 +5,14 @@ import json
 import streamlit as st
 
 from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart, show_score_panels
-from benchmarks.dashboard_data import load_details, load_judge_results, show_judge_answer, show_judge_statistics
+from benchmarks.dashboard_data import (
+    load_details,
+    load_judge_results,
+    sample_counts,
+    show_judge_answer,
+    show_judge_statistics,
+    show_skipped,
+)
 from benchmarks.dashboard_ui import (
     legend_groups_from_runs,
     matches_scores,
@@ -22,7 +29,7 @@ from latent_working_memory.dashboard_charts import dashboard_section
 
 TASK_LABELS = {
     **{f"musique/{split}": f"MuSiQue · {split}" for split in SPLIT_FILES},
-    "musique/dev/v331-ext": "MuSiQue · dev 扩长版",
+    "musique/dev/ext": "MuSiQue · dev 扩长版",
 }
 METRICS = {"Answer F1": "score", "Answer EM": "exact_match"}
 
@@ -90,14 +97,15 @@ def show_scores(runs):
         summary = run["summary"]
         metrics = summary["metrics"]
         entry = {**run_columns(run), "划分": summary["split"]}
-        totals.append({**entry, "题数": metrics["samples"],
+        totals.append({**entry, **sample_counts(metrics),
                        "Answer F1": metrics["score"], "Answer EM": metrics["exact_match"]})
-        groups.extend({**entry, "推理跳数": item["hops"], "题数": item["samples"],
+        groups.extend({**entry, "推理跳数": item["hops"], **sample_counts(item),
                        "Answer F1": item["score"], "Answer EM": item["exact_match"]}
                       for item in metrics["groups"])
     for title, rows in (("总体表现", totals), ("分推理跳数表现", groups)):
         st.subheader(title)
-        st.dataframe(rows, hide_index=True, width="stretch", column_config=percent_columns(METRICS))
+        st.dataframe(rows, hide_index=True, width="stretch",
+                     column_config=percent_columns(["覆盖率", *METRICS]))
     show_judge_statistics(runs)
 
 
@@ -105,20 +113,24 @@ def _show_paired_deltas(paired_configs):
     chart, rows = [], []
     for cfg in paired_configs:
         dev = cfg["runs"]["musique/dev"]["summary"]["metrics"]
-        extended = cfg["runs"]["musique/dev/v331-ext"]["summary"]["metrics"]
+        extended = cfg["runs"]["musique/dev/ext"]["summary"]["metrics"]
         row = {"运行": cfg["label"]}
         for metric, field in METRICS.items():
+            row.update({f"dev {metric}": dev[field], f"dev-ext {metric}": extended[field],
+                        f"Δ{metric}": None})
+            if extended[field] is None or dev[field] is None:
+                continue
             delta = extended[field] - dev[field]
             chart.append({
                 "运行": cfg["label"], "checkpoint / 模型": cfg["checkpoint"], "指标": metric,
                 "差值": delta, "dev": dev[field], "dev-ext": extended[field],
             })
-            row.update({f"dev {metric}": dev[field], f"dev-ext {metric}": extended[field], f"Δ{metric}": delta})
+            row[f"Δ{metric}"] = delta
         rows.append(row)
 
     with dashboard_section(
         "同配置 dev-ext − dev 差值",
-        caption="仅统计同时完成两个设置的已选配置，差值为扩长版减原版的总体得分。",
+        caption="扩长版与原版各自在已答题上计算总体得分，再用扩长版减原版。",
     ):
         render_grouped_bar_chart(
             chart, {cfg["label"]: cfg["color"] for cfg in paired_configs},
@@ -169,6 +181,8 @@ def show_answers(runs):
 
     def render_body(run):
         answer = run["records"][qid]
+        if show_skipped(answer):
+            return
         st.caption(f"Answer F1 {answer['score']:.2%} · Answer EM {answer['exact_match']:.2%}")
         st.code(answer["predicted_answer"], language=None, wrap_lines=True)
         show_judge_answer(run.get("judge"), qid)

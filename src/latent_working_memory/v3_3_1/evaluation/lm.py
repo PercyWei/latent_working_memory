@@ -11,9 +11,10 @@ import time
 import torch
 import torch.distributed as dist
 
+from benchmarks.qa_extension import atomic_output, read_qa_rows, write_row
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..preparation.records import atomic_output, batches, prefetch, read_rows, write_row
+from ..preparation.records import batches, prefetch
 from ..training.samples import lm_chunks
 from ._common import (
     add_common_arguments,
@@ -94,7 +95,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     if rank == 0:
         print(f"[eval-lm] start checkpoint={checkpoint} data={data_path} ranks={world} -> {output}", flush=True)
 
-    rows = list(islice(read_rows(data_path, split=args.split), args.max_samples))
+    rows = list(islice(read_qa_rows(data_path, split=args.split), args.max_samples))
     if not rows:
         raise ValueError(f"no LM samples in {data_path}")
     gen_indices = _generation_indices(rows, args.num_ae_gen)

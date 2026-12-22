@@ -7,7 +7,9 @@ import time
 
 import pyarrow.parquet as pq
 
-from .records import atomic_output, read_rows, sample_rows, separate_output, write_row
+from benchmarks.qa_extension import (
+    atomic_output, read_qa_rows, sample_rows, separate_output, write_row,
+)
 
 
 _OUTPUT_ROOT = Path("data/v3-3-1")
@@ -92,7 +94,7 @@ def prepare_instruct(pwc_path, train_output, dev_output, dev_size=200, max_chars
         raise ValueError("max_chars must be positive")
 
     rows, seen = [], set()
-    for i, row in enumerate(read_rows(pwc_path)):
+    for i, row in enumerate(read_qa_rows(pwc_path)):
         context = (row.get("input") or "").strip()
         prompt = (row.get("prompt") or "").strip()
         answer = (row.get("answer") or "").strip()
@@ -126,7 +128,7 @@ def _split_rows(input_path, train_output, dev_output, key, dev_keys):
     separate_output(dev_output, [input_path, train_output])
     train_rows = dev_rows = 0
     with atomic_output(train_output) as train, atomic_output(dev_output) as dev:
-        for row in read_rows(input_path, split="train"):
+        for row in read_qa_rows(input_path, split="train"):
             if key(row) in dev_keys:
                 write_row(dev, dict(row, split="dev"))
                 dev_rows += 1
@@ -137,7 +139,7 @@ def _split_rows(input_path, train_output, dev_output, key, dev_keys):
 
 
 def _keys(input_path, key):
-    return list(dict.fromkeys(key(row) for row in read_rows(input_path, split="train")))
+    return list(dict.fromkeys(key(row) for row in read_qa_rows(input_path, split="train")))
 
 
 def _lm_key(row):

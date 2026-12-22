@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from benchmarks.documents import add_method_metrics
 from benchmarks.io import write_json as write_json
 from benchmarks.scoring import summarize_scores
 
@@ -33,19 +34,11 @@ def read_progress(directory, samples, repair=False):
 
 def summarize(plan, records, summarize_method=None):
     """方法回调接收全部逐题记录及按对话去重的统计，返回额外指标。"""
-    contexts = {}
-    for row in records:
-        cid = row["metadata"]["conversation_id"]
-        stats = row.get("context", {})
-        if contexts.setdefault(cid, stats) != stats:
-            raise ValueError(f"inconsistent conversation statistics: {cid}")
     summary = {**plan, "metrics": summarize_scores("locomo", records)}
+    ids = (row["metadata"]["conversation_id"] for row in records)
+    contexts = add_method_metrics(summary, records, ids, summarize_method)
     if any(contexts.values()):
         summary["conversations"] = contexts
-    if summarize_method is not None:
-        metrics = summarize_method(records, contexts)
-        if metrics:
-            summary["method_metrics"] = metrics
     return summary
 
 

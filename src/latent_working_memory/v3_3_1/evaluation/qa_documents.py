@@ -7,12 +7,14 @@ from pathlib import Path
 
 from benchmarks.data import load_locomo, locomo_history, locomo_question_prompt
 from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.qasper.data import QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, iter_qasper_papers
+from benchmarks.qa_extension import ContextBudgetError
+from benchmarks.qasper.data import (
+    QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, answerability_group, iter_qasper_papers,
+)
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_input_format
 
 from ..chunking import chunk_text
 from ..preparation.records import batches
-from ..training.samples import ContextBudgetError
 
 
 DOCUMENT_FILES = {
@@ -50,10 +52,7 @@ def _qasper_rows(path):
                 if locations and all(locations):
                     alternatives.append(locations)
             # 固定分组独立于预测，官方匹配到的答案类型另按模式记录。
-            unavailable = sum(ref["type"] == "none" for ref in question.references)
-            group = "answerable" if not unavailable else (
-                "unanswerable" if unavailable == len(question.references) else "mixed"
-            )
+            group = answerability_group(question.references)
             yield {
                 "id": question.id, "source": "qasper", "document_id": paper.id,
                 "question": question.question, "group": group, "references": question.references,

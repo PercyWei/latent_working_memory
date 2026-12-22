@@ -5,7 +5,10 @@ from pathlib import Path
 import subprocess
 
 from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.generation import (
+    GENERATION_STATS, load_scored_summary, read_generation, write_generation,
+)
+from benchmarks.io import run_lock, write_json
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
 from benchmarks.progress import QuestionTimer
@@ -17,7 +20,7 @@ from benchmarks.vendor.longbench_pro import (
 from .data import (
     DEFAULT_MAX_NEW_TOKENS, QUESTION_SEPARATOR, SYSTEM_PROMPT, load_longbench_pro,
     longbench_pro_data_identity, normalize_contextual_requirements, normalize_languages,
-    normalize_primary_tasks, normalize_token_lengths, validate_prediction,
+    normalize_primary_tasks, normalize_token_lengths,
 )
 from .embedding import require_embedding_model_path, resolve_default_embedding_model_path
 
@@ -73,12 +76,8 @@ def generate_predictions(directory, samples, devices, batch_size, lock):
     shards = shard_groups(groups, len(devices))
     run_workers("benchmarks.longbench_pro.worker", directory, devices, shards, batch_size, lock,
                 report_progress)
-    rows = []
-    for sample, path in zip(samples, paths, strict=True):
-        row = json.loads(path.read_text(encoding="utf-8"))
-        validate_prediction(row, sample.id, path)
-        rows.append(row)
-    write_jsonl(directory / "predictions.jsonl", rows)
+    rows = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    write_generation(directory, samples, rows, "prediction")
     if pending:
         report_progress(len(rows))
     _clear_progress(progress)
@@ -103,7 +102,9 @@ def launch_scoring(
     subprocess.run(command, cwd=ROOT, check=True)
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
+def run_evaluation(
+    args, method, settings, load_adapter, output_name, checkpoint_name=None, summarize_method=None,
+):
     devices = resolve_generation_devices(args)
     selection = (
         normalize_languages(args.languages), normalize_token_lengths(args.token_lengths),
@@ -111,13 +112,17 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
         normalize_primary_tasks(args.primary_tasks),
     )
     samples = load_longbench_pro(args.benchmark_data, *selection)
+    directory = evaluation_directory(args, "longbench_pro", output_name, checkpoint_name)
+    predictions = directory / "predictions.jsonl"
     if not args.skip_scoring:
         if args.embedding_batch_size < 1:
             raise ValueError("--embedding-batch-size must be positive")
-        if any(TASK_METRIC_CONFIG[s.secondary_task] == "Summary" for s in samples):
+        # 已完成生成时，独立评分器只为实际作答的摘要题加载嵌入模型。
+        if not predictions.exists() and any(
+            TASK_METRIC_CONFIG[s.secondary_task] == "Summary" for s in samples
+        ):
             require_embedding_model_path(args.embedding_model_path)
 
-    directory = evaluation_directory(args, "longbench_pro", output_name, checkpoint_name)
     data = longbench_pro_data_identity(samples, args.benchmark_data, *selection)
     config = {
         "benchmark": "longbench_pro", "split": "test", "subset_scope": data["subset_scope"],
@@ -127,12 +132,12 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
             "decoding": "greedy", "max_new_tokens": args.max_new_tokens,
         },
         "adapter": {"module": load_adapter.__module__, "factory": load_adapter.__name__},
+        "generation_stats": GENERATION_STATS,
         "data": data, "scoring": {"metric": "official_score", "source_commit": EVALUATOR_REVISION},
     }
     if not args.resume:
         directory.mkdir(parents=True, exist_ok=False)
     config_path = directory / "evaluation_config.json"
-    predictions = directory / "predictions.jsonl"
     with run_lock(directory) as lock:
         if args.resume:
             if json.loads(config_path.read_text(encoding="utf-8")) != config:
@@ -141,6 +146,7 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
             write_json(config_path, config)
         if predictions.exists():
             # 上次可能在原子合并完成后、清理逐题文件前中断。
+            read_generation(directory, samples, "prediction", config)
             _clear_progress(directory / "progress")
         else:
             generate_predictions(directory, samples, devices, args.batch_size_per_gpu, lock)
@@ -149,4 +155,5 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
         return {**config, "predictions": str(predictions)}
     launch_scoring(directory, args.resume, args.embedding_model_path, args.embedding_batch_size,
                    args.benchmark_data)
-    return json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    with run_lock(directory):
+        return load_scored_summary(directory, summarize_method)

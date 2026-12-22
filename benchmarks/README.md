@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261222 17:23:36 Asia/Shanghai
+最后修订时间：20261222 20:58:26 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue、LongBench-QA、BABILong 和 LongBench Pro 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -27,7 +27,7 @@
 |---|---|---|
 | RULER v1 | 4 大类、13 项任务：检索（NIAH，8 项）、多跳追踪（VT，1 项）、聚合（CWE/FWE，2 项）、问答（QA，2 项） | **[子串匹配分数](https://github.com/NVIDIA/RULER/blob/c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a/scripts/eval/synthetic/constants.py)**：忽略大小写；QA 命中任一参考答案计 1，否则计 0；其余任务计算命中的目标答案数占目标答案总数的比例。 |
 | LoCoMo | 5 类题型：多跳、时间推理、开放域知识、单跳、对抗 | **[答案 F1](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/task_eval/evaluation.py)**：归一化及词干化后计算词级 F1；多跳题对每个参考子答案取最佳匹配 F1，再求平均。<br>**对抗题判分**：回答包含 `no information available` 或 `not mentioned` 计 1，否则计 0（忽略大小写）。 |
-| LongMemEval | 6 类题型：单会话用户信息、单会话用户偏好、单会话助手信息、多会话、时间推理、知识更新；另以 `_abs` 标记拒答题 | **[正确性判定](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py)**：本项目使用 `gpt-6-luna`，按官方题型规则，根据问题与参考答案判断回答；正确计 1，否则计 0。 |
+| LongMemEval | 6 类题型：单会话用户信息、单会话用户偏好、单会话助手信息、多会话、时间推理、知识更新；另以 `_abs` 标记拒答题 | **[正确性判定](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py)**：[项目指定的裁判](../src/latent_working_memory/benchmark_defaults.py)按官方题型规则，根据问题与参考答案判断回答；正确计 1，否则计 0。 |
 | QASPER v0.3 | 4 种答案类型：抽取片段、自由文本、是非、不可回答 | **[Answer F1](https://github.com/allenai/qasper-led-baseline/blob/afd0fb96bf78ce8cd8157639c6f6a6995e4f9089/scripts/evaluator.py)**：预测与数据集参考答案归一化后计算词级 F1，多份参考答案取最高分。<br>**Evidence F1**：预测与数据集参考证据按条目精确匹配计算 F1，多组参考证据取最高分。 |
 | MuSiQue-Ans v1.0 | 按推理跳数分 3 组：2 跳、3 跳、4 跳 | **[Answer F1／EM](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/evaluate_v1.0.py)**：答案归一化后，F1 按词级匹配计算，EM 在字符串完全相同时计 1，否则计 0；两项分别取主答案及别名中的最高分。<br>**[Support F1](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/metrics/support.py)**：按预测与参考支持段落索引集合的交集计算 F1。 |
 | LongBench-QA | 3 个单文档、3 个多文档英文问答子集 | **[Answer F1](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/metrics.py)** 按词计算 F1，多参考取最高分。本项目对非空子集等权平均，另存按题平均值。 |
@@ -193,7 +193,8 @@ data/
     ├── qasper/
     │   └── qasper-test-v0.3.json -> ../../raw/qasper/qasper-test-v0.3.json
     ├── musique/
-    │   └── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
+    │   ├── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
+    │   └── musique_dev_ext.jsonl    # 按需生成的固定扩长正文和支撑段区间
     ├── longbench_qa/
     │   └── <子集>.jsonl -> ../../raw/longbench/<子集>.jsonl
     ├── babilong/<任务>/
@@ -204,11 +205,11 @@ data/
 
 **RULER 样本生成：[generate_ruler.sh](scripts/generate_ruler.sh)**
 
-使用上述固定版本的源码与素材，仅加载 tokenizer 构造样本。源码目录不在默认位置时，传入对应的 `--ruler-source-dir`。样本保存为 `<output-dir>/<length>/<task>/test.jsonl`。
+使用上述固定版本的源码与素材，仅加载 tokenizer 构造样本。示例中的 `MODEL_PATH` 为模型路径，省略 `--model-path` 时采用[项目的 RULER 预设](../src/latent_working_memory/benchmark_defaults.py)。源码目录不在默认位置时，传入对应的 `--ruler-source-dir`。样本保存为 `<output-dir>/<length>/<task>/test.jsonl`。
 
 ```bash
 bash benchmarks/scripts/generate_ruler.sh \
-  --model-path "$HOME/models/Qwen3-4B-Instruct-2507" \
+  --model-path "$MODEL_PATH" \
   --lengths 8192 16384 32768 \
   --num-samples 100 \
   --seed 42
@@ -218,7 +219,7 @@ bash benchmarks/scripts/generate_ruler.sh \
 |---|---|
 | `--ruler-source-dir` | 已下载的 RULER 源码及素材目录，默认 `data/raw/ruler-v1-source` |
 | `--output-dir` | 默认 `data/benchmarks/ruler-v1/<model-name>`；显式指定时直接使用该目录，不附加模型名 |
-| `--model-path` | 与训练一致的 tokenizer 来源；本地路径或 HF repo ID，默认 `~/models/Qwen3-4B-Instruct-2507` |
+| `--model-path` | 与训练一致的 tokenizer 来源，可指定本地路径或 HF repo ID，默认使用项目预设 |
 | `--prompt-format` | `chat`（默认）或 `base`，输入协议见下文 |
 | `--tasks` | 空格分隔的 RULER 任务名称；默认全部 13 项 |
 | `--lengths` | 空格分隔的长度列表，默认 `8192 16384 32768` |
@@ -241,6 +242,19 @@ RULER 与 LoCoMo 的评估用法见各方法文档：
 | v4.1 | [独立评估与结果看板](../src/latent_working_memory/v4_1/scripts/README.md#4-独立评估) |
 | Full-context 基线 | [基线运行说明](../src/latent_working_memory/full_context/README.md) |
 
+### 问答适配器与覆盖率
+
+下列七个问答评估共用 [DocumentAdapter](documents.py)。各方法决定如何分词、检查窗口和处理超窗输入，也负责计算自己的长度、保留量与耗时。生成预算由任务给出，方法可在分配窗口时预留这部分空间。
+
+- 正常作答时回调 `complete(question, {"prediction": text, ...})`，可先截断、压缩或检索。空字符串也算作答。
+- 跳过时回调 `complete(question, skipped_answer(reason, **extra))`。其中 `reason` 为非空字符串，结果包含 `prediction=null`、`status="skipped"` 和 `skip_reason`。整篇无法处理时，`prepare_contexts` 可返回 `state=None`，保留原题序，由 `answer_batch` 对每题回调一次。续评将跳过记录视为已完成。
+- `details.jsonl` 保留与评分字段不冲突的附加信息，例如 `stop_reason`、`prompt_tokens`、`generated_tokens`、`input_truncated` 和 `retained_tokens`。非空 `PreparedConversation.statistics` 写入每题的 `context`。输出达到生成预算和输入被截断分别由方法记录。
+- 每个 `run_evaluation` 均可传入 `summarize_method(rows, contexts)`。回调接收按题序排列的全部记录和按正文去重的统计字典，同一正文的统计须一致。LoCoMo 使用对话 ID，QASPER 使用论文 ID，MuSiQue 使用题号，LongBench-QA 使用含子集名的正文 ID，其他任务使用正文文本的稳定标识。回调返回的非空字典保存到 `summary.json` 的 `method_metrics`。
+
+`metrics.samples` 为总题数，`answered_samples`、`skipped_samples` 分别为已答和跳过的题数，`coverage` 为已答比例。含 `missing_predictions` 的任务将其记为跳过题数。跳过题的预测和得分为 `null`，不请求裁判。各项分数只统计已答题，整组跳过时分数为 `null`。比较方法时需同时查看覆盖率和得分。
+
+LongMemEval 和 LongBench Pro 分开生成与评分。提交独立评分时请连同官方格式的 `predictions.jsonl` 一起复制 `evaluation_config.json` 和 `generation_stats.jsonl`。跳过题用空字符串占位，评分器根据伴随文件区分跳过和实际空答。续评会核对预测、生成统计和已完成的评分明细。
+
 ### 公共 LoCoMo 评估
 
 各方法共用 [LoCoMo 评估接口](locomo/README.md)。[LCLM](../reproductions/lclm/README.md) 支持压缩和纯文本两种模式。[LatentPress](../reproductions/latentpress/README.md#公共评估) 将完整历史均匀压缩为软槽，按压缩倍率和编码窗长区分运行。[GMSA](../reproductions/gmsa/README.md#公共评估) 对连续 token 分组取均值，默认运行名为 `cr16_w0_locomo`。[COCOM](../reproductions/cocom/README.md#公共评估) 分窗编码正文，4× 权重在默认窗长下的运行名为 `cr4_w128_locomo`。[PISCO](../reproductions/pisco/README.md#公共评估) 通过独立压缩器写入软槽，16× 权重在默认窗长下的运行名为 `cr16_w128_locomo`。
@@ -255,7 +269,9 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、CO
 
 ### 公共 MuSiQue 评估
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
+已有扩长段落池时，在项目根目录运行 `uv run --frozen -m benchmarks.musique.extend` 生成 `data/benchmarks/musique/musique_dev_ext.jsonl`。也可用 `--qa` 和 `--wikipedia` 从官方 dev 与 Wikipedia 一步构建。两种方式共用[段落集 QA 扩长逻辑](qa_extension/README.md)。[命令与证据读取](musique/README.md#生成扩长版)
+
+Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。默认输入为 `official`，可指定 `--input-variant ext` 读取固定扩长正文。默认生成预算为 32 个 token。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
 
 ### 公共 LongBench-QA 评估
 
@@ -267,13 +283,13 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、CO
 
 ### 公共 LongBench Pro 评估
 
-[LongBench Pro 公共接口](longbench_pro/README.md) 按语言、长度、上下文需求和一级任务筛选。每题使用 `question_nonthinking` 贪心生成一次，全部生成进程退出后启动评分。用 `--skip-scoring` 可先保存预测，稍后在另一台机器[独立评分](longbench_pro/README.md#独立评分)。如果所选样本包含摘要题，评分进程会加载 Qwen3-Embedding-8B。
+[LongBench Pro 公共接口](longbench_pro/README.md) 按语言、长度、上下文需求和一级任务筛选。每题使用 `question_nonthinking` 贪心生成一次，全部生成进程退出后启动评分。用 `--skip-scoring` 可先保存预测，稍后在另一台机器[独立评分](longbench_pro/README.md#独立评分)。有已作答的摘要题时，评分进程会加载嵌入模型。
 
 ### Judge Accuracy
 
-LoCoMo、QASPER、MuSiQue-Ans、LongBench-QA 和 BABILong 的公共评估脚本先生成答案并保存官方指标，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
+LoCoMo、QASPER、MuSiQue-Ans、LongBench-QA 和 BABILong 的公共评估脚本先生成答案并保存官方指标，再默认使用[项目指定的裁判](../src/latent_working_memory/benchmark_defaults.py)计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
 
-裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、参考答案及模型预测。LongBench-QA 另提交子集名称，BABILong 另提交任务名称。总体 Judge Accuracy 在 LongBench-QA 上按非空子集、在 BABILong 上按非空任务与长度组合做宏平均，两者另存按题计算的微平均。其他任务按题统计总体正确率。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
+裁判评分默认并发 8 个请求。每道已答题通过公共 API 提交问题、参考答案及模型预测。LongBench-QA 另提交子集名称，BABILong 另提交任务名称。总体 Judge Accuracy 在 LongBench-QA 上按有作答的子集、在 BABILong 上按有作答的任务与长度组合做宏平均，两者另存按题计算的微平均。其他任务按题统计总体正确率。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
 
 #### 裁判 API 渠道
 

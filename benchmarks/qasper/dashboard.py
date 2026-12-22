@@ -7,11 +7,14 @@ import streamlit as st
 
 from benchmarks.comparison_dashboard import run_comparison, show_judge_accuracy_chart, show_score_chart
 from benchmarks.dashboard_data import (
+    QASPER_ANSWERABILITY_LABELS,
     QASPER_ANSWER_TYPE_LABELS as ANSWER_TYPE_LABELS,
     load_details,
     load_judge_results,
+    sample_counts,
     show_judge_answer,
     show_judge_statistics,
+    show_skipped,
 )
 from benchmarks.dashboard_ui import (
     matches_scores,
@@ -80,22 +83,32 @@ def show_scores(runs, show_chart=True):
     if show_chart:
         st.subheader("Answer F1 对比")
         show_score_chart(runs, scores, None, title_label="Answer F1", y_field="Answer F1")
-    totals, groups = [], []
+    totals, groups, answerability = [], [], []
     for run in runs:
         entry = run_columns(run)
         summary = run["summary"]
         metrics = summary["metrics"]
-        totals.append({**entry, "划分": summary["split"], "题数": metrics["samples"],
+        totals.append({**entry, "划分": summary["split"], **sample_counts(metrics),
                        "Answer F1": metrics["score"]})
         by_type = {item["answer_type"]: item for item in metrics["groups"]}
         for kind in ANSWER_TYPES:
             name = ANSWER_TYPE_LABELS[kind]
-            groups.append({**entry, "答案类型": name, "题数": by_type[kind]["samples"],
+            groups.append({**entry, "答案类型": name, **sample_counts(by_type[kind]),
                            "Answer F1": scores[run["label"]][f"{name} F1"]})
-    for title, rows in (("总体表现", totals), ("分答案类型表现", groups)):
+        for group in metrics.get("by_answerability", ()):
+            answerability.append({
+                **entry, "可答性": QASPER_ANSWERABILITY_LABELS[group["answerability"]],
+                **sample_counts(group), "Answer F1": group["score"],
+            })
+    for title, rows in (
+        ("总体表现", totals), ("分答案类型表现", groups), ("分可答性表现", answerability),
+    ):
+        if not rows:
+            continue
         st.subheader(title)
-        st.dataframe(rows, hide_index=True, width="stretch", column_config=percent_columns(["Answer F1"]))
-    st.caption("每题按最高 F1 对应的人工标注归入一种答案类型；不同运行的各类题数可能不同。无题目的类型不显示分数。")
+        st.dataframe(rows, hide_index=True, width="stretch",
+                     column_config=percent_columns(["覆盖率", "Answer F1"]))
+    st.caption("答案类型取最高 F1 对应的人工标注，跳过题取首份标注。可答性按全部标注固定分组。")
     if show_chart:
         show_judge_accuracy_chart(runs)
     show_judge_statistics(runs)
@@ -136,6 +149,8 @@ def show_answers(runs):
 
     def render_body(run):
         answer = run["records"][qid]
+        if show_skipped(answer):
+            return
         st.caption(f"{ANSWER_TYPE_LABELS[answer['answer_type']]} · Answer F1 {answer['score']:.2%}")
         st.code(answer["predicted_answer"], language=None, wrap_lines=True)
         show_judge_answer(run.get("judge"), qid)

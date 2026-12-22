@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from transformers import AutoTokenizer
 
+from benchmarks.qa_extension import atomic_output, read_qa_rows, separate_output, write_row
 from latent_working_memory.runtime import initialize_device
 
 from ..config import QA_LENGTHS, config_from_dict
@@ -22,7 +23,7 @@ from ..model import MemoryCoupledLatentLoopModel
 from ..training.pools import qa_group
 from ..training.samples import pack_qa, pack_qa_order, qa_length_orders
 from ._distributed import launch_shards, merge_distributed_shards, shard_output, shard_rank
-from .records import atomic_output, batches, read_rows, separate_output, write_row
+from .records import batches
 
 
 def _require_stage_a(config):
@@ -118,7 +119,7 @@ def score_expand_gain_file(
     _require_stage_a(model.config)
     output = shard_output(input_path, output_path, shard_index, num_shards)
     rows = (
-        (index, row) for index, row in enumerate(read_rows(input_path))
+        (index, row) for index, row in enumerate(read_qa_rows(input_path))
         if index % num_shards == shard_index
     )
     with atomic_output(output) as stream:
@@ -167,7 +168,7 @@ def _print_summary(output, elapsed):
 def _print_length_summary(output, elapsed):
     counts = {name: Counter() for name in QA_LENGTHS}
     changed = total = 0
-    for row in read_rows(output):
+    for row in read_qa_rows(output):
         groups = set()
         for name, score in row["lengths"].items():
             group = qa_group(score, 0.75, 0.10)

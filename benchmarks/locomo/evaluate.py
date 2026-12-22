@@ -12,6 +12,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from benchmarks.data import load_samples
+from benchmarks.documents import format_percent
 from benchmarks.io import write_jsonl
 from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
@@ -132,7 +133,7 @@ def run_evaluation(args, method, settings, load_adapter, output_name, summarize_
             write_jsonl(directory / "details.jsonl", rows)
             write_json(directory / "summary.json", summary)
             execution["status"] = "completed"
-            print(f"LoCoMo F1 {100 * summary['metrics']['score']:.2f}", flush=True)
+            print(f"LoCoMo F1 {format_percent(summary['metrics']['score'])}", flush=True)
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
             for process in processes:

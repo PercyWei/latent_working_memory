@@ -11,8 +11,10 @@ from benchmarks.dashboard_data import (
     file_signature,
     load_details,
     load_judge_results,
+    sample_counts,
     show_judge_answer,
     show_judge_statistics,
+    show_skipped,
 )
 from benchmarks.dashboard_ui import (
     VIEWS,
@@ -21,6 +23,7 @@ from benchmarks.dashboard_ui import (
     sidebar_overview_card,
     sidebar_view_card,
 )
+from benchmarks.documents import format_percent
 from benchmarks.locomo.compare import comparison_scores, select_question
 from benchmarks.longmemeval import dashboard as longmemeval
 from benchmarks.qasper import dashboard as qasper_dashboard
@@ -29,14 +32,18 @@ from latent_working_memory.dashboard_charts import dashboard_section
 
 def show_scores(metrics, extra_metrics=()):
     """显示官方 F1；方法可追加已格式化的（标签，数值）指标卡。"""
-    cards = [("总体 F1", f"{metrics['score']:.2%}"), ("题数", f"{metrics['samples']:,}"), *extra_metrics]
+    cards = [("总体 F1", format_percent(metrics["score"])), ("题数", f"{metrics['samples']:,}"),
+             *extra_metrics]
+    if metrics.get("skipped_samples"):
+        cards.append(("覆盖率", format_percent(metrics["coverage"])))
     for column, (label, value) in zip(st.columns(len(cards)), cards, strict=True):
         column.metric(label, value)
-    st.caption("总体及各题型 F1 均按题平均。")
+    st.caption("总体及各题型 F1 均按已答题平均。")
 
     scores = comparison_scores(metrics)
     render_grouped_bar_chart(
-        [{"运行": "LoCoMo", "指标": metric, "F1": score} for metric, score in scores.items()],
+        [{"运行": "LoCoMo", "指标": metric, "F1": score}
+         for metric, score in scores.items() if score is not None],
         None, x_field="指标", x_order=scores, y_field="F1",
         y_encoding={"scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}},
         tooltip=[{"field": "指标"}, {"field": "F1", "type": "quantitative", "format": ".2%"}],
@@ -44,10 +51,12 @@ def show_scores(metrics, extra_metrics=()):
     )
     st.subheader("题型表现")
     st.dataframe([
-        {"题型": group["category_name"], "题数": group["samples"], "F1 (%)": group["score"] * 100}
+        {"题型": group["category_name"], **sample_counts(group),
+         "F1 (%)": group["score"] * 100 if group["score"] is not None else None}
         for group in metrics["groups"]
     ], hide_index=True, width="stretch", column_config={
         "F1 (%)": st.column_config.ProgressColumn(format="%.2f%%", min_value=0, max_value=100),
+        "覆盖率": st.column_config.NumberColumn(format="percent", step=0.0001),
     })
 
 
@@ -72,9 +81,10 @@ def show_answers(directory, metrics):
     prediction, references = st.columns(2)
     with prediction.container(border=True):
         st.markdown("**模型回答**")
-        st.caption(f"F1 {row['score']:.2%}")
-        st.code(row["prediction"], language=None, wrap_lines=True)
-        show_judge_answer(judge, qid)
+        if not show_skipped(row):
+            st.caption(f"F1 {row['score']:.2%}")
+            st.code(row["prediction"], language=None, wrap_lines=True)
+            show_judge_answer(judge, qid)
     with references.container(border=True):
         st.markdown("**参考答案**")
         st.code("\n".join(row["references"]), language=None, wrap_lines=True)

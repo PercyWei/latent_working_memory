@@ -1,0 +1,8 @@
+"""项目的评分模型和 RULER 数据构造预设，与待评方法的输入窗口无关。"""
+
+JUDGE_MODEL = "gpt-6-luna"
+LONGBENCH_PRO_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
+LONGBENCH_PRO_EMBEDDING_MAX_TOKENS = 32768
+
+RULER_MODEL_PATH = "~/models/Qwen3-4B-Instruct-2507"
+DEFAULT_RULER_LENGTHS = (8192, 16384, 32768)

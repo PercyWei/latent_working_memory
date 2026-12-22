@@ -13,12 +13,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from transformers import AutoTokenizer
 
+from benchmarks.qa_extension import (
+    BM25, atomic_output, expand_qa_sample, load_wiki_distractors, normalized,
+    paragraph_token_lengths, read_qa_rows, reserved_wiki_title, separate_output, write_row,
+)
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import DEFAULT_MODEL_PATH, SINGLEHOP_SOURCES
-from .bm25 import BM25, normalized
-from .qa_pool import _expand, _filter_source, _token_lengths, _wiki_passages
-from .records import atomic_output, batches, read_rows, reserved_wiki_title, separate_output, write_row
+from .qa_pool import _filter_source
+from .records import batches
 
 
 def _squad(path):
@@ -78,7 +81,7 @@ def _evidence_key(text):
 
 def _exclusions(musique_dev, multihop_dir):
     questions, titles, held_out, train = set(), set(), set(), set()
-    for row in read_rows(musique_dev, split="dev"):
+    for row in read_qa_rows(musique_dev, split="dev"):
         questions.add(normalized(row["question"]))
         answers = {}
         for index, step in enumerate(row["question_decomposition"], 1):
@@ -92,7 +95,7 @@ def _exclusions(musique_dev, multihop_dir):
                 titles.add(normalized(p["title"]))
                 held_out.add(_evidence_key(p["paragraph_text"]))
     for split in ("dev", "train"):
-        for row in read_rows(multihop_dir / f"{split}.jsonl", split=split):
+        for row in read_qa_rows(multihop_dir / f"{split}.jsonl", split=split):
             questions.add(normalized(row["question"]))
             for i in row["supporting_indices"]:
                 p = row["paragraphs"][i]
@@ -106,7 +109,7 @@ def _exclusions(musique_dev, multihop_dir):
 
 def _candidates(source, records, tokenizer, questions, titles, held_out):
     for batch in batches(records, 256):
-        lengths = _token_lengths(({"title": r[1], "text": r[2]} for r in batch), tokenizer)
+        lengths = paragraph_token_lengths(({"title": r[1], "text": r[2]} for r in batch), tokenizer)
         for (identifier, title, text, question, answer), length in zip(batch, lengths, strict=True):
             key = normalized(question)
             if (
@@ -149,11 +152,15 @@ def _split(rows, train_evidence, dev_per_source, rng):
 def _pack(row, pool, lengths, rng):
     support = row["paragraphs"][0]
     entities = [support["title"]]
-    total, short = _expand(row, pool, lengths, entities, row["token_count"], 2048, 3072, rng)
+    total, short = expand_qa_sample(
+        row, pool, lengths, entities, row["token_count"], 2048, 3072, rng,
+    )
     rng.shuffle(row["paragraphs"])
     index = row["paragraphs"].index(support)
     row.update(native_paragraph_count=len(row["paragraphs"]), supporting_indices=[index], hop_order=[index])
-    row["token_count"], extra = _expand(row, pool, lengths, entities, total, 16384, 32768, rng)
+    row["token_count"], extra = expand_qa_sample(
+        row, pool, lengths, entities, total, 16384, 32768, rng,
+    )
     return Counter(short) + Counter(extra)
 
 
@@ -202,7 +209,7 @@ def main(argv=None):
     titles.update(normalized(r["paragraphs"][0]["title"]) for r in rows)
     print(f"[singlehop] indexing Wikipedia for {len(rows):,} questions", flush=True)
     wiki = {}
-    for p, length in _wiki_passages(args.wikipedia, False, tokenizer, 2048, titles):
+    for p, length in load_wiki_distractors(args.wikipedia, tokenizer, 2048, excluded_titles=titles):
         if _evidence_key(p["text"]) not in held_out:
             wiki.setdefault(normalized(p["title"]), (p, length))
     pool = BM25((p for p, _ in wiki.values()), filter_title_answers=True)

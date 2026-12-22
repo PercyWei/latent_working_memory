@@ -450,8 +450,11 @@ def _check_metrics(metrics, details):
     dimensions = metrics["dimensions"]
     assert metrics["groups"] == dimensions["contextual_requirement"] == [
         {"contextual_requirement": "Full", "samples": 2,
+         "answered_samples": 2, "skipped_samples": 0, "coverage": 1,
          "score": pytest.approx((0.8 + 2 / 3) / 2), "pass_at_1": 1 / 2},
-        {"contextual_requirement": "Partial", "samples": 3, "score": 1 / 3, "pass_at_1": 1 / 3},
+        {"contextual_requirement": "Partial", "samples": 3,
+         "answered_samples": 3, "skipped_samples": 0, "coverage": 1,
+         "score": 1 / 3, "pass_at_1": 1 / 3},
     ]
     assert {field: [group[field] for group in groups] for field, groups in dimensions.items()} == {
         "contextual_requirement": ["Full", "Partial"], "token_length": ["8k", "16k"],

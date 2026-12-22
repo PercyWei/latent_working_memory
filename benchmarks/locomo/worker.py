@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from benchmarks.data import load_samples
+from benchmarks.documents import answer_fields
 from benchmarks.progress import QuestionTimer
 from benchmarks.protocol import data_identity
 from benchmarks.scoring import score_sample
@@ -33,13 +34,14 @@ def main():
     with path.open("a") as stream:
         def commit(sample, answer, statistics):
             nonlocal completed
+            prediction = answer["prediction"]
+            score = score_sample("locomo", sample, prediction) if prediction is not None else None
             row = {
-                **answer, "id": sample.id, "question": sample.metadata["question"],
+                **answer_fields(answer, statistics),
+                "id": sample.id, "question": sample.metadata["question"],
                 "metadata": sample.metadata, "references": list(sample.references),
-                "score": score_sample("locomo", sample, answer["prediction"]),
+                "prediction": prediction, "score": score,
             }
-            if statistics:
-                row["context"] = statistics
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             stream.flush()
             completed += 1

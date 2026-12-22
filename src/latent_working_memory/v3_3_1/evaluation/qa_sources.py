@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
+from benchmarks.qa_extension import read_qa_rows
 
-from ..preparation.records import read_rows
 from ..scoring import ANSWER_VIEWS, PREFILL_VIEWS
 from .halting_grid import round_views
 
@@ -79,8 +79,9 @@ class ScoredRun:
                 raise ValueError(f"{directory}: Full Context data changed")
             source = benchmark
             if benchmark == "musique":
-                source = {"official": "musique", "v331-ext": "musique-dev-ext"}[summary["settings"]["input_variant"]]
-            labels = list(read_rows(path))
+                variant = summary["settings"]["input_variant"]
+                source = {"official": "musique", "ext": "musique-dev-ext"}[variant]
+            labels = list(read_qa_rows(path))
             by_id = {r["question_id"]: r for r in labels}
             if len(by_id) != len(labels) or len(labels) != len(details):
                 raise ValueError(f"{directory}: incomplete or duplicate Full Context judgments")
@@ -92,7 +93,10 @@ class ScoredRun:
                     row.update(id=row["question_id"], prediction=row["predicted_answer"])
                 row["source"] = source
                 label = by_id.pop(row["id"])
-                if type(label["correct"]) is not bool or not label["reason"].strip():
+                if row.get("status") == "skipped":
+                    if label.get("status") != "skipped" or label["correct"] is not None:
+                        raise ValueError(f"{directory}: expected skipped judgment for {row['id']}")
+                elif type(label["correct"]) is not bool or not label["reason"].strip():
                     raise ValueError(f"{directory}: invalid judgment for {row['id']}")
                 judgments[i] = label
         else:
@@ -106,6 +110,8 @@ class ScoredRun:
 
     def answers(self):
         for i, row in enumerate(self.details):
+            if row.get("status") == "skipped":
+                continue
             label = self.judgments[i]
             key = _question_key(row)
             if self.summary.get("method") == "full-context":

@@ -2,8 +2,11 @@
 
 import json
 
-from benchmarks.documents import QuestionInput, evaluate_documents, group_by_document, shard_groups
-from benchmarks.io import write_json, write_jsonl
+from benchmarks.documents import (
+    QuestionInput, answer_fields, evaluate_documents, group_by_document, shard_groups,
+)
+from benchmarks.generation import write_generation
+from benchmarks.io import write_json
 from benchmarks.parallel import run_workers
 from benchmarks.progress import QuestionTimer
 from .data import format_history, format_question
@@ -19,7 +22,10 @@ def generate_assigned(directory, samples, groups, batch_size, load_adapter, sett
         for indices in groups:
             history = format_history(samples[indices[0]].input)
             questions = [
-                QuestionInput(samples[i].id, history + format_question(samples[i].input), settings["max_new_tokens"])
+                QuestionInput(
+                    samples[i].id, history + format_question(samples[i].input),
+                    settings["max_new_tokens"],
+                )
                 for i in indices
             ]
             yield history, questions
@@ -30,21 +36,23 @@ def generate_assigned(directory, samples, groups, batch_size, load_adapter, sett
     adapter = load_adapter(settings)
 
     def commit(question, answer, statistics):
-        prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{question.id}: expected a string prediction")
         i = remaining.pop(question.id)
-        write_json(directory / "progress" / f"{i}.json", {"question_id": question.id, "hypothesis": prediction})
+        write_json(directory / "progress" / f"{i}.json", {
+            **answer_fields(answer, statistics), "question_id": question.id,
+            "hypothesis": answer["prediction"],
+        })
         completed = total - len(remaining)
-        print(f"{directory.name} | {completed}/{total} | {question.id} | {timer.format_rate(completed)}", flush=True)
+        print(f"{directory.name} | {completed}/{total} | {question.id} | "
+              f"{timer.format_rate(completed)}", flush=True)
 
     evaluate_documents(documents(), adapter, batch_size, commit)
 
 
-def generate_predictions(directory, samples, rows, devices, batch_size, lock, load_adapter, settings):
+def generate_predictions(
+    directory, samples, rows, devices, batch_size, lock, load_adapter, settings,
+):
     progress = directory / "progress"
     progress.mkdir(exist_ok=True)
-    predictions = directory / "predictions.jsonl"
     prefix_size = len(rows)
     unfinished = range(prefix_size, len(samples))
     pending = [i for i in unfinished if not (progress / f"{i}.json").is_file()]
@@ -65,15 +73,13 @@ def generate_predictions(directory, samples, rows, devices, batch_size, lock, lo
         generate_assigned(directory, samples, groups, batch_size, load_adapter, settings)
     elif pending:
         shards = shard_groups(groups, len(devices))
-        run_workers("benchmarks.longmemeval.worker", directory, devices, shards, batch_size, lock, report_progress)
+        run_workers("benchmarks.longmemeval.worker", directory, devices, shards, batch_size, lock,
+                    report_progress)
     for i in unfinished:
         path = progress / f"{i}.json"
-        row = json.loads(path.read_text(encoding="utf-8"))
-        if row["question_id"] != samples[i].id or not isinstance(row["hypothesis"], str):
-            raise ValueError(f"{path}: invalid prediction for {samples[i].id}")
-        rows.append(row)
+        rows.append(json.loads(path.read_text(encoding="utf-8")))
     if unfinished:
-        write_jsonl(predictions, rows)
+        write_generation(directory, samples, rows, "hypothesis")
     if pending:
         report_progress(len(rows))
     # 如果上次在合并后中断，完整预测仍是有效的，续评只需清理分片。

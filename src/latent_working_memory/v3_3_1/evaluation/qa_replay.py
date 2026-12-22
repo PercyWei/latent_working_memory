@@ -11,9 +11,9 @@ import torch
 import torch.distributed as dist
 
 from benchmarks.io import write_json, write_jsonl
+from benchmarks.qa_extension import read_qa_rows
 
 from ..config import config_from_dict
-from ..preparation.records import read_rows
 from ._common import load_eval_model
 from .qa import musique_batches
 from .qa_documents import DOCUMENT_FILES, document_batches
@@ -33,7 +33,7 @@ def checkpoint_config(summary):
 
 def musique_replay_batches(args, path, config, tokenizer, indices=None, rank=0, world=1):
     # 扩长版排段使用 seed + 原始行号，不能在筛题或分卡后重新编号。
-    items = enumerate(islice(read_rows(path), args.max_samples))
+    items = enumerate(islice(read_qa_rows(path), args.max_samples))
     if indices is not None:
         items = ((i, row) for i, row in items if i in indices)
     return musique_batches(islice(items, rank, None, world), args, tokenizer, config)
@@ -154,7 +154,7 @@ def paired_question(base, index):
 def _completed(directory):
     records = {}
     for path in (directory / "batches").glob("[0-9]*.jsonl"):
-        for update in read_rows(path):
+        for update in read_qa_rows(path):
             i = update.pop("index")
             if i in records:
                 raise ValueError(f"duplicate replay index {i}")

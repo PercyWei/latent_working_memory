@@ -13,13 +13,15 @@ import torch
 import torch.distributed as dist
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
+from benchmarks.qa_extension import (
+    atomic_output, paragraph_text, read_qa_rows, separate_output, write_row,
+)
 from latent_working_memory.runtime import initialize_device
 
 from ..config import config_from_dict
 from ..scoring import score_answer
 from ._distributed import launch_shards, merge_distributed_shards, shard_output, shard_rank
 from .loo import short_context
-from .records import atomic_output, paragraph_text, read_rows, separate_output, write_row
 
 
 _ACTION = re.compile(
@@ -100,7 +102,7 @@ def synthesize_ecot_file(
         raise ValueError("max_rounds must be at least 1")
     output = shard_output(input_path, output_path, shard_index, num_shards)
     with atomic_output(output) as stream:
-        for index, row in enumerate(read_rows(input_path)):
+        for index, row in enumerate(read_qa_rows(input_path)):
             if index % num_shards != shard_index:
                 continue
             actions = synthesize_actions(teacher, tokenizer, row, min_tokens, max_tokens, max_rounds)

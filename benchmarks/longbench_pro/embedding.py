@@ -1,4 +1,4 @@
-"""通过本地 Qwen3-Embedding-8B 计算 LongBench Pro 摘要的语义相似度。"""
+"""通过本地嵌入模型计算 LongBench Pro 摘要的语义相似度。"""
 
 from pathlib import Path
 
@@ -6,11 +6,13 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
-from benchmarks.vendor.longbench_pro import DEFAULT_EMBEDDING_MODEL
+from latent_working_memory.benchmark_defaults import (
+    LONGBENCH_PRO_EMBEDDING_MAX_TOKENS, LONGBENCH_PRO_EMBEDDING_MODEL,
+)
 
 
 def last_token_pool(last_hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    """按 Qwen/Qwen3-Embedding-8B 的规则取各序列最后一个有效 token。"""
+    """取各序列最后一个有效 token 的隐状态。"""
     if attention_mask[:, -1].sum() == attention_mask.shape[0]:
         return last_hidden_states[:, -1]
     rows = torch.arange(last_hidden_states.shape[0], device=last_hidden_states.device)
@@ -18,7 +20,7 @@ def last_token_pool(last_hidden_states: torch.Tensor, attention_mask: torch.Tens
 
 
 def resolve_default_embedding_model_path() -> Path:
-    return Path.home() / "models/Qwen3-Embedding-8B"
+    return Path.home() / "models" / Path(LONGBENCH_PRO_EMBEDDING_MODEL).name
 
 
 def require_embedding_model_path(path) -> Path:
@@ -26,7 +28,7 @@ def require_embedding_model_path(path) -> Path:
     if not path.is_dir():
         raise FileNotFoundError(
             f"LongBench Pro embedding model directory missing: {path}. "
-            f"Run hf download {DEFAULT_EMBEDDING_MODEL} --local-dir {path}"
+            f"Run hf download {LONGBENCH_PRO_EMBEDDING_MODEL} --local-dir {path}"
         )
     return path
 
@@ -60,10 +62,11 @@ class TransformersEmbeddingScorer:
             .to(self.device)
             .eval()
         )
-        limits = (self.tokenizer.model_max_length, self.model.config.max_position_embeddings, 32768)
-        self.max_length = min(
-            limit for limit in limits if isinstance(limit, int) and 0 < limit <= 32768
+        limits = (
+            self.tokenizer.model_max_length, self.model.config.max_position_embeddings,
+            LONGBENCH_PRO_EMBEDDING_MAX_TOKENS,
         )
+        self.max_length = min(limit for limit in limits if isinstance(limit, int) and limit > 0)
 
     @torch.inference_mode()
     def encode(self, texts, batch_size=None) -> torch.Tensor:

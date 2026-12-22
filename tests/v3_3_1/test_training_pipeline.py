@@ -14,6 +14,7 @@ import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
+from benchmarks.qa_extension import BM25, paragraph_text
 from latent_working_memory.v3_3_1 import (
     STAGES,
     AdapterLoraConfig,
@@ -39,9 +40,7 @@ from latent_working_memory.v3_3_1 import (
     save_config,
 )
 from latent_working_memory.v3_3_1.chunking import Chunk
-from latent_working_memory.v3_3_1.preparation.bm25 import BM25
 from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_loo
-from latent_working_memory.v3_3_1.preparation.records import paragraph_text
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.balancing import sample_work

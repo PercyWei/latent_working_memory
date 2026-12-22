@@ -1,35 +1,25 @@
-"""使用 v3.3.1 的逐题输入，整段原文按全局因果注意力预填。"""
+"""将 MuSiQue 正文和问题置于用户消息内，整段原文按全局因果注意力预填。"""
 
 from benchmarks.documents import PreparedQuestion
-from latent_working_memory.v3_3_1.evaluation.qa import extended_context_qa_ids
-from latent_working_memory.v3_3_1.training.samples import chat_prompt
 
 from .locomo import load_adapter as load_document_adapter
 
 
-def load_adapter(settings):
-    def encode_document(context, questions, builder, model_window):
-        question, = questions
-        if settings["input_variant"] == "official":
-            prompt = chat_prompt(builder.tokenizer, question.prompt)
-            ids = builder.tokenizer.encode(context, add_special_tokens=False)
-            if len(ids) > settings["max_tokens"]:
-                raise ValueError(f"{question.id}: all official paragraphs must fit the context budget")
-            prefix, suffix = prompt["system_ids"] + ids, prompt["question_ids"]
-        else:
-            prefix, suffix = extended_context_qa_ids(
-                context.row, builder.tokenizer, context.index, settings["seed"],
-            )
-        length = len(prefix) + len(suffix)
-        if length + question.max_new_tokens > model_window:
-            raise ValueError(
-                f"{question.id}: prompt ({length}) + generation budget "
-                f"({question.max_new_tokens}) exceeds limit {model_window}"
-            )
-        return prefix, [PreparedQuestion(question, suffix)]
+def _encode_document(history, questions, builder):
+    question, = questions
+    parts = builder.parts()
+    encode = builder.tokenizer.encode
+    # 与独立 QA 评估一样分三段编码，正文末尾的空行也属于正文。
+    prefix = encode(parts.prefix + "Context:\n", add_special_tokens=False)
+    prefix.extend(encode(history, add_special_tokens=False))
+    suffix = encode(question.prompt.removeprefix(history) + parts.suffix, add_special_tokens=False)
+    return prefix, [PreparedQuestion(question, suffix)]
 
+
+def load_adapter(settings):
     adapter = load_document_adapter(
-        settings, prefill_chunk_size=settings["prefill_chunk_size"], encode_document=encode_document,
+        settings, prefill_chunk_size=settings["prefill_chunk_size"],
+        encode_document=_encode_document,
     )
     # 与 Stage B 一致，基座模型和 tokenizer 声明的结束 token 都能停止生成。
     eos = adapter.model.generation_config.eos_token_id

@@ -90,6 +90,19 @@ def test_duplicate_question_id(tmp_path):
         load_longbench_qa(tmp_path, ["musique"])
 
 
+def test_document_ids_use_verbatim_text_and_subset(tmp_path):
+    for name in ("qasper", "musique"):
+        write_jsonl(tmp_path / f"{name}.jsonl", [
+            {**_row(name, i), "context": text}
+            for i, text in enumerate(("文\n🙂", "文\n🙂", "文\n🙂 "))
+        ])
+    first, second, other, *musique = load_longbench_qa(tmp_path, ["qasper", "musique"])
+    assert first.context_chars == 3 and other.context_chars == 4
+    assert first.document_id == second.document_id != other.document_id
+    assert first.document_id != musique[0].document_id
+    assert musique[0].document_id == load_longbench_qa(tmp_path, ["musique"])[0].document_id
+
+
 class _Reader:
     """仅替代模型，记录各卡实际准备的正文和问题。"""
 
@@ -163,6 +176,7 @@ def test_evaluation_worker_and_resume(tmp_path, monkeypatch, override):
     for row, s in zip(details, samples, strict=True):
         assert row == {
             "question_id": s.id, "source_id": s.source_id, "dataset": s.dataset,
+            "document_id": s.document_id, "context_chars": len(s.history),
             "task_type": s.task_type, "question": s.question, "length": s.length,
             "predicted_answer": "Oslo" if s.dataset == "qasper" else "Rome",
             "references": list(s.references), "score": int(s.dataset == "qasper"),

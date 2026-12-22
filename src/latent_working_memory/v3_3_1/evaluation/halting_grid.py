@@ -6,7 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from ..preparation.records import read_rows
+from benchmarks.qa_extension import read_qa_rows
+
 from ..scoring import summarize_qa_groups
 from ._common import mean
 
@@ -146,8 +147,10 @@ def main(argv=None):
         if judge is not None:
             if judge["details_sha256"] != hashlib.sha256(details_path.read_bytes()).hexdigest():
                 raise ValueError(f"{directory}: inconsistent Judge inputs")
-            judgments = {row["index"]: row for row in read_rows(directory / "judge_details.jsonl")}
-        result = summarize_grid(read_rows(details_path), summary, judgments, args.thresholds)
+            judgments = {
+                row["index"]: row for row in read_qa_rows(directory / "judge_details.jsonl")
+            }
+        result = summarize_grid(read_qa_rows(details_path), summary, judgments, args.thresholds)
         print_grid(result["overall"])
 
 

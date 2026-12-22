@@ -5,7 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 
-from benchmarks.documents import QuestionInput, evaluate_documents
+from benchmarks.documents import QuestionInput, answer_fields, evaluate_documents
 from benchmarks.io import write_json
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.musique import score_answer
@@ -21,7 +21,7 @@ def main():
     plan = json.loads((args.directory / "evaluation_config.json").read_text(encoding="utf-8"))
     split, data_dir = plan["split"], plan["data"]["directory"]
     settings = plan["settings"]
-    samples = load_musique(split, data_dir, settings.get("input_variant", "official"))
+    samples = load_musique(split, data_dir, settings["input_variant"])
     if musique_data_identity(samples, data_dir, split, settings) != plan["data"]:
         raise ValueError("MuSiQue data changed after the run was planned")
     pending = {}
@@ -33,13 +33,9 @@ def main():
             pending[sample.id] = (sample, path)
             questions.append(sample)
 
-    full_context = plan["method"] == "full-context"
-
     def documents():
         for q in questions:
-            prompt = q.question if full_context else (
-                q.history + settings["question_format"].format(question=q.question)
-            )
+            prompt = q.history + settings["question_format"].format(question=q.question)
             yield q.history, [QuestionInput(q.id, prompt, settings["max_new_tokens"])]
 
     total = len(pending)
@@ -49,13 +45,13 @@ def main():
 
     def commit(sample, answer, statistics):
         prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{sample.id}: adapter must return a string prediction")
         question, path = pending.pop(sample.id)
-        if full_context:
+        f1 = em = None
+        if prediction is not None:
             prediction = prediction.strip()
-        f1, em = score_answer(prediction, question.references)
+            f1, em = score_answer(prediction, question.references)
         write_json(path, {
+            **answer_fields(answer, statistics),
             "question_id": sample.id, "question": question.question, "hops": question.hops,
             "predicted_answer": prediction, "references": question.references,
             "score": f1, "exact_match": em,

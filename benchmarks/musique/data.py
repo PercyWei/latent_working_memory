@@ -1,4 +1,4 @@
-"""读取 MuSiQue-Ans v1.0 dev，保留所选输入协议需要的段落信息。"""
+"""读取 MuSiQue-Ans v1.0 dev 的官方候选段落或已固定的扩长正文。"""
 
 from dataclasses import asdict, dataclass
 import hashlib
@@ -8,25 +8,16 @@ import re
 
 
 SPLIT_FILES = {"dev": "musique_ans_v1.0_dev.jsonl"}
-INPUT_VARIANTS = ("official", "v331-ext")
-EXTENDED_FILE = "dev.jsonl"
+INPUT_VARIANTS = ("official", "ext")
+EXTENDED_FILE = "musique_dev_ext.jsonl"
 QUESTION_FORMAT = "\n\nQuestion: {question}"
-SYSTEM_PROMPT = (
-    "Answer the question using the provided paragraphs. Give only a short answer."
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ExtendedContext:
-    # 选段依赖原始题序；在分卡和续评筛选之前记录。
-    index: int
-    row: dict
+SYSTEM_PROMPT = "Answer the question using the provided context. Give only a short answer."
 
 
 @dataclass(frozen=True, slots=True)
 class MusiqueSample:
     id: str
-    history: str | ExtendedContext
+    history: str
     question: str
     references: tuple[str, ...]
     hops: int
@@ -45,13 +36,12 @@ def official_context(paragraphs):
     return "\n\n".join(blocks), spans
 
 
-def load_musique(split, data_dir, input_variant="official"):
-    """官方协议直接拼正文；匹配评估保留原始行，由各卡仅对待评题目分词排段。"""
+def _iter_samples(split, data_dir, input_variant):
     if input_variant not in INPUT_VARIANTS or split not in SPLIT_FILES:
         raise ValueError(f"unsupported MuSiQue input: {input_variant}/{split}")
-    extended = input_variant == "v331-ext"
+    extended = input_variant == "ext"
     path = Path(data_dir).expanduser() / (EXTENDED_FILE if extended else SPLIT_FILES[split])
-    samples, seen = [], set()
+    seen = set()
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
@@ -70,42 +60,69 @@ def load_musique(split, data_dir, input_variant="official"):
             if not isinstance(aliases, list) or any(not isinstance(a, str) for a in aliases):
                 raise ValueError(f"{qid}: answer_aliases must be a list of strings")
             if extended:
+                paragraph_spans = None
                 match = re.match(r"^([234])hop", qid)
                 if not match or raw["source"] != "musique-dev-ext" or raw["split"] != split:
                     raise ValueError(f"{qid}: expected a MuSiQue-dev-ext question")
                 hops = int(match[1])
+                history = raw["context"]
+                if not isinstance(history, str) or not history.strip():
+                    raise ValueError(f"{qid}: expected nonempty context text")
             else:
                 decomposition = raw["question_decomposition"]
                 if not isinstance(decomposition, list) or len(decomposition) not in (2, 3, 4):
                     raise ValueError(f"{qid}: expected a 2-, 3-, or 4-hop question")
                 hops = len(decomposition)
-            paragraphs = raw["paragraphs"]
-            if not isinstance(paragraphs, list) or not paragraphs:
-                raise ValueError(f"{qid}: expected candidate paragraphs")
-            for paragraph in paragraphs:
-                title, text = paragraph["title"], paragraph["text" if extended else "paragraph_text"]
-                if not isinstance(title, str) or not isinstance(text, str) or not text.strip():
-                    raise ValueError(f"{qid}: invalid paragraph title or text")
-            history = ExtendedContext(len(samples), raw) if extended else official_context(paragraphs)[0]
-            samples.append(MusiqueSample(qid, history, question, (answer, *aliases), hops))
+                paragraphs = raw["paragraphs"]
+                if not isinstance(paragraphs, list) or not paragraphs:
+                    raise ValueError(f"{qid}: expected candidate paragraphs")
+                for paragraph in paragraphs:
+                    title, text = paragraph["title"], paragraph["paragraph_text"]
+                    if not isinstance(title, str) or not isinstance(text, str) or not text.strip():
+                        raise ValueError(f"{qid}: invalid paragraph title or text")
+                history, paragraph_spans = official_context(paragraphs)
             seen.add(qid)
-    if not samples:
+            sample = MusiqueSample(qid, history, question, (answer, *aliases), hops)
+            yield sample, raw, paragraph_spans
+    if not seen:
         raise ValueError(f"{path}: empty dataset")
-    return tuple(samples)
+
+
+def load_musique(split, data_dir, input_variant="official"):
+    """按文件顺序读取推理样本，保留正文换行，不读取证据标注。"""
+    return tuple(sample for sample, _, _ in _iter_samples(split, data_dir, input_variant))
+
+
+def load_musique_with_evidence(
+    split, data_dir, input_variant="official",
+) -> tuple[tuple[MusiqueSample, tuple[tuple[int, int], ...]], ...]:
+    """按正文顺序返回样本和支撑段在 history 中的左闭右开字符区间。"""
+    pairs = []
+    for sample, raw, paragraph_spans in _iter_samples(split, data_dir, input_variant):
+        if input_variant == "ext":
+            spans = raw.get("supporting_spans")
+            if not isinstance(spans, list) or any(
+                not isinstance(span, list) or len(span) != 2
+                or any(type(i) is not int for i in span)
+                or not 0 <= span[0] < span[1] <= len(sample.history)
+                for span in spans
+            ):
+                raise ValueError(f"{sample.id}: invalid supporting_spans")
+            evidence = tuple((start, end) for start, end in spans)
+        else:
+            evidence = tuple(
+                paragraph_spans[i] for i, p in enumerate(raw["paragraphs"]) if p["is_supporting"]
+            )
+        pairs.append((sample, evidence))
+    return tuple(pairs)
 
 
 def musique_data_identity(samples, data_dir, split, settings=None):
     fingerprint = hashlib.blake2b(digest_size=32)
-    filename = SPLIT_FILES[split]
-    if settings and settings.get("input_variant") == "v331-ext":
-        filename = EXTENDED_FILE
-        # 同一个源文件使用不同排段种子或预算时，实际题面并不相同。
-        keys = ("input_variant", "seed", "max_tokens", "max_chunk_tokens", "dispersion_ratio")
-        protocol = {k: settings[k] for k in keys}
-        fingerprint.update(json.dumps(protocol, sort_keys=True).encode("utf-8"))
+    extended = settings and settings.get("input_variant") == "ext"
+    filename = EXTENDED_FILE if extended else SPLIT_FILES[split]
     for sample in samples:
-        record = sample.history.row if isinstance(sample.history, ExtendedContext) else asdict(sample)
-        fingerprint.update(json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        fingerprint.update(json.dumps(asdict(sample), ensure_ascii=False, sort_keys=True).encode())
         fingerprint.update(b"\n")
     return {
         "directory": str(Path(data_dir).expanduser().resolve()),

@@ -4,14 +4,20 @@ import json
 from pathlib import Path
 import time
 
-from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.documents import (
+    coverage, finish_qa_results, format_percent, group_by_document, mean_score,
+    shard_groups,
+)
+from benchmarks.io import run_lock, write_json
 from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.qasper import ANSWER_TYPES, EVALUATOR_REVISION
-from .data import QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, load_qasper, qasper_data_identity
+from .data import (
+    ANSWERABILITY_GROUPS, QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, answerability_group,
+    load_qasper, qasper_data_identity,
+)
 
 
 def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
@@ -66,19 +72,38 @@ def evaluate_papers(directory, papers, devices, batch_size, lock):
     return rows
 
 
-def summarize_scores(rows):
+def answer_type_groups(rows):
+    empty_score = None if any(row.get("status") == "skipped" for row in rows) else 0.0
     groups = []
     for kind in ANSWER_TYPES:
-        scores = [row["score"] for row in rows if row["answer_type"] == kind]
-        groups.append({"answer_type": kind, "samples": len(scores),
-                       "score": sum(scores) / len(scores) if scores else 0.0})
+        group = [row for row in rows if row["answer_type"] == kind]
+        groups.append({"answer_type": kind, **coverage(group),
+                       "score": mean_score(group) if group else empty_score})
+    return groups
+
+
+def answerability_groups(rows):
+    groups = {kind: [] for kind in ANSWERABILITY_GROUPS}
+    for row in rows:
+        kind = row.get("answerability") or answerability_group(row["references"])
+        groups[kind].append(row)
+    return [
+        {"answerability": kind, **coverage(group), "score": mean_score(group)}
+        for kind, group in groups.items()
+    ]
+
+
+def summarize_scores(rows):
+    counts = coverage(rows)
     return {
-        "metric": "answer_f1", "score": sum(row["score"] for row in rows) / len(rows),
-        "samples": len(rows), "missing_predictions": 0, "groups": groups,
+        "metric": "answer_f1", "score": mean_score(rows), **counts,
+        "missing_predictions": counts["skipped_samples"], "groups": answer_type_groups(rows),
+        "by_answerability": answerability_groups(rows),
     }
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
+def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None,
+                   summarize_method=None):
     directory = evaluation_directory(args, f"qasper/{args.split}", output_name, checkpoint_name)
     devices = resolve_generation_devices(args)
     papers = load_qasper(args.split, args.benchmark_data)
@@ -99,22 +124,18 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
                 raise ValueError("saved QASPER settings or data differ")
         else:
             write_json(config_path, config)
-        summary_path = directory / "summary.json"
-        if summary_path.exists():
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        else:
-            rows = evaluate_papers(directory, papers, devices, args.batch_size_per_gpu, lock)
-            summary = {**config, "metrics": summarize_scores(rows)}
-            write_jsonl(directory / "details.jsonl", rows)
-            write_jsonl(directory / "predictions.jsonl", (
-                {"question_id": row["question_id"], "predicted_answer": row["predicted_answer"]} for row in rows
-            ))
-            write_json(summary_path, summary)
+        summary = finish_qa_results(
+            directory, config,
+            lambda: evaluate_papers(directory, papers, devices, args.batch_size_per_gpu, lock),
+            summarize_scores,
+            (paper.id for paper in papers for _ in paper.questions), summarize_method,
+        )
         for path in (directory / "progress").glob("[0-9]*-[0-9]*.json"):
             path.unlink()
 
     metrics = summary["metrics"]
-    print(f"QASPER {args.split} | Answer F1 {metrics['score']:.2%} ({metrics['samples']} questions)", flush=True)
+    print(f"QASPER {args.split} | Answer F1 {format_percent(metrics['score'])} "
+          f"({metrics['answered_samples']}/{metrics['samples']} answered)", flush=True)
     if args.judge:
         run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

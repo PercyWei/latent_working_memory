@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from benchmarks.documents import document_id
 from benchmarks.vendor.longbench import DATASET_REVISION, QA_SUBSETS, SUBSET_TASK_TYPES
 
 
@@ -57,6 +58,14 @@ class LongBenchQASample:
     question: str
     references: tuple[str, ...]
     length: int
+
+    @property
+    def document_id(self):
+        return f"{self.dataset}:{document_id(self.history)}"
+
+    @property
+    def context_chars(self):
+        return len(self.history)
 
 
 def normalize_subsets(subsets=None) -> tuple[str, ...]:

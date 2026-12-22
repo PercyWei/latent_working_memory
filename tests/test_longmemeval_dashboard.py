@@ -320,6 +320,27 @@ def test_unavailable_metrics_and_empty_series(paths):
     assert empty.info[0].value == dashboard.NO_POINTS
 
 
+def test_skipped_runs_excluded_from_verdicts_and_transitions(paths):
+    directory = paths["s-0"]
+    run = dashboard.load_run("S", directory)
+    rows = list(run["records"].values())
+    for row in rows:
+        row.update(status="skipped", skip_reason="too long", hypothesis=None, autoeval_label=None)
+    write_jsonl(directory / "details.jsonl", rows)
+    write_json(directory / "summary.json", {**run["summary"], "metrics": summarize_scores(rows)})
+    app = _app(directory, paths["o-0"])
+    assert not app.exception and not app.error
+    paired, table = (frame.value for frame in app.dataframe)
+    assert paired[["同对", "仅 Oracle 对", "仅 S 对", "同错"]].sum().sum() == 0
+    assert paired["Δ总体"].isna().all()
+    assert table["覆盖率"].tolist() == [0, 1]
+    _widget(app.sidebar.radio, "看板视图").set_value("逐题回答对照").run()
+    assert not app.exception and any("已跳过 · too long" in c.value for c in app.caption)
+    assert "1/1 对" in _widget(app.selectbox, "题目").options[0]
+    _widget(app.selectbox, "判定筛选").select("all_wrong").run()
+    assert app.info and not app.exception and not app.code
+
+
 def test_refresh_revalidates_aligned_questions(paths):
     app = _app(paths["s-0"], paths["o-0"])
     details = paths["o-0"] / "details.jsonl"

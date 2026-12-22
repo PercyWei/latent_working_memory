@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 from transformers import AutoTokenizer, DynamicCache, Qwen3ForCausalLM
 
+from benchmarks.qa_extension import atomic_output, normalized, paragraph_text
 from latent_working_memory.devices import visible_devices
 from latent_working_memory.runtime import initialize_device
 from latent_working_memory.v3_1_1.io import write_json
@@ -23,8 +24,6 @@ from latent_working_memory.v4_1.execution import run_lock
 
 from ..config import DEFAULT_MODEL_PATH
 from ..training.samples import chat_prompt
-from .bm25 import normalized
-from .records import atomic_output, paragraph_text
 
 
 def short_context(tokenizer, row, min_tokens, max_tokens, prefer_native=True):

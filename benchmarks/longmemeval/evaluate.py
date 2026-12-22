@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from benchmarks.generation import load_scored_summary
+from benchmarks.io import run_lock
 from benchmarks.judge_launch import add_judge_provider_argument, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices
@@ -25,7 +27,9 @@ def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
                         help="沿用原输出目录和配置，补齐未完成的回答和评分")
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
+def run_evaluation(
+    args, method, settings, load_adapter, output_name, checkpoint_name=None, summarize_method=None,
+):
     directory = evaluation_directory(args, args.split, output_name, checkpoint_name)
     devices = resolve_generation_devices(args)
     settings = {
@@ -38,5 +42,10 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
         load_adapter, args.batch_size_per_gpu, args.resume, devices=devices,
         output_directory=directory,
     )
-    run_answer_judge(predictions.parent, args.resume, args.judge_provider, module="benchmarks.longmemeval.score")
+    run_answer_judge(
+        predictions.parent, args.resume, args.judge_provider, module="benchmarks.longmemeval.score",
+    )
+    if summarize_method is not None:
+        with run_lock(directory):
+            load_scored_summary(directory, summarize_method)
     return predictions

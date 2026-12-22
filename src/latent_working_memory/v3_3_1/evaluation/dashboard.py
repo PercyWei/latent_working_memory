@@ -12,7 +12,9 @@ import re
 import streamlit as st
 
 from benchmarks.data import LOCOMO_CATEGORIES
-from benchmarks.qasper.evaluate import summarize_scores as summarize_qasper
+from benchmarks.dashboard_data import show_skipped
+from benchmarks.documents import mean_score
+from benchmarks.qasper.evaluate import answer_type_groups
 from latent_working_memory.dashboard_charts import (
     GROUPED_BAR_CONFIG,
     dashboard_section,
@@ -32,7 +34,7 @@ FULL_CONTEXT_ROOT = Path("artifacts/baselines/full_context/eval/Qwen3-4B-Instruc
 FULL_CONTEXT_COLORS = {32: "#aaaaaa", 50: "#555555", 128: "#555555"}
 FULL_CONTEXT_VARIANTS = {
     "official": ("musique_dev", "musique"),
-    "v331-ext": ("musique-dev-ext", "musique-dev-ext"),
+    "ext": ("musique-dev-ext", "musique-dev-ext"),
 }
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 PAGE_TITLE = "v3.3.1 评估看板"
@@ -375,7 +377,8 @@ def load_judge_details(directory, full_context_source=None):
     if full_context_source:
         return {
             (full_context_source, row["question_id"]): {
-                "full_context_judge_correct": row["correct"], "full_context_judge_reason": row["reason"],
+                "full_context_judge_correct": row["correct"],
+                "full_context_judge_reason": row.get("reason"),
             }
             for row in rows
         }
@@ -390,6 +393,8 @@ def _full_context_detail(row, source, index):
     return {
         "source": source, "index": index, "id": identity, "question": question, "references": row["references"],
         "full_context_prediction": prediction, "full_context_f1": row["score"], "full_context_ecr": 1.0,
+        **({"status": "skipped", "skip_reason": row["skip_reason"]}
+           if row.get("status") == "skipped" else {}),
         **({"full_context_em": row["exact_match"]} if "exact_match" in row else {}),
         **({"full_context_answer_type": row["answer_type"]} if source == "qasper" else {}),
     }
@@ -431,18 +436,18 @@ def _document_scope(runs, output_id):
             entry["hide_gold"] = gold < n
 
     def aggregate(rows):
-        count = len(rows)
         result = {
-            "samples": count, "full_context_ecr": 1.0,
-            "full_context_f1": sum(row["full_context_f1"] for row in rows) / count,
+            "samples": len(rows), "full_context_ecr": 1.0,
+            "full_context_f1": mean_score(rows, "full_context_f1"),
         }
         if all("full_context_judge_correct" in row for row in rows):
-            result["full_context_judge_acc"] = sum(row["full_context_judge_correct"] for row in rows) / count
+            result["full_context_judge_acc"] = mean_score(rows, "full_context_judge_correct")
         if "full_context_answer_type" in rows[0]:
-            result["full_context_by_answer_type"] = summarize_qasper([
-                {"score": row["full_context_f1"], "answer_type": row["full_context_answer_type"]}
+            result["full_context_by_answer_type"] = answer_type_groups([
+                {**row, "score": row["full_context_f1"],
+                 "answer_type": row["full_context_answer_type"]}
                 for row in rows
-            ])["groups"]
+            ])
         return result
 
     for entry in entries:
@@ -1121,6 +1126,8 @@ def _qa_status_matches(rows, status):
 
 
 def _show_qa_prediction(answer, judgment, view, compact=False):
+    if show_skipped(answer):
+        return
     st.code(answer[f"{view}_prediction"] or "（空回答）", language=None, wrap_lines=True)
     if compact:
         scores = [f"F1 {answer[f'{view}_f1']:.1%}"]

@@ -14,8 +14,10 @@ from benchmarks.dashboard_data import (
     LONGBENCH_QA_SUBSET_LABELS as SUBSET_LABELS,
     load_details,
     load_judge_results,
+    sample_counts,
     show_judge_answer,
     show_judge_statistics,
+    show_skipped,
 )
 from benchmarks.dashboard_ui import (
     matches_scores,
@@ -85,19 +87,19 @@ def show_scores(runs, show_chart=True):
     for run in runs:
         entry = run_columns(run)
         metrics = run["summary"]["metrics"]
-        totals.append({**entry, "题数": metrics["samples"], "宏平均 F1": metrics["score"],
+        totals.append({**entry, **sample_counts(metrics), "宏平均 F1": metrics["score"],
                        "微平均 F1": metrics["micro_score"]})
         groups.extend({
             **entry, "数据集": SUBSET_LABELS[group["dataset"]], "题型": TASK_TYPES[group["task_type"]],
-            "题数": group["samples"], "Answer F1": group["score"],
+            **sample_counts(group), "Answer F1": group["score"],
         } for group in metrics["groups"])
     st.subheader("总体表现")
     st.dataframe(totals, hide_index=True, width="stretch",
-                 column_config=percent_columns(["宏平均 F1", "微平均 F1"]))
-    st.caption("总体 Answer F1 为各非空子集 F1 的宏平均（等权平均）。微平均按全部题目等权计算。")
+                 column_config=percent_columns(["覆盖率", "宏平均 F1", "微平均 F1"]))
+    st.caption("宏平均对有回答的子集等权计算，微平均对全部已答题等权计算。")
     st.subheader("分数据集表现")
     st.dataframe(groups, hide_index=True, width="stretch",
-                 column_config=percent_columns(["Answer F1"]))
+                 column_config=percent_columns(["覆盖率", "Answer F1"]))
     if show_chart:
         show_judge_accuracy_chart(runs)
     show_judge_statistics(runs)
@@ -144,6 +146,8 @@ def show_answers(runs):
 
     def render_body(run):
         answer = run["records"][qid]
+        if show_skipped(answer):
+            return
         st.caption(f"Answer F1 {answer['score']:.2%}")
         st.code(answer["predicted_answer"], language=None, wrap_lines=True)
         show_judge_answer(run.get("judge"), qid)

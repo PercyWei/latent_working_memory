@@ -2,7 +2,7 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 20:06:08 Asia/Shanghai
 
 Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans、LongBench-QA 和 RULER。[公共数据准备](../../../benchmarks/README.md)
 
@@ -26,7 +26,7 @@ Full-context 基线用原始模型读取完整输入，贪心生成答案。支�
 | `--output-id` | 默认 `<task>` |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
 
-- **运行方式**：每张可见 GPU 加载一个模型副本。完整输入与回答预算之和须在模型的位置窗口内。[运行环境](#一运行环境) · [数据下载](../../../benchmarks/README.md)
+- **运行方式**：每张可见 GPU 加载一个模型副本。对使用公共文档适配器的问答任务，完整输入加回答预算超出模型位置窗口时逐题跳过，记录 `skip_reason="model_window_exceeded"`、`prompt_tokens`、`max_new_tokens` 和 `model_window`。整篇均超窗时跳过预填。已答题按原任务规则计分，汇总同时报告[覆盖率](../../../benchmarks/README.md#问答适配器与覆盖率)。[运行环境](#一运行环境) · [数据下载](../../../benchmarks/README.md)
 - **输入与解码**：使用基座模型的聊天模板和对应任务的系统提示，将完整会话历史或文档正文与问题放在同一条 user 消息中，从 assistant 起始标记贪心生成回答。Qwen Instruct 关闭 thinking。[输入构造](../prompts.py)
 - **产物保存**：每次评估的配置、进度和结果统一写入 `<output_root>/eval/<model_name>/<output_id>/`。`<model_name>` 取 `--model-path` 指向的目录名，`<task>` 标识评估任务，默认路径见各任务小节。
 
@@ -41,7 +41,7 @@ Full-context 基线用原始模型读取完整输入，贪心生成答案。支�
 
 - **评估范围**：覆盖 10 段完整对话中类别 1–4 的 1,540 道题。[LoCoMo 评估协议](../../../benchmarks/locomo/README.md)
 - **推理方式**：按对话分配 GPU，每段对话的公共前缀只预填一次。各题从该前缀的 KV 缓存独立生成回答。
-- **回答长度与评分**：每题最多生成 50 个 token。按官方规则逐题计算 F1，再对所有题目取平均。
+- **回答长度与评分**：每题最多生成 50 个 token。按官方规则逐题计算 F1，再对已答题取平均。
 - **产物保存**：评估结果默认写入 `<output_root>/eval/<model_name>/locomo/`。
 
 ```bash
@@ -98,7 +98,7 @@ uv run -m benchmarks.longmemeval.score \
 - **评估范围**：test 包含 416 篇论文、1,451 道题。[QASPER 评估协议](../../../benchmarks/qasper/README.md)
 - **输入长度**：按示例模型 Qwen3-4B-Instruct-2507 的 tokenizer 统计，计入系统提示和聊天模板后，test 每题为 893–29,902 个 token。加上默认回答预算后均在模型的 262,144 个 token 窗口内。
 - **推理方式**：按论文分配 GPU，每篇论文的公共前缀只预填一次。各题从该前缀的 KV 缓存独立生成回答。
-- **评分口径**：在本地逐题计算官方 Answer F1。每题取各参考答案中的最高分，再对所有题目取平均。
+- **评分口径**：在本地逐题计算官方 Answer F1。每题取各参考答案中的最高分，再对已答题取平均。
 - **产物保存**：评估结果默认写入 `<output_root>/eval/<model_name>/qasper_<split>/`。
 
 ```bash
@@ -115,14 +115,14 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 | 输入协议 | 数据文件 | 默认 `output_id` |
 |---|---|---|
 | `official`（默认） | `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` | `musique_dev` |
-| `v331-ext` | `data/v3-3-1/musique-dev-ext/dev.jsonl` | `musique-dev-ext` |
+| `ext` | `data/benchmarks/musique/musique_dev_ext.jsonl` | `musique-dev-ext` |
 
-- 原版严格按[官方候选段落顺序](../../../benchmarks/musique/README.md#评估约定)读取全部标题和正文。真值标注不参与正文构造。正文超过 32,768 token 时直接报错。
-- 扩长版复用 [v3.3.1 独立 QA 评估](../v3_3_1/scripts/README.md#47-独立-qa-评估)的选段和排列。正文预算为 32,768 token，分块上限为 512 token，证据分散参数为 0.9。种子为 `--seed`（默认 42）加分卡前从 0 开始的题目序号。
+- 原版严格按[官方候选段落顺序](../../../benchmarks/musique/README.md#评估约定)读取全部标题和正文。真值标注不参与正文构造。
+- 扩长版先按 [v3.3.1 评估协议](../v3_3_1/scripts/README.md#musique-dev-ext-扩长评测集)生成一次固定正文。各方法共享同一文件，推理时的 `--seed` 不改变选段和顺序。
 - 两种输入均与 v3.3.1 共用系统提示、正文格式和问题模板。基座以全局因果注意力读取原文，每次最多预填 4,096 个 token，前段 KV 持续可见。模型和 tokenizer 的结束 token 均可终止生成。
 
 ```bash
-for variant in official v331-ext; do
+for variant in official ext; do
   CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_musique.sh \
     --input-variant "$variant" --batch-size-per-gpu 2
 done
@@ -140,7 +140,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
   --batch-size-per-gpu 2
 ```
 
-总体 Answer F1 和 Judge Accuracy 均对子集等权平均。加 `--no-llm-as-judge` 可只计算 F1。结果默认写入 `<output_root>/eval/<model_name>/longbench_qa/`。只评部分子集时可追加 `--subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa`，将结果与全量评估分开保存。
+总体 Answer F1 和 Judge Accuracy 均对有作答的子集等权平均。加 `--no-llm-as-judge` 可只计算 F1。结果默认写入 `<output_root>/eval/<model_name>/longbench_qa/`。只评部分子集时可追加 `--subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa`，将结果与全量评估分开保存。
 
 ## 三、RULER 评估
 

@@ -11,14 +11,15 @@ import torch
 import torch.distributed as dist
 
 from benchmarks.musique.data import SPLIT_FILES, official_context
+from benchmarks.qa_extension import (
+    atomic_output, normalized, random_indices, read_qa_rows, sample_rows, write_row,
+)
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import run_lock
 
 from ..chunking import Chunk, chunk_text
 from ..config import config_from_dict
-from ..preparation.bm25 import normalized
-from ..preparation.qa_pool import _random_indices
-from ..preparation.records import atomic_output, batches, read_rows, sample_rows, write_row
+from ..preparation.records import batches
 from ..scoring import summarize_qa_groups
 from ..training.samples import chat_prompt
 from ._common import (
@@ -33,7 +34,7 @@ LENGTHS = ("original", *TARGETS)
 
 def _questions(path, tokenizer, count, seed):
     groups = defaultdict(list)
-    for index, row in enumerate(read_rows(path, split="dev")):
+    for index, row in enumerate(read_qa_rows(path, split="dev")):
         text, _ = official_context(row["paragraphs"])
         if len(tokenizer.encode(text, add_special_tokens=False)) < TARGETS["4k"]:
             groups[len(row["question_decomposition"])].append((index, row, text))
@@ -52,7 +53,7 @@ def _questions(path, tokenizer, count, seed):
 def _distractors(path):
     # 单题的扩长版未必够 32K。只汇集新增段，不使用按真值检索的题目与段落配对。
     pool = {}
-    for row in read_rows(path, split="dev"):
+    for row in read_qa_rows(path, split="dev"):
         if row["source"] != "musique-dev-ext":
             raise ValueError(f"{path}: expected MuSiQue-dev-ext distractors")
         for paragraph in row["paragraphs"][row["native_paragraph_count"]:]:
@@ -74,7 +75,7 @@ def _prepare(item, pool, tokenizer, encoding, seed):
     answers = {normalized(a) for a in (row["answer"], *row["answer_aliases"])} - {""}
     rng = random.Random(f"{seed}:distractors:{row['id']}")
     suffix = []
-    for j in _random_indices(len(pool), rng):
+    for j in random_indices(len(pool), rng):
         title, words, passage = pool[j]
         if title in excluded or any(f" {answer} " in words for answer in answers):
             continue

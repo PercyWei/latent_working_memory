@@ -1,15 +1,15 @@
 """将原生段落与段级证据打包为当前阶段的 Qwen3 监督样本。"""
 
-from collections import deque
 from collections.abc import Sequence
-from itertools import combinations
-import math
 import random
 import re
 from typing import NamedTuple
 
+from benchmarks.qa_extension.ordering import (
+    order_qa_paragraphs, paragraph_token_lengths, qa_paragraph_order, render_ordered_paragraphs,
+)
+
 from ..chunking import Chunk, chunk_text
-from ..preparation.records import paragraph_text
 
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
@@ -29,10 +29,6 @@ _CHAT_BOUNDS = {}
 
 def _encode(tokenizer, text):
     return tokenizer.encode(text, add_special_tokens=False)
-
-
-def _encode_batch(tokenizer, texts):
-    return tokenizer(texts, add_special_tokens=False)["input_ids"]
 
 
 def _chat_bounds(tokenizer, system_prompt):
@@ -111,97 +107,6 @@ def compressed_instruct_sample(row, tokenizer, config, cap):
     return {"kind": "zero_expand_reg", "chunks": chunks, "evidence": [], **qa_ids(row, tokenizer)}
 
 
-class ContextBudgetError(ValueError):
-    """完整 QA 证据放不进当前课程窗口。"""
-
-
-def _supporting_lengths(row, tokenizer, max_tokens):
-    paragraphs = row["paragraphs"]
-    support = row["supporting_indices"]
-    if any(type(j) is not int or not 0 <= j < len(paragraphs) for j in support):
-        raise ValueError("supporting paragraph index out of range")
-    indices = sorted(set(support))
-    ids = _encode_batch(tokenizer, [paragraph_text(paragraphs[j]) for j in indices]) if indices else []
-    lengths = dict(zip(indices, map(len, ids), strict=True))
-    used = sum(lengths.values())
-    if used > max_tokens:
-        raise ContextBudgetError("supporting paragraphs exceed the context curriculum budget")
-    return lengths, used
-
-
-def _select_qa_paragraphs(row, tokenizer, max_tokens, seed):
-    selected, used = _supporting_lengths(row, tokenizer, max_tokens)
-    paragraphs = row["paragraphs"]
-    distractors = [j for j in range(len(paragraphs)) if j not in selected]
-    random.Random(seed).shuffle(distractors)
-    if used < max_tokens and distractors:
-        batch_size = len(distractors) if max_tokens == float("inf") else 32
-        misses = 0
-        for start in range(0, len(distractors), batch_size):
-            batch = distractors[start : start + batch_size]
-            ids = _encode_batch(tokenizer, [paragraph_text(paragraphs[j]) for j in batch])
-            for j, size in zip(batch, map(len, ids), strict=True):
-                if used + size <= max_tokens:
-                    selected[j] = size
-                    used += size
-                    misses = 0
-                else:
-                    misses += 1
-                if used >= max_tokens or misses >= 16:
-                    break
-            if used >= max_tokens or misses >= 16:
-                break
-    if not selected:
-        raise ContextBudgetError("no complete QA paragraph fits the context budget")
-    return selected
-
-
-def _order_qa_paragraphs(selected, support_set, multihop_index, max_chunk_tokens, dispersion_ratio, seed):
-    if type(dispersion_ratio) not in (int, float) or not 0 <= dispersion_ratio <= 1:
-        raise ValueError("dispersion_ratio must be in [0, 1]")
-    if type(multihop_index) is not int or multihop_index < 0:
-        raise ValueError("multihop_index must be a nonnegative integer")
-    quota = math.ceil(multihop_index * dispersion_ratio)
-    disperse = math.ceil((multihop_index + 1) * dispersion_ratio) > quota
-    rng = random.Random(seed + multihop_index)
-    supports = sorted(support_set)
-    distractors = sorted(selected.keys() - support_set)
-    rng.shuffle(supports)
-    rng.shuffle(distractors)
-    if len(supports) <= 1:
-        order = supports + distractors
-        rng.shuffle(order)
-        return order
-    if disperse:
-        slots = [[] for _ in range(len(supports) + 1)]
-        gap_sizes = [0] * len(slots)
-        gaps = deque(range(1, len(supports)))
-        for j in distractors:
-            if gaps:
-                slot = gaps.popleft()
-                gap_sizes[slot] += selected[j]
-                if gap_sizes[slot] < max_chunk_tokens:
-                    gaps.append(slot)
-            else:
-                slot = rng.randrange(len(slots))
-            slots[slot].append(j)
-        for slot in slots:
-            rng.shuffle(slot)
-        order = []
-        for slot, j in zip(slots[:-1], supports, strict=True):
-            order.extend(slot)
-            order.append(j)
-        return order + slots[-1]
-
-    pair = next(
-        ((a, b) for a, b in combinations(supports, 2) if selected[a] + selected[b] <= max_chunk_tokens),
-        tuple(supports[:2]),
-    )
-    units = [pair] + [(j,) for j in supports + distractors if j not in pair]
-    rng.shuffle(units)
-    return [j for unit in units for j in unit]
-
-
 def qa_length_orders(row, tokenizer, config, index, requested=None):
     """原版按原序读取。扩长档保留全部原生段落，只从本题已有的额外干扰段补足预算。"""
     native = row["native_paragraph_count"]
@@ -211,8 +116,7 @@ def qa_length_orders(row, tokenizer, config, index, requested=None):
         raise ValueError(f"{row['id']}: multi-length QA requires native gold evidence")
     if requested == "original":
         return {"original": list(range(native))}
-    texts = [paragraph_text(p) for p in paragraphs]
-    sizes = list(map(len, _encode_batch(tokenizer, texts)))
+    sizes = list(paragraph_token_lengths(paragraphs, tokenizer))
     if not 16384 <= sum(sizes) <= 32768:
         raise ValueError(f"{row['id']}: expected a 16K–32K expanded QA pool")
     original = dict(enumerate(sizes[:native]))
@@ -239,7 +143,7 @@ def qa_length_orders(row, tokenizer, config, index, requested=None):
             continue
         if name == "8k-16k" and used <= 8192:
             continue
-        orders[name] = _order_qa_paragraphs(
+        orders[name] = order_qa_paragraphs(
             selected, support, index, config.model.encoding.max_chunk_tokens,
             config.training.data.dispersion_ratio, seed,
         )
@@ -262,37 +166,14 @@ def _pack_actions(actions, paragraph_chunks):
     return packed
 
 
-def qa_context_chunks(
-    row, tokenizer, max_tokens, seed, dispersion_ratio, multihop_index=0,
-    max_chunk_tokens=512, min_chunk_tokens=None,
-):
-    """保留支撑段，填入干扰段并排布分块，同时记录各段正文的字符区间。"""
-    selected = _select_qa_paragraphs(row, tokenizer, max_tokens, seed + multihop_index)
-    paragraph_order = _order_qa_paragraphs(
-        selected, set(row["supporting_indices"]), multihop_index, max_chunk_tokens,
-        dispersion_ratio, seed,
-    )
-    return _chunks_in_order(row, tokenizer, paragraph_order, max_chunk_tokens, min_chunk_tokens)
-
-
-def _chunks_in_order(row, tokenizer, paragraph_order, max_chunk_tokens, min_chunk_tokens):
-    parts, spans = [], {}
-    cursor = 0
-    for j in paragraph_order:
-        rendered = paragraph_text(row["paragraphs"][j])
-        spans[j] = (cursor, cursor + len(rendered.rstrip("\n")))
-        parts.append(rendered)
-        cursor += len(rendered)
-    chunks = chunk_text(
-        "".join(parts), tokenizer, max_chunk_tokens=max_chunk_tokens, min_chunk_tokens=min_chunk_tokens,
-    )
-    return chunks, spans
-
-
 def pack_qa_order(row, tokenizer, config, order):
     """展开增益打分与 B/C 训练共用同一份段号序列。"""
     enc = config.model.encoding
-    chunks, spans = _chunks_in_order(row, tokenizer, order, enc.max_chunk_tokens, enc.min_chunk_tokens)
+    context, spans, _ = render_ordered_paragraphs(row["paragraphs"], order)
+    chunks = chunk_text(
+        context, tokenizer, max_chunk_tokens=enc.max_chunk_tokens,
+        min_chunk_tokens=enc.min_chunk_tokens,
+    )
     return qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
 
 
@@ -306,14 +187,13 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
             raise ValueError(f"{row['id']}: {length} differs from its scored context or exceeds budget")
         sample["qa_length"] = length
         return sample
-    enc = config.model.encoding
     if dispersion_ratio is None:
         dispersion_ratio = config.training.data.dispersion_ratio
-    chunks, spans = qa_context_chunks(
+    order = qa_paragraph_order(
         row, tokenizer, max_tokens, seed, dispersion_ratio, multihop_index,
-        enc.max_chunk_tokens, enc.min_chunk_tokens,
+        config.model.encoding.max_chunk_tokens,
     )
-    return qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+    return pack_qa_order(row, tokenizer, config, order)
 
 
 def qa_sample_from_chunks(row, tokenizer, config, chunks, spans):

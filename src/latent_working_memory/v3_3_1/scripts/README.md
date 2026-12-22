@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261222 17:07:14 Asia/Shanghai
+最后修订时间：20261222 20:59:06 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -268,16 +268,27 @@ done
 
 #### MuSiQue-dev-ext 扩长评测集
 
-输出 `data/v3-3-1/musique-dev-ext/dev.jsonl` 与 `data/v3-3-1/musique-dev-ext/preparation.json`。使用下载的 `musique_ans_v1.0_dev.jsonl` 与预留 10% Wikipedia 语料扩长至 16K–32K。重复传入 `--train-pool` 指定 `multihop-gold-qa/{train,dev}.jsonl`，从新增干扰段排除两份文件中的段落标题，并检查题目 ID 是否重叠。
+独立 QA 评估读取 `data/v3-3-1/musique-dev-ext/dev.jsonl` 的段落与跳序，公共基线通过 `--input-variant ext` 读取 `data/benchmarks/musique/musique_dev_ext.jsonl` 的固定正文。两者共用[段落扩长与证据排段](../../../../benchmarks/qa_extension/README.md)。
+
+已有段落池时直接生成固定正文。省略 `--pool` 时使用下列默认路径。
 
 ```bash
-bash src/latent_working_memory/v3_3_1/scripts/prepare_qa_pool.sh --dev-ext \
-  --qa data/raw/musique/musique_ans_v1.0_dev.jsonl --source musique \
-  --wikipedia data/v3-3-1/sources/wikipedia.jsonl \
-  --train-pool data/v3-3-1/multihop-gold-qa/train.jsonl \
-  --train-pool data/v3-3-1/multihop-gold-qa/dev.jsonl \
-  --output-dir data/v3-3-1/musique-dev-ext
+uv run --frozen -m benchmarks.musique.extend \
+  --pool data/v3-3-1/musique-dev-ext/dev.jsonl
 ```
+
+从原始数据同时生成两份输入时，使用预留的约 10% Wikipedia 文章扩长至 16K–32K。指定两份 Gold QA 池以核对题号并排除新增干扰段的标题重叠。`--save-pool-dir` 保留独立评估需要的 `dev.jsonl` 和构造记录 `preparation.json`。
+
+```bash
+uv run --frozen -m benchmarks.musique.extend \
+  --qa data/raw/musique/musique_ans_v1.0_dev.jsonl \
+  --wikipedia data/v3-3-1/sources/wikipedia.jsonl \
+  --exclude-pool data/v3-3-1/multihop-gold-qa/train.jsonl \
+  --exclude-pool data/v3-3-1/multihop-gold-qa/dev.jsonl \
+  --save-pool-dir data/v3-3-1/musique-dev-ext
+```
+
+仅构造段落池时可用 `prepare_qa_pool.sh --dev-ext --source musique`，对应参数为 `--train-pool` 和 `--output-dir`。固定正文使用本地 `~/models/Qwen3-4B-Instruct-2507` 的 tokenizer，按 32,768 token 预算、512 token 块上限和 0.9 证据分散参数选段排段，种子为 42 加原始零基行号。正文保留末尾换行，`supporting_spans` 仅供[证据分析](../../../../benchmarks/musique/README.md#公共接口)。
 
 ---
 
@@ -328,7 +339,7 @@ LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用�
 
 本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
-扫描默认根目录时，看板同时读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Full Context 基线](../../full_context/README.md)。MuSiQue 原版（`official`）与扩长版（`v331-ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
+扫描默认根目录时，看板同时读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Full Context 基线](../../full_context/README.md)。MuSiQue 原版（`official`）与扩长版（`ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
 
 LoCoMo 和 QASPER 的全量范围展示零展开、自主展开和全文质量。切换到“有效证据”后，全部模式在同一批题上比较，并加入真值展开。请同步各运行的 `details.jsonl`，以及评分后的 `judge_summary.json` 和 `judge_details.jsonl`。看板按题号、题面和参考答案核对选中的运行，并用基线逐题分数重新汇总。样例区可查看每题可用的全部模式。
 

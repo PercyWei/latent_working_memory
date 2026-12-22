@@ -2,63 +2,94 @@
 
 创建时间：20261127 15:58:00 Asia/Shanghai
 
-最后修订时间：20261215 18:34:31 Asia/Shanghai
+最后修订时间：20261222 20:58:26 Asia/Shanghai
 
 MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。本目录维护 MuSiQue-Ans v1.0 的读取、答案生成调度、本地 Answer F1／EM 评分及结果展示。[原论文](https://aclanthology.org/2022.tacl-1.31/) · [官方仓库](https://github.com/StonyBrookNLP/musique)
 
 ## 评估约定
 
-| `--split` | 官方文件 | 问题数 |
-|---|---|---:|
-| `dev` | `musique_ans_v1.0_dev.jsonl` | 2,417 |
+| `--split` | `--input-variant` | 输入文件 | 问题数 |
+|---|---|---|---:|
+| `dev` | `official`（默认） | `musique_ans_v1.0_dev.jsonl` | 2,417 |
+| `dev` | `ext` | `musique_dev_ext.jsonl` | 2,417 |
 
 - **数据范围**：使用 MuSiQue-Ans 开发集的全部可回答问题。划分选择见[公共 benchmark 指南](../README.md)。通过 `bash benchmarks/scripts/download_benchmarks.sh --benchmark musique` 下载原始数据至 `data/raw/musique/`，并自动在 `data/benchmarks/musique/` 下建立相对软链接。
-- **上下文**：按原始顺序拼接每题全部候选段落的标题和正文，以空行分隔，保留支持段落和干扰段落。dev 每题含 17–20 个段落。问题分解用于统计跳数，参考答案及别名用于评分。
-- **答案生成**：每题独立准备正文状态并贪心作答，提示要求仅输出简洁答案。各题上下文准备和回答可按批并行执行。
+- **原版**按官方顺序拼接每题全部 17–20 段候选，格式为 `Title: <标题>\n<正文>`，段间用两个换行符分隔。真值证据不参与选段和排列。问题分解用于统计跳数。
+- **扩长版**使用[段落集 QA 扩长逻辑](../qa_extension/README.md)生成。每行含 `id`、`source`（`musique-dev-ext`）、`split`（`dev`）、`question`、`context`、`answer`、`answer_aliases` 和 `supporting_spans`。跳数取自题号。各方法读取相同的 `context`，保留末尾换行。
+- **答案生成**使用系统提示 `Answer the question using the provided context. Give only a short answer.`。每题独立准备正文状态并贪心作答，输入包含正文与 `\n\nQuestion: {question}` 后缀。参考答案及别名只用于评分。
 - **续评方式**：沿用原数据、模型和生成设置，复用已完成并评分的逐题结果，补齐剩余问题。
 
-[Full Context](../../src/latent_working_memory/full_context/README.md#4-musique-ans) 与 v3.3.1 统一使用 32 个新 token 的默认生成上限和同一套问答提示。原版 `musique_dev` 按官方顺序拼接 `Title: <标题>\n<正文>`，段间用两个换行符分隔，真值证据不参与选段和排列。扩长版 `musique-dev-ext` 复用 v3.3.1 的选段和证据分散策略。看板按评估集分别核对数据指纹、展示汇总，按题号、问题与参考答案对齐逐题结果。
+## 生成扩长版
+
+两种模式都写入 `data/benchmarks/musique/musique_dev_ext.jsonl`。用 `--output-dir` 更改目录，用 `--model-path` 指定本地 tokenizer，默认路径为 `~/models/Qwen3-4B-Instruct-2507`。复现实验时保持 tokenizer、输入文件和行序一致。
+
+**已有段落池**时可直接运行以下命令。`--pool` 省略时使用示例中的路径。
+
+```bash
+uv run --frozen -m benchmarks.musique.extend \
+  --pool data/v3-3-1/musique-dev-ext/dev.jsonl
+```
+
+**从原始数据一步构建**时同时传入 `--qa` 和 `--wikipedia`，不可与 `--pool` 合用。Wikipedia 输入是含 `title`、`text` 的训练集 JSONL。以下示例使用两份 Gold QA 池隔离训练数据，并保留中间段落池。
+
+```bash
+uv run --frozen -m benchmarks.musique.extend \
+  --qa data/benchmarks/musique/musique_ans_v1.0_dev.jsonl \
+  --wikipedia data/v3-3-1/sources/wikipedia.jsonl \
+  --exclude-pool data/v3-3-1/multihop-gold-qa/train.jsonl \
+  --exclude-pool data/v3-3-1/multihop-gold-qa/dev.jsonl \
+  --save-pool-dir data/v3-3-1/musique-dev-ext
+```
+
+- `--exclude-pool` 可选且可重复。题号与指定池重叠时构建报错，新增干扰段排除池中所有段落标题。复用已有实验的排除设置才能得到相同的段落池。
+- `--save-pool-dir` 保留 `dev.jsonl` 和 `preparation.json`。省略时中间池随命令结束清理。
+- 构建时用种子 42，将按标题预留的约 10% Wikipedia 文章与同划分其他 QA 的段落作为候选，按约 1∶1 混合 BM25 高相关和随机干扰段，扩长至 16K–32K tokens。
+- 固定正文时保留完整支撑段，按 32,768 token 预算选段。每题使用 `42 + 原始零基行号`、`multihop_index=0`、`dispersion_ratio=0.9` 和 `max_chunk_tokens=512` 排段。每段为 `[标题]\n正文\n\n`。
 
 ## 公共接口
 
 | 接口 | 约定 |
 |---|---|
-| `load_musique(split, data_dir, input_variant="official")` | 默认按官方顺序读取完整候选正文，扩长版保留分卡前的行号和原始段落 |
+| `load_musique(split, data_dir, input_variant="official")` | 两种输入都以纯文本 `history` 提供正文 |
+| `load_musique_with_evidence(split, data_dir, input_variant="official")` | 返回由 `(sample, spans)` 组成的元组。按正文顺序用 `sample.history[start:end]` 取得含标题的支撑段，不含段间空行 |
 | `load_adapter(settings)` | 根据方法配置加载模型，返回实现 `DocumentAdapter` 的适配器 |
 | `prepare_contexts(documents)` | 为本批每题的候选上下文准备独立状态。输入为 `(正文, 问题列表)`，每份正文对应当前一题，题目仅含推理所需信息 |
 | `answer_batch(states, questions, complete)` | 从各题对应的状态并行回答，完成一题即回调 `complete`，空回答按官方规则计分 |
-| `run_evaluation(...)` | 调度逐题生成，按原始题序保存官方 Answer F1／EM 结果，默认追加 Judge Accuracy |
+| `run_evaluation(..., summarize_method=None)` | 按原始题序保存官方 Answer F1／EM 结果，默认追加 Judge Accuracy。可用 `summarize_method(rows, contexts)` 汇总方法指标 |
+
+默认 `load_musique` 返回的 `MusiqueSample`、数据指纹和推理适配器输入均不包含证据标注。分析证据时显式调用 `load_musique_with_evidence`。原版按 `is_supporting` 选取段落区间，扩长版读取并校验 `supporting_spans` 的整数端点和字符范围。扩长文件缺少此字段时，先从对应段落池生成一次。
 
 分词、模型位置窗口检查和具体读写由适配器维护，公共调度复用 [DocumentAdapter](../documents.py)。公共参数由 `add_evaluation_arguments(parser, output_root, checkpoint_layout=False)` 定义。按 checkpoint 组织结果时传入 `checkpoint_layout=True`，并向 `run_evaluation` 传入 `checkpoint_name` 和表示当前设置的 `output_name`。[数据与输入](data.py) · [评估入口](evaluate.py)
 
 | 参数 | 含义与默认值 |
 |---|---|
 | `--resume` | 沿用原运行进度，默认关闭 |
-| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/musique`（通过软链接指向 `data/raw/musique/musique_ans_v1.0_dev.jsonl`，也可直接传 `data/raw/musique`） |
+| `--benchmark-data` | 输入数据目录，默认 `data/benchmarks/musique`，包含原版软链接及按需生成的扩长版 |
+| `--input-variant` | `official`（默认）或 `ext` |
 | `--split` | 仅支持 `dev`（默认） |
 | `--output-root` | 输出根目录，默认值由接入方提供 |
 | `--output-id` | 结果目录名，默认值见[产物与指标](#产物与指标) |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
-| `--max-new-tokens` | 每题最多生成的新 token 数，Full Context 默认 `32`，其他接入方法默认 `128` |
+| `--max-new-tokens` | 每题最多生成的新 token 数，默认 `32`，可显式指定 `128` |
 | `--no-llm-as-judge` | 跳过 Judge Accuracy，生成答案并计算官方 Answer F1／EM |
 
 ## 问答评分
 
 - **逐题分数**：采用官方答案评分规则，预测与参考答案统一转小写，去除英文标点、冠词并归一化空白。EM 判断归一化后的字符串是否完全相同；F1 按空白切分 token，根据重复词的匹配次数计算。参考答案包含主答案和别名，EM 和 F1 分别取各参考答案中的最高分。[官方评分实现](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/metrics/answer.py) · [本地评分函数](../vendor/musique.py) · [许可证](../vendor/MUSIQUE-LICENSE.txt)
-- **汇总口径**：总体 Answer F1 和 EM 对全部问题取算术平均，另按 2、3、4 跳分别统计题数及平均分。当前任务评估最终答案，不生成或评分支持段落预测。
+- **汇总口径**按总体与 2、3、4 跳分别统计题数、已答题数、跳过题数和覆盖率。Answer F1、EM 和 Judge Accuracy 只在已答题中取算术平均，全部跳过时分数为 `null`。空字符串属于已作答。当前任务只评分最终答案。
 - **Judge Accuracy** 默认在官方 Answer F1／EM 写出后计算。裁判核对完整多跳问题的最终答案，完整匹配官方主答案或任一别名即可得分。总体及分跳数均按题统计。[裁判配置与补评](../README.md#judge-accuracy)
 
 ## 产物与指标
 
-结果目录由公共 `evaluation_directory` 统一构造。普通布局为 `<output-root>/eval/<output-id>/musique/dev/`，默认 ID 为 `<output_name>_<YYYYMMDD-HHMM>`，续评时指定原 ID。checkpoint 布局为 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 为 `<output_name>_musique_dev`，无前缀时为 `musique_dev`。显式指定的 ID 用作完整目录名。[目录规则](../output.py)
+普通布局为 `<output-root>/eval/<output-id>/musique/dev/`，扩长版在其下追加 `ext/`。默认 ID 为 `<output_name>_<YYYYMMDD-HHMM>`，续评时指定原 ID。checkpoint 布局为 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 分别为 `<output_name>_musique_dev` 与 `<output_name>_musique_dev_ext`。[Full Context](../../src/latent_working_memory/full_context/README.md#4-musique-ans) 使用 `musique_dev` 与 `musique-dev-ext`。显式指定的 ID 用作完整目录名。[目录规则](../output.py)
 
 | 文件 | 内容 |
 |---|---|
 | `evaluation_config.json` | 方法与模型配置、生成设置、划分和数据身份 |
 | `progress/` | 逐题进度与各卡日志，供中断后恢复 |
-| `predictions.jsonl` | 按原始题序保存，每行含 `question_id` 和字符串 `predicted_answer` |
-| `details.jsonl` | 每题的 `question_id`、`question`、`hops`、`predicted_answer`、`references`、`score`（F1）和 `exact_match`（EM） |
-| `summary.json` | 评估配置及汇总；`metrics.score` 为总体 F1，`metrics.exact_match` 为总体 EM，`metrics.groups` 按 `hops` 保存题数及两项分数。分数均以 0–1 保存 |
+| `predictions.jsonl` | 按原始题序保存 `question_id` 和 `predicted_answer` |
+| `details.jsonl` | 每题的题号、问题、跳数、预测、参考答案、F1、EM 和方法附加字段。正文统计保存在 `context`。跳过题保留 `status` 和 `skip_reason`，预测及分数为 `null` |
+| `summary.json` | `metrics.score` 为总体 F1，`metrics.exact_match` 为总体 EM，`metrics.groups` 按 `hops` 汇总。分数均以 0–1 保存。可选的 `method_metrics` 保存方法汇总 |
 
 ## 结果展示
 

@@ -12,9 +12,9 @@ import torch
 
 from benchmarks.answer_judge import JUDGE_OPTIONS
 from benchmarks.io import write_jsonl
+from benchmarks.qa_extension import read_qa_rows
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..preparation.records import read_rows
 from ..scoring import summarize_answer_ablation
 from ._common import run_on_devices
 from .qa import _qa_ecr, _score_prediction
@@ -85,7 +85,7 @@ def _replay(directory, device):
     plan = json.loads((directory / "plan.json").read_text())
     source = Path(plan["source"])
     summary = json.loads((source / "summary.json").read_text())
-    details = list(read_rows(source / "details.jsonl"))
+    details = list(read_qa_rows(source / "details.jsonl"))
     work = replay_batches(summary, details, set(plan["pending"]), plan["batch_size"], device)
     for model, tokenizer, batch, memories in work:
         samples = [sample for _, _, sample in batch]

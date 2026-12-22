@@ -2,7 +2,7 @@
 
 创建时间：20261124 11:54:28 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 19:58:05 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -137,9 +137,10 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/autocompressors/scripts/eval_qasper.
 | 完整评估脚本参数 | 用途与默认值 |
 |---|---|
 | `--benchmark-data` | 默认 `data/benchmarks/musique` |
+| `--input-variant` | `official`（默认）或 `ext`，后者在默认输出 ID 末尾追加 `_ext` |
 | `--split` | 支持 `dev`（默认） |
 | `--segment-length` | 默认 `2048` |
-| `--max-new-tokens` | 每题最多生成的 token 数，默认 `128` |
+| `--max-new-tokens` | 每题最多生成的 token 数，默认 `32` |
 | `--no-llm-as-judge` | 跳过 Judge Accuracy，只计算官方 Answer F1／EM |
 
 - **评估范围**：覆盖 MuSiQue-Ans dev 的 2,417 道题。[评估协议与数据下载](../../benchmarks/musique/README.md#评估约定)

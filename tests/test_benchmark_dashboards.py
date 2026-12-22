@@ -296,10 +296,28 @@ def test_signature_changes_refresh_cached_details_and_judge(tmp_path):
     assert not app.warning and len(file_signature([directory])) == 3
 
 
+def test_locomo_all_skipped_on_single_and_comparison_dashboards(tmp_path, monkeypatch):
+    directory = _locomo(tmp_path / "locomo", "lact", {"checkpoint": "/models/tiny-ttt"})
+    rows = [json.loads(line) for line in (directory / "details.jsonl").read_text().splitlines()]
+    for row in rows:
+        row.update(status="skipped", skip_reason="no state", prediction=None, score=None)
+    plan = json.loads((directory / "summary.json").read_text())
+    write_json(directory / "summary.json", summarize(plan, rows))
+    write_jsonl(directory / "details.jsonl", rows)
+    judge = score_run(directory)["metrics"]
+    assert judge["answered_samples"] == 0 and judge["score"] is None
+    single = _baseline(monkeypatch, "lact", tmp_path)
+    assert [metric.value for metric in single.metric] == ["—", "4", "0.00%"]
+    for app in (single, _comparison("locomo", directory)):
+        assert not app.exception and not app.get("vega_lite_chart")
+        _answers(app)
+        assert any("已跳过 · no state" in c.value for c in app.caption)
+
+
 def test_musique_paired_differences_and_sidebar_state(tmp_path):
     paths = []
     for scale in (1, 0):
-        for variant in ("official", "v331-ext"):
+        for variant in ("official", "ext"):
             settings = {**SDCC, "compress_ratio_scale": scale, "input_variant": variant}
             scores = (1, 0.5, 0) if variant == "official" else (scale, scale, 0)
             rows = [
@@ -308,7 +326,7 @@ def test_musique_paired_differences_and_sidebar_state(tmp_path):
                  "score": score, "exact_match": int(score == 1)}
                 for hops, score in enumerate(scores, 2)
             ]
-            if variant == "v331-ext":
+            if variant == "ext":
                 rows.reverse()
             paths.append(_qa(tmp_path / f"{variant}-{scale}", "musique", settings, rows))
     app = _comparison("musique", *paths)
@@ -347,7 +365,7 @@ def test_musique_paired_differences_and_sidebar_state(tmp_path):
     _widget(app.selectbox, "推理跳数").select(3).run()
     _widget(app.text_input, "关键词筛选").input("3HOP").run()
     assert _widget(app.selectbox, "问题").options == ["Question 3?"]
-    assert [code.value for code in app.code] == ["ref 3", "official 1 3", "v331-ext 1 3"]
+    assert [code.value for code in app.code] == ["ref 3", "official 1 3", "ext 1 3"]
     _widget(app.sidebar.radio, "看板视图").set_value(VIEWS[0]).run()
     _widget(app.sidebar.button, "▸").click().run()
     assert not _widget(app.sidebar.checkbox, "scale0").value
@@ -398,6 +416,111 @@ def test_qasper_filters_and_cards(tmp_path):
     _widget(app.text_input, "关键词筛选").input("q2").run()
     _widget(app.selectbox, "答案类型").select("none").run()
     assert app.info and not app.code
+
+
+def test_qasper_judge_coverage_and_fixed_groups(tmp_path, monkeypatch):
+    span = {"answer": "Oslo", "type": "extractive"}
+    abstain = {"answer": "Unanswerable", "type": "none"}
+    rows = [
+        {"question_id": f"Q{i}", "paper_id": "P", "question": f"Study {i}?",
+         "references": refs, "answer_type": refs[0]["type"], "answerability": group,
+         "predicted_answer": prediction, "score": score}
+        for i, (refs, group, prediction, score) in enumerate([
+            ([span], "answerable", None, None),
+            ([abstain], "unanswerable", "Unanswerable", 1),
+            ([span, abstain], "mixed", "Paris", 0),
+        ])
+    ]
+    rows[0].update(status="skipped", skip_reason="outside window")
+    directory = _qa(tmp_path / "run", "qasper", SDCC, rows)
+    requests = []
+
+    def completion(model, messages, **options):
+        request = json.loads(messages[1]["content"])
+        requests.append(request["question"])
+        verdict = {"correct": request["prediction"] == "Unanswerable", "reason": "test"}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(verdict)}}]}
+
+    monkeypatch.setattr("benchmarks.answer_judge.chat_completion", completion)
+    summary = score_run(directory, concurrency=1)
+    assert score_run(directory, resume=True) == summary
+    assert requests == ["Study 1?", "Study 2?"]
+    assert json.loads((directory / "judge_details.jsonl").read_text().splitlines()[0]) == {
+        "question_id": "Q0", "correct": None, "status": "skipped", "skip_reason": "outside window",
+    }
+    for metrics in (summary["metrics"], qasper_scores(rows)):
+        assert metrics["samples"] == 3 and metrics["answered_samples"] == 2
+        assert metrics["skipped_samples"] == 1 and metrics["coverage"] == 2 / 3
+        assert metrics["score"] == 0.5
+        assert [(g["answerability"], g["samples"], g["answered_samples"], g["skipped_samples"],
+                 g["score"]) for g in metrics["by_answerability"]] == [
+            ("answerable", 1, 0, 1, None), ("unanswerable", 1, 1, 0, 1), ("mixed", 1, 1, 0, 0),
+        ]
+    app = _comparison("qasper", directory)
+    _overview(app, 3)
+    assert app.dataframe[2].value["可答性"].tolist() == ["一致可答", "一致不可答", "标注分歧"]
+    assert app.dataframe[3].value["评估范围"].tolist()[-3:] == ["一致可答", "一致不可答", "标注分歧"]
+    _answers(app)
+    assert any("已跳过 · outside window" in c.value for c in app.caption)
+    _widget(app.selectbox, "得分筛选").select("非满分").run()
+    assert _widget(app.selectbox, "问题").options == ["Study 2?"]
+    rows[0]["skip_reason"] = "changed"
+    write_jsonl(directory / "details.jsonl", rows)
+    with pytest.raises(ValueError, match="details differ"):
+        score_run(directory, resume=True)
+
+
+def test_musique_all_skipped_and_paired_delta(tmp_path, monkeypatch):
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("skipped questions must never be sent to the judge")
+
+    monkeypatch.setattr("benchmarks.answer_judge.chat_completion", unexpected_request)
+    row = {"question_id": "2hop", "hops": 2, "question": "Where?", "references": ["Oslo"],
+           "predicted_answer": "Oslo", "score": 1, "exact_match": 1}
+    dev = _qa(tmp_path / "dev", "musique", {**SDCC, "input_variant": "official"}, [row])
+    skipped = {**row, "predicted_answer": None, "status": "skipped", "skip_reason": "too long",
+               "score": None, "exact_match": None}
+    ext = _qa(tmp_path / "ext", "musique", {**SDCC, "input_variant": "ext"}, [skipped])
+    judge = score_run(ext)["metrics"]
+    assert judge["score"] is None and judge["coverage"] == 0
+    assert all(group["score"] is None for group in judge["groups"])
+    app = _comparison("musique", dev, ext)
+    _overview(app, 4)
+    assert app.dataframe[0].value[["ΔAnswer F1", "ΔAnswer EM"]].isna().all().all()
+    _answers(app)
+    assert any("已跳过 · too long" in c.value for c in app.caption)
+
+
+def test_longbench_judge_excludes_uncovered_subset(tmp_path, monkeypatch):
+    rows = [
+        {"question_id": "Q1", "question": "Where?", "dataset": "narrativeqa",
+         "references": ["Oslo"], "score": None, "predicted_answer": None,
+         "status": "skipped", "skip_reason": "too long"},
+        {"question_id": "Q2", "question": "Where?", "dataset": "hotpotqa",
+         "references": ["Lima"], "score": 1, "predicted_answer": "Lima"},
+    ]
+    directory = _write(tmp_path / "run", {
+        "benchmark": "longbench_qa", "split": "test", "method": "sdcc", "settings": SDCC,
+        "data": {"split": "test", "subsets": ["narrativeqa", "hotpotqa"], "samples": 2,
+                 "source_release": "tiny", "fingerprint": "tiny"},
+        "scoring": {"source_commit": "test"}, "metrics": longbench_scores(rows),
+    }, rows)
+
+    def completion(model, messages, **options):
+        assert json.loads(messages[1]["content"])["prediction"] == "Lima"
+        result = json.dumps({"correct": True, "reason": "exact match"})
+        return {"choices": [{"finish_reason": "stop", "message": {"content": result}}]}
+
+    monkeypatch.setattr("benchmarks.answer_judge.chat_completion", completion)
+    judge = score_run(directory)["metrics"]
+    assert judge["score"] == judge["micro_score"] == 1
+    assert [group["score"] for group in judge["groups"]] == [None, 1]
+    app = _comparison("longbench_qa", directory)
+    _overview(app, 3)
+    _answers(app)
+    assert any("已跳过 · too long" in c.value for c in app.caption)
+    _widget(app.selectbox, "判定筛选").select("错误").run()
+    assert app.info and not app.exception and not app.code
 
 
 def test_longbench_qa_dashboard_and_checkpoint_integration(tmp_path, monkeypatch):

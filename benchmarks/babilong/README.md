@@ -2,7 +2,7 @@
 
 创建时间：20261222 16:54:18 Asia/Shanghai
 
-最后修订时间：20261222 17:23:36 Asia/Shanghai
+最后修订时间：20261222 20:06:08 Asia/Shanghai
 
 默认评估 [BABILong](https://huggingface.co/datasets/RMT-team/babilong/tree/ee0d588794c7ac098062ee0d247c733d62e94fe2) 的 `qa1`、`qa2`、`qa3` 三个任务，每个任务各取 `0k`、`8k`、`16k` 三种长度。每个组合有 100 题，共 900 道 test 题。
 
@@ -50,4 +50,4 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark babilong
 | `judge_details.jsonl` | 逐题判定、理由和裁判 API 渠道 |
 | `judge_summary.json` | 裁判配置及 Judge Accuracy 汇总 |
 
-官方准确率与 Judge Accuracy 采用相同的汇总口径。`metrics.score` 为宏平均，对非空任务与长度组合的准确率等权平均。`metrics.micro_score` 为微平均，对所有题目等权平均。按任务、长度汇总时沿用同一规则，空组分数记为 `null`。
+官方准确率与 Judge Accuracy 采用相同的汇总口径。`metrics.score` 为宏平均，对有作答的任务与长度组合的准确率等权平均。`metrics.micro_score` 为微平均，对所有已答题等权平均。按任务、长度汇总时沿用同一规则，没有作答的组分数记为 `null`。各层级均保留总题数、已答题数、跳过题数和覆盖率。超窗处理、逐题附加信息和 `summarize_method` 回调见[公共约定](../README.md#问答适配器与覆盖率)。

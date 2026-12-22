@@ -5,7 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 
-from benchmarks.documents import QuestionInput, evaluate_documents
+from benchmarks.documents import QuestionInput, answer_fields, evaluate_documents
 from benchmarks.io import write_json
 from benchmarks.progress import QuestionTimer
 from .data import format_question_suffix, load_planned_samples
@@ -46,10 +46,9 @@ def main():
 
     def commit(question, answer, statistics):
         prediction = answer["prediction"]
-        if not isinstance(prediction, str):
-            raise ValueError(f"{question.id}: adapter must return a string prediction")
         write_json(pending.pop(question.id), {
-            "question_id": question.id, "prediction": prediction.strip(),
+            **answer_fields(answer, statistics), "question_id": question.id,
+            "prediction": prediction.strip() if prediction is not None else None,
         })
         completed = total - len(pending)
         print(f"LongBench Pro | {completed}/{total} | {question.id} | "

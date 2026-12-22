@@ -28,8 +28,18 @@ def load_judgments(path, question_ids):
     return rows
 
 
-def score_pending(total, rows, path, benchmark, concurrency, judge_row):
+def score_pending(total, rows, path, benchmark, concurrency, judge_row, skipped=None):
     """填补缺失判定。有请求失败时，保存其余在途请求的成功结果后报错。"""
+    if skipped:
+        for index in skipped.keys() & rows.keys():
+            if rows[index] != skipped[index]:
+                qid = skipped[index]["question_id"]
+                raise ValueError(f"{path}: saved judgment differs for {qid}")
+        if skipped.keys() - rows.keys():
+            rows.update(skipped)
+            write_jsonl(path, (rows[i] for i in sorted(rows)))
+    if len(rows) == total:
+        return
     timer = QuestionTimer(len(rows))
     pending = (index for index in range(total) if index not in rows)
     failure = None

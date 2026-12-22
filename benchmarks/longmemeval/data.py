@@ -1,8 +1,7 @@
 """读取 LongMemEval 的原始 JSON，仅将日期、对话角色、正文和问题暴露给方法。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
-from operator import attrgetter
 from pathlib import Path
 
 
@@ -47,14 +46,34 @@ class LongMemEvalSample:
     answer: str | int
 
 
+@dataclass(frozen=True, slots=True)
+class SessionEvidence:
+    session_id: str
+    date: str
+    char_span: tuple[int, int]
+    is_answer_session: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LongMemEvalEvidence:
+    sessions: tuple[SessionEvidence, ...]
+    answer_turn_spans: tuple[tuple[int, int], ...]
+    has_answer_session_ids: tuple[str, ...]
+
+    @property
+    def answer_session_spans(self):
+        return tuple(s.char_span for s in self.sessions if s.is_answer_session)
+
+
+def _session_lines(session):
+    yield SESSION_HEADER.format(date=session.date)
+    for turn in session.turns:
+        yield TURN_FORMAT.format(role=turn.role, content=turn.content)
+
+
 def format_history(item: LongMemEvalInput) -> str:
     """按数据读取顺序渲染完整会话，仅包含日期、角色和原始正文。"""
-    sessions = []
-    for session in item.sessions:
-        lines = [SESSION_HEADER.format(date=session.date)]
-        lines.extend(TURN_FORMAT.format(role=turn.role, content=turn.content) for turn in session.turns)
-        sessions.append("\n".join(lines))
-    return "\n\n".join(sessions)
+    return "\n\n".join("\n".join(_session_lines(session)) for session in item.sessions)
 
 
 def format_question(item: LongMemEvalInput) -> str:
@@ -81,13 +100,13 @@ def _read_session(date, turns, location):
     return Session(date, tuple(dialogue))
 
 
-def load_longmemeval(benchmark, data_dir):
+def _iter_samples(benchmark, data_dir):
     path = Path(data_dir) / LONGMEMEVAL_FILES[benchmark]
     with path.open(encoding="utf-8") as stream:
         rows = json.load(stream)
     if not isinstance(rows, list) or not rows:
         raise ValueError(f"{path}: expected a nonempty list of questions")
-    samples, seen = [], set()
+    seen = set()
     for row in rows:
         qid = _required_text(row["question_id"], "question_id")
         if qid in seen:
@@ -104,10 +123,62 @@ def load_longmemeval(benchmark, data_dir):
             for i, (date, turns) in enumerate(zip(dates, history, strict=True))
         ]
         # 官方时间戳 YYYY/MM/DD (Day) HH:MM 可按字典序排列；同一时刻保留原顺序。
-        sessions.sort(key=attrgetter("date"))
+        order = sorted(range(len(sessions)), key=dates.__getitem__)
         inputs = LongMemEvalInput(
-            tuple(sessions), _required_text(row["question"], f"{qid}.question"),
+            tuple(sessions[i] for i in order), _required_text(row["question"], f"{qid}.question"),
             _required_text(row["question_date"], f"{qid}.question_date"),
         )
-        samples.append(LongMemEvalSample(qid, inputs, kind, answer))
+        yield LongMemEvalSample(qid, inputs, kind, answer), row, order
+
+
+def load_longmemeval(benchmark, data_dir):
+    """常规评估不读取证据字段，返回的样本及其指纹仅取决于原评估输入。"""
+    return tuple(sample for sample, _, _ in _iter_samples(benchmark, data_dir))
+
+
+def _annotated_sessions(sample, row, order):
+    session_ids = row["haystack_session_ids"]
+    if len(session_ids) != len(order):
+        raise ValueError(f"{sample.id}: session IDs and history differ in length")
+    answer_ids = set(row["answer_session_ids"])
+    for session, i in zip(sample.input.sessions, order, strict=True):
+        sid = session_ids[i]
+        yield session, sid, sid in answer_ids, row["haystack_sessions"][i]
+
+
+def load_longmemeval_with_evidence(benchmark, data_dir):
+    """返回 (样本, 证据) 对。区间按 format_history 中的字符计，含起点、不含终点。"""
+    pairs = []
+    for sample, row, order in _iter_samples(benchmark, data_dir):
+        sessions, turn_spans, hit_ids = [], [], []
+        offset = 0
+        for session, sid, is_answer, turns in _annotated_sessions(sample, row, order):
+            start = offset
+            lines = _session_lines(session)
+            offset += len(next(lines))
+            has_answer = False
+            for line, raw in zip(lines, turns, strict=True):
+                offset += 1  # 轮次前的换行
+                end = offset + len(line)
+                if raw.get("has_answer") is True:
+                    turn_spans.append((offset, end))
+                    has_answer = True
+                offset = end
+            if has_answer:
+                hit_ids.append(sid)
+            sessions.append(SessionEvidence(sid, session.date, (start, offset), is_answer))
+            offset += 2  # 会话间空行
+        evidence = LongMemEvalEvidence(tuple(sessions), tuple(turn_spans), tuple(hit_ids))
+        pairs.append((sample, evidence))
+    return tuple(pairs)
+
+
+def load_s_evidence_only(data_dir):
+    """诊断用。仅保留 S 标注的证据会话，沿用 S 的问题、提问日期和答案。"""
+    samples = []
+    for sample, row, order in _iter_samples("longmemeval_s_cleaned", data_dir):
+        sessions = tuple(
+            s for s, _, is_answer, _ in _annotated_sessions(sample, row, order) if is_answer
+        )
+        samples.append(replace(sample, input=replace(sample.input, sessions=sessions)))
     return tuple(samples)

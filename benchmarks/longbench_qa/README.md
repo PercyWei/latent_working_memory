@@ -2,7 +2,7 @@
 
 创建时间：20261221 20:31:27 Asia/Shanghai
 
-最后修订时间：20261221 20:31:27 Asia/Shanghai
+最后修订时间：20261222 20:12:10 Asia/Shanghai
 
 本目录评估 [LongBench](https://huggingface.co/datasets/THUDM/LongBench) 的六个英文问答子集，共 1,150 道 test 题。所有子集使用同一套 Answer F1 评分规则。LongBench 中的 QASPER 和 MuSiQue 独立于项目中的 [QASPER v0.3 test](../qasper/README.md) 和 [MuSiQue-Ans v1.0 dev](../musique/README.md)。
 
@@ -19,7 +19,7 @@
 
 - **输入**沿用原始 `context`，在正文后追加各子集的简答要求和 `input` 问题。QASPER 要求文章无法回答时输出 `unanswerable`，是非题可回答 `yes`、`no` 或 `unanswerable`。人工参考答案只用于评分。[提示模板](data.py) · [上游提示](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2prompt.json)
 - **生成**按相同正文分配 GPU，每份正文只预填或编码一次，每题从对应状态独立贪心作答。各子集使用表中的[官方生成预算](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2maxlen.json)。
-- **题序**按表中顺序读取选定子集，保留各文件内的题序。题号 `question_id` 为 `<子集>:<_id>`，其中 `source_id` 保留原始 `_id`。原始 `length` 是数据集给出的长度，模型的位置窗口由各适配器按实际分词结果检查。
+- **题序**按表中顺序读取选定子集，保留各文件内的题序。题号 `question_id` 为 `<子集>:<_id>`，其中 `source_id` 保留原始 `_id`。原始 `length` 是数据集给出的长度。`document_id` 由子集名和原始正文的稳定摘要组成，同一子集内完全相同的正文共用编号。`context_chars` 取 `len(context)`，包含首尾空白。两者均从原始数据派生，不影响数据指纹。实际 token 数、窗口策略和成本由适配器决定，见[公共约定](../README.md#问答适配器与覆盖率)。
 
 ## 数据准备
 
@@ -40,11 +40,11 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark longbench_qa
 
 ## 公共接口
 
-[Full-context](../../src/latent_working_memory/full_context/README.md) 和[八种压缩方法](../../reproductions/README.md#longbench-qa)均提供 `scripts/eval_longbench_qa.sh`。以下示例用 Full-context 评估两个子集，只计算 Answer F1。
+[Full-context](../../src/latent_working_memory/full_context/README.md) 和[八种压缩方法](../../reproductions/README.md#longbench-qa)均提供 `scripts/eval_longbench_qa.sh`。将 `MODEL_PATH` 设为本地模型目录后，可用 Full-context 评估两个子集，只计算 Answer F1。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_longbench_qa.sh \
-  --model-path ~/models/Qwen3-4B-Instruct-2507 \
+  --model-path "$MODEL_PATH" \
   --subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa \
   --no-llm-as-judge
 ```
@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 
 - **Answer F1** 将预测和参考答案转小写，去除英文标点和冠词，归一化空白，按重复词匹配次数计算词级 F1。无匹配词时计 0，包括两边均为空的情况。多份参考取最高分。[官方评分函数](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/metrics.py) · [多参考规则](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/eval.py) · [本地实现](../vendor/longbench.py) · [MIT 许可证](../vendor/LONGBENCH-LICENSE.txt)
 - **Judge Accuracy** 根据子集、问题、参考答案和预测判断最终答案。等价措辞、实体别名和保留所需精度的格式可以得分。多跳题只答中间实体、漏答要求的事实或对可回答题拒答均判错。参考答案为 `unanswerable` 时，明确说明原文信息不足可得分。[裁判配置与补评](../README.md#judge-accuracy)
-- **总体分数**均先在子集内按题平均，再对非空子集等权平均（宏平均）。例如只选 QASPER 和 MultiFieldQA-en 时，两者各占一半。微平均则对全部 350 道题等权计算。
+- **总体分数**均先在子集内按题平均，再对有作答的子集等权平均（宏平均）。微平均对所有已答题等权计算。整组跳过时分数为 `null`。
 
 ## 产物与指标
 
@@ -76,7 +76,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 | `evaluation_config.json` | 模型、子集、提示、预算、数据指纹与评分器提交 |
 | `progress/` | 各卡日志与续评所需的逐题进度，汇总后清理逐题文件 |
 | `predictions.jsonl` | 每行包含 `question_id` 和 `predicted_answer` |
-| `details.jsonl` | 每题的题号、原始 ID、子集、题型、问题、预测、参考答案、原始长度和 F1 |
+| `details.jsonl` | 每题的题号、原始 ID、子集、题型、问题、预测、参考答案、原始长度、`document_id`、`context_chars`、F1 和可选方法统计 |
 | `summary.json` | 评估配置及 Answer F1 汇总 |
 | `judge_config.json`、`judge_details.jsonl`、`judge_summary.json` | 启用裁判时保存的配置、逐题判定和理由、Judge Accuracy 汇总 |
 

@@ -2,7 +2,7 @@
 
 创建时间：20261126 16:09:15 Asia/Shanghai
 
-最后修订时间：20261215 18:37:01 Asia/Shanghai
+最后修订时间：20261222 20:06:08 Asia/Shanghai
 
 QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3 测试集的读取、按论文生成回答、本地 Answer F1 评分及结果展示。[原论文](https://aclanthology.org/2021.naacl-main.365/) · [官方数据（CC BY 4.0）](https://huggingface.co/datasets/allenai/qasper)
 
@@ -44,8 +44,12 @@ QASPER 是针对 NLP 论文的全文问答数据集。本目录维护官方 v0.3
 ## 问答评分
 
 - **逐题分数**：预测与参考答案统一转小写，去除英文标点、冠词，按空白切分 token，根据重复词的匹配次数计算 F1。多个抽取片段先以逗号和空格连接成一个答案。若一题有多份人工标注，取最高 F1；并列时以原顺序第一份最高分标注确定答案类型。[官方评分器](https://github.com/allenai/qasper-led-baseline/blob/afd0fb96bf78ce8cd8157639c6f6a6995e4f9089/scripts/evaluator.py) · [本地评分函数](../vendor/qasper.py) · [代码许可证](../vendor/QASPER-LICENSE.txt)
-- **汇总口径**：总体 Answer F1 对全部题目取算术平均。`extractive`、`abstractive`、`boolean` 和 `none` 各自统计题数与平均 F1，分别对应抽取、自由文本、是非和不可回答。四组在单次运行中互斥且覆盖全部题目；同一题可能有不同类型的人工标注，最高分标注随预测变化，因此不同运行的分组题数可能不同。不可回答同样计算 Answer F1。证据选择属于独立任务。
+- **汇总口径**：总体 Answer F1 对已答题取算术平均。跳过题的 `answer_type` 取首份标注，仅计题数。`extractive`、`abstractive`、`boolean` 和 `none` 各自统计题数与平均 F1，分别对应抽取、自由文本、是非和不可回答。四组在单次运行中互斥且覆盖全部题目；同一题可能有不同类型的人工标注，最高分标注随预测变化，因此不同运行的分组题数可能不同。不可回答同样计算 Answer F1。证据选择属于独立任务。
 - **Judge Accuracy** 默认在官方 Answer F1 写出后计算。逐题核对全部人工标注，预测完整匹配任一参考即可得分。对是非题检查答案极性，对不可回答标注检查是否明确表示论文无法作答。分类型统计沿用官方 F1 所选的答案类型。[裁判配置与补评](../README.md#judge-accuracy)
+
+### 固定可答性分组
+
+`answerability_group(references)` 根据全体人工标注确定 `answerability`。全部可答为 `answerable`，全部不可答为 `unanswerable`，两类并存为 `mixed`。Answer F1 和 Judge Accuracy 均在 `metrics.by_answerability` 按此顺序保存三组，因此可在不同运行间对齐同一批题目。每组记录总题数、已答题数、跳过题数、覆盖率和已答题的平均分。没有作答时分数为 `null`。跳过与方法统计遵循[公共约定](../README.md#问答适配器与覆盖率)。
 
 ## 产物与指标
 
@@ -55,8 +59,8 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 |---|---|
 | `evaluation_config.json` | 方法与模型配置、生成设置、划分和数据身份 |
 | `progress/` | 生成进度与各卡日志，供中断后恢复 |
-| `predictions.jsonl` | 按原始题序保存，每行含 `question_id` 和字符串 `predicted_answer` |
-| `details.jsonl` | 每题的论文 ID、问题 ID、问题、预测、人工参考答案、用于分组的答案类型和 F1 |
+| `predictions.jsonl` | 按原始题序保存，每行含 `question_id` 和 `predicted_answer`，跳过时预测为 `null` |
+| `details.jsonl` | 每题的论文 ID、问题 ID、问题、预测、人工参考答案、答案类型、固定可答性、F1 和可选方法统计 |
 | `summary.json` | 评估配置与汇总指标。`metrics.score` 为总体 Answer F1，`metrics.groups` 保存各答案类型的题数及平均分。分数均以 0–1 保存 |
 
 ## 结果展示
@@ -81,7 +85,7 @@ bash benchmarks/qasper/scripts/dashboard.sh --run-file configs/reproductions/ben
 
 参与比较的运行须使用相同的 test 数据与评分器，题目、所属论文和参考答案须一致。
 
-- **总览与指标对比**分别展示总体及各答案类型的 Answer F1、Judge Accuracy。每题按最高 F1 对应的人工标注归类，各运行的分类题数可能不同。
+- **总览与指标对比**展示总体、各答案类型和固定可答性分组的 Answer F1、Judge Accuracy。每题按最高 F1 对应的人工标注归类，各运行的分类题数可能不同。
 - **逐题回答对照**支持按论文、答案类型、F1、题号或问题关键词筛选，并展示可用的裁判判定及理由。任一选中运行命中指定答案类型即保留该题。
 
 ### 方法看板接入

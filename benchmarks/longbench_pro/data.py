@@ -173,9 +173,3 @@ def load_planned_samples(data, data_dir=None) -> tuple[LongBenchProSample, ...]:
     if actual != data:
         raise ValueError("LongBench Pro data differ from the saved generation run")
     return samples
-
-
-def validate_prediction(row, question_id, location):
-    if (not isinstance(row, dict) or set(row) != {"question_id", "prediction"}
-            or row["question_id"] != question_id or not isinstance(row["prediction"], str)):
-        raise ValueError(f"{location}: invalid prediction or order, expected {question_id}")

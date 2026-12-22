@@ -18,9 +18,9 @@ from transformers import AutoTokenizer
 
 from benchmarks.answer_judge import JUDGE_OPTIONS
 from benchmarks.io import write_json, write_jsonl
+from benchmarks.qa_extension import read_qa_rows
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..preparation.records import read_rows
 from ..scoring import summarize_qa_groups
 from ._common import gather_ordered_rows, resolve_checkpoint, run_on_devices
 from .equal_ecr_sources import attach_judgments, validate_pair
@@ -218,7 +218,7 @@ def _replay_shard(directory, plan, device):
     rank = dist.get_rank() if dist.is_initialized() else 0
     source = Path(plan["stage_c1"] if "stage_c1" in plan else plan["stage_b"])
     summary = json.loads((source / "summary.json").read_text())
-    details = list(read_rows(source / "details.jsonl"))
+    details = list(read_qa_rows(source / "details.jsonl"))
     if plan["changes"] is None:
         return _extend_shard(directory, plan, summary, details, rank, device)
     changes = {v["index"]: v for v in plan["changes"]}
@@ -251,7 +251,8 @@ def _merge(directory, plan, runs, config):
     name = "stage_c1" if "stage_c1" in plan else "stage_b"
     details = [dict(row) for row in candidate.details]
     if plan["changes"]:
-        for change, update in zip(plan["changes"], read_rows(directory / "replayed.jsonl"), strict=True):
+        updates = read_qa_rows(directory / "replayed.jsonl")
+        for change, update in zip(plan["changes"], updates, strict=True):
             i = change["index"]
             row = details[i]
             if update["index"] != i:

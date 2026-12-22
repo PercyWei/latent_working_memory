@@ -3,11 +3,12 @@
 from statistics import mean
 
 from benchmarks.chat_api import chat_completion
+from benchmarks.documents import coverage
 from benchmarks.longmemeval.data import QUESTION_TYPES
 from benchmarks.vendor.longmemeval import get_anscheck_prompt
+from latent_working_memory.benchmark_defaults import JUDGE_MODEL
 
 
-JUDGE_MODEL = "gpt-6-luna"
 JUDGE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_tokens": 10}
 JUDGE_REVISION = "9e0b455f4ef0e2ab8f2e582289761153549043fc"
 
@@ -24,31 +25,39 @@ def judge_answer(sample, hypothesis, provider=None):
     choice = response["choices"][0]
     content = (choice["message"]["content"] or "").strip()
     if choice["finish_reason"] != "stop" or not content:
-        raise ValueError(f"{sample.id}: incomplete judge reply (finish_reason={choice['finish_reason']})")
+        raise ValueError(
+            f"{sample.id}: incomplete judge reply (finish_reason={choice['finish_reason']})"
+        )
     return {"model": JUDGE_MODEL, "label": "yes" in content.lower()}
 
 
 def summarize_scores(records):
     """按官方 print_qa_metrics.py 汇总；没有样本的统计项表示为 null。"""
-    accuracies = {question_type: [] for question_type in QUESTION_TYPES}
+    by_type = {question_type: [] for question_type in QUESTION_TYPES}
     abstention = []
     for record in records:
-        judgment = record["autoeval_label"]
-        if judgment["model"] != JUDGE_MODEL or not isinstance(judgment["label"], bool):
-            raise ValueError(f"{record['question_id']}: expected a boolean {JUDGE_MODEL} judgment")
-        score = int(judgment["label"])
-        accuracies[record["metadata"]["question_type"]].append(score)
+        if record.get("status") != "skipped":
+            judgment = record["autoeval_label"]
+            if judgment["model"] != JUDGE_MODEL or not isinstance(judgment["label"], bool):
+                raise ValueError(
+                    f"{record['question_id']}: expected a boolean {JUDGE_MODEL} judgment"
+                )
+        by_type[record["metadata"]["question_type"]].append(record)
         if "_abs" in record["question_id"]:
-            abstention.append(score)
+            abstention.append(record)
+
+    def accuracy(rows):
+        scores = [int(row["autoeval_label"]["label"]) for row in rows
+                  if row.get("status") != "skipped"]
+        return mean(scores) if scores else None
+
     groups = [
-        {"question_type": task, "samples": len(values), "score": mean(values) if values else None}
-        for task, values in accuracies.items()
+        {"question_type": task, **coverage(rows), "score": accuracy(rows)}
+        for task, rows in by_type.items()
     ]
+    scores = [group["score"] for group in groups]
     return {
-        "metric": "accuracy",
-        "score": sum(sum(values) for values in accuracies.values()) / len(records) if records else None,
-        "samples": len(records),
-        "groups": groups,
-        "task_averaged_accuracy": mean(g["score"] for g in groups) if all(accuracies.values()) else None,
-        "abstention": {"samples": len(abstention), "score": mean(abstention) if abstention else None},
+        "metric": "accuracy", **coverage(records), "score": accuracy(records), "groups": groups,
+        "task_averaged_accuracy": mean(scores) if None not in scores else None,
+        "abstention": {"samples": len(abstention), "score": accuracy(abstention)},
     }

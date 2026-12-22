@@ -8,10 +8,11 @@ import streamlit as st
 
 from benchmarks.comparison_dashboard import comparison_selection, load_prepared_cached, parse_run_paths
 from benchmarks.comparison_runs import assign_compact_labels, config_entries
-from benchmarks.dashboard_data import file_signature, load_details
+from benchmarks.dashboard_data import file_signature, load_details, sample_counts, show_skipped
 from benchmarks.dashboard_ui import (
     NO_POINTS as NO_POINTS,
     legend_groups_from_runs as _legend_groups,
+    matches_scores,
     percent_columns,
     render_answer_cards,
     render_grouped_bar_chart,
@@ -129,19 +130,21 @@ def _render_accuracy_chart(runs, colors, *, title_label, legend_groups=None,
 
 def _render_accuracy_table(runs, *, label_key="label"):
     table = []
+    show_coverage = any(run["summary"]["metrics"].get("skipped_samples") for run in runs)
     for run in runs:
         summary = run["summary"]
         metrics = summary["metrics"]
         entry = {"运行": run[label_key], "设置": SETTINGS[summary["benchmark"]], "方法": summary["method"]}
         if run.get("checkpoint"):
             entry.update({"checkpoint / 模型": run["checkpoint"], "评估设置": run.get("setting") or "—"})
+        counts = sample_counts(metrics) if show_coverage else {"题数": metrics["samples"]}
         table.append({
-            **entry, "裁判": summary["judge"]["model"], "题数": metrics["samples"],
+            **entry, "裁判": summary["judge"]["model"], **counts,
             "不可回答题数": metrics["abstention"]["samples"], **comparison_scores(metrics),
             "题型宏平均": metrics["task_averaged_accuracy"],
         })
     st.dataframe(table, hide_index=True, width="stretch",
-                 column_config=percent_columns((*METRIC_NAMES, "题型宏平均")))
+                 column_config=percent_columns((*METRIC_NAMES, "题型宏平均", "覆盖率")))
     st.caption("不可回答题属于六类题型中的子集，也计入所属题型及总体准确率。")
 
 
@@ -167,6 +170,8 @@ def _render_paired_delta_section(paired_configs):
         transitions = Counter(
             (row["autoeval_label"]["label"], oracle["records"][qid]["autoeval_label"]["label"])
             for qid, row in s["records"].items()
+            if row["autoeval_label"] is not None
+            and oracle["records"][qid]["autoeval_label"] is not None
         )
         rows.append({
             "运行": cfg["label"], "Oracle 总体": oracle_metrics["score"], "S 总体": s_metrics["score"],
@@ -179,7 +184,7 @@ def _render_paired_delta_section(paired_configs):
 
     with dashboard_section(
         "同配置 S − Oracle 差值",
-        caption="仅统计同时包含 S 与 Oracle 结果的已选配置；差值为 S 准确率减 Oracle 准确率。",
+        caption="S 和 Oracle 各自在已答题上计算准确率，正误对照只统计双方均作答的题目。",
     ):
         render_grouped_bar_chart(
             chart, {cfg["label"]: cfg["color"] for cfg in paired_configs},
@@ -225,23 +230,21 @@ def _select_question(runs):
             continue
         if keyword and keyword not in qid.casefold() and keyword not in metadata["question"].casefold():
             continue
-        correct = sum(run["records"][qid]["autoeval_label"]["label"] for run in runs)
-        if verdict == "disagree" and correct in (0, len(runs)):
+        judgments = [run["records"][qid]["autoeval_label"] for run in runs]
+        scores = [item["label"] if item is not None else None for item in judgments]
+        if not matches_scores(scores, verdicts[verdict]):
             continue
-        if verdict in ("all_wrong", "wrong") and correct != 0:
-            continue
-        if verdict in ("all_correct", "correct") and correct != len(runs):
-            continue
-        correct_counts[qid] = correct
+        answered = [score for score in scores if score is not None]
+        correct_counts[qid] = f"{sum(answered)}/{len(answered)} 对" if answered else "全部跳过"
 
     def question_label(qid):
         metadata = records[qid]["metadata"]
         kind = QUESTION_TYPE_LABELS[metadata["question_type"]]
         return (f"{qid} · [{kind}{' · 不可答' if '_abs' in qid else ''}] · "
-                f"{correct_counts[qid]}/{len(runs)} 对 · {metadata['question']}")
+                f"{correct_counts[qid]} · {metadata['question']}")
 
     qid = select_question(records, list(correct_counts), format_func=question_label)
-    return qid, correct_counts.get(qid, 0)
+    return qid, correct_counts.get(qid)
 
 
 def _render_answers_content(runs, *, label_key="label"):
@@ -253,13 +256,15 @@ def _render_answers_content(runs, *, label_key="label"):
     metadata = question["metadata"]
     kind = QUESTION_TYPE_LABELS[metadata["question_type"]]
     st.caption(f"题号 {qid} · {kind} · {'不可答' if '_abs' in qid else '可答'} · "
-               f"当前选中运行 {correct}/{len(runs)} 对")
+               f"当前选中运行 {correct}")
     st.text(metadata["question"])
     st.caption("参考答案")
     st.code(str(question["reference"]), language=None, wrap_lines=True)
 
     def render_body(run):
         row = run["records"][qid]
+        if show_skipped(row):
+            return
         verdict = ":green[正确]" if row["autoeval_label"]["label"] else ":red[错误]"
         task = SETTINGS[run["summary"]["benchmark"]]
         date = row["metadata"]["question_date"]

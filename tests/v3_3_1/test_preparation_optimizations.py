@@ -13,16 +13,17 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from benchmarks.qa_extension import (
+    BM25, atomic_output, expand_qa_sample, load_wiki_distractors, normalized, paragraph_text,
+    read_qa_rows, reserved_wiki_title, sample_rows, wikipedia_row, write_row,
+)
+from benchmarks.qa_extension import pool as extension_pool
 from latent_working_memory.v3_3_1 import (
     ComputeConfig, ExperimentConfig, MemoryCoupledLatentLoopModel, StageAObjectiveConfig, TrainingConfig,
     TrainingDataConfig, config_to_dict,
 )
 from latent_working_memory.v3_3_1.preparation import (
     _distributed, corpus, ecot, expand_gain, parametric_filter, qa_pool, stage0,
-)
-from latent_working_memory.v3_3_1.preparation.bm25 import BM25, normalized
-from latent_working_memory.v3_3_1.preparation.records import (
-    atomic_output, paragraph_text, read_rows, reserved_wiki_title, sample_rows, wikipedia_row, write_row,
 )
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.pools import SamplePool
@@ -105,7 +106,7 @@ def test_stage0_corpus_balances_skewed_shards_and_keeps_first_prefix(tmp_path, s
     args = (fineweb, wikipedia, output, _byte_tokenizer)
     stats = stage0.build_stage0_corpus(*args, fineweb_samples=140, wikipedia_samples=60, seed=7)
     lm_path = output / "all.jsonl"
-    rows = list(read_rows(lm_path, split="train"))
+    rows = list(read_qa_rows(lm_path, split="train"))
     _assert_stage0_buckets(rows, stats, {"fineweb": (35, 49, 56), "wikipedia": (15, 21, 24)})
     assert json.loads((output / "preparation-train.json").read_text()) == stats | {
         "bucket_edges": [4096, 6144], "bucket_ratios": [0.25, 0.35, 0.40],
@@ -168,14 +169,14 @@ def test_stage0_cli_excludes_titles_from_qa_formats(tmp_path, monkeypatch, mode)
         _write_rows(wikipedia, rows)
         args.extend(["--fineweb", str(fineweb), "--wikipedia", str(wikipedia)])
     stats = stage0.main(args)
-    assert [row["title"] for row in read_rows(output / "all.jsonl")] == titles[3:]
+    assert [row["title"] for row in read_qa_rows(output / "all.jsonl")] == titles[3:]
     assert json.loads((output / "preparation-train.json").read_text()) == stats
     if mode == "parquet":
         assert stats["excluded"]["qa_titles"] == 3
         assert stats["buckets"] == {"fineweb": {}, "wikipedia": {"16-128": 1}}
         with pytest.raises(ValueError, match=r"16-128.*1/2"):
             stage0.main([*args, "--wikipedia-samples", "2"])
-        assert [row["title"] for row in read_rows(output / "all.jsonl")] == titles[3:]
+        assert [row["title"] for row in read_qa_rows(output / "all.jsonl")] == titles[3:]
     else:
         assert stats["excluded_qa_titles"] == 3
 
@@ -194,11 +195,11 @@ def test_stage0_cli_build_split_and_test_are_disjoint(tmp_path, monkeypatch, cap
         "--dev-output", str(dev_path), "--dev-ratio", "0.2", "--seed", "7",
     ])
     all_path.unlink()
-    train = list(read_rows(train_path, split="train"))
-    dev = list(read_rows(dev_path, split="dev"))
+    train = list(read_qa_rows(train_path, split="train"))
+    dev = list(read_qa_rows(dev_path, split="dev"))
     stats = stage0.main(["--test", "--output-dir", str(output), "--samples-per-source", "20"])
     test_path = output / "test.jsonl"
-    test = list(read_rows(test_path, split="test"))
+    test = list(read_qa_rows(test_path, split="test"))
     _assert_stage0_buckets(test, stats, {"fineweb": (5, 7, 8), "wikipedia": (5, 7, 8)})
     default_exclusions = ["data/v3-3-1/lm/train.jsonl", "data/v3-3-1/lm/dev.jsonl"]
     assert stats["excluded"]["fineweb_files"] == stats["excluded"]["wikipedia_files"] == default_exclusions
@@ -233,7 +234,7 @@ def test_stage0_cli_build_split_and_test_are_disjoint(tmp_path, monkeypatch, cap
         exclude_fineweb=(train_path, dev_path), exclude_wikipedia=(train_path, dev_path),
         exclude_qa_titles=(qa_path,), samples_per_source=20,
     )
-    test = list(read_rows(test_path, split="test"))
+    test = list(read_qa_rows(test_path, split="test"))
     _assert_stage0_buckets(test, stats, {"fineweb": (5, 7, 8), "wikipedia": (5, 7, 8)})
     assert held_out not in {row["title"] for row in test}
     assert stats["excluded"]["qa_titles"] == 1
@@ -361,7 +362,7 @@ def test_extract_fineweb_samples_nested_shards_and_preserves_urns(tmp_path):
 
     corpus.extract_fineweb(fineweb_dir, output_path, limit=3, min_chars=len(content), seed=7)
     sample = output_path.read_bytes()
-    sampled = list(read_rows(output_path, split="train"))
+    sampled = list(read_qa_rows(output_path, split="train"))
     assert len({row["id"] for row in sampled}) == len(sampled) == 3
     assert all(row in expected for row in sampled)
     assert sampled != expected[:3]
@@ -371,7 +372,7 @@ def test_extract_fineweb_samples_nested_shards_and_preserves_urns(tmp_path):
     assert output_path.read_bytes() != sample
 
     corpus.extract_fineweb(fineweb_dir, output_path, min_chars=len(content))
-    assert list(read_rows(output_path, split="train")) == expected
+    assert list(read_qa_rows(output_path, split="train")) == expected
 
     wiki_path = tmp_path / "wikipedia.jsonl"
     _write_rows(wiki_path, [])
@@ -379,7 +380,7 @@ def test_extract_fineweb_samples_nested_shards_and_preserves_urns(tmp_path):
     tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: text.encode())
     stage0.build_stage0(output_path, wiki_path, stage0_dir, tokenizer, min_tokens=1, max_tokens=24)
     lm_path = stage0_dir / "all.jsonl"
-    assert [row["id"] for row in read_rows(lm_path, split="train")] == [
+    assert [row["id"] for row in read_qa_rows(lm_path, split="train")] == [
         f"fineweb:{row['id']}:{part}" for row in expected for part in range(2)
     ]
 
@@ -425,14 +426,14 @@ def test_extract_wikipedia_samples_nested_parquet(tmp_path):
 
     corpus.extract_wikipedia(wiki_dir, output_path, limit=3, seed=7)
     sample = output_path.read_bytes()
-    sampled = list(read_rows(output_path, split="train"))
+    sampled = list(read_qa_rows(output_path, split="train"))
     assert len({row["id"] for row in sampled}) == len(sampled) == 3
     assert {row["id"] for row in sampled} <= {str(row["id"]) for row in valid}
     corpus.extract_wikipedia(wiki_dir, output_path, limit=3, seed=7)
     assert output_path.read_bytes() == sample
 
     corpus.extract_wikipedia(wiki_dir, output_path, limit=20)
-    rows = list(read_rows(output_path, split="train"))
+    rows = list(read_qa_rows(output_path, split="train"))
     expected = {
         str(row["id"]): {
             "id": str(row["id"]), "source": "wikipedia", "split": "train", **wikipedia_row(row),
@@ -520,8 +521,8 @@ def test_corpus_prepare_subcommands_run_independently(tmp_path, monkeypatch, cap
         {"input": "Context.", "prompt": "Who?", "answer": answer} for answer in ("A", "B")
     ])
     corpus.main(["prepare-instruct", "--input", str(input_path), "--dev-size", "1"])
-    train = list(read_rows(tmp_path / "instruct/train.jsonl", split="train"))
-    dev = list(read_rows(tmp_path / "instruct/dev.jsonl", split="dev"))
+    train = list(read_qa_rows(tmp_path / "instruct/train.jsonl", split="train"))
+    dev = list(read_qa_rows(tmp_path / "instruct/dev.jsonl", split="dev"))
     assert len(train) == len(dev) == 1
     assert {train[0]["answer"], dev[0]["answer"]} == {"A", "B"}
     assert not (tmp_path / "sources").exists()
@@ -542,7 +543,7 @@ def test_corpus_prepare_subcommands_run_independently(tmp_path, monkeypatch, cap
         "--wiki-dir", str(wiki_dir),
     ])
     for source, doc_id in (("fineweb", "fw"), ("wikipedia", "wk")):
-        assert [row["id"] for row in read_rows(tmp_path / f"sources/{source}.jsonl")] == [doc_id]
+        assert [row["id"] for row in read_qa_rows(tmp_path / f"sources/{source}.jsonl")] == [doc_id]
 
     with pytest.raises(SystemExit) as error:
         corpus.main(["prepare"])
@@ -579,8 +580,8 @@ def test_split_lm_keeps_complete_documents_in_disjoint_cursor_pools(
         assert len(dev.ids) == dev_documents
         assert train.ids | dev.ids == {(r["source"], r["id"].rsplit(":", 1)[0]) for r in rows}
         assert len(dev.offsets) == 2 * dev_documents
-        loaded_train = list(read_rows(train_path, split="train"))
-        loaded_dev = list(read_rows(dev_path, split="dev"))
+        loaded_train = list(read_qa_rows(train_path, split="train"))
+        loaded_dev = list(read_qa_rows(dev_path, split="dev"))
         train_row_ids = {r["id"] for r in loaded_train}
         assert loaded_train == [r for r in rows if r["id"] in train_row_ids]
         assert [dict(r, split="train") for r in loaded_dev] == [
@@ -615,7 +616,7 @@ def test_split_qa_counts_and_keeps_source_ids_disjoint(tmp_path, duplicate_ident
     assert train.ids | dev.ids == {(row["source"], str(row["id"])) for row in rows}
     assert len(dev.ids) == 3
     assert len(train.offsets) + len(dev.offsets) == len(rows)
-    assert len(list(read_rows(dev_path, split="dev"))) == len(dev.offsets)
+    assert len(list(read_qa_rows(dev_path, split="dev"))) == len(dev.offsets)
     assert len(dev.offsets) == 3 + duplicate_identity
 
 
@@ -667,8 +668,8 @@ def test_wikipedia_passages_batch_lengths(tmp_path, monkeypatch):
         calls.append(texts)
         return {"input_ids": [[0] * len(text.split()) for text in texts]}
 
-    monkeypatch.setattr(qa_pool, "reserved_wiki_title", lambda _: False)
-    assert list(qa_pool._wiki_passages(path, False, tokenizer, 3, set())) == [
+    monkeypatch.setattr(extension_pool, "reserved_wiki_title", lambda _: False)
+    assert list(load_wiki_distractors(path, tokenizer, 3)) == [
         ({"title": "A", "text": "first\n\nsecond"}, 3),
         ({"title": "a", "text": "duplicate"}, 2),
         ({"title": "B", "text": "third paragraph"}, 3),
@@ -692,7 +693,9 @@ def test_wikipedia_passages_mix_compact_and_extended_articles(tmp_path, dev_ext)
         {"title": excluded, "text": first},
         {"title": other_split, "text": first},
     ])
-    passages = list(qa_pool._wiki_passages(path, dev_ext, _byte_tokenizer, 2048, {normalized(excluded)}))
+    passages = list(load_wiki_distractors(
+        path, _byte_tokenizer, 2048, reserved_only=dev_ext, excluded_titles={normalized(excluded)},
+    ))
     assert [p["title"] for p, _ in passages] == [*titles, long]
     compact = sum(p["text"] == first for p, _ in passages)
     assert 30 <= compact <= 70
@@ -715,8 +718,10 @@ def test_qa_expansion_extends_bm25_search(monkeypatch, relevant_index, limits):
         negative_filter=lambda titles, answers: lambda i: i in (0, 1, relevant_index),
     )
     qa = {"question": "Question", "paragraphs": [], "answer": "Answer", "answer_aliases": []}
-    monkeypatch.setattr(qa_pool, "_random_indices", lambda *_: iter((0, 1)))
-    total, counts = qa_pool._expand(qa, wiki, [1] * 2049, ["Entity"], 0, 3, 3, random.Random(0), 0.25)
+    monkeypatch.setattr(extension_pool, "random_indices", lambda *_: iter((0, 1)))
+    total, counts = expand_qa_sample(
+        qa, wiki, [1] * 2049, ["Entity"], 0, 3, 3, random.Random(0), 0.25,
+    )
     assert calls == limits
     assert total == 3 and counts == {"random": 2, "relevant": 1}
     assert qa["paragraphs"] == [0, 1, relevant_index]
@@ -728,8 +733,8 @@ def test_qa_expansion_respects_relevant_ratio(monkeypatch, ratio, relevant):
         {"title": f"Passage {i}", "text": "River." if i < 4 else "Train."} for i in range(8)
     ])
     qa = {"question": "River?", "paragraphs": [], "answer": "Unknown", "answer_aliases": []}
-    monkeypatch.setattr(qa_pool, "_random_indices", lambda *_: iter(range(4, 8)))
-    total, counts = qa_pool._expand(qa, pool, [1] * 8, [], 0, 4, 4, random.Random(0), ratio)
+    monkeypatch.setattr(extension_pool, "random_indices", lambda *_: iter(range(4, 8)))
+    total, counts = expand_qa_sample(qa, pool, [1] * 8, [], 0, 4, 4, random.Random(0), ratio)
     assert total == 4 and counts == {"relevant": relevant, "random": 4 - relevant}
     assert sum(p["text"] == "River." for p in qa["paragraphs"]) == relevant
 
@@ -742,13 +747,13 @@ def test_qa_expansion_falls_back_when_relevant_candidates_exhausted(monkeypatch)
         {"title": "Random", "text": "Train and station."},
     ])
     qa = {"id": "qa", "question": "River?", "paragraphs": [], "answer": "Unknown", "answer_aliases": ["alias"]}
-    monkeypatch.setattr(qa_pool, "_random_indices", lambda *_: iter(range(4)))
+    monkeypatch.setattr(extension_pool, "random_indices", lambda *_: iter(range(4)))
     rng = SimpleNamespace(randint=lambda minimum, maximum: maximum)
-    total, counts = qa_pool._expand(qa, pool, [1, 1, 5, 1], [], 0, 2, 3, rng, 1.0)
+    total, counts = expand_qa_sample(qa, pool, [1, 1, 5, 1], [], 0, 2, 3, rng, 1.0)
     assert total == 2 and counts == {"relevant": 1, "random": 1}
     assert [p["title"] for p in qa["paragraphs"]] == ["Allowed", "Random"]
     with pytest.raises(ValueError, match="insufficient eligible distractor passages"):
-        qa_pool._expand(dict(qa, paragraphs=[]), pool, [1, 1, 5, 1], [], 0, 3, 3, rng, 1.0)
+        expand_qa_sample(dict(qa, paragraphs=[]), pool, [1, 1, 5, 1], [], 0, 3, 3, rng, 1.0)
 
 
 def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
@@ -773,7 +778,7 @@ def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
 
     seen = []
     expand_draws = 0
-    original_native = qa_pool._native
+    original_native = extension_pool.extract_native_qa
 
     def track_native(raw, source):
         seen.append(raw["id"])
@@ -787,8 +792,8 @@ def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
             rng.random()
         return total, {"relevant": 0, "random": 0}
 
-    monkeypatch.setattr(qa_pool, "_native", track_native)
-    monkeypatch.setattr(qa_pool, "_expand", expand)
+    monkeypatch.setattr(extension_pool, "extract_native_qa", track_native)
+    monkeypatch.setattr(extension_pool, "expand_qa_sample", expand)
     monkeypatch.setattr(qa_pool.AutoTokenizer, "from_pretrained", lambda *_, **__: tokenizer)
 
     args = (paths, wiki, output, tokenizer, sources)
@@ -810,7 +815,7 @@ def test_qa_pool_max_per_source_balances_and_validates(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="train and MuSiQue-dev-ext require different output directories"):
         qa_pool.build_qa_pool(paths[0], wiki, output, tokenizer, "musique", dev_ext=True)
     assert all(stats[key] == value for key, value in options.items())
-    selected_ids = [row["id"] for row in read_rows(qa_path, split="train")]
+    selected_ids = [row["id"] for row in read_qa_rows(qa_path, split="train")]
     assert selected_ids == seen
     assert selected_ids != [*source_ids[0][:3], *source_ids[1][:3], *source_ids[2]]
     for candidates, selected in zip(
@@ -901,7 +906,7 @@ def indexed_passages(monkeypatch):
         seen[:] = index.passages
         return index
 
-    monkeypatch.setattr(qa_pool, "BM25", capture)
+    monkeypatch.setattr(extension_pool, "BM25", capture)
     return seen
 
 
@@ -977,7 +982,7 @@ def test_qa_dev_ext_distractors_exclude_train_pool_titles(
     assert stats["distractor_pool"] == {"wikipedia": 0, "qa": len(expected_titles)}
     assert stats["train_pool"] == expected_paths
     assert json.loads((output / "preparation.json").read_text()) == stats
-    row, = read_rows(output / "dev.jsonl", split="dev")
+    row, = read_qa_rows(output / "dev.jsonl", split="dev")
     assert row["id"] == "dev-id"
 
 
@@ -1043,7 +1048,7 @@ def test_qa_pool_filter_refills_source_quota_and_keeps_all_distractors(tmp_path,
     def run_cli(argv):
         args = dict(zip(argv[::2], argv[1::2], strict=True))
         assert args["--model-path"] == "local-model" and args["--device"] == "cpu"
-        candidates = list(read_rows(args["--input"]))
+        candidates = list(read_qa_rows(args["--input"]))
         assert candidates == [
             {"index": j, "question": rows[i]["question"], "references": ["Dana", "Dane"]}
             for j, i in enumerate(order)
@@ -1064,7 +1069,8 @@ def test_qa_pool_filter_refills_source_quota_and_keeps_all_distractors(tmp_path,
         filter_parametric=True, filter_model=None if via_cli else model,
         filter_batch_size=2, filter_max_new_tokens=5, model_path="local-model", device="cpu",
     )
-    assert [row["id"] for row in read_rows(output / "all.jsonl")] == [str(i) for i in sorted(order[1:3])]
+    ids = [row["id"] for row in read_qa_rows(output / "all.jsonl")]
+    assert ids == [str(i) for i in sorted(order[1:3])]
     assert stats["parametric_filter"] == {"evaluated": 4, "kept": 2, "filtered": 2}
     assert stats["distractor_pool"] == {"wikipedia": 0, "qa": 8}
     assert json.loads((output / "preparation.json").read_text()) == stats
@@ -1228,10 +1234,10 @@ def test_expand_gain_batch_parity_and_shard_order(tmp_path, stage_a_scorer, monk
         for i in range(2)
     ]
     for i, path in enumerate(paths):
-        assert [row["index"] for row in read_rows(path)] == list(range(i, len(rows), 2))
+        assert [row["index"] for row in read_qa_rows(path)] == list(range(i, len(rows), 2))
     expand_gain._merge_shards(paths[::-1], merged)
     for path in (batched, merged):
-        for actual, reference in zip(read_rows(path), expected, strict=True):
+        for actual, reference in zip(read_qa_rows(path), expected, strict=True):
             assert set(actual) == {"index", "id", "zero_expand_ll", "gold_expand_ll", "expand_gain"}
             assert actual == pytest.approx(reference, rel=1e-5, abs=1e-5)
 
@@ -1272,7 +1278,7 @@ def test_expand_gain_rejects_overwriting_input(tmp_path):
     model = SimpleNamespace(config=ExperimentConfig(stage="stage_a"))
     with pytest.raises(ValueError, match="separate output file"):
         expand_gain.score_expand_gain_file(model, None, source, source)
-    assert list(read_rows(source)) == [{"id": "qa"}]
+    assert list(read_qa_rows(source)) == [{"id": "qa"}]
 
 
 def test_expand_gain_cuda_shards_merge_and_report_summary(tmp_path, monkeypatch, capsys):
@@ -1325,7 +1331,7 @@ def test_expand_gain_cuda_shards_merge_and_report_summary(tmp_path, monkeypatch,
     assert expand_gain.main([
         "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint.parent),
     ]) == output.resolve()
-    assert list(read_rows(output)) == rows
+    assert list(read_qa_rows(output)) == rows
     assert events[-2:] == ["gather", "destroy"]
     log = capsys.readouterr().out
     assert "samples=2" in log and "elapsed=" in log
@@ -1426,7 +1432,7 @@ def test_synthesize_ecot_file_shard_order_and_round_budget(tmp_path, local_model
     ecot.synthesize_ecot_file(teacher, tokenizer, source, single, min_tokens=1, max_rounds=2)
     assert calls == [row["question"] for i, row in enumerate(rows) if i != 3]
     actions = ["<think>Read the map.</think><expand>1</expand>", "<answer>River Nile</answer>"]
-    assert list(read_rows(single)) == [
+    assert list(read_qa_rows(single)) == [
         {**row, "actions": actions} for i, row in enumerate(rows) if i not in {1, 3}
     ]
 
@@ -1471,7 +1477,7 @@ def test_ecot_cli_uses_frozen_base_model(tmp_path, local_model, monkeypatch, che
         "--input", str(source), "--output", str(output), "--checkpoint", str(checkpoint),
         "--device", "cpu", "--min-tokens", "1", "--max-tokens", "128", "--max-rounds", "2",
     ]) == output.resolve()
-    assert list(read_rows(output)) == [{**row, "actions": actions}]
+    assert list(read_qa_rows(output)) == [{**row, "actions": actions}]
 
 
 @pytest.mark.parametrize("max_rounds", [0, -1])

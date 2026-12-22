@@ -4,24 +4,31 @@ import json
 from pathlib import Path
 import time
 
-from benchmarks.documents import shard_groups
-from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.documents import (
+    coverage, finish_qa_results, format_percent, mean_score, shard_groups,
+)
+from benchmarks.io import run_lock, write_json
 from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
 from benchmarks.progress import QuestionTimer
 from benchmarks.vendor.musique import EVALUATOR_REVISION
-from .data import QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, load_musique, musique_data_identity
+from .data import (
+    INPUT_VARIANTS, QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, load_musique,
+    musique_data_identity,
+)
 
 
 def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
     parser.allow_abbrev = False
     parser.add_argument("--split", choices=SPLIT_FILES, default="dev", help="MuSiQue-Ans 划分，默认 dev")
+    parser.add_argument("--input-variant", choices=INPUT_VARIANTS, default="official",
+                        help="按官方顺序输入全部候选（默认），或读取固定的扩长正文")
     parser.add_argument("--benchmark-data", type=Path,
                         default=Path(__file__).resolve().parents[2] / "data/benchmarks/musique")
     add_output_arguments(parser, output_root, checkpoint_layout)
     parser.add_argument("--batch-size-per-gpu", type=int, default=1, help="每卡批处理数，默认 1")
-    parser.add_argument("--max-new-tokens", type=int, default=128, help="每题生成预算，默认 %(default)s")
+    parser.add_argument("--max-new-tokens", type=int, default=32, help="每题生成预算，默认 %(default)s")
     parser.add_argument("--resume", action="store_true", help="沿用原配置和已评分的逐题结果，补齐剩余题目")
     add_judge_arguments(parser)
 
@@ -58,28 +65,33 @@ def evaluate_samples(directory, samples, devices, batch_size, lock):
 
 
 def summarize_scores(rows):
+    counts = coverage(rows)
+    empty_score = None if counts["skipped_samples"] else 0.0
     groups = []
     for hops in (2, 3, 4):
         group = [row for row in rows if row["hops"] == hops]
         groups.append({
-            "hops": hops, "samples": len(group),
-            "score": sum(row["score"] for row in group) / len(group) if group else 0.0,
-            "exact_match": sum(row["exact_match"] for row in group) / len(group) if group else 0.0,
+            "hops": hops, **coverage(group),
+            "score": mean_score(group) if group else empty_score,
+            "exact_match": mean_score(group, "exact_match") if group else empty_score,
         })
     return {
-        "metric": "answer_f1", "score": sum(row["score"] for row in rows) / len(rows),
-        "exact_match": sum(row["exact_match"] for row in rows) / len(rows),
-        "samples": len(rows), "missing_predictions": 0, "groups": groups,
+        "metric": "answer_f1", "score": mean_score(rows),
+        "exact_match": mean_score(rows, "exact_match"),
+        **counts, "missing_predictions": counts["skipped_samples"], "groups": groups,
     }
 
 
-def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None):
-    directory = evaluation_directory(args, f"musique/{args.split}", output_name, checkpoint_name)
+def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint_name=None,
+                   summarize_method=None):
+    task = f"musique/{args.split}" + ("/ext" if args.input_variant == "ext" else "")
+    directory = evaluation_directory(args, task, output_name, checkpoint_name)
     devices = resolve_generation_devices(args)
-    samples = load_musique(args.split, args.benchmark_data, settings.get("input_variant", "official"))
+    samples = load_musique(args.split, args.benchmark_data, args.input_variant)
+    settings = {**settings, "input_variant": args.input_variant}
     config = {
         "benchmark": "musique", "split": args.split, "method": method,
-        "settings": {"system_prompt": SYSTEM_PROMPT, "question_format": QUESTION_FORMAT, **settings,
+        "settings": {**settings, "system_prompt": SYSTEM_PROMPT, "question_format": QUESTION_FORMAT,
                      "decoding": "greedy", "max_new_tokens": args.max_new_tokens},
         "adapter": {"module": load_adapter.__module__, "factory": load_adapter.__name__},
         "data": musique_data_identity(samples, args.benchmark_data, args.split, settings),
@@ -94,23 +106,19 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
                 raise ValueError("saved MuSiQue settings or data differ")
         else:
             write_json(config_path, config)
-        summary_path = directory / "summary.json"
-        if summary_path.exists():
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        else:
-            rows = evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock)
-            summary = {**config, "metrics": summarize_scores(rows)}
-            write_jsonl(directory / "details.jsonl", rows)
-            write_jsonl(directory / "predictions.jsonl", (
-                {"question_id": row["question_id"], "predicted_answer": row["predicted_answer"]} for row in rows
-            ))
-            write_json(summary_path, summary)
+        summary = finish_qa_results(
+            directory, config,
+            lambda: evaluate_samples(directory, samples, devices, args.batch_size_per_gpu, lock),
+            summarize_scores,
+            (s.id for s in samples), summarize_method,
+        )
         for path in (directory / "progress").glob("[0-9]*.json"):
             path.unlink()
 
     metrics = summary["metrics"]
-    print(f"MuSiQue {args.split} | Answer F1 {metrics['score']:.2%} | "
-          f"EM {metrics['exact_match']:.2%} ({metrics['samples']} questions)", flush=True)
+    print(f"MuSiQue {args.split} | Answer F1 {format_percent(metrics['score'])} | "
+          f"EM {format_percent(metrics['exact_match'])} "
+          f"({metrics['answered_samples']}/{metrics['samples']} answered)", flush=True)
     if args.judge:
         run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

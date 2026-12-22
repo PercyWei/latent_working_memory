@@ -9,6 +9,7 @@ from benchmarks.vendor.qasper import answer_reference
 
 
 SPLIT_FILES = {"test": "qasper-test-v0.3.json"}
+ANSWERABILITY_GROUPS = ("answerable", "unanswerable", "mixed")
 QUESTION_FORMAT = "\n\nQuestion: {question}"
 SYSTEM_PROMPT = (
     "Answer the question using the provided research paper. Give a concise answer. "
@@ -29,6 +30,14 @@ class QasperPaper:
     id: str
     history: str
     questions: tuple[AnnotatedQuestion, ...]
+
+
+def answerability_group(references):
+    """只依据所有人工标注分组，与模型预测及最佳匹配标注无关。"""
+    unavailable = sum(ref["type"] == "none" for ref in references)
+    if not unavailable:
+        return "answerable"
+    return "unanswerable" if unavailable == len(references) else "mixed"
 
 
 def load_qasper(split, data_dir):

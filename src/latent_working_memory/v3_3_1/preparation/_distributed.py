@@ -8,9 +8,8 @@ import sys
 import torch
 import torch.distributed as dist
 
+from benchmarks.qa_extension import separate_output
 from latent_working_memory.devices import visible_devices
-
-from .records import separate_output
 
 
 def shard_output(input_path, output_path, shard_index, num_shards):

@@ -8,26 +8,11 @@ from pathlib import Path
 
 from benchmarks.data import load_samples
 from benchmarks.documents import DocumentAdapter
+from benchmarks.generation import GENERATION_STATS, read_generation
 from benchmarks.io import run_lock, write_json
 from benchmarks.protocol import data_identity
 from .data import LONGMEMEVAL_FILES
 from .parallel import generate_predictions
-
-
-def read_predictions(path, samples):
-    """读取官方格式的预测，文件中的题目必须按原始数据顺序构成一个前缀。"""
-    rows = []
-    if path.exists():
-        with path.open(encoding="utf-8") as stream:
-            for i, line in enumerate(stream):
-                row = json.loads(line)
-                if (i >= len(samples) or not isinstance(row, dict)
-                        or set(row) != {"question_id", "hypothesis"}
-                        or row["question_id"] != samples[i].id
-                        or not isinstance(row["hypothesis"], str)):
-                    raise ValueError(f"{path}:{i + 1}: invalid prediction or question order")
-                rows.append(row)
-    return rows
 
 
 def run_generation(
@@ -55,6 +40,7 @@ def run_generation(
         "benchmark": benchmark,
         "settings": settings,
         "adapter": {"module": load_adapter.__module__, "factory": load_adapter.__name__},
+        "generation_stats": GENERATION_STATS,
         "data": data_identity(samples, data_dir, benchmark),
     }
     config_path = directory / "evaluation_config.json"
@@ -70,8 +56,12 @@ def run_generation(
                 raise ValueError("saved generation settings or data differ")
         else:
             write_json(config_path, config)
-        rows = read_predictions(predictions, samples)
-        generate_predictions(directory, samples, rows, devices, batch_size, lock, load_adapter, settings)
+        rows = []
+        if predictions.exists():
+            rows, _ = read_generation(directory, samples, "hypothesis", config, allow_prefix=True)
+        generate_predictions(
+            directory, samples, rows, devices, batch_size, lock, load_adapter, settings,
+        )
     return predictions
 
 

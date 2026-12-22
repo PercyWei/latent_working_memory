@@ -4,7 +4,7 @@ import time
 
 import torch
 
-from benchmarks.documents import PreparedConversation, PreparedQuestion
+from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
 from benchmarks.protocol import encode_document_prompt
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_input_format
@@ -12,12 +12,15 @@ from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_i
 from .model import load_model
 
 
-def _encode_document(history, questions, builder, model_window):
+def _encode_document(history, questions, builder, model_window=None):
     """在完整聊天分词的边界切分正文与问题，保留可能跨过边界的 BPE token。"""
     prefix = builder.tokenizer.encode(
         builder.parts().prefix + history, add_special_tokens=not builder.input_format["use_chat_template"],
     )
-    prompts = [encode_document_prompt(q, builder, model_window) for q in questions]
+    if model_window is None:
+        prompts = [builder.encode(q.prompt) for q in questions]
+    else:
+        prompts = [encode_document_prompt(q, builder, model_window) for q in questions]
     length = len(prefix)
     for tokens in prompts:
         limit = min(length, len(tokens) - 1)
@@ -42,9 +45,28 @@ class FullContextLoCoMo:
 
     @torch.no_grad()
     def prepare_contexts(self, documents):
-        encoded = [self.encode_document(history, questions, self.prompt, self.model_window)
-                   for history, questions in documents]
-        ids = [torch.tensor(prefix, device=self.device) for prefix, _ in encoded]
+        prepared, active, ids = [], [], []
+        answered = 0
+        for history, questions in documents:
+            prefix, turns = self.encode_document(history, questions, self.prompt)
+            document = PreparedConversation(None, turns)
+            prepared.append(document)
+            count = 0
+            for turn in turns:
+                length = len(prefix) + len(turn.inputs)
+                if length + turn.sample.max_new_tokens > self.model_window:
+                    turn.inputs = skipped_answer(
+                        "model_window_exceeded", prompt_tokens=length,
+                        model_window=self.model_window, max_new_tokens=turn.sample.max_new_tokens,
+                    )
+                else:
+                    count += 1
+            if count:
+                answered += count
+                active.append(document)
+                ids.append(torch.tensor(prefix, device=self.device))
+        if not active:
+            return prepared
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         started = time.perf_counter()
@@ -52,12 +74,22 @@ class FullContextLoCoMo:
             caches = prefill_prefixes(self.model, ids, self.prefill_chunk_size)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        prefill_seconds = (time.perf_counter() - started) / sum(len(turns) for _, turns in encoded)
-        return [PreparedConversation((cache, len(prefix), prefill_seconds), turns)
-                for cache, (prefix, turns) in zip(caches, encoded, strict=True)]
+        prefill_seconds = (time.perf_counter() - started) / answered
+        for document, cache, prefix in zip(active, caches, ids, strict=True):
+            document.state = (cache, len(prefix), prefill_seconds)
+        return prepared
 
     @torch.no_grad()
     def answer_batch(self, states, questions, complete):
+        active = []
+        for state, question in zip(states, questions, strict=True):
+            if isinstance(question.inputs, dict):
+                complete(question, question.inputs)
+            else:
+                active.append((state, question))
+        if not active:
+            return
+        states, questions = zip(*active)
         caches, lengths, times = zip(*states, strict=True)
         size = len(questions)
         started = time.perf_counter()

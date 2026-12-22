@@ -2,7 +2,7 @@
 
 创建时间：20261124 15:43:38 Asia/Shanghai
 
-最后修订时间：20261215 18:34:31 Asia/Shanghai
+最后修订时间：20261222 20:06:08 Asia/Shanghai
 
 本目录提供 LoCoMo 的公共评估与看板接口。公共层维护数据、调度、评分和结果格式；各方法维护模型加载、正文处理、答案生成及自己的启动脚本。数据准备见[公共 benchmark 说明](../README.md)。
 
@@ -10,7 +10,7 @@
 
 - **数据范围**：使用全部 10 段对话的完整历史，评估类别 1–4 的 1,540 道题：multi-hop、temporal、open-domain、single-hop。
 - **答案生成**：采用贪心解码，每题最多生成 50 tokens；参考答案仅用于评分。
-- **评分口径**：使用官方 F1 规则，总体及各题型均按题取算术平均。分数保存为 0–1，看板以百分制展示。
+- **评分口径**：使用官方 F1 规则，总体及各题型均按已答题取算术平均。分数保存为 0–1，看板以百分制展示。
 - **Judge Accuracy**：默认在官方 F1 写出后计算。逐题判断预测是否完整表达参考答案的含义。日期按题目需要的精度判断，可接受等价日期或时段，单纯主题相关不能得分。[裁判配置与补评](../README.md#judge-accuracy)
 - **正文复用**：同一对话的待答问题分配给同一 worker，正文状态准备一次，各题从该状态独立作答；完成整段对话后释放状态。
 - **续评方式**：按已保存的题目 ID 补齐剩余问题，部分完成的对话重新准备正文状态。
@@ -51,7 +51,7 @@ input_ids = builder.encode(sample.prompt)
 | 接口 | 输入与返回约定 |
 |---|---|
 | `prepare_contexts(documents)` | 批量准备本批首次遇到的正文。每项为 `(正文, 待答问题列表)`，按顺序返回各自的 `PreparedConversation` |
-| `answer_batch(states, questions, complete)` | 接收与每题一一对应的正文状态和一批 `PreparedQuestion`；每完成一题，调用一次 `complete(question, answer)`，其中 `answer["prediction"]` 为回答字符串 |
+| `answer_batch(states, questions, complete)` | 接收与每题一一对应的正文状态和一批 `PreparedQuestion`；每完成一题，调用一次 `complete(question, answer)`，传入含回答字符串的字典或 [skipped_answer](../README.md#问答适配器与覆盖率) |
 
 返回对象的字段如下：
 
@@ -123,9 +123,9 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 | `method`、`benchmark`、`settings` | 方法标识、固定任务名 `"locomo"` 和方法配置；跨运行看板从配置读取模型或 checkpoint 身份及评估参数 |
 | `data` | `data_identity(samples, data_dir, "locomo")` 的完整返回值：数据目录 `directory`、源仓库提交 `source_commit`、题数 `samples`、样本内容指纹 `fingerprint` |
 | `metrics.metric` | 字符串，固定为 `"f1"` |
-| `metrics.score` | 数值，全部题目的平均 F1 |
-| `metrics.samples` | 整数，已评题数；完整评估与 `data.samples` 一致 |
-| `metrics.groups` | 按类别排序的数组；每项包含整数 `category`、字符串 `category_name`、整数 `samples` 和数值 `score`，分别表示题型、名称、题数和该类平均 F1 |
+| `metrics.score` | 已答题的平均 F1，全部跳过时为 `null` |
+| `metrics.samples` | 总题数，与 `data.samples` 一致 |
+| `metrics.groups` | 按 `category` 排序，每组含 `category_name`、题数、覆盖率及已答题平均 F1 |
 
 `details.jsonl` 按数据原顺序保存，每行一个 JSON 对象，每题一条：
 
@@ -134,8 +134,8 @@ ICAE、AutoCompressors、SDCC 和 LCLM 写入 `<output-root>/eval/<checkpoint_na
 | `id` | 字符串，原样保留 `sample.id`，作为跨运行对齐题目的唯一标识 |
 | `metadata` | 原样保留 `sample.metadata`；展示使用 `question`、`category` 和 `conversation_id` |
 | `references` | 字符串数组，取自 `list(sample.references)` |
-| `prediction` | 字符串，方法生成的回答 |
-| `score` | 数值，`score_sample("locomo", sample, prediction)` 返回的逐题 F1 |
+| `prediction` | 方法生成的字符串，跳过时为 `null` |
+| `score` | 逐题 F1，跳过时为 `null`，原因记录在 `skip_reason` |
 
 ### 公共调度产物
 

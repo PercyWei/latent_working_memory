@@ -3,9 +3,9 @@
 import json
 
 from benchmarks.chat_api import chat_completion
+from latent_working_memory.benchmark_defaults import JUDGE_MODEL
 
 
-JUDGE_MODEL = "gpt-6-luna"
 JUDGE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_tokens": 128}
 
 _COMMON_PROMPT = """You are grading a prediction against human reference answers.

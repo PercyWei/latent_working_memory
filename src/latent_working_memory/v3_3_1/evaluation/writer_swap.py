@@ -10,11 +10,11 @@ import time
 import torch
 import torch.distributed as dist
 
+from benchmarks.qa_extension import atomic_output, read_qa_rows, write_row
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import config_from_dict
 from ..losses import answer_nll, coarse_diagnostics
-from ..preparation.records import atomic_output, read_rows, write_row
 from ..scoring import score_answer
 from ..training.pools import load_pools
 from ..training.samples import lm_chunks, pack_qa
@@ -145,7 +145,7 @@ def _evaluate(args, checkpoint, stage_b, output, output_id, device, full, config
 
     paired = {}
     for part in parts:
-        for item in read_rows(part):
+        for item in read_qa_rows(part):
             paired.setdefault((item["kind"], item["index"]), {}).update(item)
     rows = [paired[kind, i] for kind, pool in pools.items() for i in range(len(pool.offsets))]
     summary = base_summary("writer_swap", output_id, checkpoint, full["step"], config, model, {

@@ -1,28 +1,31 @@
 """独立计算 LongBench Pro 单次生成的官方分数和 pass@1。"""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
+from benchmarks.documents import coverage, document_id, format_percent, mean_score
+from benchmarks.generation import load_scored_summary, read_generation, write_scored_summary
 from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.vendor.longbench_pro import (
     DIFFICULTIES, EVALUATOR_REVISION, TASK_METRIC_CONFIG, is_passed, score_prediction,
 )
 from .data import (
     load_planned_samples, normalize_contextual_requirements, normalize_languages,
-    normalize_primary_tasks, normalize_token_lengths, validate_prediction,
+    normalize_primary_tasks, normalize_token_lengths,
 )
 from .embedding import load_embedding_scorer, resolve_default_embedding_model_path
 
 
 def _statistics(rows):
-    n = len(rows)
-    passed = sum(is_passed(row["primary_task"], row["score"]) for row in rows)
+    counts = coverage(rows)
+    answered = counts["answered_samples"]
+    passed = sum(
+        is_passed(row["primary_task"], row["score"])
+        for row in rows if row.get("status") != "skipped"
+    )
     return {
-        "samples": n,
-        "score": sum(row["score"] for row in rows) / n if n else None,
-        "pass_at_1": passed / n if n else None,
+        **counts, "score": mean_score(rows), "pass_at_1": passed / answered if answered else None,
     }
 
 
@@ -68,34 +71,22 @@ def summarize_scores(
             for value in choices[field] for length in lengths
         ]
 
+    overall = _statistics(rows)
     return {
-        "metric": "official_score", **_statistics(rows), "missing_predictions": 0,
-        "failed_samples": sum(not row["scoring_succeeded"] for row in rows),
+        "metric": "official_score", **overall,
+        "missing_predictions": overall["skipped_samples"],
+        "failed_samples": sum(
+            not row["scoring_succeeded"] for row in rows if row.get("status") != "skipped"
+        ),
         "groups": dimensions["contextual_requirement"], "dimensions": dimensions,
         "by_requirement_and_length": by_length("contextual_requirement"),
         "by_task_and_length": by_length("primary_task"),
     }
 
 
-def _read_predictions(path, samples):
-    predictions = []
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for i, line in enumerate(stream):
-            if i >= len(samples):
-                raise ValueError(f"{path}: more predictions than samples")
-            row = json.loads(line)
-            validate_prediction(row, samples[i].id, f"{path}:{i + 1}")
-            predictions.append(row["prediction"])
-            digest.update(line)
-    if len(predictions) != len(samples):
-        raise ValueError(f"generation incomplete: {len(predictions)} of {len(samples)} predictions")
-    return predictions, digest.hexdigest()
-
-
 def score_run(
     run_dir, resume=False, data_dir=None, embedding_model_path=None, embedding_batch_size=8,
-    device=None, embedding_scorer=None,
+    device=None, embedding_scorer=None, summarize_method=None,
 ) -> dict:
     if embedding_batch_size < 1:
         raise ValueError("--embedding-batch-size must be positive")
@@ -111,8 +102,11 @@ def score_run(
             raise ValueError(f"expected a LongBench Pro run, got {config['benchmark']}")
         data = config["data"]
         samples = load_planned_samples(data, data_dir)
-        predictions, digest = _read_predictions(directory / "predictions.jsonl", samples)
-        needs_embedding = any(TASK_METRIC_CONFIG[s.secondary_task] == "Summary" for s in samples)
+        predictions, digests = read_generation(directory, samples, "prediction", config)
+        needs_embedding = any(
+            row.get("status") != "skipped" and TASK_METRIC_CONFIG[s.secondary_task] == "Summary"
+            for s, row in zip(samples, predictions, strict=True)
+        )
         model = None
         if needs_embedding:
             path = Path(embedding_model_path or resolve_default_embedding_model_path())
@@ -120,7 +114,7 @@ def score_run(
             model = {"path": str(path), "name": path.name}
         scoring = {
             "benchmark": "longbench_pro", "evaluator_revision": EVALUATOR_REVISION,
-            "data_fingerprint": data["fingerprint"], "predictions_sha256": digest,
+            "data_fingerprint": data["fingerprint"], **digests,
             "needs_embedding": needs_embedding, "embedding_model": model,
             "summary_weights": {"semantic": 0.5, "rouge_l": 0.5},
         }
@@ -128,7 +122,7 @@ def score_run(
             if not scoring_path.is_file() or json.loads(scoring_path.read_text("utf-8")) != scoring:
                 raise ValueError("saved LongBench Pro scoring settings, predictions or data differ")
             if summary_path.exists():
-                return json.loads(summary_path.read_text(encoding="utf-8"))
+                return load_scored_summary(directory, summarize_method)
 
         if needs_embedding and embedding_scorer is None:
             embedding_scorer = load_embedding_scorer(
@@ -136,20 +130,23 @@ def score_run(
             )
         write_json(scoring_path, scoring)
         rows = []
-        for sample, prediction in zip(samples, predictions, strict=True):
-            succeeded, score = score_prediction(
-                sample.secondary_task, sample.answers, prediction,
-                is_zh=sample.language == "Chinese", embedding_scorer=embedding_scorer,
-            )
+        for sample, row in zip(samples, predictions, strict=True):
+            if row.get("status") == "skipped":
+                succeeded = score = passed = None
+            else:
+                succeeded, score = score_prediction(
+                    sample.secondary_task, sample.answers, row["prediction"],
+                    is_zh=sample.language == "Chinese", embedding_scorer=embedding_scorer,
+                )
+                passed = is_passed(sample.primary_task, score)
             rows.append({
-                "question_id": sample.id, "language": sample.language,
+                **row, "document_id": document_id(sample.context), "language": sample.language,
                 "token_length": sample.token_length, "primary_task": sample.primary_task,
                 "secondary_task": sample.secondary_task, "difficulty": sample.difficulty,
                 "contextual_requirement": sample.contextual_requirement,
                 "question": sample.question_nonthinking, "answers": list(sample.answers),
-                "prediction": prediction, "metric_name": TASK_METRIC_CONFIG[sample.secondary_task],
-                "scoring_succeeded": succeeded, "score": score,
-                "passed": is_passed(sample.primary_task, score),
+                "metric_name": TASK_METRIC_CONFIG[sample.secondary_task],
+                "scoring_succeeded": succeeded, "score": score, "passed": passed,
             })
         metrics = summarize_scores(
             rows, data["languages"], data["token_lengths"],
@@ -157,8 +154,7 @@ def score_run(
         )
         summary = {**config, "scoring_config": scoring, "metrics": metrics}
         write_jsonl(directory / "details.jsonl", rows)
-        write_json(summary_path, summary)
-        return summary
+        return write_scored_summary(directory, summary, rows, summarize_method)
 
 
 def main(argv=None):
@@ -175,8 +171,9 @@ def main(argv=None):
         args.run_dir, args.resume, args.benchmark_data, args.embedding_model_path,
         args.embedding_batch_size, args.device,
     )["metrics"]
-    print(f"LongBench Pro | score {metrics['score']:.2%} | pass@1 {metrics['pass_at_1']:.2%} "
-          f"({metrics['samples']} questions)", flush=True)
+    print(f"LongBench Pro | score {format_percent(metrics['score'])} | "
+          f"pass@1 {format_percent(metrics['pass_at_1'])} | "
+          f"answered {metrics['answered_samples']}/{metrics['samples']}", flush=True)
 
 
 if __name__ == "__main__":

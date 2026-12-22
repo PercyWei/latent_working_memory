@@ -12,10 +12,10 @@ usage() {
 
   --ruler-source-dir PATH  RULER 源码与素材，默认 data/raw/ruler-v1-source
   --output-dir PATH        评估数据目录，默认 data/benchmarks/ruler-v1/<model-name>
-  --model-path PATH        tokenizer 来源，默认 ~/models/Qwen3-4B-Instruct-2507
+  --model-path PATH        tokenizer 来源，默认使用项目的 RULER 预设
   --prompt-format FORMAT   chat（默认）或 base；base 使用 input + answer_prefix
   --tasks NAME [NAME ...]  任务名称，默认全部 13 项
-  --lengths N [N ...]      输入与生成预算的总长度，默认 8192 16384 32768
+  --lengths N [N ...]      输入与生成预算的总长度，默认使用项目的 RULER 预设
   --tokens-to-generate N   统一生成预算；默认使用各任务的官方预算
   --num-samples N          每个长度、每项任务的样本数，默认 100
   --seed N                 随机种子，默认 42
@@ -42,8 +42,8 @@ expand_user_path() {
 
 ruler_source_dir=data/raw/ruler-v1-source
 output_dir=""
-model_path="$HOME/models/Qwen3-4B-Instruct-2507"
-lengths=(8192 16384 32768)
+model_path=""
+lengths=()
 num_samples=100
 seed=42
 prompt_format=chat
@@ -75,6 +75,17 @@ while [[ $# -gt 0 ]]; do
     *) fail "未知参数：$1；使用 --help 查看说明" ;;
   esac
 done
+
+if [[ -z $model_path || ${#lengths[@]} -eq 0 ]]; then
+  IFS=$'\t' read -r default_model default_lengths < <(uv run --frozen python - <<'PYTHON'
+from latent_working_memory.benchmark_defaults import DEFAULT_RULER_LENGTHS, RULER_MODEL_PATH
+
+print(RULER_MODEL_PATH, " ".join(map(str, DEFAULT_RULER_LENGTHS)), sep="\t")
+PYTHON
+  )
+  model_path="${model_path:-$default_model}"
+  if [[ ${#lengths[@]} -eq 0 ]]; then read -r -a lengths <<< "$default_lengths"; fi
+fi
 
 [[ $num_samples =~ ^[1-9][0-9]*$ ]] || fail '--num-samples 必须为正整数'
 [[ $seed =~ ^(0|[1-9][0-9]*)$ ]] || fail '--seed 必须为非负整数'

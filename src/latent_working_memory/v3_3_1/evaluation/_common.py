@@ -14,13 +14,13 @@ import torch
 import torch.distributed as dist
 from transformers import AutoTokenizer
 
+from benchmarks.qa_extension import separate_output
 from latent_working_memory.devices import visible_devices
 from latent_working_memory.runtime import initialize_device
 from latent_working_memory.v4_1.execution import evaluation_lock, run_lock
 
 from ..config import config_from_dict
 from ..model import MemoryCoupledLatentLoopModel
-from ..preparation.records import separate_output
 
 
 _CHECKPOINT_STEP = re.compile(r"global_step_(\d+)")

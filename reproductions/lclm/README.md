@@ -2,7 +2,7 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261222 16:22:21 Asia/Shanghai
+最后修订时间：20261222 19:58:05 Asia/Shanghai
 
 Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在五个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -55,7 +55,7 @@ done
 | [LoCoMo](../../benchmarks/locomo/README.md) | 类别 1–4，最多生成 50 tokens，按题平均官方 F1 | `locomo` |
 | [LongMemEval](../../benchmarks/longmemeval/README.md) | S（默认）或 Oracle，按题计算裁判准确率 | `longmemeval_s_cleaned` 或 `longmemeval_oracle` |
 | [QASPER](../../benchmarks/qasper/README.md) | test，官方 Answer F1 | `qasper_test` |
-| [MuSiQue-Ans v1.0](../../benchmarks/musique/README.md) | test 无公开标签，使用完整 dev 的 2,417 题，报告 Answer F1 和 EM | `musique_dev` |
+| [MuSiQue-Ans v1.0](../../benchmarks/musique/README.md) | test 无公开标签，使用完整 dev 的 2,417 题，报告 Answer F1 和 EM | `musique_dev`，指定 `--input-variant ext` 时为 `musique_dev_ext` |
 | [LongBench-QA](../../benchmarks/longbench_qa/README.md) | 英文六子集 test，按子集等权平均 Answer F1 | `longbench_qa` |
 
 同一正文的各题复用只读前缀 KV 缓存。纯文本评估对完整聊天输入分词，把跨过正文末尾的 BPE token 留给逐题后缀。LoCoMo 的 `mean_memory_tokens` 和 `mean_retention_ratio` 按对话等权汇总，后者为各段记忆位置数与正文 token 数之比的均值。
@@ -66,7 +66,7 @@ done
 | `--prefill-chunk-size` | 解码器按块预填共享前缀，默认每块 4,096 个位置 |
 | `--batch-size-per-gpu` | 默认每卡 1 题。指定 `CUDA_VISIBLE_DEVICES=0,1` 时两张卡各加载一套模型 |
 | `--benchmark-data` | 默认读取 `data/benchmarks/<任务>/` |
-| `--max-new-tokens` | LongMemEval、QASPER 和 MuSiQue-Ans 默认 128，LongBench-QA 默认为各子集官方预算 |
+| `--max-new-tokens` | LongMemEval、QASPER 默认 128，MuSiQue-Ans 默认 32，LongBench-QA 默认为各子集官方预算 |
 | `--output-root`、`--output-id` | 默认写入 `artifacts/reproductions/lclm/eval/<checkpoint 目录名>/<模式或倍率>_<任务后缀>/`，显式 ID 替换末级目录名 |
 | `--resume` | 在原命令后追加，沿用同一配置和输出目录续评 |
 
