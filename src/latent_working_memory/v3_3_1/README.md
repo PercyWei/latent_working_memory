@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261222 17:07:14 Asia/Shanghai
+最后修订时间：20261222 17:45:08 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -79,6 +79,8 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，支持覆盖停机和在线收益停机。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，覆盖停机配置分别为 0.60、0.25、0.15，在线收益配置分别为 0.75、0.10、0.15。覆盖停机 Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+
+Stage A 开启梯度检查点时，Baseline 和两组 DAT 每条样本的读取端共享 112,000 token × 层的激活预算。粗块和原文块预填按填充后的长度计费，每次最多使用剩余预算的一半。系统提示和作答后缀也从同一预算扣除。预算内保留上层激活，其余层在反传时重算。
 
 ### DAT 干扰增强训练
 
