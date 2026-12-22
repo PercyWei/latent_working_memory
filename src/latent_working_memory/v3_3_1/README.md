@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261222 10:00:48 Asia/Shanghai
+最后修订时间：20261222 10:32:22 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -188,7 +188,7 @@ R0 是尚未展开的自主状态。第 `t` 轮的主动停机率分母为该轮
 
 在 MuSiQue 上用 `--halting-grid` [联合诊断停机阈值与展开预算](scripts/README.md#410-停机阈值与展开预算联合诊断)时，每题只运行一条完整的 M8 轨迹。保存各轮的作答、停机概率和压缩率后，可在 CPU 上调整 M9 阈值并比较不同展开轮数上限，复用同轮答案和 Judge 评分。
 
-[等 ECR 对照](scripts/README.md#411-第三版-bc-等-ecr-对照)固定连续收益版 Stage C，只调整配对模型的停机阈值。对照可选初始化所用的 Stage B，或同样从该点训练、冻结 M1–M3 的 C-1。按实际块长在 CPU 上匹配平均 ECR，仅重放需要提前作答的轨迹前缀。比较同题问答质量、完整证据召回率和每轮停机率，复用各阶段与全文基线的同题同答案 Judge 判定。
+[等 ECR 对照](scripts/README.md#411-第三版-bc-等-ecr-对照)固定连续收益版 Stage C，只调整配对模型的停机阈值。对照可选初始化所用的 Stage B，或同样从该点训练、冻结 M1–M3 的 C-1。按实际块长匹配平均 ECR，需要延后作答时先补算原停机点之后的决策。仅为停机轮改变的题目重新生成答案。比较同题问答质量、完整证据召回率和每轮停机率，复用各阶段与全文基线的同题同答案 Judge 判定。
 
 [作答 2×2 对照](scripts/README.md#412-作答对照)在第三版 Stage B、Stage C 各自的自主展开轨迹中筛出已收齐真值证据的题。固定选块顺序和停机轮，交叉比较最终作答时是否保留 latent、是否保留额外展开的原文。复用自主展开、真值展开及已有 Judge 判定，仅对有额外块的题补算两种作答。
 

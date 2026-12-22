@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261222 10:00:48 Asia/Shanghai
+最后修订时间：20261222 10:32:22 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -726,11 +726,14 @@ uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
 
 ### 4.11 第三版 B/C 等 ECR 对照
 
-固定第三版 Stage C Dense Hard 的自主展开结果，在每个 benchmark 上单独降低配对 Stage B 的 M9 阈值。比较全量同题的平均 ECR，保留 M8 选块规则、最多四轮展开、生成预算和评分协议。阈值只用已有轨迹和实际上下文长度选取，不以正确率或证据标注选参。它用于本次评估集上的诊断。
+固定第三版 Stage C Dense Hard 的自主展开结果，在每个 benchmark 上单独调整配对模型（B 或 C-1）的 M9 阈值。比较全量同题的平均 ECR，保留 M8 选块规则、最多四轮展开、生成预算和评分协议。阈值只用轨迹和实际上下文长度选取，不以正确率或证据标注选参。它用于本次评估集上的诊断。
 
 #### 生成计划
 
-`plan` 在 CPU 上读取 B/C 和同预算 Full Context 已完成的评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(B / C - 1)` 计算。差距已在 0.5% 内时沿用原 B。其余情况按原始行号和种子重建分块，以真实 token 长度计算各个前缀的 ECR。在所有可达的停机概率断点上取最接近 C 的阈值，同一概率同时生效。下调阈值无法匹配时直接报错。
+`plan` 在 CPU 上读取配对两组和同预算 Full Context 的正式评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(待匹配组 / C - 1)` 计算。差距已在 0.5% 内时沿用原阈值。其他情况按每个可达停机点的实际 token 长度计算 ECR，扫描停机概率断点，取平均 ECR 最接近 C 的阈值。同一概率同时生效。无法满足容差时直接报错。
+
+- 待匹配组 ECR 偏低时，降低阈值让模型提前停机。按原始行号和种子在 CPU 上重建分块，利用保存的展开前缀完成匹配。
+- 待匹配组 ECR 偏高时，提高阈值让模型继续展开。`plan` 将 `threshold`、`matched_ecr`、`changes` 留空。`replay` 先在 GPU 上复原原停机前缀，用同一 checkpoint 继续运行 M8 和 M9，不生成答案。到达下一轮要求阈值严格大于此前所有停机概率的最大值，扫描这些断点后回写计划。
 
 下面的 Bash 命令使用第三版四套结果。`--reuse-judge-from` 可选，示例额外复用第二版 B 和 MuSiQue 全文 128 tokens 的判定。MuSiQue 的对照基线始终采用 `--full-context` 指定的 32 tokens 结果。
 
@@ -753,7 +756,7 @@ for ds in musique_dev musique-dev-ext locomo qasper_test; do
 done
 ```
 
-每套评估使用独立空目录。`plan.json` 保存目标与匹配 ECR、阈值、来源和需要提前停机的题号、目标轮次及 ECR。`changes` 为空时，下一步只合并结果，无需 GPU。
+每套评估使用独立空目录。`plan.json` 保存目标与匹配 ECR、阈值、来源和停机轮改变的题号、目标轮次及 ECR。`changes` 为空时，下一步只合并结果，无需 GPU。
 
 #### 只重放受影响的题目
 
@@ -763,9 +766,9 @@ for ds in musique_dev musique-dev-ext locomo qasper_test; do
 done
 ```
 
-`replay` 默认沿用各套 Stage B 的每卡批量，可用 `--batch-size` 调整。发生重放时，`plan.json` 会记录实际使用的 `replay_batch_size`。按原 M8 轨迹逐轮重建 latent，只在新停机轮生成一次。R0 保留自主循环的 latent 前缀。LoCoMo 和 QASPER 按文档分卡，文档内共享预填结果。`replayed.jsonl` 保存已全部生成的增量答案。合并中断后可重新执行 `replay` 复用该文件。
+`replay` 默认沿用待匹配组的每卡批量，可用 `--batch-size` 调整。发生重放时，`plan.json` 会记录实际使用的 `replay_batch_size`。按计划选定的 M8 轨迹逐轮重建 latent，只在新停机轮生成一次。R0 保留自主循环的 latent 前缀。LoCoMo 和 QASPER 按文档分卡，文档内共享预填结果。`replayed.jsonl` 保存已全部生成的增量答案。合并中断后可重新执行 `replay` 复用该文件。
 
-`details.jsonl` 按 Stage B 原顺序保留全量结果和匹配到的 Judge 判定。`summary.json` 的 `judge_cache` 报告复用数、冲突数和待请求数。答案与原自主展开相同时保留 B 原判。新答案只复用相同评分协议、来源、题号、问题、参考答案和预测文本的判定，LoCoMo 还核对类别。多个来源的正误判定冲突时标记 `judge_conflict` 并重新判分。
+`details.jsonl` 按待匹配组原顺序保留全量结果和匹配到的 Judge 判定。`summary.json` 的 `judge_cache` 报告复用数、冲突数和待请求数。答案与原自主展开相同时保留待匹配组原判。新答案只复用相同评分协议、来源、题号、问题、参考答案和预测文本的判定，LoCoMo 还核对类别。多个来源的正误判定冲突时标记 `judge_conflict` 并重新判分。
 
 #### 补评并查看对照
 

@@ -1,8 +1,9 @@
-"""固定已保存的 QA 轨迹，按原题号重建输入和预填记忆。"""
+"""按原始题号重建 QA 输入和预填记忆，复用已保存的轨迹。"""
 
 import argparse
 from dataclasses import asdict
 from itertools import islice
+import math
 from pathlib import Path
 
 import torch
@@ -75,3 +76,50 @@ def replay_batches(summary, details, indices, batch_size, device):
             del coarse
         yield model, tokenizer, batch, memories
         del memories
+
+
+def extend_stopped_batch(model, batch, memories, details):
+    """保留原 M9 停机点及之前的轨迹，补算放宽阈值后可达的选择，不作答。"""
+    limit = model.config.model.expansion.max_rounds - 1
+    rows = []
+    for i, _, _ in batch:
+        detail = details[i]
+        rows.append({
+            "index": i, "expansions": list(detail["adaptive_expand_expansions"]),
+            "halt_probs": detail["adaptive_expand_halt_probs"].copy(),
+            "stop_reason": "m9", "extra_ecr": [],
+        })
+    prefixes, expanded = model._replay_prefixes(
+        memories, [sample for _, _, sample in batch], [row["expansions"] for row in rows],
+    )
+    active = list(range(len(rows)))
+    while active:
+        z, scores, probs, _ = model._decision_batch(
+            [memories[i] for i in active], [expanded[i] for i in active], [prefixes[i] for i in active],
+        )
+        continuing = []
+        for k, i in enumerate(active):
+            row, memory = rows[i], memories[i]
+            if row["extra_ecr"]:
+                row["halt_probs"].append(probs[k].item())
+            elif not math.isclose(model._ecr(memory, expanded[i]), details[row["index"]]["adaptive_expand_ecr"]):
+                raise ValueError(f"original ECR differs for question {row['index']}")
+            added = model._select(memory, expanded[i], scores[k])
+            if not added:
+                row["stop_reason"] = "no_selection"
+                continue
+            # 硬预算终止优先记 no_selection。有可选块时，p=1 对所有阈值都停机。
+            if row["halt_probs"][-1] == 1:
+                continue
+            expanded[i].update(added)
+            row["expansions"].append(added)
+            row["extra_ecr"].append(model._ecr(memory, expanded[i]))
+            if len(expanded[i]) == len(memory.token_ids):
+                row["stop_reason"] = "all_expanded"
+            elif len(row["expansions"]) == limit:
+                row["stop_reason"] = "round_limit"
+            else:
+                prefixes[i] = model._latent_prefix(prefixes[i], z[k:k + 1])
+                continuing.append(i)
+        active = continuing
+    return rows

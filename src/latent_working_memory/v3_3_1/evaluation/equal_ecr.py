@@ -7,6 +7,7 @@ from functools import partial
 from itertools import groupby
 import json
 import math
+from operator import gt, lt
 import os
 from pathlib import Path
 import sys
@@ -25,7 +26,7 @@ from ._common import gather_ordered_rows, resolve_checkpoint, run_on_devices
 from .equal_ecr_sources import attach_judgments, validate_pair
 from .qa import _qa_ecr, _score_prediction, _summarize_qa, add_expansion_metrics
 from .qa_documents import DOCUMENT_FILES, document_sample_batches
-from .qa_replay import check_sample, checkpoint_config, musique_replay_batches, replay_batches
+from .qa_replay import check_sample, checkpoint_config, extend_stopped_batch, musique_replay_batches, replay_batches
 from .qa_sources import ScoredRun
 
 
@@ -77,21 +78,21 @@ def _prefix_events(candidate, config, baseline):
 
 
 def match_threshold(details, events, baseline, target):
-    """阈值从高到低扫过全部断点，同一概率同时生效，取每题首次命中的轮次。"""
+    """从原阈值向目标方向扫描全部断点，同一概率同时生效。延长时断点为沿途最大停机概率。"""
     rounds = [len(row["adaptive_expand_expansions"]) for row in details]
     ecr = [row["adaptive_expand_ecr"] for row in details]
     total = math.fsum(ecr)
     initial = total / len(details)
     if abs(initial / target - 1) <= TOLERANCE:
         return baseline, initial, []
-    if initial > target:
-        raise ValueError("target ECR is lower than the original value; saved prefixes cannot extend trajectories")
+    extend = initial > target
+    further = gt if extend else lt
     best = abs(initial - target)
     threshold = baseline
-    ordered = sorted(events, reverse=True)
+    ordered = sorted(events, reverse=not extend)
     for probability, group in groupby(ordered, key=lambda event: event[0]):
         for _, i, r, value in group:
-            if r < rounds[i]:
+            if further(r, rounds[i]):
                 total += value - ecr[i]
                 rounds[i], ecr[i] = r, value
         gap = abs(total / len(details) - target)
@@ -101,10 +102,13 @@ def match_threshold(details, events, baseline, target):
         raise ValueError(f"no threshold within {TOLERANCE:.1%} of target {target:.6f}, closest gap {best:.6f}")
     changes = {}
     for probability, i, r, value in ordered:
-        if probability < threshold:
+        if further(probability, threshold):
             break
-        if i not in changes or r < changes[i]["round"]:
+        if i not in changes or further(r, changes[i]["round"]):
             changes[i] = {"index": i, "round": r, "ecr": value}
+    if extend:
+        # M9 在 p >= threshold 时停机。用严格大于断点的下一个 FP32 值使该组继续。
+        threshold = torch.nextafter(torch.tensor(threshold, dtype=torch.float32), torch.tensor(1.0)).item()
     matched = initial + math.fsum(
         entry["ecr"] - details[i]["adaptive_expand_ecr"] for i, entry in changes.items()
     ) / len(details)
@@ -134,9 +138,13 @@ def _plan(args):
     baseline = config.model.expansion.halt_threshold
     target = c.summary["overall"]["adaptive_expand_ecr"]
     original = candidate.summary["overall"]["adaptive_expand_ecr"]
-    threshold, matched, changes = match_threshold(
-        candidate.details, _prefix_events(candidate, config, baseline), baseline, target,
-    )
+    if original / target - 1 > TOLERANCE:
+        # 提高阈值需要 M9 停机点之后的选块与概率，留给 GPU 重放阶段计算。
+        threshold = matched = changes = None
+    else:
+        threshold, matched, changes = match_threshold(
+            candidate.details, _prefix_events(candidate, config, baseline), baseline, target,
+        )
     plan = {
         "benchmark": candidate.summary["benchmark"], "samples": len(candidate.details),
         name: str(candidate.directory), "stage_c": str(c.directory), "full_context": str(fc.directory),
@@ -147,8 +155,62 @@ def _plan(args):
         "matched_ecr": matched, "changes": changes,
     }
     write_json(args.run_dir / "plan.json", plan)
+    if changes is None:
+        print(f"[equal-ecr] original={original:.5f} target={target:.5f} extend during replay -> {args.run_dir}")
+        return
     print(f"[equal-ecr] threshold={threshold:.7g} target={target:.5f} matched={matched:.5f} "
           f"replay={len(changes)}/{len(candidate.details)} -> {args.run_dir}", flush=True)
+
+
+def _extension_events(trajectories):
+    """要到达 Rr，阈值必须严格高于 R0 到 R(r-1) 的所有停机概率。"""
+    for i, row in trajectories.items():
+        start = len(row["expansions"]) - len(row["extra_ecr"])
+        for r, ecr in enumerate(row["extra_ecr"], start + 1):
+            yield max(row["halt_probs"][:r]), i, r, ecr
+
+
+def _trajectory(change, detail):
+    r = change["round"]
+    if r > len(detail["adaptive_expand_expansions"]):
+        return change
+    return {
+        "expansions": detail["adaptive_expand_expansions"][:r],
+        "halt_probs": detail["adaptive_expand_halt_probs"][:r + 1],
+        "stop_reason": "m9", "ecr": change["ecr"],
+    }
+
+
+def _extend_shard(directory, plan, summary, details, rank, device):
+    indices = {
+        i for i, row in enumerate(details)
+        if row["adaptive_expand_stop_reason"] == "m9" and row["adaptive_expand_halt_probs"][-1] < 1
+    }
+    result = []
+    for model, _, batch, memories in replay_batches(summary, details, indices, plan["replay_batch_size"], device):
+        result.extend(extend_stopped_batch(model, batch, memories, details))
+        del memories
+        if rank == 0:
+            print(f"[equal-ecr] rank=0 extended={len(result)}", flush=True)
+    merged = gather_ordered_rows(result)
+    if rank != 0:
+        return
+    if [row["index"] for row in merged] != sorted(indices):
+        raise ValueError("incomplete or duplicate extensions")
+    trajectories = {row["index"]: row for row in merged}
+    threshold, matched, changes = match_threshold(
+        details, _extension_events(trajectories), plan["original_threshold"], plan["target_ecr"],
+    )
+    for change in changes:
+        row = trajectories[change["index"]]
+        r = change["round"]
+        change.update(
+            expansions=row["expansions"][:r], halt_probs=row["halt_probs"][:r + 1],
+            stop_reason="m9" if r < len(row["expansions"]) else row["stop_reason"],
+        )
+    plan.update(threshold=threshold, matched_ecr=matched, changes=changes, extended=len(merged))
+    write_json(directory / "plan.json", plan)
+    print(f"[equal-ecr] threshold={threshold:.9g} matched={matched:.5f} replay={len(changes)}/{len(details)}")
 
 
 @torch.inference_mode()
@@ -157,12 +219,14 @@ def _replay_shard(directory, plan, device):
     source = Path(plan["stage_c1"] if "stage_c1" in plan else plan["stage_b"])
     summary = json.loads((source / "summary.json").read_text())
     details = list(read_rows(source / "details.jsonl"))
+    if plan["changes"] is None:
+        return _extend_shard(directory, plan, summary, details, rank, device)
     changes = {v["index"]: v for v in plan["changes"]}
     work = replay_batches(summary, details, changes, plan["replay_batch_size"], device)
     result = []
     for model, tokenizer, batch, memories in work:
         samples = [sample for _, _, sample in batch]
-        traces = [details[i]["adaptive_expand_expansions"][:changes[i]["round"]] for i, _, _ in batch]
+        traces = [_trajectory(changes[i], details[i])["expansions"] for i, _, _ in batch]
         answers = model.replay_prefix_batch(memories, samples, traces, summary["inputs"]["max_new_tokens"])
         del memories
         for (i, row, _), (answer, ecr) in zip(batch, answers, strict=True):
@@ -188,16 +252,12 @@ def _merge(directory, plan, runs, config):
     details = [dict(row) for row in candidate.details]
     if plan["changes"]:
         for change, update in zip(plan["changes"], read_rows(directory / "replayed.jsonl"), strict=True):
-            i, r = change["index"], change["round"]
+            i = change["index"]
             row = details[i]
             if update["index"] != i:
                 raise ValueError("replayed indices do not match plan")
             row.update(update)
-            add_expansion_metrics(row, "adaptive_expand", {
-                "expansions": row["adaptive_expand_expansions"][:r],
-                "halt_probs": row["adaptive_expand_halt_probs"][:r + 1],
-                "stop_reason": "m9", "ecr": change["ecr"],
-            })
+            add_expansion_metrics(row, "adaptive_expand", _trajectory(change, row))
     cache = attach_judgments(details, candidate, c, fc, extra, name)
     summarize = partial(_summarize_qa, config=config, views=("adaptive_expand",))
     groups = summarize_qa_groups(details, summarize)
@@ -230,7 +290,7 @@ def main(argv=None):
     plan_parser.add_argument("--stage-c", type=Path, required=True)
     plan_parser.add_argument("--full-context", type=Path, required=True)
     plan_parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=[])
-    replay = actions.add_parser("replay", help="仅重放提前停机的前缀，合并已有答案和判定")
+    replay = actions.add_parser("replay", help="按需延长停机轨迹，仅在变更后的停机轮重新作答")
     replay.add_argument("--batch-size", type=int, help="每卡批量，默认沿用待匹配组")
     replay.add_argument("--device", default="cuda")
     for action in (plan_parser, replay):
@@ -260,7 +320,7 @@ def main(argv=None):
             if [run.judge["details_sha256"] for run in runs] != plan["details_sha256"]:
                 raise ValueError("source predictions changed after planning")
             config = checkpoint_config(runs[0].summary)
-        if plan["changes"] and not (directory / "replayed.jsonl").exists():
+        while plan["changes"] is None or (plan["changes"] and not (directory / "replayed.jsonl").exists()):
             if not worker:
                 plan["replay_batch_size"] = args.batch_size or runs[0].summary["inputs"]["batch_size"]
                 write_json(directory / "plan.json", plan)
@@ -268,6 +328,9 @@ def main(argv=None):
                 args.device, f"{__package__}.equal_ecr", sys.argv[1:] if argv is None else argv,
                 partial(_replay_shard, directory, plan),
             )
+            if worker:
+                return directory
+            plan = json.loads((directory / "plan.json").read_text())
         if not worker:
             _merge(directory, plan, runs, config)
     return directory
