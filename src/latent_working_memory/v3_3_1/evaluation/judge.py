@@ -91,14 +91,20 @@ def _equal_ecr_comparison(summary, graded, overall):
            if k.startswith("adaptive_expand_")},
     }
     baselines = summary["baselines"]
+    source, reference = ("stage_c1", "matched_c1") if "stage_c1" in baselines else ("stage_b", "matched_b")
     scores = {
-        "full_context": baselines["full_context"], "stage_b": baselines["stage_b"],
-        "matched_b": matched, "stage_c": baselines["stage_c"],
+        "full_context": baselines["full_context"], source: baselines[source],
+        reference: matched, "stage_c": baselines["stage_c"],
     }
     changes = {}
-    for stage in ("stage_b", "stage_c"):
+    for stage in (source, "stage_c"):
         delta = [row[f"{stage}_correct"] - row["adaptive_expand_judge_correct"] for row in graded]
         changes[stage] = {"gains": delta.count(1), "losses": delta.count(-1), "delta": sum(delta) / len(delta)}
+        if source == "stage_c1":
+            f1 = [row[f"{stage}_f1"] - row["adaptive_expand_f1"] for row in graded]
+            changes[stage].update(
+                f1_delta=sum(f1) / len(f1), f1_gains=sum(x > 0 for x in f1), f1_losses=sum(x < 0 for x in f1),
+            )
     print("method          Judge      F1    ECR   rounds  all evidence   M9 halt R0–R3   end R4")
     for name, row in scores.items():
         stats = row.get("by_round", [])
@@ -111,8 +117,8 @@ def _equal_ecr_comparison(summary, graded, overall):
         print(f"{name:14} {row['judge_acc']:7.2%} {row['f1']:7.2%} {row['ecr']:6.3f} "
               f"{rounds:>7} {recall:>10}      {rates or '-':22} {end:>6}")
     for stage, change in changes.items():
-        print(f"{stage} vs matched_b Judge {change['delta']:+.2%} (+{change['gains']}/-{change['losses']})")
-    return {"scores": scores, "vs_matched_b": changes}
+        print(f"{stage} vs {reference} Judge {change['delta']:+.2%} (+{change['gains']}/-{change['losses']})")
+    return {"scores": scores, f"vs_{reference}": changes}
 
 
 def score_qa_run(

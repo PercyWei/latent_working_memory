@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261221 21:30:52 Asia/Shanghai
+最后修订时间：20261222 10:00:48 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -635,7 +635,8 @@ LoCoMo 和 QASPER 复用公共评估的聊天模板、系统提示和题面。�
 - **质量与效率**。各模式报告任务分数、Confidence、Margin 和最终 ECR。自主与真值展开报告平均展开块数，自主展开另报平均展开轮数。零轮自主作答仍含 latent 前缀。各模式以实际评分题数为分母，`on_gold` 在仅部分题目有证据时保存同题对照。
 - **停机**。逐题记录 `adaptive_expand_expansions`、`adaptive_expand_halt_probs` 和 `adaptive_expand_stop_reason`。汇总 `adaptive_expand_by_round` 的 `halt_rate` 为本轮 `m9_stops / decisions`，分母仅含可继续且 M9 决策生效的题。`stop_fraction` 为本轮结束题数 `stops` 除以全部题数，包含被迫终止。默认 R0–R3 可决策，R0–R4 均可结束。无决策时停机率留空。`adaptive_expand_stop_counts` 按原因计数。
 - **证据**。按逐题展开块并集计算召回率、精确率和完整覆盖率，再对有效题求平均。多组标注取召回率最高的一组，并列取第一组。覆盖任一完整集合即算全覆盖。缺证据时三项均为空，未展开时精确率为空。各指标的 `_samples` 记录有效题数。
-- **补充 Judge**。四套评估均默认调用对应 benchmark 的裁判规则。同一题预测文本相同只评一次。推理与评分分开调度时加 `--no-llm-as-judge`，之后运行 `bash "$scripts/eval_qa_judge.sh" --run-dir <结果目录>`，中断续评时加 `--resume`。评估结果保存到 `$run/eval/global_step_1600/<结果目录名>/`。
+- **补充 Judge**。四套评估均默认调用对应 benchmark 的裁判规则。同一题预测文本相同只评一次。推理与评分分开调度时加 `--no-llm-as-judge`，之后运行 `bash "$scripts/eval_qa_judge.sh" --run-dir <结果目录>`，中断续评时加 `--resume`。评估结果保存到 `$run/eval/global_step_<step>/<结果目录名>/`。
+- **复用判定**。独立评分可以用 `--reuse-judge-from` 指定一个或多个已评分目录。仅复用裁判模型、提示、参数、来源、题号、问题、参考答案和预测文本完全一致的判定，LoCoMo 还需类别一致。来源间正误冲突时重新判分。`judge_summary.json` 的 `judge_cache` 按同题去重的预测统计复用、冲突和待请求数。续评时保留原来源及顺序。
 - **裁判渠道**。`eval_qa.sh` 和 `eval_qa_judge.sh` 默认使用无后缀配置。加 `--judge-provider official` 可选用 `OPENAI_API_KEY_OFFICIAL` 和 `OPENAI_BASE_URL_OFFICIAL`。切换渠道补评时运行 `bash "$scripts/eval_qa_judge.sh" --run-dir "$result_dir" --resume --judge-provider official`，只对缺失判定发起请求。`judge_details.jsonl` 中的 `judge_provider` 记录该题新请求使用的渠道。[配置规则](../../../../benchmarks/README.md#裁判-api-渠道)
 
 ### 4.8 停机策略对比
@@ -731,7 +732,7 @@ uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
 
 `plan` 在 CPU 上读取 B/C 和同预算 Full Context 已完成的评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(B / C - 1)` 计算。差距已在 0.5% 内时沿用原 B。其余情况按原始行号和种子重建分块，以真实 token 长度计算各个前缀的 ECR。在所有可达的停机概率断点上取最接近 C 的阈值，同一概率同时生效。下调阈值无法匹配时直接报错。
 
-下面的 Bash 命令使用第三版四套结果。`--reuse-judge-from` 可选，示例额外复用第二版 B、MuSiQue 联合诊断及全文 128 tokens 的判定。MuSiQue 的对照基线始终采用 `--full-context` 指定的 32 tokens 结果。
+下面的 Bash 命令使用第三版四套结果。`--reuse-judge-from` 可选，示例额外复用第二版 B 和 MuSiQue 全文 128 tokens 的判定。MuSiQue 的对照基线始终采用 `--full-context` 指定的 32 tokens 结果。
 
 ```bash
 scripts=src/latent_working_memory/v3_3_1/scripts
@@ -744,7 +745,7 @@ out=$root/compare/continuous-gain_equal-ecr_b1600-c1000
 for ds in musique_dev musique-dev-ext locomo qasper_test; do
   reuse=("$old/$ds")
   if [[ $ds == musique* ]]; then
-    reuse+=("$old/${ds}_halting_grid" "$fc/${ds}_gen128")
+    reuse+=("$fc/${ds}_gen128")
   fi
   CUDA_VISIBLE_DEVICES="" bash "$scripts/eval_equal_ecr.sh" plan \
     --stage-b "$b/$ds" --stage-c "$c/$ds" --full-context "$fc/$ds" \
@@ -777,6 +778,24 @@ done
 异机评分只需同步各诊断目录的 `summary.json` 和 `details.jsonl`。在已有评分的机器上用 `--resume` 续评，将 `judge_config.json`、`judge_details.jsonl`、`judge_summary.json` 回传同一诊断目录。全部命中缓存时也执行评分命令以生成对照表，此时无需 API 凭据，也不会发出请求。
 
 `judge_summary.json` 的 `comparison.scores` 合并全文、原 B、等 ECR 的 B 和原 C。`comparison.vs_matched_b` 以等 ECR 的 B 为参照，分别统计切换到原 B、原 C 时由错转对、由对转错的题数及 Judge 差值。各轮 `halt_rate` 只统计有决策权的样本，R4 展示全量结束占比。诊断结果与正式 QA 目录分开保存。
+
+#### C 与 C-1 配对
+
+`--stage-c1` 与 `--stage-b` 二选一。用 C-1 时额外核对两组的 Stage B 初始化、训练参数和 checkpoint 步数。第三版 C 和 C-1 均评估第 1,000 步，按 §4.7 表格顺序，每卡批量依次为 22、9、12、15，生成上限为 32、32、50、128 tokens。两组共用种子、分块、读入方式和 Judge 协议。
+
+以下命令沿用上面的 `scripts`、`root`、`b`、`c` 和 `fc`。对每套题固定原 C，只按平均 ECR 选择 C-1 的停机阈值。之后用新的 `out` 运行上面的重放与补评命令，重放默认沿用 C-1 的每卡批量。
+
+```bash
+c1=$root/mean-pool_cr8-r64-bs64-s1000_stage-c-c1-frozen-comp_continuous-gain_40k-batched_20261221/eval/global_step_1000
+out=$root/compare/continuous-gain_equal-ecr_c1000-c1-1000
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  CUDA_VISIBLE_DEVICES="" bash "$scripts/eval_equal_ecr.sh" plan \
+    --stage-c1 "$c1/$ds" --stage-c "$c/$ds" --full-context "$fc/$ds" \
+    --run-dir "$out/$ds" --reuse-judge-from "$b/$ds"
+done
+```
+
+`comparison.scores` 同时给出全文、原 C-1、匹配后的 C-1 和原 C。`comparison.vs_matched_c1.stage_c` 的 `delta` 与 `f1_delta` 分别为 C 减去匹配后 C-1 的 Judge 准确率与 F1 差值。`gains`、`losses` 为从匹配后 C-1 切换到 C 时由错转对、由对转错的题数。等 ECR 只约束每套题的平均值，单题展开量可以不同。
 
 ### 4.12 作答对照
 
