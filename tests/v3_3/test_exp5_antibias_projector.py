@@ -491,9 +491,11 @@ def test_exp5_eval_resume_scoring_and_summary(tmp_path, monkeypatch):
         "2",
     ]
     directory = eval_bridge.main(args)
+    assert directory == tmp_path / "eval/tiny/dall_s"
     condition = json.loads((directory / "condition.json").read_text(encoding="utf-8"))
     assert condition["alignment"] == str(alignment_path.resolve())
-    assert condition["pool"] == str((pools_dir / "tiny-icae.json").resolve())
+    assert condition["pool_path"] == str((pools_dir / "tiny-icae.json").resolve())
+    assert (condition["pool"], condition["pool_kind"]) == ("tiny-icae", "independent")
     assert peft.active_adapter == "default"
     records = directory / "records.jsonl"
     row = json.loads(records.read_text(encoding="utf-8"))

@@ -9,7 +9,7 @@ from typing import Protocol
 from benchmarks.judge_pool import load_judgments
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
-from .. import diagnostic_variants, load_question_pool
+from .. import diagnostic_variants, load_question_pool, longmemeval_run_dir
 from ..build_subset import SINGLE_SESSION_TYPES
 from ..runtime import longmemeval_assembler
 
@@ -32,9 +32,10 @@ class PreparedItem:
 
 
 class BehaviorBenchmark(Protocol):
-    """conditions 按目录名给出完整条件，build_loader 接收运行计划与本进程的 items。
+    """plan_items 返回题目及各倍率共用的设置，conditions 按目录名给出完整条件。
 
-    加载器按题目和干扰级别组装输入。判定按题号返回 judge_correct、semantic_refusal。
+    build_loader 接收运行计划与本进程的 items，按题目和干扰级别组装输入。
+    判定按题号返回 judge_correct、semantic_refusal。
     """
 
     name: str
@@ -42,9 +43,9 @@ class BehaviorBenchmark(Protocol):
     default_data_dir: Path
 
     def add_arguments(self, parser) -> None: ...
-    def plan_items(self, args, settings) -> list[BehaviorItem]: ...
+    def plan_items(self, args, settings) -> tuple[list[BehaviorItem], dict]: ...
     def conditions(self, args, settings) -> dict[str, dict]: ...
-    def run_dirname(self, args, settings) -> str: ...
+    def run_directory(self, output_root: Path, args, settings) -> Path: ...
     def build_loader(self, job) -> Callable[[BehaviorItem, int | str], PreparedItem]: ...
     def load_judgments(self, cond_dir: Path, predictions: dict[str, str]) -> dict[str, dict]: ...
     def extra_score(self, item: BehaviorItem, hypothesis: str) -> float | None: ...
@@ -76,11 +77,9 @@ class LongMemEvalBenchmark:
             raise ValueError("--max-questions must be positive")
         if args.max_guards is not None and args.max_guards < 0:
             raise ValueError("--max-guards must be nonnegative")
-        alignment, answerable = load_question_pool(args.alignment, args.pools_dir, settings)
+        alignment, answerable, guards, pool = load_question_pool(args.alignment, args.pools_dir, settings)
         questions = alignment["questions"]
-        guards = alignment["guards"][:args.max_guards]
-        if not set(answerable).isdisjoint(guards):
-            raise ValueError("answerable and guard question IDs must be disjoint")
+        guards = guards[:args.max_guards]
         if args.position != "chronological":
             guards = []
             answerable = [
@@ -92,11 +91,12 @@ class LongMemEvalBenchmark:
                 raise ValueError("no questions match this position condition")
         # 对齐阶段已核对 Oracle 与 S 的参考答案相同。规划只读较小的 Oracle。
         answers = {s.id: s.answer for s in load_longmemeval("longmemeval_oracle", args.benchmark_data)}
-        return [
+        items = [
             BehaviorItem(qid, cohort, answers[qid], questions[qid])
             for cohort, ids in (("answerable", answerable[:args.max_questions]), ("guard", guards))
             for qid in ids
         ]
+        return items, {"pool": pool["pool_name"], "pool_kind": pool["pool_kind"]}
 
     def conditions(self, args, settings):
         if len(args.levels) != len(set(args.levels)):
@@ -134,9 +134,9 @@ class LongMemEvalBenchmark:
                 }
         return conditions
 
-    def run_dirname(self, args, settings):
+    def run_directory(self, output_root, args, settings):
         position = "" if args.position == "chronological" else f"_{args.position}"
-        return f"{settings['compression']}{position}_{args.source}"
+        return longmemeval_run_dir(output_root, settings, f"{settings['compression']}{position}_{args.source}")
 
     def build_loader(self, job):
         args = job["args"]

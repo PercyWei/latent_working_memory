@@ -12,7 +12,9 @@ from benchmarks.longmemeval.data import format_history, format_question, load_lo
 from benchmarks.scoring import score_sample
 
 from . import EXPERIMENT_ARTIFACT_ROOT
-from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool
+from .. import (
+    DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, longmemeval_run_dir,
+)
 from ..backends import backend_kwargs, load_backend
 from ..build_subset import SINGLE_SESSION_TYPES, assemble_sessions
 from ..probe import decode, prefill
@@ -77,12 +79,16 @@ def _run_settings(args):
 
 
 def _output(args, settings, data_dir, ids):
-    run = args.output_root / f"step{args.step}" / args.benchmark / args.method
+    root = args.output_root / f"step{args.step}"
     name = settings["compression"]
     if args.benchmark == "longmemeval":
         name += f"_{args.position}_{args.source}"
     if args.step == 3:
         name += "_demean" if args.demean_soft_values else "_calibration"
+    if args.benchmark == "longmemeval":
+        directory = longmemeval_run_dir(root, settings, name)
+    else:
+        directory = root / args.benchmark / args.method / settings["checkpoint"] / name
     plan = {
         **settings,
         "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -92,7 +98,7 @@ def _output(args, settings, data_dir, ids):
         "prefix_attention": "flash_attention_2" if torch.cuda.is_available() else "eager",
         "autocast": False,
     }
-    return RunOutput(run / settings["checkpoint"] / name, plan)
+    return RunOutput(directory, plan)
 
 
 def _generate(backend, prepared, cache, condition, m0, reference):
@@ -178,9 +184,10 @@ def _long_condition(args, backend, output, settings, sample, item, order, distra
 def run_longmemeval(args):
     settings = _run_settings(args)
     data = args.benchmark_data or Path("data/benchmarks/longmemeval")
-    alignment, ids = load_question_pool(args.alignment, args.pools_dir, settings)
+    alignment, ids, guards, pool = load_question_pool(args.alignment, args.pools_dir, settings)
+    settings.update(pool=pool["pool_name"], pool_kind=pool["pool_kind"])
     if args.step != 2:
-        ids += alignment["guards"]
+        ids.extend(guards)
     oracle, full = (
         {s.id: s for s in load_longmemeval(split, data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")

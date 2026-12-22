@@ -2,9 +2,9 @@
 
 创建时间：20261206 16:12:00 Asia/Shanghai
 
-最后修订时间：20261214 09:37:41 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
-使用[LongMemEval 共享对齐文件与各 checkpoint 的可答题池](../README.md)，对 `ICAE`（`Mistral-7B` / `Qwen3-4B`）与 `SDCC`（`Qwen3-4B`）编码产生的 soft token 进行全层、高精度（FP64）几何刻画与 2-Fold Out-of-Sample `K/V` 静态偏置拆解，仅执行前缀预填与单步问题前向，不做自回归生成。
+使用[LongMemEval 对齐文件与题池](../README.md)，对 `ICAE`（`Mistral-7B` / `Qwen3-4B`）与 `SDCC`（`Qwen3-4B`）编码产生的 soft token 进行全层、高精度（FP64）几何刻画与 2-Fold Out-of-Sample `K/V` 静态偏置拆解，仅执行前缀预填与单步问题前向，不做自回归生成。
 
 ## 实验目的与对照设计
 
@@ -19,7 +19,7 @@
 
 - **会话对齐的等长普通文本对照（`full` vs `text`）**：先为 `evidence_soft` 与 `distractor_soft` 的每个前缀位置分配互斥的唯一归属会话（解决 `SDCC` 边界共池化 token 的归属重叠），再在 `text` 对照中对每个干扰会话 $d$ 从其自身正文抽取前 $N_d$ 个真实 token embedding 进行同位置替换，确保 `between-session` 与 `within-session` 方差分解具有严格对齐的会话边界与长度。
 - **词表静态 embedding 参照（`vocab_baseline`）**：直接统计解码器词表输入矩阵（`ICAE` 扣除追加的 memory token 词表项）的全局能量占比、有效秩与 Top-16 主子空间基，作为 `L0` 空间流形基准。
-- **2-Fold 无重叠 Out-of-Sample 估计**：80 道可答题按奇偶交替分为 Fold 0 与 Fold 1。运行前预扫描全量干扰会话 `sha1` 摘要，在拟合每折静态模态基时排除跨折共现会话；Pass 1A/1B 与 Pass 2A 之间直接复用内存中的 Fold 0 `BF16` 记忆缓存，避免重复编码。
+- **2-Fold 无重叠 Out-of-Sample 估计**：所选可答题按奇偶交替分为 Fold 0 与 Fold 1。运行前预扫描全量干扰会话 `sha1` 摘要，在拟合每折静态模态基时排除跨折共现会话；Pass 1A/1B 与 Pass 2A 之间直接复用内存中的 Fold 0 `BF16` 记忆缓存，避免重复编码。
 
 ## 物理分解与指标
 
@@ -93,7 +93,7 @@ sdcc=(--method sdcc --model-path ~/models/Qwen3-4B-Instruct-2507
       --checkpoint ~/models/reproductions/sdcc/semi-dynamic/"$sdcc_name")
 ```
 
-快测可加 `--max-questions 8 --output-root "${out}_smoke"` 核对端到端与显存占用；全量运行 80 题（`--chunk-size` 可在 80GB A100 上调至 `16384`，`--gram-device auto` 会在可用显存不足时自动转用 GPU 预归约 + CPU FP64 存储）：
+快测可加 `--max-questions 8 --output-root "${out}_smoke"` 核对端到端与显存占用。默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。全量运行使用池内全部可答题（`--chunk-size` 可在 80GB A100 上调至 `16384`，`--gram-device auto` 会在可用显存不足时自动转用 GPU 预归约 + CPU FP64 存储）：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${mistral_icae[@]}" \
@@ -106,7 +106,7 @@ CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
-每个运行目录输出 `plan.json`、`geometry.json` 与 `done.json`。各条件以 `{source}_d{distractors}_{variant}` 命名，如 `s_d0_full`、`s_dall_full` 与 `s_dall_text`，目录内保存 `condition.json` 和 `records.jsonl`。`summarize` 在 `<input-root>/report/` 生成 `summary.json` 与 `report.md`。
+运行目录为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。每个运行目录输出 `plan.json`、`geometry.json` 与 `done.json`。各条件以 `{source}_d{distractors}_{variant}` 命名，如 `s_d0_full`、`s_dall_full` 与 `s_dall_text`，目录内保存 `condition.json` 和 `records.jsonl`。`summarize` 在 `<input-root>/report/` 生成 `summary.json` 与 `report.md`。
 
 ## 交互式看板
 

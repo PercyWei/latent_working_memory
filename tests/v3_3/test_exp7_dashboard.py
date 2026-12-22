@@ -22,8 +22,8 @@ from latent_working_memory.v3_3.exploration.exp7_unified_xray_probe import (
 )
 
 
-ICAE = "longmemeval/icae/tiny-icae/cr4_s"
-LCLM = "longmemeval/lclm/tiny-lclm/full_context_s"
+ICAE = "longmemeval/independent/icae/tiny-icae/cr4_s"
+LCLM = "longmemeval/independent/lclm/tiny-lclm/full_context_s"
 COHORTS = {"q0": "answerable", "q1": "answerable", "q0_abs": "guard"}
 
 
@@ -97,7 +97,8 @@ def artifacts(tmp_path):
     for run, method, compression, depth in ((ICAE, "icae", "cr4", 9), (LCLM, "lclm", "full_context", 1)):
         directory = root / run
         settings = {"benchmark": "longmemeval", "source": "s", "method": method, "model": "tiny",
-                    "compression": compression, "checkpoint": f"tiny-{method}", "ratio": None}
+                    "compression": compression, "checkpoint": f"tiny-{method}", "ratio": None,
+                    "pool": f"tiny-{method}", "pool_kind": "independent"}
         modes = [(0, "full"), ("all", "full")]
         if method == "icae":
             modes.append(("all", "text"))
@@ -137,15 +138,15 @@ def test_dashboard_cli():
 
 def test_dashboard_orders_lclm_ratios_numerically():
     runs = [
-        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
-        ("longmemeval/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
-        ("longmemeval/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
-        ("longmemeval/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
-        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
+        ("longmemeval/independent/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/independent/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
+        ("longmemeval/independent/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
+        ("longmemeval/independent/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
+        ("longmemeval/independent/icae/i1/cr4_s", "icae", "cr4"),
     ]
     data = {"conditions": {}, "geometry": {}}
     for run, method, comp in runs:
@@ -261,16 +262,16 @@ def test_dashboard_tracks_disk_changes_without_recollecting(artifacts, monkeypat
     data = dashboard.load_dashboard_data(root)
     assert data == {**expected, "incomplete_runs": ["running"]}
 
-    new_run = root / "longmemeval/lclm/tiny-lclm/cr8_s"
+    new_run = root / "longmemeval/independent/lclm/tiny-lclm/cr8_s"
     shutil.copytree(root / LCLM, new_run)
     data = dashboard.load_dashboard_data(root)
     assert data["summary_exists"] is True
     assert set(data["geometry"]) == set(summary["geometry"])
-    assert data["stale_runs"] == ["longmemeval/lclm/tiny-lclm/cr8_s"]
+    assert data["stale_runs"] == ["longmemeval/independent/lclm/tiny-lclm/cr8_s"]
     assert data["incomplete_runs"] == ["running"]
     app = _dashboard_app(root)
     assert not app.exception
-    assert any("longmemeval/lclm/tiny-lclm/cr8_s" in warning.value for warning in app.sidebar.warning)
+    assert any("longmemeval/independent/lclm/tiny-lclm/cr8_s" in warning.value for warning in app.sidebar.warning)
     assert any("running" in warning.value for warning in app.sidebar.warning)
 
 
@@ -315,7 +316,7 @@ def test_sidebar_bordered_cards_and_collapsible_method_groups(artifacts):
     _, summary_only = artifacts
     report = summary_only / "report/summary.json"
     data = json.loads(report.read_text())
-    compressed = "longmemeval/lclm/tiny-lclm/cr4_s"
+    compressed = "longmemeval/independent/lclm/tiny-lclm/cr4_s"
     data["geometry"][compressed] = data["geometry"][LCLM]
     for name in ("s_d0_full", "s_dall_full"):
         item = data["conditions"][f"{LCLM}/{name}"]

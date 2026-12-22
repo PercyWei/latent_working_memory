@@ -502,7 +502,7 @@ def exp3_artifacts(tmp_path_factory):
         for fold, actual in zip(folds, fitted_distractor_means, strict=True):
             expected = torch.cat([backend.unique_memories[f"user: Unique detail {qid[1:]}."] for qid in fold])
             assert_close(actual, expected.mean(dim=0), FP64_TOL)
-    unfinished = root / "longmemeval" / "sdcc" / "unfinished" / "dynamic_s"
+    unfinished = root / "longmemeval/independent/sdcc/unfinished/dynamic_s"
     unfinished.mkdir(parents=True)
     (unfinished / "plan.json").write_text("{}", encoding="utf-8")
     summary = summarize.summarize(root)
@@ -517,6 +517,7 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
         plan = strict_json((directory / "plan.json").read_text(encoding="utf-8"))
         condition_names = {"s_d0_full", "s_dall_full", "s_dall_text"}
         assert plan["source"] == plan["args"]["source"] == "s"
+        assert (plan["pool"], plan["pool_kind"]) == (plan["checkpoint"], "independent")
         assert plan["conditions"].keys() == condition_names
         folds = plan["folds"]
         assert len(folds) == 2 and not set(folds[0]) & set(folds[1])
@@ -551,6 +552,7 @@ def test_two_fold_run_excludes_overlap_and_writes_complete_summary(exp3_artifact
         for condition_path in directory.glob("*/condition.json"):
             condition = strict_json(condition_path.read_text(encoding="utf-8"))
             assert condition == plan["conditions"][condition_path.parent.name]
+            assert (condition["pool"], condition["pool_kind"]) == (plan["pool"], plan["pool_kind"])
             assert condition["source"] == "s"
             rows = [strict_json(line) for line in condition_path.with_name("records.jsonl").read_text(
                 encoding="utf-8",

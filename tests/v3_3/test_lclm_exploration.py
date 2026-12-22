@@ -247,7 +247,7 @@ def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, modul
     alignment, pools_dir = write_question_pool(tmp_path, "paired", selected, entries)
     args += [
         "--alignment", str(alignment), "--pools-dir", str(pools_dir),
-        "--pool-checkpoint", "paired", "--levels", "0", "all",
+        "--pool", "paired", "--levels", "0", "all",
     ]
     exp1 = summary is summarize_results
     if exp1:
@@ -267,7 +267,10 @@ def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, modul
     assert plan["model"] == "Qwen3-4B-Instruct-2507"
     assert plan["method"] == "lclm" and plan["checkpoint"] == run.parent.name == "lclm.v1"
     assert plan["compression"] == compression and run.name.startswith(compression + "_")
-    assert plan["pool_checkpoint"] == "paired" and plan["question_ids"] == selected
+    assert run.parts[-5:-2] == ("longmemeval", "independent", "lclm")
+    assert run.name.endswith("__pool-paired")
+    assert plan["pool_kind"] == "independent"
+    assert plan["pool"] == "paired" and plan["question_ids"] == selected
     assert plan["args"]["model_path"] is None and plan["args"]["lclm_mode"] == mode
     report = strict_json((root / "report/summary.json").read_text())
     assert not report["incomplete_conditions"]
@@ -275,7 +278,8 @@ def test_longmemeval_cli_pool_and_summary(tmp_path, monkeypatch, lclm_cli, modul
     rows = {}
     for path in run.glob("*/condition.json"):
         condition = strict_json(path.read_text())
-        assert condition["compression"] == compression and condition["pool_checkpoint"] == "paired"
+        assert condition["pool_kind"] == "independent"
+        assert condition["compression"] == compression and condition["pool"] == "paired"
         lines = path.with_name("records.jsonl").read_text().splitlines()
         records = [strict_json(line) for line in lines]
         assert sorted(row["question_id"] for row in records) == selected

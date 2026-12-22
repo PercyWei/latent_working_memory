@@ -2,7 +2,7 @@
 
 创建时间：20261216 16:38:51 Asia/Shanghai
 
-最后修订时间：20261220 23:54:48 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
 exp7p 对 LongMemEval 做单步前向，追踪干扰会话从入口表示、注意力注入到问题区写入的变化，并比较各层键（K）和值（V）的几何与方向。实验按系统区 `sys`、证据区 `ev`、干扰区 `di` 和问题区 `ques` 统计，无需生成回答。
 
@@ -24,7 +24,7 @@ uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dashboard.sh --input-root "$out"
 ```
 
-`--source s` 或 `--source oracle` 指定核心会话与提问日期的来源，干扰会话均取自 S。跨模型比较可用 `--pool-checkpoint` 复用同一可答题池。`--max-questions` 和 `--max-guards` 分别限制可答题与不可答题数量。模型默认使用 BF16，前缀预填使用 FlashAttention 2，关闭全局 autocast。`--chunk-size` 控制预填、分区统计和注意力打分的块长。
+`--source s` 或 `--source oracle` 指定核心会话与提问日期的来源，干扰会话均取自 S。默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。原生 `--method full_context` 必须指定 `--pool`。`--max-questions` 和 `--max-guards` 分别限制可答题与不可答题数量。模型默认使用 BF16，前缀预填使用 FlashAttention 2，关闭全局 autocast。`--chunk-size` 控制预填、分区统计和注意力打分的块长。
 
 每题先计算无干扰基准 `D=0`，仅在内存中保留问题区各层的基准隐态。正式采集使用全部干扰会话（`D=all`），每个条件各做一次前缀预填和问题区前向。
 
@@ -87,7 +87,7 @@ src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dash
 
 ## 产物与三视图
 
-运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`，已有目录拒绝覆盖。条件目录为 `<source>_dall_full` 和可选的 `<source>_dall_text`。
+运行目录为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`，已有目录拒绝覆盖。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。条件目录为 `<source>_dall_full` 和可选的 `<source>_dall_text`。
 
 | 运行目录内路径 | 内容 |
 |---|---|
@@ -95,9 +95,9 @@ src/latent_working_memory/v3_3/exploration/exp7p_unified_xray_probe/scripts/dash
 | `<条件>/condition.json`、`<条件>/records.jsonl` | 条件配置及逐题的区域、跨折排除会话、L0 逐头 LSE 和 `l0_di_head_c10`、逐层 H 余弦与注入和写入指标 |
 | `geometry.json` | 词表基线以及各条件、题群的 L0 向量分解、周期槽位、逐层 H 模长、K/V 和问题区 MLP 统计 |
 
-汇总在 `<output-root>/report/` 生成 `summary.json` 与 `report.md`。`summary.json` 的 `conditions` 按条件和题群聚合逐题指标，其中 `l0_head_mass: {di_mass, top10_full}` 按原始头号保存两组均值。`geometry` 按运行保留几何统计，`incomplete_runs` 列出未完成运行。
+汇总在 `<output-root>/report/` 生成 `summary.json` 与 `report.md`。报告标明题池类型和名称。`summary.json` 的 `conditions` 按条件和题群聚合逐题指标，其中 `l0_head_mass: {di_mass, top10_full}` 按原始头号保存两组均值。`geometry` 按运行保留几何统计，`incomplete_runs` 列出未完成运行。
 
-看板直接读取 `summary.json`，`--input-root` 可传实验根目录或该文件。侧边栏默认选择可答题，也可查看不可答题或全部题，按方法多选运行。对照曲线默认用实线表示 `di=orig`、虚线表示 `di=text`。仅选 `full_context` 时显示原条件曲线。
+看板直接读取 `summary.json`，`--input-root` 可传实验根目录或该文件。只有一个题池分组时，侧栏摘要显示分组名。多个分组时，默认选中按名称排序的第一个共同题池，可切换到独立题池或「全部题池」。重名运行的标签会附加题池名。题群默认选择可答题，也可查看不可答题或全部题，按方法多选运行。对照曲线默认用实线表示 `di=orig`、虚线表示 `di=text`。仅选 `full_context` 时显示原条件曲线。
 
 1. **入口表示 · L0 输入 H**　比较四区与词表的模长和子空间，切换原始与归一化输入查看均值、方差及干扰区文本对齐。
 2. **浅层触发 · Attn 注入与 MLP 写入**　联看四区 H 演化、L0 干扰区打分与逐头注意力占比、逐槽位方差与注意力热力图、V/O 注入及问题区写入。单击全层 MLP 能量图可联动查看该层的跨题和题内排序。

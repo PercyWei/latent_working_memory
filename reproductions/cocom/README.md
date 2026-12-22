@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:27:12 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 16:17:32 Asia/Shanghai
 
 COCOM 用同一套 Qwen3 解码器和 LoRA 先压缩正文，再从连续记忆槽生成答案。可直接评估 janbakker 的 Qwen3 权重，也可用本地 JSONL 预训练并微调。[上游版本与因果顺序](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -83,7 +83,11 @@ LoCoMo 按类别 1–4 汇总 F1，LongMemEval 自动评分并展示 Oracle 与 
 
 ## 统一诊断
 
-首次运行时从已评分的 Oracle 结果[构造题池](../../src/latent_working_memory/v3_3/exploration/README.md#构造-longmemeval-对齐文件与题池)。下例对应 4×、窗长 128。已有题池时跳过构造命令，跨 checkpoint 对比可用 `--pool-checkpoint` 复用同一题池。
+下例使用 4× 权重、窗长 128，根据当前 checkpoint 的 Oracle 评分[构造独立题池](../../src/latent_working_memory/v3_3/exploration/README.md)（`independent`），默认抽 80 道判对的可答题和 20 道护栏题。
+
+跨模型比较可将构造参数 `--oracle-details PATH` 换成 `--common-pool common-a120-g30`，在 `diag` 中加入 `--pool common-a120-g30`。共同题池（`common`）从全部可答题中分层抽取 120 道，另含 30 道护栏题，无需模型评分。已有题池时跳过构造命令。
+
+运行目录为 `longmemeval/<分组>/cocom/<checkpoint>/<运行名>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<题池名>`。共同题池按题池名分组，例如 `common-a120-g30`。
 
 ```bash
 pkg=latent_working_memory.v3_3.exploration

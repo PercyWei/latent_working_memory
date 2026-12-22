@@ -2,9 +2,9 @@
 
 创建时间：20261204 16:13:37 Asia/Shanghai
 
-最后修订时间：20261214 09:37:41 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
-使用[LongMemEval 共享对齐文件与各 checkpoint 的可答题池](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
+使用[LongMemEval 对齐文件与题池](../README.md)，对回答前最后一个输入 token `T` 的注意力读出与残差流做单步逐层解剖。仅执行前缀预填和一次问题后缀前向，不做自回归生成。
 
 ## 实验目的与对照设计
 
@@ -297,7 +297,7 @@ CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
 uv run --frozen python -m "$pkg.summarize" --input-root "${out}_smoke"
 ```
 
-全量运行各使用对应题池中的 80 道可答题。`--source` 指定数据来源，默认 `s`，也可选择 `oracle`。`--levels` 指定干扰会话数，可选 `0 2 4 8 16 32 all`。省略 `0` 时仅保存指定条件，仍按题计算 `D=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
+全量运行使用所选题池中的全部可答题。默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。`--source` 指定数据来源，默认 `s`，也可选择 `oracle`。`--levels` 指定干扰会话数，可选 `0 2 4 8 16 32 all`。省略 `0` 时仅保存指定条件，仍按题计算 `D=0` 的漂移基准。SDCC 默认使用动态倍率，可用 `--ratio 0.125` 指定固定 8× 池化。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ~/envs/icae-v2/bin/python -u -m "$pkg.run" "${icae[@]}" \
@@ -307,7 +307,7 @@ CUDA_VISIBLE_DEVICES=0 ~/envs/sdcc/bin/python -u -m "$pkg.run" "${sdcc[@]}" \
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
 
-运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`，包含 `plan.json` 和条件目录 `<source>_d<distractors>_<variant>/`。每个条件保存 `condition.json` 和逐题 `records.jsonl`。条件元数据以 `source` 和 `distractors` 分别记录数据来源和干扰会话数。`D=0` 仅有 `full`。全部条件发布后写入运行级 `done.json`。汇总将未完成的条件列入 `incomplete_conditions`，在 `<input-root>/report/` 写出 `summary.json` 和 `report.md`。报告按 checkpoint 展示逐层总览、`full/text` 的三个投影因子，以及 `L6 → L7` 两侧的注意力打分和 Q 漂移。
+运行目录为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。目录包含 `plan.json` 和条件目录 `<source>_d<distractors>_<variant>/`。每个条件保存 `condition.json` 和逐题 `records.jsonl`。条件元数据以 `source` 和 `distractors` 分别记录数据来源和干扰会话数。`D=0` 仅有 `full`。全部条件发布后写入运行级 `done.json`。汇总将未完成的条件列入 `incomplete_conditions`，在 `<input-root>/report/` 写出 `summary.json` 和 `report.md`。报告按 checkpoint 展示逐层总览、`full/text` 的三个投影因子，以及 `L6 → L7` 两侧的注意力打分和 Q 漂移。
 
 ## 交互式看板
 

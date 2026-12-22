@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:42:37 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 16:17:32 Asia/Shanghai
 
 PISCO 先用 Qwen3-0.6B 把正文压缩为记忆槽，再由两层 MLP 投影到 Qwen3-4B-Instruct-2507 的嵌入空间。同一段正文的多个问题共用记忆，问题只进入解码器。[上游来源与训练差异](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -91,7 +91,11 @@ eval_dir="$root/eval/$(basename "$checkpoint")"
 
 ## 统一诊断
 
-从已评分的 Oracle 结果建立[对齐文件与题池](../../src/latent_working_memory/v3_3/exploration/README.md#构造-longmemeval-对齐文件与题池)。已有题池时跳过构造命令，用 `--pool-checkpoint` 可跨模型复用同一题池。
+下例根据当前 checkpoint 的 Oracle 评分[构造独立题池](../../src/latent_working_memory/v3_3/exploration/README.md)（`independent`），默认抽 80 道判对的可答题和 20 道护栏题。
+
+跨模型比较可将构造参数 `--oracle-details PATH` 换成 `--common-pool common-a120-g30`，在 `diag` 中加入 `--pool common-a120-g30`。共同题池（`common`）从全部可答题中分层抽取 120 道，另含 30 道护栏题，无需模型评分。已有题池时跳过构造命令。
+
+运行目录为 `longmemeval/<分组>/pisco/<checkpoint>/<运行名>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<题池名>`。共同题池按题池名分组，例如 `common-a120-g30`。
 
 ```bash
 pkg=latent_working_memory.v3_3.exploration

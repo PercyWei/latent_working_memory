@@ -16,7 +16,9 @@ from transformers import Qwen3Model
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval import judge
 from latent_working_memory.v3_3.exploration import diagnostic_settings, probe, score_subset
-from latent_working_memory.v3_3.exploration.backends import ICAEBackend, LCLMBackend, SDCCBackend
+from latent_working_memory.v3_3.exploration.backends import (
+    FullContextBackend, ICAEBackend, LCLMBackend, SDCCBackend,
+)
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval import dashboard, run, summarize
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import get_benchmark
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import (
@@ -154,7 +156,7 @@ def test_variant_levels_and_defaults():
     (SDCC, "--ratio 0.25 --slice-levels 4"),
     (SDCC, "--slice-levels all"),
     ("--method icae --model-path base --checkpoint tiny", "--slice-levels all"),
-    ("--method full_context --model-path base", "--text-levels 2"),
+    ("--method full_context --model-path base --pool tiny", "--text-levels 2"),
     ("--method lclm --checkpoint tiny --lclm-mode full_context", "--text-levels all"),
 ])
 def test_reject_invalid_variant_levels(method, options):
@@ -206,7 +208,7 @@ def _generation_args(tmp_path, monkeypatch, noise_count):
 def generated(tmp_path, monkeypatch):
     root = tmp_path / "exp1p"
     directory = run.main(_generation_args(tmp_path, monkeypatch, 1))
-    assert directory == root / "longmemeval/lclm/tiny/cr8_s"
+    assert directory == root / "longmemeval/independent/lclm/tiny/cr8_s"
     return root, directory
 
 
@@ -263,9 +265,14 @@ def test_batch_budget_and_output_order(tmp_path, monkeypatch):
     assert not app.exception and app.main.dataframe
 
 
+@pytest.mark.parametrize("pool,kind", [("tiny", "independent"), ("common-test", "common")])
 @torch.random.fork_rng(devices=[])
-def test_sdcc_ratios_share_encoding_and_match_single_runs(tmp_path, monkeypatch):
+def test_sdcc_ratios_share_encoding_and_match_single_runs(tmp_path, monkeypatch, pool, kind):
     args = _generation_args(tmp_path, monkeypatch, 3)
+    if kind == "common":
+        questions = json.loads((tmp_path / "longmemeval_alignment.json").read_text())["questions"]
+        write_question_pool(tmp_path, pool, IDS[:2], questions, IDS[2:], pool_kind=kind)
+        args += ["--pool", pool]
     args[args.index("lclm")] = "sdcc"
     args += [
         "--model-path", "base", "--chunk-size", "256", "--levels", "0", "2", "all",
@@ -319,12 +326,15 @@ def test_sdcc_ratios_share_encoding_and_match_single_runs(tmp_path, monkeypatch)
             assert all(distractor == 0 for _, _, _, distractor in tags)
     assert len({(t[0], t[1]) for tags in batches for t in tags}) == 2 * 3
     root = tmp_path / "exp1p"
-    parent = root / "longmemeval/sdcc/tiny"
+    bucket = pool if kind == "common" else "independent"
+    parent = root / f"longmemeval/{bucket}/sdcc/tiny"
     assert directories == [parent / f"ratio{r:g}_s" for r in ratios]
     names = ["s_d0_full", "s_d2_full", "s_dall_full", "s_dall_text", "s_dall_slice"]
     for directory, ratio in zip(directories, ratios, strict=True):
         single = run.main([*args, "--ratio", str(ratio), "--output-root", str(tmp_path / "one")])
         plan = _assert_same_outputs(directory, single, names)
+        for metadata in [plan, *plan["conditions"].values()]:
+            assert (metadata["pool"], metadata["pool_kind"]) == (pool, kind)
         assert plan["ratio"] == plan["args"]["ratio"] == ratio
         assert plan["compression"] == f"ratio{ratio:g}" and plan["args"].get("ratios") is None
         plan["args"]["output_root"] = str(tmp_path / "one")
@@ -350,6 +360,7 @@ def test_sdcc_ratios_share_encoding_and_match_single_runs(tmp_path, monkeypatch)
 def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch):
     root, directory = generated
     plan = json.loads((directory / "plan.json").read_text())
+    assert (plan["pool"], plan["pool_kind"]) == ("tiny", "independent")
     assert plan["question_ids"] == IDS and tuple(plan["conditions"]) == CONDITIONS
     assert not plan["autocast"] and plan["prefix_attention"] == "eager"
     assert json.loads((directory / "done.json").read_text())["records"] == 9
@@ -357,6 +368,7 @@ def test_generation_judging_and_paired_summary(generated, tmp_path, monkeypatch)
     for name in CONDITIONS:
         path = directory / name
         c = json.loads((path / "condition.json").read_text())
+        assert (c["pool"], c["pool_kind"]) == ("tiny", "independent")
         assert (c["benchmark"], c["source"], c["position"]) == ("longmemeval", "s", "chronological")
         assert c["max_new_tokens"] == 4 and name == f"s_d{c['distractors']}_{c['variant']}"
         records = _rows(path / "records.jsonl")
@@ -463,6 +475,55 @@ def _dashboard(root):
     ).run()
 
 
+def test_full_context_pool_selection(tmp_path, monkeypatch):
+    args = _generation_args(tmp_path, monkeypatch, 1)
+    args = ["--method", "full_context", "--model-path", "reader", "--levels", "0",
+            *args[args.index("--benchmark-data"):]]
+    reader = tiny_adapter("full_context")
+    backend = FullContextBackend(reader.decoder, reader.decoder_tokenizer)
+    monkeypatch.setattr(run, "load_backend", lambda *args: backend)
+    questions = json.loads((tmp_path / "longmemeval_alignment.json").read_text())["questions"]
+    root = tmp_path / "exp1p"
+    expected = {}
+    for pool, kind, ids in [
+        ("common-z", "common", ["z"]), ("common-a", "common", ["a"]),
+        ("tiny", "independent", IDS[:2]), ("other", "independent", ["z"]),
+    ]:
+        write_question_pool(tmp_path, pool, ids, questions, IDS[2:], pool_kind=kind)
+        directory = run.main([*args, "--pool", pool, "--max-guards", "0" if pool == "common-a" else "1"])
+        bucket = pool if kind == "common" else "independent"
+        suffix = "" if kind == "common" else f"__pool-{pool}"
+        assert directory == root / f"longmemeval/{bucket}/full_context/reader/full_context_s{suffix}"
+        plan = json.loads((directory / "plan.json").read_text())
+        assert plan["question_ids"] == (ids if pool == "common-a" else [*ids, "a_abs"])
+        condition = json.loads((directory / "s_d0_full/condition.json").read_text())
+        assert condition == plan["conditions"]["s_d0_full"]
+        for metadata in (plan, condition):
+            assert (metadata["pool"], metadata["pool_kind"]) == (pool, kind)
+        expected[str((directory / "s_d0_full").relative_to(root))] = condition
+        if len(expected) == 1:
+            app = _dashboard(root)
+            assert not app.exception and all(r.label != "题池" for r in app.sidebar.radio)
+            assert any("共同题池 · common-z" in c.value for c in app.sidebar.caption)
+
+    result = summarize.summarize(root)
+    assert {k: item["condition"] for k, item in result["conditions"].items()} == expected
+    app = _dashboard(root)
+    assert not app.exception
+    selector = app.sidebar.radio[1]
+    assert selector.label == "题池" and selector.value == "common-a"
+    assert selector.options == ["共同题池 · common-a", "共同题池 · common-z", "独立题池", "全部题池"]
+    assert app.sidebar.radio[2].options == ["全部", "可答题"]
+    assert list(app.main.dataframe[0].value["题数"]) == [1]
+    for bucket, pools in [("independent", {"tiny", "other"}), ("all", {"tiny", "other", "common-z", "common-a"})]:
+        app.sidebar.radio[1].set_value(bucket).run()
+        assert not app.exception
+        labels = {f"Full-context reader · s · {pool}" for pool in pools}
+        assert set(app.main.dataframe[0].value["运行"]) == labels
+        spec = json.loads(app.main.get("vega_lite_chart")[0].proto.spec)
+        assert {cell["序列"] for cell in spec["layer"][1]["data"]["values"]} == labels
+
+
 def test_dashboard_views(generated):
     root, directory = generated
     app = _dashboard(root)
@@ -474,6 +535,8 @@ def test_dashboard_views(generated):
         assert [card.subheader[0].value for card in cards] == list(expected)
 
     assert app.sidebar.radio[0].options == ["总览与指标对比", "逐题回答对照"]
+    assert [r.label for r in app.sidebar.radio] == ["看板视图", "题群"]
+    assert any("独立题池" in c.value for c in app.sidebar.caption)
     sections("任务表现与拒答", "异常与退化行为", "长度统计", "条件汇总", "同题配对差值")
     assert len(app.main.dataframe) == 2 and not app.main.radio and not app.main.warning
     charts = app.main.get("vega_lite_chart")
@@ -591,18 +654,19 @@ def test_dashboard_run_order(monkeypatch):
     monkeypatch.setattr(dashboard, "sidebar_grouped_selector", lambda items, **kwargs: seen_runs.extend(items) or list(items))
     monkeypatch.setattr(dashboard, "sidebar_checkbox_card", lambda label, options, *args, **kwargs: list(options))
     specs = [
-        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
-        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
-        ("longmemeval/lclm/m16/cr16_s", "lclm", "cr16"),
-        ("longmemeval/lclm/m4/cr4_s", "lclm", "cr4"),
-        ("longmemeval/full_context/q3/full_context_s", "full_context", "full_context"),
+        ("longmemeval/common-test/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/common-test/icae/i1/cr4_s", "icae", "cr4"),
+        ("longmemeval/common-test/lclm/m16/cr16_s", "lclm", "cr16"),
+        ("longmemeval/common-test/lclm/m4/cr4_s", "lclm", "cr4"),
+        ("longmemeval/common-test/full_context/q3/full_context_s", "full_context", "full_context"),
     ]
     data = {
         "conditions": {
             f"{run_dir}/s_d0_full": {
                 "condition": {
                     "method": method, "model": "Qwen3-4B-Instruct-2507",
-                    "checkpoint": run_dir.split("/")[2], "compression": comp,
+                    "checkpoint": Path(run_dir).parent.name, "compression": comp,
+                    "pool": "common-test", "pool_kind": "common",
                     "source": "s", "position": "chronological",
                     "distractors": 0, "variant": "full",
                 },
@@ -616,10 +680,10 @@ def test_dashboard_run_order(monkeypatch):
         ("full_context", "full_context"), ("lclm", "cr4"), ("lclm", "cr16"), ("icae", "cr4"), ("sdcc", "dynamic"),
     ]
     assert seen_runs == [
-        "longmemeval/full_context/q3/full_context_s",
-        "longmemeval/lclm/m4/cr4_s",
-        "longmemeval/lclm/m16/cr16_s",
-        "longmemeval/icae/i1/cr4_s",
-        "longmemeval/sdcc/s1/dynamic_s",
+        "longmemeval/common-test/full_context/q3/full_context_s",
+        "longmemeval/common-test/lclm/m4/cr4_s",
+        "longmemeval/common-test/lclm/m16/cr16_s",
+        "longmemeval/common-test/icae/i1/cr4_s",
+        "longmemeval/common-test/sdcc/s1/dynamic_s",
     ]
     assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries.values()] == expected

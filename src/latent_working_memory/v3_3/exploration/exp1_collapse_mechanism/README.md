@@ -2,15 +2,15 @@
 
 创建时间：20261128 21:36:05 Asia/Shanghai
 
-最后修订时间：20261214 09:37:41 Asia/Shanghai
+最后修订时间：20261222 16:19:04 Asia/Shanghai
 
 Step 1 测量随干扰增加的生成退化，并单独读出 SDCC 的证据切片。Step 2 在原位置以普通文本替换干扰槽，观测首步注意力和生成的变化。Step 3 校准中深层读出注意力，在 LongMemEval 核对可答题和拒答护栏，再用 LoCoMo 官方 F1 复核。全部评估使用本地产物。[三步验证方案](../../../../../notes/v3-3/20261128_route1_collapse_mechanism_verification.md)
 
 ## 题池、数据来源与端点
 
-每个 checkpoint 从自己的 Oracle 官方裁判答对池中抽 80 道可答题。六种题型按答对池的比例使用最大余额法分配名额，余数相同按公共 benchmark 的题型顺序处理。每个 `pools/<checkpoint>.json` 分别用 `oracle_details`、`strata` 和 `answerable` 记录判分文件、各题型的候选与入选数量、实际抽取的题号。
+默认使用当前 checkpoint 的[独立题池](../README.md#构造-longmemeval-对齐文件与题池)（`independent`），从 Oracle 判对的可答题中分层抽 80 道，另抽 20 道护栏题。跨模型对照可用 `--pool common-a120-g30` 指定共同题池（`common`），从所有可答题中分层抽 120 道，并包含全部 30 道护栏题。`pools/<pool_name>.json` 的 `answerable` 和 `guards` 保存两类题号。
 
-`longmemeval_alignment.json` 保存所有题目的会话索引、日期和干扰排列，以及共用的 20 道随机抽取的 `_abs` 护栏题。干扰会话数记为 `D`，每个条件取排列的前 `D` 场。
+`longmemeval_alignment.json` 保存所有题目的会话索引、日期和干扰排列。干扰会话数记为 `D`，每个条件取排列的前 `D` 场。
 
 项目本地的官方数据共有 500 对问题，**500 对提问日期与 948 对核心会话日期全部发生变化**，119 道题的核心会话相对顺序也随之变化。问题文本和参考答案相同。构造器用 `answer_session_ids` 限定可答题候选，逐轮核对角色与正文，再用日期和会话 ID 消歧。诱饵按该题 Oracle 的实际会话匹配。日期变化时要求相同会话 ID 与完整轮次，无法唯一匹配会报错。对齐文件的 `date_audit` 记录全量审计计数。
 
@@ -50,7 +50,7 @@ uv run --frozen python -m latent_working_memory.v3_3.exploration.build_subset "$
   --oracle-details "artifacts/reproductions/sdcc/eval/$sdcc_name/scale0_longmemeval_oracle/details.jsonl"
 ```
 
-`--oracle-details` 可重复传入，省略时只生成或复用对齐文件。标准评估路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动提供 checkpoint 名，其他布局用 `<checkpoint>=<path>` 显式命名。ICAE 默认按权重文件名去掉扩展名查找题池，SDCC 按目录名查找。
+构造独立题池时可重复传入 `--oracle-details`。构造共同题池时单独使用 `--common-pool common-a120-g30`。两项均省略时只生成或复用对齐文件。标准评估路径 `eval/<checkpoint>/<output_id>/details.jsonl` 自动提供 checkpoint 名，其他布局用 `<checkpoint>=<path>` 显式命名。ICAE 默认按权重文件名去掉扩展名查找题池，SDCC 按目录名查找。
 
 新增 checkpoint 时只传入对应的判分文件。种子和数据指纹一致时复用已有对齐文件，其他题池保持原样。已有目标题池时可跳过构造命令，或用 `--overwrite` 重建对齐文件和指定题池。下例为 Qwen3-ICAE 显式指定题池名称。
 
@@ -89,7 +89,7 @@ done
 "${sdcc_run[@]}" "$pkg.step2" "${lme[@]}" "${sdcc[@]}" --levels 0 8 32 all
 ```
 
-**Step 3** 默认使用 80 道可答题和 20 道护栏题，扫描四个 γ。可选的第二组在相同层同时对软槽 Value 去均值，其中 γ=0 测量单独去均值的效果。
+**Step 3** 默认使用所选题池中的全部可答题和护栏题，扫描四个 γ。可选的第二组在相同层同时对软槽 Value 去均值，其中 γ=0 测量单独去均值的效果。
 
 ```bash
 for method in icae sdcc; do
@@ -139,7 +139,7 @@ bash src/latent_working_memory/v3_3/exploration/exp1_collapse_mechanism/scripts/
 
 | 参数 | 含义 |
 |---|---|
-| `--alignment`、`--pools-dir` | LongMemEval 默认读取 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 与 `pools/<checkpoint>.json`。用 `--pool-checkpoint` 指定其他题池 |
+| `--alignment`、`--pools-dir` | LongMemEval 默认读取 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 与 `pools/<pool_name>.json`。用 `--pool` 指定其他题池 |
 | `--benchmark-data` | 数据目录默认 `data/benchmarks/longmemeval` 或 `data/benchmarks/locomo` |
 | `--output-root` | 默认 `artifacts/v3-3/exploration/exp1_collapse_mechanism/`。同一方法的不同 checkpoint 共用此根目录。同一 checkpoint 的运行名已存在时，改变预算、层或 γ 重跑需指定另一个根目录 |
 | `--ratio` | SDCC 不传时使用原生动态倍率、scale=0。0.125 和 0.0625 分别使用 8×、16× 池化 |
@@ -156,7 +156,7 @@ SDCC 一次分词 `format_history` 拼接的整篇正文，保留字符 offset�
 
 ## 产物与指标
 
-运行目录为 `<output-root>/step<N>/<benchmark>/<method>/<checkpoint>/<run>/`。例如，两组 ICAE 的 Step 1 默认扫描分别写入 `step1/longmemeval/icae/mistral_7b_ft_icae/cr4_chronological_s/` 和 `step1/longmemeval/icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4/cr4_chronological_s/`。
+LongMemEval 运行目录为 `<output-root>/step<N>/longmemeval/<分组>/<method>/<checkpoint>/<run>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。LoCoMo 使用 `<output-root>/step3/locomo/<method>/<checkpoint>/<run>/`。
 
 条件目录为 `{source}_d{distractors}_{variant}_g{gamma}`，例如 `s_d8_full_g0`、`oracle_d0_full_g0` 或 `locomo_dall_full_g0`。`condition.json` 中 `source` 为 `s`、`oracle` 或 `locomo`，`distractors` 为非负整数或 `"all"`。
 

@@ -306,9 +306,8 @@ def _report(summary):
         path = Path(key)
         geometry = summary["geometry"][str(path.parent)]
         condition = item["condition"]
-        pool = condition.get("pool_checkpoint", condition["checkpoint"])
         lines.extend(("", f"## {_label(condition)}", "",
-                      f"模型 `{condition['model']}`，可答题池 `{pool}`，"
+                      f"模型 `{condition['model']}`，题池 `{condition['pool']}`，"
                       f"词表平均模长为 {_fmt(geometry['vocab_baseline']['mean_norm'])}。"))
         for name, stats in item["cohorts"].items():
             peak = stats.get("max_q_norm_rel_step")
@@ -346,9 +345,10 @@ def _report(summary):
     if summary["paired"]:
         lines.extend(("", "## 同题配对", "", "各列按同题、同层的目标减基准计算，再对有效差值取均值。"))
     for pair in summary["paired"]:
-        target = _label(summary["conditions"][pair["target"]]["condition"])
+        target = summary["conditions"][pair["target"]]["condition"]
         base = summary["conditions"][pair["baseline"]]["condition"]
-        lines.extend(("", f"### {target} − D={base['distractors']} {base['variant']}"))
+        lines.extend(("", f"### {_label(target)} − D={base['distractors']} {base['variant']} "
+                          f"· 题池 `{target['pool']}`"))
         _table(lines, ["题群", "配对数", "层", "ΔQ 模长", "ΔQ 余弦", "Δ证据质量", "Δ干扰质量",
                        "Δ证据 eff", "Δ干扰 eff", "Δ干扰投影后模长", "ΔC10"],
                ([COHORTS[name], stats["samples"], label,

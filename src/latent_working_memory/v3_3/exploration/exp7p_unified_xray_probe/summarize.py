@@ -186,9 +186,9 @@ def _report(summary):
         path = Path(key)
         geometry = summary["geometry"][str(path.parent)]
         condition = item["condition"]
-        pool = condition.get("pool_checkpoint", condition["checkpoint"])
+        pool_kind = {"independent": "独立题池", "common": "共同题池"}[condition["pool_kind"]]
         lines.extend(("", f"## {_label(condition)}", "",
-                      f"模型 `{condition['model']}`，可答题池 `{pool}`，"
+                      f"模型 `{condition['model']}`，{pool_kind} `{condition['pool']}`，"
                       f"词表平均模长为 {_fmt(geometry['vocab_baseline']['mean_norm'])}。"))
         for name, stats in item["cohorts"].items():
             lines.extend(("", f"### {COHORTS[name]} · {stats['samples']} 题"))

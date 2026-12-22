@@ -392,11 +392,13 @@ def assert_covariance_basis(fold, name, index, expected):
 def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path, intervention_data):
     backend = TinyInterventionBackend(method)
     checkpoint = f"tiny-{method}"
-    alignment, answerable_ids = load_question_pool(*intervention_data, {"checkpoint": checkpoint})
+    alignment, answerable_ids, guard_ids, _ = load_question_pool(
+        *intervention_data, {"checkpoint": checkpoint},
+    )
     assemble = fixture_assembler(tmp_path, alignment)
     compression = "cr4" if method == "icae" else "dynamic"
     bundle = basis.fit_basis(
-        backend, alignment, answerable_ids, assemble, method, "tiny", checkpoint, compression, "s",
+        backend, alignment, answerable_ids, guard_ids, assemble, method, "tiny", checkpoint, compression, "s",
         basis_max_questions=1, chunk_size=4,
     )
     assert bundle["format_version"] == 1
@@ -409,7 +411,7 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
     assert bundle["question_to_fold"] == {
         "q0": 0, "q2": 0, "g0_abs": 0, "q1": 1, "q3": 1, "g1_abs": 1,
     }
-    complete, fold_map, _ = basis.basis_split(alignment, answerable_ids, assemble)
+    complete, fold_map, _ = basis.basis_split(alignment, answerable_ids, guard_ids, assemble)
     assert complete["fit_ids"] == [["q0", "q2"], ["q1", "q3"]]
     assert complete["overlap_hashes"] == bundle["summary"]["overlap_hashes"]
     assert fold_map == bundle["question_to_fold"]
@@ -479,13 +481,16 @@ def test_oos_basis_fits_only_disjoint_positions_and_roundtrips(method, tmp_path,
 
 def test_empty_fit_and_single_answerable_fold_are_rejected(tmp_path, intervention_data):
     backend = TinyInterventionBackend("sdcc")
-    alignment, answerable_ids = load_question_pool(*intervention_data, {"checkpoint": "tiny-sdcc"})
+    alignment, answerable_ids, guard_ids, _ = load_question_pool(
+        *intervention_data, {"checkpoint": "tiny-sdcc"},
+    )
     all_questions = fixture_assembler(tmp_path, alignment)
     with pytest.raises(ValueError, match="at least two"):
         basis.split_two_folds(["q0"], [], {"q0": []})
     with pytest.raises(ValueError, match="fold 0.*non-overlap"):
         basis.fit_basis(
-            backend, alignment, answerable_ids, lambda qid, distractors: all_questions("q0", distractors),
+            backend, alignment, answerable_ids, guard_ids,
+            lambda qid, distractors: all_questions("q0", distractors),
             "sdcc", "tiny", "tiny-sdcc", "dynamic", "s", basis_max_questions=1,
         )
 
@@ -546,6 +551,27 @@ def read_jsonl(path):
     return [strict_json(row) for row in path.read_text(encoding="utf-8").splitlines()]
 
 
+def test_common_pool_controls_basis_and_evaluation_guards(tmp_path, intervention_data, monkeypatch):
+    alignment, pools_dir = intervention_data
+    write_question_pool(tmp_path, "common-a2-g1", ["q0", "q1"], read_json(alignment)["questions"],
+                        ["g1_abs"], pool_kind="common")
+    backend = TinyInterventionBackend("sdcc")
+    monkeypatch.setattr(run, "load_backend", lambda *_: backend)
+    args = [
+        "--method", "sdcc", "--model-path", "models/tiny", "--checkpoint", "checkpoints/tiny-sdcc",
+        "--output-root", str(tmp_path), "--alignment", str(alignment), "--pools-dir", str(pools_dir),
+        "--benchmark-data", str(tmp_path), "--pool", "common-a2-g1", "--max-new-tokens", "2",
+    ]
+    root = tmp_path / "longmemeval/common-a2-g1/sdcc/tiny-sdcc/dynamic_s"
+    assert run.main([*args, "--phase", "basis"]) == root / "basis/basis.pt"
+    assert read_json(root / "basis/basis_summary.json")["guard_folds"] == [["g1_abs"], []]
+    directory = run.main([*args, "--phase", "d0", "--groups", "baseline", "--include-guard"])
+    assert directory == root / "d0"
+    assert read_json(directory / "plan.json")["question_ids"] == ["q0", "q1", "g1_abs"]
+    condition = read_json(directory / "baseline/condition.json")
+    assert (condition["pool"], condition["pool_kind"]) == ("common-a2-g1", "common")
+
+
 def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, intervention_data, monkeypatch):
     backend = TinyInterventionBackend("sdcc")
     monkeypatch.setattr(run, "load_backend", lambda *_: backend)
@@ -556,7 +582,7 @@ def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, intervention_dat
         "--output-root", str(output), "--alignment", str(alignment_path), "--pools-dir", str(pools_dir),
         "--benchmark-data", str(tmp_path), "--chunk-size", "4", "--max-new-tokens", "2",
     ]
-    root = output / "longmemeval" / "sdcc" / "tiny-sdcc" / "dynamic_s"
+    root = output / "longmemeval/independent/sdcc/tiny-sdcc/dynamic_s"
     run.main([*common, "--phase", "basis", "--max-questions", "1", "--basis-max-questions", "1"])
     basis_path = root / "basis" / "basis.pt"
     bundle = basis.load_basis(basis_path)
@@ -571,13 +597,15 @@ def test_cli_basis_d0_dall_resume_scoring_and_summary(tmp_path, intervention_dat
     assert run_d0 == root / "d0-80-20"
     plan_d0 = read_json(run_d0 / "plan.json")
     assert plan_d0["alignment"] == str(alignment_path.resolve())
-    assert plan_d0["pool"] == str((pools_dir / "tiny-sdcc.json").resolve())
+    assert plan_d0["pool_path"] == str((pools_dir / "tiny-sdcc.json").resolve())
+    assert (plan_d0["pool"], plan_d0["pool_kind"]) == ("tiny-sdcc", "independent")
     assert (plan_d0["phase"], plan_d0["source"]) == ("d0", "s")
     assert set(plan_d0["conditions"]) == set(groups_d0)
     assert plan_d0["question_ids"] == ["q0"]
     for group in groups_d0:
         path = run_d0 / group
         info = read_json(path / "condition.json")
+        assert (info["pool"], info["pool_kind"]) == (plan_d0["pool"], plan_d0["pool_kind"])
         assert info["distractors"] == 0
         assert not {"clock", "k", "module"} & info.keys()
         record, = read_jsonl(path / "records.jsonl")

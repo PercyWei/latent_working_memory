@@ -121,8 +121,9 @@ def test_slice_length_and_official_locomo_calibration(tmp_path):
 def test_report_compares_checkpoints_and_pairs_each_length_scan(tmp_path):
     scans = {"qwen-icae": ("Qwen3-4B", 4), "mistral-icae": ("Mistral-7B", 1)}
     for checkpoint, (model, delta) in scans.items():
-        directory = tmp_path / "step1/longmemeval/icae" / checkpoint / "cr4_chronological_s"
+        directory = tmp_path / "step1/longmemeval/independent/icae" / checkpoint / "cr4_chronological_s"
         condition = {**BASE, "step": 1, "method": "icae", "checkpoint": checkpoint,
+                     "pool": checkpoint, "pool_kind": "independent",
                      "model": model, "compression": "cr4", "source": "s"}
         row = record("same")
         publish(directory / "s_d0_full_g0", {**condition, "distractors": 0}, [row])

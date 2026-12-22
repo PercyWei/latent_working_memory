@@ -2,7 +2,7 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 16:22:21 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目用 `simple` 均匀压缩，支持 §4.2 的问答监督（`sourceqa`）和 UltraChat 重构与蒸馏（`uniform_fkl`）。评估时压缩用户与助手的全部历史，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -128,7 +128,11 @@ bash "$scripts/dashboard.sh" --output-dir "$eval_dir"
 
 ## 统一诊断
 
-按 [v3_3 exploration 约定](../../src/latent_working_memory/v3_3/exploration/README.md)使用 S 与 Oracle 的会话对齐信息。首次运行从已评分的 Oracle 结果建立可答题池。已有题池时跳过构造命令。跨倍率比较可用 `--pool-checkpoint` 指定同一题池。
+下例从 SourceQA 8× 权重的 Oracle 判对题中抽 80 道可答题，另抽 20 道护栏题，构造该 checkpoint 的[独立题池](../../src/latent_working_memory/v3_3/exploration/README.md)（`independent`）。
+
+跨模型比较可将构造参数 `--oracle-details PATH` 换成 `--common-pool common-a120-g30`，将诊断参数 `--pool "$name"` 改为 `--pool common-a120-g30`。共同题池（`common`）从全部可答题中分层抽取 120 道，另含 30 道护栏题，无需模型评分。已有题池时跳过构造命令。
+
+运行目录为 `longmemeval/<分组>/latentpress/<checkpoint>/<运行名>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<题池名>`。共同题池按题池名分组，例如 `common-a120-g30`。
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -139,7 +143,7 @@ uv run --frozen python -m "$pkg.build_subset" "${pool[@]}" \
   --oracle-details "$eval_dir/cr8_w512_longmemeval_oracle/details.jsonl"
 
 diag=(--method latentpress --model-path "$model" --checkpoint "$checkpoint"
-      --enc-window 512 "${pool[@]}" --pool-checkpoint "$name" --levels 0 all)
+      --enc-window 512 "${pool[@]}" --pool "$name" --levels 0 all)
 python -u -m "$pkg.exp1_collapse_mechanism.step1" "${diag[@]}"
 python -u -m "$pkg.exp1_collapse_mechanism.step2" "${diag[@]}"
 python -u -m "$pkg.exp1_collapse_mechanism.step3" "${diag[@]}" --gamma 0 1
@@ -152,7 +156,7 @@ python -u -m "$pkg.exp7_unified_xray_probe.run" "${diag[@]}" --chunk-size 8192
 
 [exp7](../../src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/README.md) 可用 `CUDA_VISIBLE_DEVICES=0,1` 双卡分题。分窗相位 `latentpress_window` 从正文首槽计数，周期为窗长除以 F，默认 8× 时为 64。整段编码（`--enc-window 0`）没有周期相位。
 
-下列命令在各实验的 `report/` 生成汇总和报告。exp7 独立汇总时可省略 `--exp1-summary`。
+下列命令在各实验的 `report/` 生成汇总和报告。
 
 ```bash
 uv run --frozen python -m "$pkg.exp1_collapse_mechanism.summarize_results" \
@@ -162,8 +166,7 @@ uv run --frozen python -m "$pkg.exp2_shallow_norm_decomp.summarize" \
 uv run --frozen python -m "$pkg.exp3_soft_token_geometry.summarize" \
   --input-root "$out/exp3_soft_token_geometry"
 uv run --frozen python -m "$pkg.exp7_unified_xray_probe.summarize" \
-  --input-root "$out/exp7_unified_xray_probe" \
-  --exp1-summary "$out/exp1_collapse_mechanism/report/summary.json"
+  --input-root "$out/exp7_unified_xray_probe"
 ```
 
 ## CPU 验证

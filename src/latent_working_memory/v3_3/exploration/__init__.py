@@ -4,10 +4,12 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 
 ARTIFACT_ROOT = Path("artifacts/v3-3/exploration")
 DEFAULT_ALIGNMENT = ARTIFACT_ROOT / "longmemeval_alignment.json"
 DEFAULT_POOLS_DIR = ARTIFACT_ROOT / "pools"
+POOL_KINDS = ("independent", "common")
 REGIONS = ("sink_or_system", "evidence_soft", "distractor_soft", "question_suffix")
 METHOD_ORDER = ("full_context", "lclm", "icae", "sdcc", "latentpress", "gmsa", "cocom", "pisco")
 _METHOD_RANK = {method: index for index, method in enumerate(METHOD_ORDER)}
@@ -60,13 +62,38 @@ def model_name(model_path: str | Path) -> str:
     return validate_name(Path(model_path).expanduser().name)
 
 
-def pool_path(pools_dir: str | Path, checkpoint: str) -> Path:
-    return Path(pools_dir).expanduser() / f"{validate_name(checkpoint)}.json"
+def pool_path(pools_dir: str | Path, pool_name: str) -> Path:
+    return Path(pools_dir).expanduser() / f"{validate_name(pool_name)}.json"
+
+
+def longmemeval_pool_bucket(pool: str, pool_kind: str) -> str:
+    if pool_kind == "independent":
+        return "independent"
+    if pool_kind != "common":
+        raise ValueError(f"unknown pool_kind: {pool_kind!r}")
+    if pool == "independent":
+        raise ValueError("pool_name 'independent' is reserved for independent pools")
+    return validate_name(pool)
+
+
+def longmemeval_run_dirname(base_dirname: str, settings: dict) -> str:
+    if settings["pool_kind"] == "independent" and settings["pool"] != settings["checkpoint"]:
+        return f"{base_dirname}__pool-{validate_name(settings['pool'])}"
+    return base_dirname
+
+
+def longmemeval_run_dir(output_root: str | Path, settings: dict, base_dirname: str) -> Path:
+    bucket = longmemeval_pool_bucket(settings["pool"], settings["pool_kind"])
+    return (
+        Path(output_root) / "longmemeval" / bucket / settings["method"] / settings["checkpoint"]
+        / longmemeval_run_dirname(base_dirname, settings)
+    )
 
 
 def add_longmemeval_pool_args(parser):
     parser.add_argument("--alignment", type=Path, default=DEFAULT_ALIGNMENT)
     parser.add_argument("--pools-dir", type=Path, default=DEFAULT_POOLS_DIR)
+    parser.add_argument("--pool", help="LongMemEval 题池名，默认使用当前 checkpoint，原生纯文本基线必填")
 
 
 class DiagnosticParser(argparse.ArgumentParser):
@@ -85,7 +112,6 @@ class DiagnosticParser(argparse.ArgumentParser):
         self.add_argument("--merge-size", type=int, help="GMSA 每组 token 数，默认 16")
         self.add_argument("--gmsa-lora-alpha", type=float, help="GMSA 编码器 LoRA 的 alpha")
         add_longmemeval_pool_args(self)
-        self.add_argument("--pool-checkpoint", help="LongMemEval 可答题池名称，默认使用当前 checkpoint")
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
 
     def parse_args(self, args=None, namespace=None):
@@ -98,6 +124,8 @@ class DiagnosticParser(argparse.ArgumentParser):
         if args.method == "full_context":
             if args.checkpoint is not None:
                 self.error("--checkpoint is not used with --method full_context")
+            if args.pool is None:
+                self.error("--pool is required for full_context")
         elif args.checkpoint is None:
             self.error(f"--checkpoint is required for {args.method}")
         if args.ratio is not None and (args.method != "sdcc" or not 0 < args.ratio <= 1):
@@ -122,8 +150,9 @@ def diagnostic_settings(args):
         "model": model,
         "ratio": args.ratio,
     }
-    if getattr(args, "pool_checkpoint", None) is not None:
-        settings["pool_checkpoint"] = validate_name(args.pool_checkpoint)
+    settings["pool"] = (
+        validate_name(args.pool) if getattr(args, "pool", None) is not None else settings["checkpoint"]
+    )
     if args.method == "full_context":
         compression = "full_context"
     elif args.method == "lclm":
@@ -178,48 +207,79 @@ def diagnostic_settings(args):
     return settings
 
 
-def _is_unique_id_list(ids):
-    return (
-        isinstance(ids, list)
-        and all(isinstance(qid, str) for qid in ids)
-        and len(ids) == len(set(ids))
-    )
+def read_alignment(path: Path) -> dict:
+    alignment = json.loads(path.read_text(encoding="utf-8"))
+    keys = {"seed", "data_fingerprints", "guard_pool_size", "date_audit", "questions"}
+    if not isinstance(alignment, dict) or alignment.keys() != keys:
+        raise ValueError(f"{path}: expected alignment fields {sorted(keys)}")
+    if type(alignment["seed"]) is not int:
+        raise ValueError(f"{path}: seed must be an integer")
+    fingerprints = alignment["data_fingerprints"]
+    if (
+        not isinstance(fingerprints, dict)
+        or fingerprints.keys() != {"longmemeval_oracle", "longmemeval_s_cleaned"}
+        or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in fingerprints.values())
+    ):
+        raise ValueError(f"{path}: expected Oracle and S SHA-256 data_fingerprints")
+    if not isinstance(alignment["questions"], dict):
+        raise ValueError(f"{path}: questions must be a mapping from question IDs")
+    return alignment
 
 
 def load_question_pool(alignment_path, pools_dir, settings, max_questions=None):
     alignment_path = Path(alignment_path).expanduser()
-    alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
-    checkpoint = settings.get("pool_checkpoint", settings["checkpoint"])
-    target = pool_path(pools_dir, checkpoint)
+    alignment = read_alignment(alignment_path)
+    pool_name = settings.get("pool", settings["checkpoint"])
+    target = pool_path(pools_dir, pool_name)
     if not target.is_file():
         available = sorted(p.stem for p in target.parent.glob("*.json") if p.is_file())
         raise ValueError(
-            f"{target.parent}: no answerable pool for checkpoint {checkpoint!r}. "
-            f"Available checkpoints: {available}"
+            f"{target.parent}: no question pool named {pool_name!r}. Available pools: {available}"
         )
     pool = json.loads(target.read_text(encoding="utf-8"))
-    if pool.get("checkpoint") != checkpoint:
-        raise ValueError(f"{target}: expected checkpoint {checkpoint!r}")
-    for key in ("seed", "data_fingerprints"):
-        if pool.get(key) is None or pool.get(key) != alignment.get(key):
-            raise ValueError(f"{target}: {key} differs from alignment {alignment_path}")
+    keys = {
+        "pool_name", "pool_kind", "checkpoint", "seed", "data_fingerprints", "oracle_details",
+        "answerable_count", "guard_count", "strata", "answerable", "guards",
+    }
+    if not isinstance(pool, dict) or pool.keys() != keys:
+        raise ValueError(f"{target}: expected pool fields {sorted(keys)}")
+    if pool["pool_name"] != pool_name:
+        raise ValueError(f"{target}: expected pool_name {pool_name!r}")
+    if pool["pool_kind"] not in POOL_KINDS:
+        raise ValueError(f"{target}: expected pool_kind in {POOL_KINDS}")
+    if pool["pool_kind"] == "independent":
+        if pool["checkpoint"] != pool_name:
+            raise ValueError(f"{target}: expected checkpoint {pool_name!r}")
+        if not isinstance(pool["oracle_details"], str) or not pool["oracle_details"]:
+            raise ValueError(f"{target}: independent pool requires oracle_details")
+    else:
+        longmemeval_pool_bucket(pool_name, "common")
+        if pool["checkpoint"] is not None or pool["oracle_details"] is not None:
+            raise ValueError(f"{target}: common pool requires null checkpoint and oracle_details")
+    if type(pool["seed"]) is not int or pool["seed"] != alignment["seed"]:
+        raise ValueError(f"{target}: seed differs from alignment {alignment_path}")
+    if pool["data_fingerprints"] != alignment["data_fingerprints"]:
+        raise ValueError(f"{target}: data_fingerprints differ from alignment {alignment_path}")
 
-    answerable = pool.get("answerable")
-    if not answerable or not _is_unique_id_list(answerable):
-        raise ValueError(f"{target}: answerable must be a nonempty list of unique question IDs")
-    ids = answerable[:max_questions]
-    if not ids:
-        raise ValueError(f"{target}: no answerable questions selected")
-    guards = alignment.get("guards")
-    if not _is_unique_id_list(guards):
-        raise ValueError(f"{alignment_path}: guards must be a list of unique question IDs")
-    questions = alignment.get("questions")
-    if not isinstance(questions, dict):
-        raise ValueError(f"{alignment_path}: questions must be a mapping from question IDs")
-    missing = sorted(set(ids + guards) - questions.keys())
+    for key, count_key, minimum in (("answerable", "answerable_count", 1), ("guards", "guard_count", 0)):
+        ids, count = pool[key], pool[count_key]
+        if (
+            not isinstance(ids, list)
+            or not all(isinstance(qid, str) and qid for qid in ids)
+            or len(ids) != len(set(ids))
+        ):
+            raise ValueError(f"{target}: {key} must be a list of unique question IDs")
+        if type(count) is not int or count < minimum or count != len(ids):
+            raise ValueError(f"{target}: invalid {count_key} for {key}")
+    answerable, guards = pool["answerable"], pool["guards"]
+    if not set(answerable).isdisjoint(guards):
+        raise ValueError(f"{target}: answerable and guards must be disjoint")
+    missing = sorted(set(answerable + guards) - alignment["questions"].keys())
     if missing:
         raise ValueError(f"{alignment_path}: missing questions for IDs {missing}")
-    return alignment, ids
+    if max_questions is not None and max_questions < 1:
+        raise ValueError(f"{target}: no answerable questions selected")
+    return alignment, answerable[:max_questions], guards, pool
 
 
 def diagnostic_variants(settings, distractors):

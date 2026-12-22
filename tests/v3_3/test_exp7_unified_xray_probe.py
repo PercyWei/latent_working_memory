@@ -451,7 +451,7 @@ class TinyBackend(TinyGeometryBackend):
         return history
 
 
-def _pool(path):
+def _pool(path, name="tiny", pool_kind="independent"):
     answerable = [f"q{i:02d}" for i in range(80)]
     guards = [f"{qid}_abs" for qid in answerable[:20]]
     entries, oracle, full = {}, [], []
@@ -468,7 +468,7 @@ def _pool(path):
         full.append(row(qid, kind, sessions, answer))
     write_rows(path / "longmemeval_oracle.json", oracle)
     write_rows(path / "longmemeval_s_cleaned.json", full)
-    alignment, pools = write_question_pool(path, "tiny", answerable, entries, guards)
+    alignment, pools = write_question_pool(path, name, answerable, entries, guards, pool_kind=pool_kind)
     return ["--alignment", str(alignment), "--pools-dir", str(pools),
             "--benchmark-data", str(path), "--output-root", str(path / "output")]
 
@@ -560,16 +560,19 @@ run.main()
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setattr(run.subprocess, "Popen", launch)
-    run.main(["--method", "full_context", "--model-path", str(model), "--pool-checkpoint", "tiny",
+    run.main(["--method", "full_context", "--model-path", str(model), "--pool", "tiny",
               "--max-questions", "2", "--max-guards", "1", *_pool(tmp_path)])
-    directory = tmp_path / "output/longmemeval/full_context/tiny-qwen3/full_context_s"
+    directory = tmp_path / "output/longmemeval/independent/full_context/tiny-qwen3/full_context_s__pool-tiny"
     plan = strict_json((directory / "plan.json").read_text())
     assert plan["workers"] == 2 and plan["args"]["checkpoint"] is None
     assert plan["checkpoint"] == plan["model"] == model.name
-    assert plan["pool_checkpoint"] == "tiny"
+    assert plan["pool"] == "tiny" and plan["pool_kind"] == "independent"
     geometry = strict_json((directory / "geometry.json").read_text())["conditions"]
     assert geometry.keys() == plan["conditions"].keys() == {"s_d0_full", "s_dall_full"}
     for name, split in (("s_d0_full", "longmemeval_oracle"), ("s_dall_full", "longmemeval_s_cleaned")):
+        condition = strict_json((directory / name / "condition.json").read_text())
+        assert condition == plan["conditions"][name]
+        assert condition["pool"] == plan["pool"] and condition["pool_kind"] == plan["pool_kind"]
         records = _records(directory, name)
         assert records.keys() == {"q00", "q01", "q00_abs"}
         assert all(row["context"]["soft_tokens"] == 0 for row in records.values())
@@ -619,7 +622,7 @@ def _run_tiny(path, questions=3, guards=2):
     path.mkdir()
     run.main(["--method", "icae", "--model-path", "model", "--checkpoint", "tiny",
               "--max-questions", str(questions), "--max-guards", str(guards), *_pool(path)])
-    return path / "output/longmemeval/icae/tiny/cr4_s"
+    return path / "output/longmemeval/independent/icae/tiny/cr4_s"
 
 
 def _assert_json_close(actual, expected):
@@ -707,6 +710,24 @@ def test_one_question_with_multiple_devices_runs_locally(tmp_path, monkeypatch):
     assert strict_json((directory / "done.json").read_text())["records"] == 3
 
 
+def test_summary_pairs_only_within_each_pool(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(run, "load_backend", _load_tiny_backend)
+    for name, kind in (("tiny", "independent"), ("common-a", "common")):
+        run.main(["--method", "icae", "--model-path", "model", "--checkpoint", "tiny", "--pool", name,
+                  "--max-questions", "2", "--max-guards", "1", *_pool(tmp_path, name, kind)])
+    root = tmp_path / "output"
+    summary = summarize.summarize(root)
+    assert set(summary["geometry"]) == {
+        "longmemeval/independent/icae/tiny/cr4_s", "longmemeval/common-a/icae/tiny/cr4_s",
+    }
+    assert len(summary["paired"]) == 4
+    for pair in summary["paired"]:
+        assert Path(pair["target"]).parent == Path(pair["baseline"]).parent
+    report = (root / "report/report.md").read_text().split("## 同题配对")[1]
+    assert "题池 `tiny`" in report and "题池 `common-a`" in report
+
+
 @pytest.mark.parametrize("exit_code", [7, 0])
 def test_worker_exit_without_partial_aborts_and_terminates_sibling(tmp_path, monkeypatch, exit_code):
     children = []
@@ -746,7 +767,7 @@ def test_run_and_summary_keep_80_20_separate(tmp_path, monkeypatch, capsys):
         run.main(["--method", "icae", "--model-path", "model", "--checkpoint", "tiny",
                   *_pool(tmp_path)])
     root = tmp_path / "output"
-    directory = root / "longmemeval/icae/tiny/cr4_s"
+    directory = root / "longmemeval/independent/icae/tiny/cr4_s"
     assert len(backend.encoded) == 200
     assert len(prefills) == strict_json((directory / "done.json").read_text())["records"] == 300
     plan = strict_json((directory / "plan.json").read_text())

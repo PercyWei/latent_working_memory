@@ -18,7 +18,14 @@ import torch
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval.data import format_history, format_question
 
-from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
+from .. import (
+    DiagnosticParser,
+    diagnostic_settings,
+    diagnostic_variants,
+    load_question_pool,
+    longmemeval_run_dir,
+    pool_path,
+)
 from ..backends import backend_kwargs, load_backend
 from ..exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
@@ -63,12 +70,11 @@ def run(args):
     devices = resolve_devices()
     settings = {"benchmark": "longmemeval", **diagnostic_settings(args), "source": args.source}
     checkpoint, compression = settings["checkpoint"], settings["compression"]
-    alignment, answerable_ids = load_question_pool(
+    alignment, answerable_ids, guards, pool = load_question_pool(
         args.alignment, args.pools_dir, settings, args.max_questions,
     )
-    guard_ids = alignment["guards"] if args.max_guards is None else alignment["guards"][:args.max_guards]
-    if not set(answerable_ids).isdisjoint(guard_ids):
-        raise ValueError("answerable and guard question IDs must be disjoint")
+    settings.update(pool=pool["pool_name"], pool_kind=pool["pool_kind"])
+    guard_ids = guards if args.max_guards is None else guards[:args.max_guards]
     question_ids = [*answerable_ids, *guard_ids]
     cohorts = {qid: "answerable" for qid in answerable_ids} | {qid: "guard" for qid in guard_ids}
     questions = {qid: alignment["questions"][qid] for qid in question_ids}
@@ -92,12 +98,12 @@ def run(args):
         name: {**settings, "distractors": "all", "variant": variant}
         for variant, name in conditions.items()
     }
-    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
+    directory = longmemeval_run_dir(args.output_root, settings, f"{compression}_{args.source}")
     directory.mkdir(parents=True, exist_ok=False)
-    pool = pool_path(args.pools_dir, settings.get("pool_checkpoint", checkpoint))
+    pool_file = pool_path(args.pools_dir, settings["pool"])
     print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | "
           f"可答题 {len(answerable_ids)} | 不可答题 {len(guard_ids)}", flush=True)
-    print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
+    print(f"对齐文件 {args.alignment} | 题池 {pool_file} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)} | "
           f"每块 {args.chunk_size} token", flush=True)

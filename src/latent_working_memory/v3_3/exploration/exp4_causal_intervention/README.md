@@ -2,13 +2,13 @@
 
 创建时间：20261208 16:24:55 Asia/Shanghai
 
-最后修订时间：20261214 09:37:41 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
 在 [LongMemEval 题池](../README.md)上干预 ICAE 和 SDCC 的 soft token。`source` 指定核心会话的数据来源，可选 `s` 或 `oracle`。干扰会话数 $D$ 由 `distractors` 记录。`D=0`（`d0`）组在核心会话上检验输入模长、静态模板和 K/V 去偏对读出的影响。`D=all`（`dall`）组在包含全部干扰会话的软前缀上检验这些机制对问题表征、证据区分和答案生成的影响。应拒答题的 ID 含 `_abs`，其 `D=0` 输入使用共享对齐文件指定的核心会话。
 
 ## 2-Fold Out-of-Sample 静态基
 
-分别读取 `pools/<checkpoint>.json` 中的完整可答题列表和 `longmemeval_alignment.json` 中的共用护栏题列表，按各自列表的索引奇偶分折。`--max-questions` 仅限制评估的可答题数，`--include-guard` 在其后加入全部护栏题。每折扫描两类题在所选数据来源（`--source s|oracle`）的全部核心和干扰会话，对角色与正文对的序列计算 SHA-1 内容哈希。静态拟合仅使用本折可答题，被选题仍按 `D=all` 编码。经互斥会话归属分配后，排除归属于跨折重复会话的位置，把剩余软位置合并为一个拟合集。在整篇双向编码和因果预填中，完整历史仍参与上下文计算。
+默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。拟合与评估须选择同一题池。两阶段都从 `pools/<pool_name>.json` 读取完整的可答题和护栏题列表，按各自列表的索引奇偶分折。`--max-questions` 仅限制评估的可答题数，`--include-guard` 在其后加入全部护栏题。每折扫描两类题在所选数据来源（`--source s|oracle`）的全部核心和干扰会话，对角色与正文对的序列计算 SHA-1 内容哈希。静态拟合仅使用本折可答题，被选题仍按 `D=all` 编码。经互斥会话归属分配后，排除归属于跨折重复会话的位置，把剩余软位置合并为一个拟合集。在整篇双向编码和因果预填中，完整历史仍参与上下文计算。
 
 每折在 FP64 下累计 L0 向量均值和模长均值。ICAE 额外按段内位置拟合模板，未见位置用全局向量均值填充，默认周期 128。逐层 K 取逆 RoPE 后的向量，逐层 V 直接读缓存。对每层每个 KV head 保留 K/V 均值与中心协方差前四个方向（最多 `head_dim` 个）。另外用读端词表输入矩阵计算全局模长参照，ICAE 使用原始生成词表。
 
@@ -94,7 +94,7 @@ run_exp4 --phase dall --run-tag dall-80-20 --include-guard
 
 `--phase` 可选 `basis`、`d0` 或 `dall`。先通过 `basis` 拟合静态基，再分别运行 `d0` 和 `dall`。未指定 `--run-tag` 时，评估运行使用阶段名作为默认标签。中断后用原命令追加 `--resume`，运行会验证计划、跳过已有逐题结果并重建完整的评分输入。可用 `--basis-path` 显式指定静态基文件。在 `basis` 阶段可用 `--overwrite-basis` 重新拟合，该选项与 `--resume` 互斥。SDCC 默认使用动态压缩，`--ratio` 可指定固定保留比例。
 
-默认路径为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。静态基位于 `basis/`，各运行位于 `<run-tag>/`，内含 `plan.json` 与完成标记 `done.json`。每个条件单独保存 `condition.json`、`records.jsonl` 与 `predictions.jsonl`。
+默认路径为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。静态基位于 `basis/`，各运行位于 `<run-tag>/`，内含 `plan.json` 与完成标记 `done.json`。每个条件单独保存 `condition.json`、`records.jsonl` 与 `predictions.jsonl`。
 
 ### 裁判评分与汇总
 

@@ -182,20 +182,18 @@ def run(args, backend_type=ProjectedICAEBackend):
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     checkpoint = _latest_checkpoint(run_dir)
     run_name = validate_name(config["run_name"])
-    directory = args.output_root.expanduser() / "eval" / run_name / f"{args.phase}_{args.source}"
     original = checkpoint_name("icae", config["checkpoint"])
-    alignment, answerable_ids = load_question_pool(
-        args.alignment, args.pools_dir, {"checkpoint": original}
-    )
-    ids = [*answerable_ids, *alignment["guards"]][: args.max_questions]
-    if len(set(ids)) != len(ids):
-        raise ValueError(f"{original}: answerable and guard question IDs overlap")
+    settings = {"checkpoint": original, "pool": args.pool if args.pool is not None else original}
+    alignment, answerable_ids, guard_ids, pool = load_question_pool(args.alignment, args.pools_dir, settings)
+    settings.update(pool=pool["pool_name"], pool_kind=pool["pool_kind"])
+    ids = [*answerable_ids, *guard_ids][: args.max_questions]
+    directory = args.output_root.expanduser() / "eval" / run_name / f"{args.phase}_{args.source}"
     condition = {
+        **settings,
         "benchmark": "longmemeval",
         "method": "icae",
         "condition_name": run_name,
         "model": model_name(config["model_path"]),
-        "checkpoint": original,
         "train_mode": config["train_mode"],
         "system_prompt": config["system_prompt"],
         "compression": f"cr{config['compression_rate']}",
@@ -206,7 +204,7 @@ def run(args, backend_type=ProjectedICAEBackend):
         "distractors": PHASE_DISTRACTORS[args.phase],
         "question_ids": ids,
         "alignment": str(args.alignment.expanduser().resolve()),
-        "pool": str(pool_path(args.pools_dir, original).resolve()),
+        "pool_path": str(pool_path(args.pools_dir, settings["pool"]).resolve()),
         "benchmark_data": str(args.benchmark_data.expanduser().resolve()),
         "chunk_size": args.chunk_size,
         "max_new_tokens": args.max_new_tokens,
@@ -214,7 +212,7 @@ def run(args, backend_type=ProjectedICAEBackend):
     print(
         f"LongMemEval | {run_name} | {args.phase}/{args.source} | {len(ids)} 题 | {checkpoint.name}"
     )
-    print(f"对齐文件 {condition['alignment']} | 题池 {condition['pool']} | 输出 {directory}", flush=True)
+    print(f"对齐文件 {condition['alignment']} | 题池 {condition['pool_path']} | 输出 {directory}", flush=True)
     directory.mkdir(parents=True, exist_ok=True)
     with run_lock(directory):
         metadata = directory / "condition.json"

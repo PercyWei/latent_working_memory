@@ -1,7 +1,7 @@
 """按运行与题群比较外显行为、干扰梯度和逐题回答。"""
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 import sys
 
@@ -29,6 +29,10 @@ from latent_working_memory.dashboard_sidebar import (
     sidebar_view_card,
 )
 from latent_working_memory.v3_3.exploration import run_order_key
+from latent_working_memory.v3_3.exploration.dashboard_pools import (
+    disambiguate_pool_labels,
+    select_pool_conditions,
+)
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     QUESTION_TYPE_LABELS,
     _hex,
@@ -109,11 +113,7 @@ def _select_entries(data, cohort):
         }
     ordered_runs = sorted(runs, key=lambda r: run_order_key(r, runs[r]))
     run_order = {run: i for i, run in enumerate(ordered_runs)}
-    labels = {run: _run_label(runs[run]) for run in ordered_runs}
-    counts = Counter(labels.values())
-    for index, (run, label) in enumerate(labels.items(), 1):
-        if counts[label] > 1:
-            labels[run] = f"{label} · {runs[run]['model']} (#{index})"
+    labels = disambiguate_pool_labels({run: _run_label(runs[run]) for run in ordered_runs}, runs)
     selected = sidebar_grouped_selector(
         ordered_runs, title="运行", group_key_fn=lambda r: runs[r]["method"],
         group_label_fn=_method_label, item_label_fn=labels.__getitem__,
@@ -421,7 +421,7 @@ def main(argv=None):
     view = sidebar_view_card(VIEWS)
     paths = sorted(artifact_paths(root))
     data = _load(root, [(p, p.stat().st_mtime_ns) for p in paths], include_records=view == VIEWS[1])
-    conditions = data["conditions"]
+    conditions = select_pool_conditions(data["conditions"], overview)
     overview.caption(f"{len({Path(p).parent for p in conditions})} 个运行 · {len(conditions)} 个条件")
     if data["incomplete_runs"]:
         overview.warning("未完成运行\n\n" + "\n\n".join(data["incomplete_runs"]))
@@ -430,7 +430,7 @@ def main(argv=None):
         return
     cohorts = [key for key in COHORTS if any(key in c["cohorts"] for c in conditions.values())]
     cohort = sidebar_view_card(cohorts, label="题群", format_func=COHORTS.__getitem__)
-    entries = _select_entries(data, cohort)
+    entries = _select_entries({**data, "conditions": conditions}, cohort)
     if not entries:
         return
     if view == VIEWS[0]:

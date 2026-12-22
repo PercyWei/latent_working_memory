@@ -38,8 +38,12 @@ BASE_CONDITION = {
 
 
 def _make_condition(root, c, rows, complete=True, judged=False):
+    root = root / f"step{c['step']}" / c["benchmark"]
+    if c["benchmark"] == "longmemeval":
+        c = {**c, "pool": c["checkpoint"], "pool_kind": "independent"}
+        root /= "independent"
     directory = (
-        root / f"step{c['step']}" / c["benchmark"] / c["method"] / c["checkpoint"]
+        root / c["method"] / c["checkpoint"]
         / "run" / f"{c['source']}_d{c['distractors']}_{c['variant']}_g{c['gamma']:g}"
     )
     directory.mkdir(parents=True, exist_ok=True)

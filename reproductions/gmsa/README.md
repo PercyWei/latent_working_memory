@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:12:36 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 16:17:32 Asia/Shanghai
 
 GMSA（Group Merging and Layer Semantic Alignment）先用因果编码器处理正文，再对连续 token 分组取均值。浅层 Transformer 将全部组向量映射到解码器的输入空间。训练、评估和探索实验共用[模型实现](modeling.py)。[上游来源、权重映射与实现差异](UPSTREAM.md)
 
@@ -85,7 +85,11 @@ LoCoMo 统计类别 1–4 的 F1 和记忆用量，LongMemEval 比较 S 与 Orac
 
 ## 统一诊断
 
-首次运行时从已评分的 Oracle 结果[构造题池](../../src/latent_working_memory/v3_3/exploration/README.md#构造-longmemeval-对齐文件与题池)。已有题池时可跳过构造命令，跨设置比较用 `--pool-checkpoint` 选择同一题池。诊断参数名为 `--gmsa-lora-alpha`，取值规则与评估一致。
+下例根据当前 checkpoint 的 Oracle 评分[构造独立题池](../../src/latent_working_memory/v3_3/exploration/README.md)（`independent`），默认抽 80 道判对的可答题和 20 道护栏题。诊断参数 `--gmsa-lora-alpha` 的取值规则与评估一致。
+
+跨模型比较可将构造参数 `--oracle-details PATH` 换成 `--common-pool common-a120-g30`，在 `diag` 中加入 `--pool common-a120-g30`。共同题池（`common`）从全部可答题中分层抽取 120 道，另含 30 道护栏题，无需模型评分。已有题池时跳过构造命令。
+
+运行目录为 `longmemeval/<分组>/gmsa/<checkpoint>/<运行名>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<题池名>`。共同题池按题池名分组，例如 `common-a120-g30`。
 
 ```bash
 pkg=latent_working_memory.v3_3.exploration

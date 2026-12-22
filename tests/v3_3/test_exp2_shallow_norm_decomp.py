@@ -261,10 +261,11 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
         "--benchmark-data", str(tmp_path), "--output-root", str(output),
         "--source", "s", "--levels", "all", "--max-questions", "1",
     ])
-    run_dir = output / "longmemeval/sdcc/tiny-sdcc/ratio0.125_s"
+    run_dir = output / "longmemeval/independent/sdcc/tiny-sdcc/ratio0.125_s"
     assert (run_dir / "done.json").is_file()
     plan = json.loads((run_dir / "plan.json").read_text())
     assert plan["question_ids"] == ["q"]
+    assert (plan["pool"], plan["pool_kind"]) == ("tiny-sdcc", "independent")
     assert plan["source"] == plan["args"]["source"] == "s"
     assert prefill.call_count == 3  # D=0 基准与实际落盘的 full/text 各一次
     conditions = sorted(run_dir.glob("*/condition.json"))
@@ -272,6 +273,7 @@ def test_exp2_run_and_summarize_cli(tmp_path, monkeypatch):
     for path in conditions:
         condition = json.loads(path.read_text())
         assert condition == plan["conditions"][path.parent.name]
+        assert (condition["pool"], condition["pool_kind"]) == (plan["pool"], plan["pool_kind"])
         assert (condition["source"], condition["distractors"]) == ("s", "all")
         rows = [json.loads(line) for line in path.with_name("records.jsonl").read_text().splitlines()]
         assert [row["question_id"] for row in rows] == ["q"]
@@ -355,10 +357,11 @@ def _dashboard_record(qid, distractors, variant):
 
 
 def _write_dashboard_run(root, method, checkpoint, model, compression, settings, complete=True):
-    run_dir = root / "longmemeval" / method / checkpoint / f"{compression}_s"
+    run_dir = root / "longmemeval/independent" / method / checkpoint / f"{compression}_s"
     conditions = {
         f"s_d{distractors}_{variant}": {
             "benchmark": "longmemeval", "method": method, "checkpoint": checkpoint,
+            "pool": checkpoint, "pool_kind": "independent",
             "model": model, "compression": compression, "ratio": None, "source": "s",
             "distractors": distractors, "variant": variant,
         }

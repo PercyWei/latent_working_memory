@@ -16,7 +16,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import DynamicCache
 from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb
 
-from latent_working_memory.v3_3.exploration import REGIONS
+from latent_working_memory.v3_3.exploration import REGIONS, dashboard_pools
 from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import (
     dashboard, probe, run, summarize, vector_decomp_view,
 )
@@ -473,11 +473,7 @@ class TinyBackend(TinyGeometryBackend):
         return prefix, suffix, regions
 
 
-@pytest.fixture(scope="module")
-@torch.inference_mode()
-@torch.random.fork_rng(devices=[])
-def artifacts(tmp_path_factory):
-    path = tmp_path_factory.mktemp("exp7p")
+def _write_benchmark(path):
     ids = ["a", "b", "a_abs"]
     kind = "single-session-user"
     entries, oracle, full = {}, [], []
@@ -490,6 +486,15 @@ def artifacts(tmp_path_factory):
         entries[q] = {"core": [0], "distractors": list(range(1, 6)), "question_type": kind}
     write_rows(path / "longmemeval_oracle.json", oracle)
     write_rows(path / "longmemeval_s_cleaned.json", full)
+    return ids, entries
+
+
+@pytest.fixture(scope="module")
+@torch.inference_mode()
+@torch.random.fork_rng(devices=[])
+def artifacts(tmp_path_factory):
+    path = tmp_path_factory.mktemp("exp7p")
+    ids, entries = _write_benchmark(path)
     alignment, pools = write_question_pool(path, "tiny", ids[:2], entries, ids[2:])
     root = path / "output"
     backends = {method: TinyBackend(method) for method in ("icae", "full_context")}
@@ -498,7 +503,7 @@ def artifacts(tmp_path_factory):
         patch.setattr(run, "load_backend", lambda method, *_: backends[method])
         for method, options in (
             ("icae", ["--checkpoint", "tiny"]),
-            ("full_context", ["--pool-checkpoint", "tiny"]),
+            ("full_context", ["--pool", "tiny"]),
         ):
             run.main(["--method", method, "--model-path", "model", *options,
                       "--alignment", str(alignment), "--pools-dir", str(pools),
@@ -512,17 +517,23 @@ def test_run_and_summarize_with_session_exclusion(artifacts):
     root, backends = artifacts
     assert not list(root.rglob("s_d0_full"))
     report = (root / "report/report.md").read_text()
+    assert "独立题池 `tiny`" in report
     assert "L0 干扰区有效打分" in report and "问题区 MLP 写入能量" in report
     assert "干扰区平均注意力占比" in report and "Top-10 平均注意力占比" in report
     assert "| L0 输入 H | token 数 | 平均模长 | 相对词表模长比 | 与词表的子空间平均主夹角余弦 |" in report.splitlines()
     summary = strict_json((root / "report/summary.json").read_text())
     assert not summary["incomplete_runs"]
+    assert set(summary["geometry"]) == {
+        "longmemeval/independent/icae/tiny/cr4_s",
+        "longmemeval/independent/full_context/model/full_context_s__pool-tiny",
+    }
     assert len(summary["geometry"]) == 2 and len(summary["conditions"]) == 3
     payload = [summary]
     for key, geometry in summary["geometry"].items():
         directory = root / key
         assert strict_json((directory / "geometry.json").read_text()) == geometry
         plan = strict_json((directory / "plan.json").read_text())
+        assert plan["pool"] == "tiny" and plan["pool_kind"] == "independent"
         done = strict_json((directory / "done.json").read_text())
         assert plan["folds"] == [["a", "a_abs"], ["b"]]
         assert len(plan["overlap_hashes"]) == 1
@@ -538,7 +549,8 @@ def test_run_and_summarize_with_session_exclusion(artifacts):
         for name in names:
             path = directory / name
             item = summary["conditions"][f"{key}/{name}"]
-            assert strict_json((path / "condition.json").read_text()) == item["condition"]
+            assert strict_json((path / "condition.json").read_text()) == item["condition"] == plan["conditions"][name]
+            assert item["condition"]["pool"] == "tiny" and item["condition"]["pool_kind"] == "independent"
             rows = list(map(strict_json, (path / "records.jsonl").read_text().splitlines()))
             payload.extend(rows)
             assert [r["question_id"] for r in rows] == plan["question_ids"]
@@ -599,7 +611,7 @@ def test_run_and_summarize_with_session_exclusion(artifacts):
         assert f'"{key}":' not in serialized
 
 
-@pytest.mark.parametrize("module", [dashboard, vector_decomp_view])
+@pytest.mark.parametrize("module", [dashboard, vector_decomp_view, dashboard_pools])
 def test_dashboard_has_no_magic_expressions_or_nested_expanders(module):
     source = Path(module.__file__).read_text()
     assert all(name not in source for name in (
@@ -651,21 +663,28 @@ def test_legend_run_titles_disambiguate_same_factor():
     assert dashboard._legend_run_titles(entries) == {
         "cr4": "LCLM 4×", "cr8_w512": "LCLM cr8_w512", "cr8_w0": "LCLM cr8_w0",
     }
+    runs = [
+        {"run": name, "condition": {**entries[0]["condition"], "pool": name}}
+        for name in ("tiny", "common-a")
+    ]
+    assert dashboard._legend_run_titles(runs) == {
+        "tiny": "LCLM 4× · tiny", "common-a": "LCLM 4× · common-a",
+    }
 
 
 def test_dashboard_run_order():
     runs = [
-        ("longmemeval/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
-        ("longmemeval/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
-        ("longmemeval/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
-        ("longmemeval/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
-        ("longmemeval/icae/i1/cr4_s", "icae", "cr4"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
-        ("longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
-        ("longmemeval/latentpress/lp1/cr8_s", "latentpress", "cr8"),
-        ("longmemeval/full_context/q3/full_context_s", "full_context", "full_context"),
+        ("longmemeval/independent/sdcc/s1/dynamic_s", "sdcc", "dynamic"),
+        ("longmemeval/independent/sdcc/s1/ratio0.0625_s", "sdcc", "ratio0.0625"),
+        ("longmemeval/independent/sdcc/s1/ratio0.25_s", "sdcc", "ratio0.25"),
+        ("longmemeval/independent/sdcc/s1/ratio0.125_s", "sdcc", "ratio0.125"),
+        ("longmemeval/independent/icae/i1/cr4_s", "icae", "cr4"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-8x/full_context_s", "lclm", "full_context"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-16x/cr16_s", "lclm", "cr16"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-4x/cr4_s", "lclm", "cr4"),
+        ("longmemeval/independent/lclm/0.6b-4b-LCLM-8x/cr8_s", "lclm", "cr8"),
+        ("longmemeval/independent/latentpress/lp1/cr8_s", "latentpress", "cr8"),
+        ("longmemeval/independent/full_context/q3/full_context_s__pool-i1", "full_context", "full_context"),
     ]
     data = {"conditions": {}, "geometry": {}}
     for run_dir, method, comp in runs:
@@ -783,6 +802,61 @@ def _assert_series(encoding, paired):
         assert "strokeDash" not in encoding
 
 
+def test_full_context_pool_selection_and_labels(tmp_path, monkeypatch):
+    ids, entries = _write_benchmark(tmp_path)
+    root = tmp_path / "output"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(run, "load_backend", lambda method, *_: TinyBackend(method))
+    names = ("tiny", "other", "common-b", "common-a")
+    for name in names:
+        kind = "common" if name.startswith("common-") else "independent"
+        alignment, pools = write_question_pool(tmp_path, name, ids[:2], entries, ids[2:], pool_kind=kind)
+        run.main([
+            "--method", "full_context", "--model-path", "model", "--pool", name,
+            "--alignment", str(alignment), "--pools-dir", str(pools),
+            "--benchmark-data", str(tmp_path), "--output-root", str(root),
+            "--max-guards", "0" if name == "common-a" else "1",
+        ])
+    summary = summarize.summarize(root)
+    report = (root / "report/report.md").read_text()
+    assert "共同题池 `common-a`" in report and "独立题池 `other`" in report
+    assert len(summary["geometry"]) == len(names)
+    for name in ("common-a", "common-b"):
+        key = f"longmemeval/{name}/full_context/model/full_context_s"
+        plan = strict_json((root / key / "plan.json").read_text())
+        assert (plan["pool"], plan["pool_kind"]) == (name, "common")
+        assert plan["question_ids"] == (ids[:2] if name == "common-a" else ids)
+        condition = strict_json((root / key / "s_dall_full/condition.json").read_text())
+        assert condition == plan["conditions"]["s_dall_full"]
+        assert condition == summary["conditions"][f"{key}/s_dall_full"]["condition"]
+        assert (condition["pool"], condition["pool_kind"]) == (name, "common")
+
+    app = AppTest.from_string(
+        f"from {dashboard.__name__} import main\nmain(['--input-root', {str(root)!r}])",
+        default_timeout=15,
+    ).run()
+    assert not app.exception
+    pools, cohorts = app.sidebar.radio
+    assert pools.label == "题池" and pools.value == "common-a"
+    assert pools.options == ["共同题池 · common-a", "共同题池 · common-b", "独立题池", "全部题池"]
+    assert cohorts.options == ["可答题", "全部"]
+    assert [box.key for box in app.sidebar.checkbox] == [
+        "run:longmemeval/common-a/full_context/model/full_context_s",
+    ]
+    app.sidebar.radio[0].set_value("independent").run()
+    assert not app.exception and app.sidebar.radio[1].options == ["可答题", "不可答题", "全部"]
+    app.sidebar.button(key="exp7p-run-toggle:full_context").click().run()
+    assert {box.label for box in app.sidebar.checkbox if box.key.startswith("run:")} == {
+        "model full_context · s · tiny", "model full_context · s · other",
+    }
+    app.sidebar.radio[0].set_value("all").run()
+    assert {box.label for box in app.sidebar.checkbox if box.key.startswith("run:")} == {
+        f"model full_context · s · {name}" for name in names
+    }
+    charts = json.dumps(_specs(app), ensure_ascii=False)
+    assert all(f"Full-context · {name}" in charts for name in names)
+
+
 @pytest.mark.parametrize("paired", [True, False], ids=["mixed", "full_context"])
 def test_dashboard_views(artifacts, paired):
     root, _ = artifacts
@@ -797,6 +871,8 @@ def test_dashboard_views(artifacts, paired):
     )
     assert app.sidebar.radio[0].value == "answerable"
     assert app.sidebar.radio[0].options == ["可答题", "不可答题", "全部"]
+    assert all(radio.label != "题池" for radio in app.sidebar.radio)
+    assert any("独立题池" in caption.value for caption in app.sidebar.caption)
     cards = [e for e in app.sidebar if e.type == "flex_container" and e.proto.flex_container.border]
     assert len(cards) == 5
     assert len(app.sidebar.checkbox) == 2

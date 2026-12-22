@@ -13,7 +13,10 @@ import torch
 from benchmarks.io import write_json
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
-from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
+from .. import (
+    DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool,
+    longmemeval_run_dir, pool_path,
+)
 from ..backends import backend_kwargs, load_backend
 from ..build_subset import assemble_sessions
 from ..probe import _lm
@@ -183,7 +186,8 @@ def run(args):
         "benchmark": "longmemeval", **diagnostic_settings(args), "source": args.source,
     }
     checkpoint, compression = settings["checkpoint"], settings["compression"]
-    alignment, ids = load_question_pool(args.alignment, args.pools_dir, settings, args.max_questions)
+    alignment, ids, _, pool = load_question_pool(args.alignment, args.pools_dir, settings, args.max_questions)
+    settings.update(pool=pool["pool_name"], pool_kind=pool["pool_kind"])
     oracle, full = (
         {sample.id: sample for sample in load_longmemeval(split, args.benchmark_data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
@@ -216,7 +220,7 @@ def run(args):
         for qid in ids
     })
 
-    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
+    directory = longmemeval_run_dir(args.output_root, settings, f"{compression}_{args.source}")
     directory.mkdir(parents=True, exist_ok=False)
     plan = {
         **settings,
@@ -235,8 +239,8 @@ def run(args):
 
     print(f"LongMemEval {args.source} | {settings['model']} | "
           f"{args.method}/{checkpoint}/{compression} | {len(ids)} 题", flush=True)
-    pool = pool_path(args.pools_dir, settings.get("pool_checkpoint", checkpoint))
-    print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
+    pool_file = pool_path(args.pools_dir, settings["pool"])
+    print(f"对齐文件 {args.alignment} | 题池 {pool_file} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     print(f"Fold 0 / 1 {len(folds[0])} / {len(folds[1])} 题 | 跨折会话 {len(overlap)}", flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,

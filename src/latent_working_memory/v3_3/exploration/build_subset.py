@@ -1,4 +1,4 @@
-"""对齐 LongMemEval 全部问题的 Oracle 与 S 会话，并按 checkpoint 的 Oracle 判分构造可答题池。"""
+"""对齐 LongMemEval 的 Oracle 与 S 会话，构造各 checkpoint 的独立题池或跨模型共同题池。"""
 
 import argparse
 from collections import Counter
@@ -11,7 +11,10 @@ import random
 from benchmarks.io import run_lock, write_json
 from benchmarks.longmemeval.data import LONGMEMEVAL_FILES, QUESTION_TYPES
 
-from . import DEFAULT_ALIGNMENT, DEFAULT_POOLS_DIR, pool_path, validate_name
+from . import (
+    DEFAULT_ALIGNMENT, DEFAULT_POOLS_DIR, longmemeval_pool_bucket, pool_path, read_alignment,
+    validate_name,
+)
 
 
 SINGLE_SESSION_TYPES = {
@@ -56,9 +59,9 @@ def _correct_pool(path, oracle):
     return correct
 
 
-def _sample_pool(oracle, pool, count, seed, checkpoint):
-    if not 0 < count <= len(pool):
-        raise ValueError(f"{checkpoint}: cannot draw {count} answerable questions from {len(pool)}")
+def _sample_pool(oracle, pool, count, seed, pool_name):
+    if type(count) is not int or not 0 < count <= len(pool):
+        raise ValueError(f"{pool_name}: cannot draw {count} answerable questions from {len(pool)}")
     strata = {kind: [] for kind in QUESTION_TYPES}
     for qid in sorted(pool):
         strata[oracle[qid]["question_type"]].append(qid)
@@ -71,7 +74,7 @@ def _sample_pool(oracle, pool, count, seed, checkpoint):
         quotas[kind] += 1
     selection = []
     for kind, questions in strata.items():
-        rng = random.Random(f"{seed}/{checkpoint}/{kind}")
+        rng = random.Random(f"{seed}/{pool_name}/{kind}")
         selection.extend(rng.sample(questions, quotas[kind]))
     return sorted(selection), {"pool": {k: len(v) for k, v in strata.items()}, "selected": quotas}
 
@@ -142,43 +145,64 @@ def _audit_questions(oracle, full, seed):
     return questions, dict(audit)
 
 
-def build_alignment(data_dir, seed=42, guard_count=20) -> dict:
+def build_alignment(data_dir, seed=42) -> dict:
     data_dir = Path(data_dir).expanduser()
     oracle = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_oracle"])
     full = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_s_cleaned"])
     if oracle.keys() != full.keys():
         raise ValueError("Oracle and S question IDs differ")
-    abstentions = sorted(qid for qid in oracle if "_abs" in qid)
-    if not 0 < guard_count <= len(abstentions):
-        raise ValueError(f"cannot draw {guard_count} guards from {len(abstentions)}")
-    guards = sorted(random.Random(f"{seed}/guards").sample(abstentions, guard_count))
     questions, audit = _audit_questions(oracle, full, seed)
     return {
         "seed": seed,
         "data_fingerprints": longmemeval_fingerprints(data_dir),
-        "guard_pool_size": len(abstentions),
-        "guards": guards,
+        "guard_pool_size": sum("_abs" in qid for qid in oracle),
         "date_audit": audit,
         "questions": questions,
     }
 
 
-def build_pool(data_dir, checkpoint, oracle_details_path, seed=42, answerable_count=80) -> dict:
-    checkpoint = validate_name(checkpoint)
-    data_dir = Path(data_dir).expanduser()
-    path = Path(oracle_details_path).expanduser().resolve()
-    oracle = _rows(data_dir / LONGMEMEVAL_FILES["longmemeval_oracle"])
-    correct = _correct_pool(path, oracle)
-    answerable, strata = _sample_pool(oracle, correct, answerable_count, seed, checkpoint)
+def _build_pool(data_dir, pool_name, oracle_details, seed, answerable_count, guard_count):
+    oracle = _rows(Path(data_dir).expanduser() / LONGMEMEVAL_FILES["longmemeval_oracle"])
+    abstentions = sorted(qid for qid in oracle if "_abs" in qid)
+    if type(guard_count) is not int or not 0 < guard_count <= len(abstentions):
+        raise ValueError(f"cannot draw {guard_count} guards from {len(abstentions)}")
+    common = oracle_details is None
+    if common:
+        candidates = {qid for qid in oracle if "_abs" not in qid}
+        guard_key = f"{seed}/{pool_name}/guards"
+    else:
+        candidates = _correct_pool(oracle_details, oracle)
+        guard_key = f"{seed}/guards"
+    answerable, strata = _sample_pool(oracle, candidates, answerable_count, seed, pool_name)
+    guards = sorted(random.Random(guard_key).sample(abstentions, guard_count))
     return {
-        "checkpoint": checkpoint,
+        "pool_name": pool_name,
+        "pool_kind": "common" if common else "independent",
+        "checkpoint": None if common else pool_name,
         "seed": seed,
         "data_fingerprints": longmemeval_fingerprints(data_dir),
         "answerable_count": len(answerable),
+        "guard_count": len(guards),
         "strata": strata,
         "answerable": answerable,
-        "oracle_details": str(path),
+        "guards": guards,
+        "oracle_details": None if common else str(oracle_details),
     }
+
+
+def build_pool(
+    data_dir, checkpoint, oracle_details_path, seed=42, answerable_count=80, guard_count=20,
+) -> dict:
+    checkpoint = validate_name(checkpoint)
+    path = Path(oracle_details_path).expanduser().resolve()
+    return _build_pool(data_dir, checkpoint, path, seed, answerable_count, guard_count)
+
+
+def build_common_pool(
+    data_dir, pool_name="common-a120-g30", seed=42, answerable_count=120, guard_count=30,
+) -> dict:
+    pool_name = longmemeval_pool_bucket(pool_name, "common")
+    return _build_pool(data_dir, pool_name, None, seed, answerable_count, guard_count)
 
 
 def assemble_sessions(oracle_sample, s_sample, entry, distractors, position="chronological", source="s"):
@@ -232,24 +256,44 @@ def main(argv=None):
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--alignment", type=Path, default=DEFAULT_ALIGNMENT)
     parser.add_argument("--pools-dir", type=Path, default=DEFAULT_POOLS_DIR)
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--oracle-details", type=_oracle_detail, action="append", default=[],
-        metavar="[CHECKPOINT=]PATH",
+        metavar="[CHECKPOINT=]PATH", help="按 Oracle 判分构造独立题池，可重复指定",
     )
+    source.add_argument("--common-pool", metavar="NAME", help="从全部可答题构造共同题池")
+    parser.add_argument("--answerable-count", type=int, help="可答题数，独立题池默认 80，共同题池默认 120")
+    parser.add_argument("--guard-count", type=int, help="护栏题数，独立题池默认 20，共同题池默认 30")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
-    details = {}
+    counts = {}
+    for key in ("answerable_count", "guard_count"):
+        count = getattr(args, key)
+        if count is None:
+            continue
+        flag = "--" + key.replace("_", "-")
+        if not args.oracle_details and args.common_pool is None:
+            parser.error(f"{flag} requires --oracle-details or --common-pool")
+        if count < 1:
+            parser.error(f"{flag} must be positive")
+        counts[key] = count
+    sources = {}
     for checkpoint, path in args.oracle_details:
-        if checkpoint in details:
+        if checkpoint in sources:
             parser.error(f"duplicate checkpoint in --oracle-details: {checkpoint}")
-        details[checkpoint] = path
+        sources[checkpoint] = path
+    if args.common_pool is not None:
+        try:
+            sources[longmemeval_pool_bucket(args.common_pool, "common")] = None
+        except ValueError as exc:
+            parser.error(f"--common-pool: {exc}")
 
     args.alignment = args.alignment.expanduser()
     args.alignment.parent.mkdir(parents=True, exist_ok=True)
     with run_lock(args.alignment.parent):
         if args.alignment.exists() and not args.overwrite:
-            alignment = json.loads(args.alignment.read_text(encoding="utf-8"))
+            alignment = read_alignment(args.alignment)
             if alignment["seed"] != args.seed:
                 raise ValueError(f"{args.alignment}: seed differs from {args.seed}")
             if alignment["data_fingerprints"] != longmemeval_fingerprints(args.benchmark_data):
@@ -259,17 +303,20 @@ def main(argv=None):
             alignment = build_alignment(args.benchmark_data, args.seed)
             write_json(args.alignment, alignment)
             action = "生成"
-        print(f"{action}对齐文件 {args.alignment} | {len(alignment['questions'])} 题 | "
-              f"{len(alignment['guards'])} 道护栏题", flush=True)
+        print(f"{action}对齐文件 {args.alignment} | {len(alignment['questions'])} 题", flush=True)
 
-        for checkpoint, path in details.items():
-            target = pool_path(args.pools_dir, checkpoint)
+        for name, path in sources.items():
+            target = pool_path(args.pools_dir, name)
             if target.exists() and not args.overwrite:
                 raise FileExistsError(f"{target}: pool already exists, use --overwrite to replace it")
-            pool = build_pool(args.benchmark_data, checkpoint, path, args.seed)
+            if path is None:
+                pool = build_common_pool(args.benchmark_data, name, args.seed, **counts)
+            else:
+                pool = build_pool(args.benchmark_data, name, path, args.seed, **counts)
             target.parent.mkdir(parents=True, exist_ok=True)
             write_json(target, pool)
-            print(f"生成题池 {target} | {pool['answerable_count']} 道可答题", flush=True)
+            print(f"生成题池 {target} | 可答 {pool['answerable_count']} 题 | 护栏 {pool['guard_count']} 题",
+                  flush=True)
 
 
 if __name__ == "__main__":

@@ -88,7 +88,7 @@ def test_gmsa_settings():
     parser = DiagnosticParser("test")
     base = ["--method", "gmsa", "--model-path", "tiny", "--checkpoint", "models/run.v1.bin"]
     defaults = {
-        "method": "gmsa", "model": "tiny", "checkpoint": "run.v1", "ratio": None,
+        "method": "gmsa", "model": "tiny", "checkpoint": "run.v1", "pool": "run.v1", "ratio": None,
         "merge_size": 16, "enc_window": 0, "compression": "cr16",
     }
     assert diagnostic_settings(parser.parse_args(base)) == defaults

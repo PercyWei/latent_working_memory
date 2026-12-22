@@ -31,8 +31,9 @@ def test_real_condition_output_with_official_concurrent_prompt_and_cli_resume(
 ):
     ids = ["c", "b_abs"]
     settings = {"benchmark": "longmemeval", "method": "icae", "checkpoint": "weights",
+                "pool": "weights", "pool_kind": "independent",
                 "model": "Mistral-7B", "source": "s", "distractors": "all"}
-    run = RunOutput(tmp_path / "step1/longmemeval/icae/weights/cr4_chronological_s",
+    run = RunOutput(tmp_path / "step1/longmemeval/independent/icae/weights/cr4_chronological_s",
                     {**settings, "question_ids": ids})
     for qid in ids:
         run.record("s_dall_full_g0", settings,

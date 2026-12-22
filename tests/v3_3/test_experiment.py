@@ -171,11 +171,13 @@ def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, mo
     ):
         run_cli(step1, tmp_path, monkeypatch, ["--levels", "2"], "icae", model,
                 f"{checkpoint}.safetensors")
-        run = (tmp_path / "output/step1/longmemeval/icae" / checkpoint / "cr4_chronological_s")
+        run = tmp_path / "output/step1/longmemeval/independent/icae" / checkpoint / "cr4_chronological_s"
         plan = json.loads((run / "plan.json").read_text())
         condition_dir = run / "s_d2_full_g0"
         condition = json.loads((condition_dir / "condition.json").read_text())
         assert condition["checkpoint"] == plan["checkpoint"] == checkpoint
+        assert condition["pool"] == plan["pool"] == checkpoint
+        assert condition["pool_kind"] == plan["pool_kind"] == "independent"
         assert condition["model"] == plan["model"] == model
         assert condition["source"] == plan["args"]["source"] == "s"
         assert plan["args"]["alignment"] == str(tmp_path / "longmemeval_alignment.json")
@@ -189,14 +191,14 @@ def test_icae_checkpoints_share_output_root_and_use_their_own_pools(tmp_path, mo
 
 def test_unknown_checkpoint_lists_available_pools(tmp_path, monkeypatch):
     write_fixture(tmp_path)
-    with pytest.raises(ValueError, match="missing.*Available checkpoints:.*mistral_7b_ft_icae"):
+    with pytest.raises(ValueError, match="missing.*Available pools:.*mistral_7b_ft_icae"):
         run_cli(step1, tmp_path, monkeypatch, [], ckpt="missing")
     assert not (tmp_path / "output").exists()
 
 
 def test_method_name_cannot_supply_a_checkpoint_pool(tmp_path, monkeypatch):
     write_question_pool(tmp_path, "sdcc", ["q"], {"q": {"question_type": "single-session-user"}})
-    with pytest.raises(ValueError, match=r"tiny-sdcc.*Available checkpoints: \['sdcc'\]"):
+    with pytest.raises(ValueError, match=r"tiny-sdcc.*Available pools: \['sdcc'\]"):
         run_cli(step1, tmp_path, monkeypatch, [])
 
 

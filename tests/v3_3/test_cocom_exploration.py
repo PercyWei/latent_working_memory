@@ -88,7 +88,7 @@ def test_cocom_settings(tmp_path):
     config.write_text('{"compr_rate": 8}')
     base = ["--method", "cocom", "--model-path", "tiny", "--checkpoint", str(checkpoint)]
     defaults = {
-        "method": "cocom", "model": "tiny", "checkpoint": "run.v1", "ratio": None,
+        "method": "cocom", "model": "tiny", "checkpoint": "run.v1", "pool": "run.v1", "ratio": None,
         "compr_rate": 8, "enc_window": 128, "compression": "cr8",
     }
     assert diagnostic_settings(parser.parse_args(base)) == defaults

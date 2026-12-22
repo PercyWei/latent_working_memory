@@ -2,7 +2,7 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 16:22:21 Asia/Shanghai
 
 Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在五个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -79,9 +79,11 @@ bash reproductions/lclm/scripts/dashboard.sh --output-dir "$eval_dir"
 
 ## 统一诊断
 
-[诊断后端](../../src/latent_working_memory/v3_3/exploration/backends.py) 复用上述模型与模板。LongMemEval 从 `longmemeval_alignment.json` 读取共享的会话对齐信息和护栏题，按 checkpoint 目录名从 `pools/<checkpoint>.json` 读取可答题。比较两种模式时，可直接共用 8× 压缩版 Oracle 判对的题目。跨倍率对照用 `--pool-checkpoint` 指定同一个题池，运行目录仍保留实际 checkpoint 名。切换题池后如果输出路径相同，请用 `--output-root` 区分。
+[诊断后端](../../src/latent_working_memory/v3_3/exploration/backends.py) 复用上述模型与模板。`longmemeval_alignment.json` 只记录 Oracle 与 S 的对齐信息，`pools/<题池名>.json` 同时提供可答题和护栏题。下例让压缩和纯文本两种模式共用 8× 权重的[独立题池](../../src/latent_working_memory/v3_3/exploration/README.md)（`independent`），默认从该 checkpoint 的 Oracle 判对题中抽 80 道可答题，另抽 20 道护栏题。
 
-下例从已评分的 Oracle 结果[构造题池](../../src/latent_working_memory/v3_3/exploration/README.md)。种子和数据指纹一致时复用已有对齐文件。目标题池已存在时跳过构造命令，或用 `--overwrite` 重建对齐文件和该题池。其他 checkpoint 的题池保持原样。
+跨模型比较可将构造参数 `--oracle-details PATH` 换成 `--common-pool common-a120-g30`，将诊断参数 `--pool "$name"` 改为 `--pool common-a120-g30`。共同题池（`common`）从全部可答题中分层抽取 120 道，另含 30 道护栏题，无需模型评分。已有题池时跳过构造命令。
+
+运行目录为 `longmemeval/<分组>/lclm/<checkpoint>/<运行名>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<题池名>`。共同题池按题池名分组，例如 `common-a120-g30`。
 
 ```bash
 pkg=latent_working_memory.v3_3.exploration
@@ -98,7 +100,7 @@ export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 for mode in compressed full_context; do
   args=(--method lclm --checkpoint "$checkpoint" --lclm-mode "$mode"
-        "${lme[@]}" --pool-checkpoint "$name" --levels 0 all)
+        "${lme[@]}" --pool "$name" --levels 0 all)
   python -u -m "$pkg.exp1_collapse_mechanism.step1" "${args[@]}"
   python -u -m "$pkg.exp1_collapse_mechanism.step2" "${args[@]}"
   python -u -m "$pkg.exp1_collapse_mechanism.step3" "${args[@]}" --gamma 0 1
@@ -127,11 +129,10 @@ uv run --frozen python -m "$pkg.exp2_shallow_norm_decomp.summarize" \
 uv run --frozen python -m "$pkg.exp3_soft_token_geometry.summarize" \
   --input-root "$out/exp3_soft_token_geometry"
 uv run --frozen python -m "$pkg.exp7_unified_xray_probe.summarize" \
-  --input-root "$out/exp7_unified_xray_probe" \
-  --exp1-summary "$out/exp1_collapse_mechanism/report/summary.json"
+  --input-root "$out/exp7_unified_xray_probe"
 ```
 
-exp7 可独立运行。省略 `--exp1-summary` 即可只汇总探针指标。默认取题池内全部可答题和对齐文件内全部护栏题，分别用 `--max-questions`、`--max-guards` 限制数量。相同题干的可答题和 `_abs` 护栏题始终同折。`text` 逐会话替换干扰槽，保持槽的绝对位置。编码窗长 1,024 时，4×、8×、16× 的相位周期依次为 256、128、64 个槽，从历史起点计数。`full_context` 无槽位相位。
+exp7 独立汇总探针指标，默认取所选题池中的全部可答题和护栏题，分别用 `--max-questions`、`--max-guards` 限制数量。相同题干的可答题和 `_abs` 护栏题始终同折。`text` 逐会话替换干扰槽，保持槽的绝对位置。编码窗长 1,024 时，4×、8×、16× 的相位周期依次为 256、128、64 个槽，从历史起点计数。`full_context` 无槽位相位。
 
 ## CPU 验证
 

@@ -25,12 +25,14 @@ SETTINGS = {
     "benchmark": "longmemeval",
     "method": "icae",
     "checkpoint": "tiny-icae",
+    "pool": "tiny-icae",
+    "pool_kind": "independent",
     "model": "tiny-model",
     "compression": "cr4",
     "source": "s",
     "ratio": None,
 }
-SETTINGS_PATH = Path("longmemeval", "icae", SETTINGS["checkpoint"], "cr4_s")
+SETTINGS_PATH = Path("longmemeval", "independent", "icae", SETTINGS["checkpoint"], "cr4_s")
 RUN_D0 = "d0-80-20"
 RUN_SCREEN = "dall-screen-20"
 RUN_FULL = "dall-80-20"
@@ -623,7 +625,7 @@ def test_dashboard_renders_all_views(artifacts, raw):
 ])
 def test_dashboard_defaults_to_separate_models_and_can_merge(artifacts, view_index, title, condition):
     root, _, _ = artifacts
-    settings = {**SETTINGS, "checkpoint": "checkpoint-" * 4, "model": "other-model"}
+    settings = {**SETTINGS, "checkpoint": "checkpoint-" * 4, "pool": "checkpoint-" * 4, "model": "other-model"}
     second_path = SETTINGS_PATH.parent.parent / settings["checkpoint"] / SETTINGS_PATH.name
     specs = [replace(PRESETS[name], distractors="all") for name in (BASELINE, TARGET)]
     _write_run(root / second_path / RUN_SCREEN, specs, judgments=JUDGMENTS, settings=settings)

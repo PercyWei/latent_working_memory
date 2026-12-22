@@ -319,9 +319,11 @@ def run(args) -> Path | list[Path]:
         single.ratio, single.ratios = ratio, None
         settings = {**diagnostic_settings(single), "benchmark": benchmark.name,
                     "max_new_tokens": args.max_new_tokens}
+        if not plans:
+            planned_items, shared_settings = benchmark.plan_items(single, settings)
+        settings.update(shared_settings)
         conditions = benchmark.conditions(single, settings)
-        directory = (args.output_root / benchmark.name / args.method / settings["checkpoint"]
-                     / benchmark.run_dirname(single, settings))
+        directory = benchmark.run_directory(args.output_root, single, settings)
         if directory.exists() or directory.is_symlink():
             raise FileExistsError(directory)
         plans[directory] = {
@@ -331,7 +333,7 @@ def run(args) -> Path | list[Path]:
         }
 
     first = next(iter(plans.values()))
-    items = {item.question_id: item for item in benchmark.plan_items(args, first)}
+    items = {item.question_id: item for item in planned_items}
     ids = list(items)
     devices = resolve_devices()[:2]
     shards = shard_questions(ids, max(1, len(devices)))

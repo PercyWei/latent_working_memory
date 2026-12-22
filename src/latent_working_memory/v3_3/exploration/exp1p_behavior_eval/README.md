@@ -2,13 +2,13 @@
 
 创建时间：20261216 16:28:29 Asia/Shanghai
 
-最后修订时间：20261221 10:38:45 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
 在 LongMemEval 的同一批题上比较干扰会话数 D、证据位置和输入变体对回答的影响。只记录生成、首步 EOS 余量和输入统计，不采集逐层隐态或注意力。
 
 ## 运行
 
-从仓库根目录执行。先按[共用说明](../README.md)准备 Oracle、S、会话对齐文件与可答题池。各方法复用原有评估环境和模型加载入口。GPU 推理采用 BF16 和 FlashAttention 2，关闭全局 autocast。双卡按题轮转，每个进程只加载一次模型。单卡可指定 `CUDA_VISIBLE_DEVICES=0`，直接运行，勿用 `torchrun`。
+从仓库根目录执行。先按[共用说明](../README.md)准备 Oracle、S、会话对齐文件与题池。各方法复用原有评估环境和模型加载入口。GPU 推理采用 BF16 和 FlashAttention 2，关闭全局 autocast。双卡按题轮转，每个进程只加载一次模型。单卡可指定 `CUDA_VISIBLE_DEVICES=0`，直接运行，勿用 `torchrun`。
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -21,7 +21,8 @@ out=artifacts/v3-3/exploration/exp1p_behavior_eval
   --benchmark longmemeval --source s --levels 0 2 4 8 16 32 all --output-root "$out"
 ```
 
-- `full_context` 只传 `--model-path` 和所需的 `--pool-checkpoint`。ICAE、SDCC、LatentPress 传 `--model-path` 与 `--checkpoint`。LCLM 自带解码器，支持 `--lclm-mode full_context`。LatentPress 的 `--enc-window` 默认 512，0 表示整篇编码。
+- 默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。SDCC 的 `--ratios` 各倍率共用同一题池。
+- `--method full_context` 必须传 `--model-path` 和 `--pool`，不传 `--checkpoint`。ICAE、SDCC、LatentPress 传 `--model-path` 与 `--checkpoint`。LCLM 自带解码器，支持 `--lclm-mode full_context`。LatentPress 的 `--enc-window` 默认 512，0 表示整篇编码。
 - 默认读 `data/benchmarks/longmemeval`，可用 `--benchmark-data` 指定。默认 `--source s --levels 0 all --position chronological`。选择 `oracle` 时用 Oracle 的核心会话与提问日期，两种来源的干扰均取自 S。位置设为 `front`、`middle`、`back` 时只保留单核心单会话可答题。
 - `--max-questions` 与 `--max-guards` 分别截取符合条件的前 N 道可答题和不可答题，后者可为 0。默认全部入选。生成预算 `--max-new-tokens` 默认 128，预填块预算 `--chunk-size` 默认 8192 个 token。
 - `--max-batch-size` 默认 16，设为 1 时逐条解码。`--max-batch-tokens` 限制批大小乘以批内最长输入的 token 数，单条超限时单独运行。默认按每张卡的总显存选择，至少 70 GiB 用 131072，35 至不足 70 GiB 用 49152，不足 35 GiB 用 16384，CPU 用 4096。各档按历史长度组批，ICAE 按最大档分组并在组内复用会话编码。
@@ -35,20 +36,20 @@ out=artifacts/v3-3/exploration/exp1p_behavior_eval
 
 SDCC 用 `--ratio 0.125` 指定单个保留比例，或用 `--ratios 0.25 0.125` 在每题每档共享一次双向编码，按比例分别写出标准运行目录。两者互斥，比例须在 `(0, 1]` 内且互不重复。两者都省略时动态预测。例如 `--ratios 0.25 0.125 --levels 0 2 all --text-levels all --slice-levels all` 在两个倍率下都只为 D=all 增加两种对照。
 
-运行目录为 `<output-root>/<benchmark>/<method>/<checkpoint>/<compression>_<source>/`，与 exp7 对齐。指定非自然位置时末级为 `<compression>_<position>_<source>`。任一目标目录已存在时，整次运行在创建目录前退出。根层保存 `plan.json` 和完成标记 `done.json`。每个 `<source>_d<D>_<variant>/` 含 `condition.json`、原题序的 `records.jsonl` 与可独立送评的 `predictions.jsonl`。
+运行目录为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`。指定非自然位置时运行名为 `<compression>_<position>_<source>`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。任一目标目录已存在时，整次运行在创建目录前退出。根层保存 `plan.json` 和完成标记 `done.json`。计划与各条件均记录 `pool` 和 `pool_kind`。每个 `<source>_d<D>_<variant>/` 含 `condition.json`、原题序的 `records.jsonl` 与可独立送评的 `predictions.jsonl`。
 
 ## 评分、汇总与看板
 
 裁判可选。下面第一条 Python 命令对单个条件调用外部裁判并写出 `details.jsonl`，续评时追加 `--resume`。汇总和看板只读本地评测结果。
 
 ```bash
-cond="$out/longmemeval/lclm/0.6b-4b-LCLM-8x/cr8_s/s_dall_full"
+cond="$out/longmemeval/independent/lclm/0.6b-4b-LCLM-8x/cr8_s/s_dall_full"
 .venv/bin/python -m "$pkg.score_subset" --predictions "$cond/predictions.jsonl"
 .venv/bin/python -m "$pkg.exp1p_behavior_eval.summarize" --input-root "$out"
 src/latent_working_memory/v3_3/exploration/exp1p_behavior_eval/scripts/dashboard.sh --input-root "$out"
 ```
 
-汇总写入 `report/summary.json` 和 `report/report.md`。看板直接读取运行目录，两个视图共用侧栏中的题群、运行、干扰与变体选择。
+汇总写入 `report/summary.json` 和 `report/report.md`。看板直接读取运行目录，两个视图共用侧栏中的题群、运行、干扰与变体选择。只有一个题池分组时，侧栏摘要显示分组名。多个分组时，默认选中按名称排序的第一个共同题池，可切换到独立题池或「全部题池」。重名运行的标签会附加题池名。
 
 - **总览与指标对比**依次展示任务表现与拒答、异常与退化行为、长度统计（存在实际超窗样本时在顶部告警，全为零时隐藏超窗信息）。横轴为干扰会话数 D，`all` 表示全部可用干扰。拒答率固定使用堆叠柱状图，其余指标默认显示分组柱状图，选中至少三个 D 档位时可切换折线图。每个运行仅在选中多个变体时显示图例后缀。图表下方依次列出条件汇总、同题配对差值和有数据时的证据切片保真度。
   - 裁判准确率与 Token F1 跟随侧栏题群。拒答率按可答题（误拒，越低越好）和不可答题（应拒，越高越好）分图展示，缺少某题群时省略对应图。单序列用深蓝和暖橙分别表示模板拒答和非模板拒答。多序列沿用各序列的颜色，下段实心表示模板拒答，上段用浅色填充和原色描边表示非模板拒答。
@@ -64,4 +65,4 @@ src/latent_working_memory/v3_3/exploration/exp1p_behavior_eval/scripts/dashboard
 
 ## 接入新 benchmark
 
-在 [benchmarks.py](benchmarks.py) 实现 `BehaviorBenchmark` 并将实例加入 `BENCHMARKS`。适配器定义默认参数、题目计划、条件与运行目录，按分片构建从 `BehaviorItem` 到 `PreparedItem` 的加载器，并负责读取裁判判定及可选的逐题附加分。题目索引须能写入 JSON，参考答案与送入模型的文本分开传递。
+在 [benchmarks.py](benchmarks.py) 实现 `BehaviorBenchmark` 并将实例加入 `BENCHMARKS`。适配器的 `plan_items` 返回题目列表和各倍率共用的设置，随后由 `conditions` 和 `run_directory` 确定条件与运行目录。适配器按分片构建从 `BehaviorItem` 到 `PreparedItem` 的加载器，并负责读取裁判判定及可选的逐题附加分。题目索引须能写入 JSON，参考答案与送入模型的文本分开传递。

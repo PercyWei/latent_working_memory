@@ -81,6 +81,7 @@ def test_settings_preserve_whole_history_and_distinguish_windows(tiny_checkpoint
         assert args.enc_window == window
         assert diagnostic_settings(args) == {
             "method": "latentpress", "model": model.name, "checkpoint": checkpoint.name,
+            "pool": checkpoint.name,
             "enc_window": 512 if window is None else window, "compression": compression, "ratio": None,
         }
     with pytest.raises(ValueError, match="enc-window"):

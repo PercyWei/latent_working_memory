@@ -1,7 +1,7 @@
 """LongMemEval 上游表示机理与成因分析，从 exp7p 的 summary.json 读取指标。"""
 
 import argparse
-from collections import Counter
+from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
@@ -34,6 +34,10 @@ from latent_working_memory.dashboard_sidebar import (
     sidebar_view_card,
 )
 from latent_working_memory.v3_3.exploration import REGIONS, compression_factor, run_order_key
+from latent_working_memory.v3_3.exploration.dashboard_pools import (
+    disambiguate_pool_labels,
+    select_pool_conditions,
+)
 from latent_working_memory.v3_3.exploration.exp1_collapse_mechanism.dashboard import (
     _hex,
     _series_hue,
@@ -158,18 +162,17 @@ def _entries(data, cohort):
 
 def _run_labels(entries):
     """图例中省略重复的长路径，设置相同时保留运行标识。"""
+    conditions = {entry["run"]: entry["condition"] for entry in entries}
     labels = {}
-    for entry in entries:
-        c = entry["condition"]
+    for run, c in conditions.items():
         if c["method"] == "full_context":
-            labels[entry["run"]] = f"{c['model']} full_context · {c['source']}"
+            labels[run] = f"{c['model']} full_context · {c['source']}"
         else:
             comp = c["compression"]
             factor = compression_factor(comp)
             suffix = f" ({factor:g}×)" if factor is not None else ""
-            labels[entry["run"]] = f"{_method_label(c['method'])} {comp}{suffix} · {c['source']}"
-    counts = Counter(labels.values())
-    return {run: label if counts[label] == 1 else run for run, label in labels.items()}
+            labels[run] = f"{_method_label(c['method'])} {comp}{suffix} · {c['source']}"
+    return disambiguate_pool_labels(labels, conditions)
 
 
 def _method_label(method):
@@ -178,13 +181,12 @@ def _method_label(method):
 
 def _legend_run_titles(entries):
     """只在当前图的运行之间消歧，保留完整运行名供表格和 tooltip 使用。"""
-    runs = {entry["run"]: entry for entry in entries}
-    conditions = [entry["condition"] for entry in entries]
-    models = {c["model"] for c in conditions if c.get("model")}
-    sources = {c["source"] for c in conditions if c.get("source")}
+    conditions = {entry["run"]: entry["condition"] for entry in entries}
+    models = {c["model"] for c in conditions.values() if c.get("model")}
+    sources = {c["source"] for c in conditions.values() if c.get("source")}
     titles = {}
-    for run, entry in runs.items():
-        c = entry["condition"]
+    compressions = defaultdict(set)
+    for run, c in conditions.items():
         method = c["method"]
         if method == "full_context":
             titles[run] = "Full-context" if len(models) <= 1 else f"{c['model']} full_context"
@@ -193,19 +195,14 @@ def _legend_run_titles(entries):
             factor = compression_factor(comp)
             compression = f"{factor:g}×" if factor is not None else comp
             titles[run] = f"{_method_label(method)} {compression}"
+            compressions[titles[run]].add(comp)
 
-    counts = Counter(titles.values())
-    for run, entry in runs.items():
-        c = entry["condition"]
-        if counts[titles[run]] > 1 and c["method"] != "full_context":
+    for run, c in conditions.items():
+        if len(compressions[titles[run]]) > 1:
             titles[run] = f"{_method_label(c['method'])} {c['compression']}"
         if len(sources) > 1 and c.get("source"):
             titles[run] += f" · {c['source']}"
-    counts = Counter(titles.values())
-    return {
-        run: titles[run] if counts[titles[run]] == 1 else entry.get("run_label", entry["label"])
-        for run, entry in runs.items()
-    }
+    return disambiguate_pool_labels(titles, conditions)
 
 
 def _run_child_label(run, label, method):
@@ -256,8 +253,6 @@ def _cohort_view_data(data, cohort, selected_runs):
     full = [e for e in entries if e["option"] == ("all", "full")]
     controls = {e["run"]: e for e in entries if e["option"] == ("all", "text")}
     labels = _run_labels(full)
-    for entry in full:
-        entry["label"] = labels[entry["run"]]
     titles = _legend_run_titles(full)
     settings = {}
     group = {
@@ -1298,6 +1293,7 @@ def main(argv=None):
         st.info(f"未找到汇总文件 `{data['summary_path']}`。请运行 exp7p 与 `summarize.py` 生成汇总。")
         return
 
+    data = {**data, "conditions": select_pool_conditions(data["conditions"], overview)}
     cohorts = [name for name in ("answerable", "guard", "all") if any(
         name in item["cohorts"] for item in data["conditions"].values()
     )]

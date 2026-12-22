@@ -10,7 +10,10 @@ import torch
 from benchmarks.io import write_json
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 
-from .. import DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool, pool_path
+from .. import (
+    DiagnosticParser, diagnostic_settings, diagnostic_variants, load_question_pool,
+    longmemeval_run_dir, pool_path,
+)
 from ..backends import backend_kwargs, load_backend
 from ..build_subset import assemble_sessions
 from ..probe import _region_map
@@ -25,7 +28,8 @@ def run(args):
         "benchmark": "longmemeval", **diagnostic_settings(args), "source": args.source,
     }
     checkpoint, compression = settings["checkpoint"], settings["compression"]
-    alignment, ids = load_question_pool(args.alignment, args.pools_dir, settings, args.max_questions)
+    alignment, ids, _, pool = load_question_pool(args.alignment, args.pools_dir, settings, args.max_questions)
+    settings.update(pool=pool["pool_name"], pool_kind=pool["pool_kind"])
     oracle, full = (
         {s.id: s for s in load_longmemeval(split, args.benchmark_data)}
         for split in ("longmemeval_oracle", "longmemeval_s_cleaned")
@@ -39,7 +43,7 @@ def run(args):
         name: {**settings, "distractors": distractors, "variant": variant}
         for (distractors, variant), name in conditions.items()
     }
-    directory = args.output_root / "longmemeval" / args.method / checkpoint / f"{compression}_{args.source}"
+    directory = longmemeval_run_dir(args.output_root, settings, f"{compression}_{args.source}")
     directory.mkdir(parents=True, exist_ok=False)
     write_json(directory / "plan.json", {
         **settings,
@@ -58,8 +62,8 @@ def run(args):
 
     print(f"LongMemEval {args.source} | {args.method}/{checkpoint}/{compression} | {len(ids)} 题",
           flush=True)
-    pool = pool_path(args.pools_dir, settings.get("pool_checkpoint", checkpoint))
-    print(f"对齐文件 {args.alignment} | 题池 {pool} | 数据 {args.benchmark_data} | 输出 {directory}",
+    pool_file = pool_path(args.pools_dir, settings["pool"])
+    print(f"对齐文件 {args.alignment} | 题池 {pool_file} | 数据 {args.benchmark_data} | 输出 {directory}",
           flush=True)
     backend = load_backend(args.method, args.model_path, args.checkpoint,
                            settings.get("lclm_mode", "compressed"), settings.get("enc_window"),

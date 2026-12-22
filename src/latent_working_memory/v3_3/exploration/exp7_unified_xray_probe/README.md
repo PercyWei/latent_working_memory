@@ -2,7 +2,7 @@
 
 创建时间：20261214 20:33:18 Asia/Shanghai
 
-最后修订时间：20261215 17:27:20 Asia/Shanghai
+最后修订时间：20261222 16:19:58 Asia/Shanghai
 
 exp7 只做单步内部探测，在同一批 LongMemEval 问题上测量输入几何、残差方向、问题区隐态变化和末位注意力。外显生成行为在 [exp1](../exp1_collapse_mechanism/README.md) 中单独评估和查看。
 
@@ -10,7 +10,7 @@ exp7 只做单步内部探测，在同一批 LongMemEval 问题上测量输入�
 
 从仓库根目录运行。先按[共用说明](../README.md)准备对齐文件与题池。正式运行复用各方法的 GPU 环境和模型加载入口，权重为 BF16，标准 attention 使用 FlashAttention 2，关闭全局 autocast。
 
-原生纯文本基线使用根目录的 `.venv/`，传入 `--method full_context --model-path <基座目录> --pool-checkpoint <题池名>`，不传 `--checkpoint`。下例与 LatentPress 共用基座模型和题池。
+原生纯文本基线使用根目录的 `.venv/`，传入 `--method full_context --model-path <基座目录> --pool <题池名>`，不传 `--checkpoint`。下例与 LatentPress 共用基座模型和 `common-a120-g30` 共同题池。ICAE 和 LCLM 使用各自的独立题池。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
@@ -21,7 +21,7 @@ out="$root/exp7_unified_xray_probe"
 
 uv run --frozen python -u -m "$pkg.run" \
   --method full_context --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --pool-checkpoint qwen3-4b-cr8 --source s --levels 0 all --output-root "$out"
+  --pool common-a120-g30 --source s --levels 0 all --output-root "$out"
 
 ~/envs/icae-v2/bin/python -u -m "$pkg.run" \
   --method icae --model-path ~/models/Mistral-7B-Instruct-v0.2 \
@@ -35,7 +35,7 @@ uv run --frozen python -u -m "$pkg.run" \
 ~/envs/latentpress/bin/python -u -m "$pkg.run" \
   --method latentpress --model-path ~/models/Qwen3-4B-Instruct-2507 \
   --checkpoint artifacts/reproductions/latentpress/train/qwen3-4b-cr8 \
-  --enc-window 512 --source s --levels 0 all --output-root "$out"
+  --pool common-a120-g30 --enc-window 512 --source s --levels 0 all --output-root "$out"
 
 uv run --frozen python -m "$pkg.summarize" --input-root "$out"
 ```
@@ -48,13 +48,13 @@ SDCC 使用 `~/envs/sdcc/bin/python`，传入 `--method sdcc --model-path <解�
 |---|---|
 | `--benchmark-data` | 默认 `data/benchmarks/longmemeval`，需要 S 和 Oracle 两份数据 |
 | `--alignment`、`--pools-dir` | 默认分别为 `artifacts/v3-3/exploration/` 下的 `longmemeval_alignment.json` 和 `pools/` |
-| `--pool-checkpoint` | 可指定共用的可答题池，默认按当前 checkpoint 取题。原生纯文本基线以基座目录名作为 checkpoint 名 |
-| `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和不可答题。默认全部，通常为 80 和 20。前者至少为 1，后者可为 0 |
+| `--pool` | 默认使用当前 checkpoint 的独立题池（`independent`）。跨模型对照可用 `--pool common-a120-g30` 选择与模型判分无关的共同题池（`common`）。原生纯文本基线必填，运行目录以基座目录名作为 checkpoint 名 |
+| `--max-questions`、`--max-guards` | 分别截取前 N 道可答题和不可答题。默认全部，独立题池默认 80 和 20，共同题池默认 120 和 30。前者至少为 1，后者可为 0 |
 | `--source` | 默认 `s`。`oracle` 使用 Oracle 核心会话与提问日期，两种来源的干扰均来自 S |
 | `--levels` | 干扰会话数 D，可从 `0`、`8`、`all` 中选择，不能重复。默认 `0 all` |
 | `--enc-window` | 仅 LatentPress 可用。默认 512，正数须为 checkpoint 压缩倍率的整数倍，0 表示整篇编码。各卡使用相同窗长 |
 | `--chunk-size` | 默认 8,192，至少为 1，控制预填、逆 RoPE 与离线偏置打分的块长 |
-| `--output-root` | 默认 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。运行目录已存在时拒绝覆盖，另选题池或子集时请更换输出根目录 |
+| `--output-root` | 默认 `artifacts/v3-3/exploration/exp7_unified_xray_probe`。运行目录已存在时拒绝覆盖，在同一题池上改用不同子集时请更换输出根目录 |
 
 ## 交互式看板
 
@@ -128,7 +128,7 @@ dashboard=src/latent_working_memory/v3_3/exploration/exp7_unified_xray_probe/scr
 
 `geometry.json`、`summary.json`、`report.md` 和看板统一提供**全部**（`all`，每题等权）、**可答题**（`answerable`）和**不可答题**（`guard`）三个题群，仅列出有样本的题群。逐题记录只标记原始题群。「全部」的逐层指标和同题差值对所有有效题目直接取均值。L0 和 K 几何由所有题目的 token 统计量合并后计算，相位比值用累计质量除以累计可见曝光。
 
-运行目录为 `<output-root>/longmemeval/<method>/<checkpoint>/<compression>_<source>/`。
+运行目录为 `<output-root>/longmemeval/<分组>/<method>/<checkpoint>/<compression>_<source>/`。独立题池归入 `independent`，借用其他 checkpoint 的独立题池时运行名追加 `__pool-<pool_name>`。共同题池以题池名分组。
 
 | 文件 | 内容 |
 |---|---|

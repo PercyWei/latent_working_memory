@@ -38,11 +38,10 @@ def split_two_folds(answerable_ids, guard_ids, session_hashes_by_qid):
     return answerable_folds, guard_folds, fold_hashes[0] & fold_hashes[1], question_to_fold
 
 
-def basis_split(alignment, answerable_ids, assemble, basis_max_questions=None):
+def basis_split(alignment, answerable_ids, guard_ids, assemble, basis_max_questions=None):
     """记录完整划分和输入来源，使缓存重用无需重新运行模型。"""
     if basis_max_questions is not None and basis_max_questions < 1:
         raise ValueError("basis_max_questions must be positive")
-    guard_ids = alignment["guards"]
     session_hashes_by_qid = {}
     fingerprint = sha1()
     for qid in answerable_ids + guard_ids:
@@ -173,14 +172,14 @@ def _stability(first, second):
 
 
 @torch.inference_mode()
-def fit_basis(backend, alignment, answerable_ids, assemble, method, model, checkpoint, compression, source,
-              ratio=None, basis_max_questions=None, chunk_size=8192):
+def fit_basis(backend, alignment, answerable_ids, guard_ids, assemble, method, model, checkpoint,
+              compression, source, ratio=None, basis_max_questions=None, chunk_size=8192):
     """仅拟合每个训练折允许使用的 soft token，所有会话区域共用一组统计量。"""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     metadata = basis_metadata(backend, method, model, checkpoint, compression, source)
     summary, question_to_fold, hashes_by_qid = basis_split(
-        alignment, answerable_ids, assemble, basis_max_questions,
+        alignment, answerable_ids, guard_ids, assemble, basis_max_questions,
     )
     overlap = set(summary["overlap_hashes"])
     lm = _lm(backend.decoder)
