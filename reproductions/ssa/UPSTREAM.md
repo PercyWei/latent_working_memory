@@ -1,0 +1,50 @@
+# 20261222_SSA 源码来源与推理适配
+
+创建时间：20261222 22:42:17 Asia/Shanghai
+
+最后修订时间：20261222 22:43:50 Asia/Shanghai
+
+[论文](https://arxiv.org/abs/2604.20920) · [上游仓库](https://github.com/yuzhenmao/simplified-sparse-attention/tree/c47ca56ef550847c821d127078e14bb9dc32355f) · [MIT 许可证](source/ssa/LICENSE) · [官方模型](https://huggingface.co/collections/gist-sparse-attention/ssa)
+
+## 源码范围
+
+[source/revision](source/revision) 固定提交 `c47ca56ef550847c821d127078e14bb9dc32355f`。[source/ssa](source/ssa/) 按白名单保留 LICENSE、README、Qwen2 与 Llama 模型、attention dispatcher、生成和缓存工具、四个 trainer、`src/`、`kernels/sparse_decode_attn.cu`、`stage*.json` 和 `step*.yaml`。本目录的 Git 忽略规则仅对 `source/ssa/src/data/` 放行 Python 源码。
+
+完整排除上游 `benchmark/`，包括 LongBench、`nq-open-10_0.jsonl` 和其他随附数据。源码目录不含 Git 元数据、模型权重或数据文件。项目的七个评估入口使用 [benchmarks](../../benchmarks/README.md) 的数据、任务提示、预算、评分和输出协议。复现范围是本地 GSA-FT-Qwen2-7B-Instruct 推理，保留的训练文件供对照。
+
+## 上游文件改动
+
+| 文件 | 本地适配 |
+|---|---|
+| [gist_caching.py](source/ssa/gist_caching.py)、[gist_qwen2.py](source/ssa/gist_qwen2.py)、[attn_candidate.py](source/ssa/attn_candidate.py) | 以包导入时使用相对路径，直接运行上游脚本时保留原导入方式。项目不改写 `sys.path` 或注册顶层 `src`、`gist_utils` 等别名。 |
+| [gist_utils.py](source/ssa/gist_utils.py) | `Global_data` 增加评估期的 attention、预填、解码选择和 top-k 设置。`selection_k` 保留自适应算法，显式 K 以该级实际 gist 数为上限。 |
+| [gist_qwen2.py](source/ssa/gist_qwen2.py) | 用 Transformers 4.57.3 的 `@check_model_inputs()`。根据已有 KV 拼接 `tmp_ids`，支持多 token 后缀。参考解码补充组内求和选择。将参考路径预测行的实际可见集合交给统计器。 |
+| [attn_candidate.py](source/ssa/attn_candidate.py) | 接入评估设置及缓存清理。FlexAttention 构造块掩码时保护末块补齐索引，按列直接累加可见数，省去整张 FP32 掩码。后缀预填只计算选择分支。传出预填末行掩码和 CUDA 内核实际使用的第 0 级组选择集合。 |
+| 两个预填实现 | 将首个后缀下标换算为当前查询序列内的 `max(0, last_gist + 1 - (k_len - q_len))`。共享前缀本身没有后缀，算完基础掩码注意力即返回。 |
+
+[稀疏解码 CUDA 内核](source/ssa/kernels/sparse_decode_attn.cu) 和 [gist 插入及掩码函数](source/ssa/src/data/gist.py) 保持原样。内核使用 BF16、单样本、单查询、128 维头。官方模型 28 个查询头，每 7 个共享一个 KV 头。加载器在 CUDA 可用且环境没有指定 `TORCH_CUDA_ARCH_LIST` 时，按当前设备的 major、minor 设置 JIT 架构。
+
+## 评估路径
+
+[模型加载器](evaluation/model.py) 用本地配置和 tokenizer 加载 BF16 权重。默认 CUDA 选择 `sparse/head/flex`，CPU 选择 `ref/head/dense`。上游的 `ATTN_IMPL`、`DECODE_SELECT`、`PREFILL_KERNEL` 在项目中分别通过同义 CLI 参数配置。全局 autocast 关闭。上游第 0 层也使用四维 gist mask，因此该层在 GPU 上走 SDPA，在 CPU 上走 eager。
+
+[适配器](evaluation/adapter.py) 按 [DocumentAdapter](../../benchmarks/documents.py) 工作。
+
+1. 以完整聊天分词为准，把跨正文末尾的 BPE token 留给各题。LongBench Pro 传入 `system_prompt=None` 并去掉 [Qwen2 模板](https://huggingface.co/gist-sparse-attention/GSA-FT-Qwen2-7B-Instruct-chunk8/blob/main/chat_template.jinja) 自动补入的默认 system 消息。
+2. 采用上游词边界插入或分层插入，保留开头 3 个 sink 位置，基础掩码可读前 1 块。按增强后的前缀长、题目后缀长和生成预算判断窗口，在构造平方掩码及模型前向前完成整篇跳过判断。
+3. 文档预填一次。构造 mask 时在末尾临时加一个普通位置以提取后缀可见列，该位置不进入模型。保存只读 `DynamicCache`、前缀 ID、后缀可见列和各块额外可读的原文数。各题浅复制缓存及各层容器，Transformers 4.57.3 的 `DynamicLayer.update` 以 `torch.cat` 写回新张量。物理 KV 位置包含 gist，后缀 RoPE 从非 gist 前缀长度继续。
+4. 每次预填或独立回答期间持有进程内互斥锁。进入和离开时清理层内选择缓存，使 `_DecodeKernelStepCache`、`_SharedExtend1D` 和预填缓存失效，退出时释放 `tmp_ids` 并还原 `Global_data`，包括 `last_pos`。每题独立贪心解码，取最大值前将 `<gist>`、`<Gist>`、`<MGist>` 三个 logits 置为负无穷。停止条件采用 checkpoint 的 EOS 集合及题目预算。
+
+## 选择与 KV 计数
+
+设当前 KV 长度为 L，分块参数的乘积为 C，第一个分块参数为 c，每组查询头数为 h。默认每级先取 `k = floor(L / (C × h × c)) + 1`，该级有 G 个 gist 时取 `min(k, max(1, floor(G / 4)))`。显式指定 `--top-k K` 时取 `min(K, G)`。两级均先选父块，再从选中的父块内选子块。问题后缀预填和 `head` 解码逐头选择再取组内并集。`group` 解码对组内分数求和后选择。
+
+统计单位是共享文档前缀的不同 KV 位置。一个位置的 K 和 V 合计一次。存储量为非 gist 位置数加各级 gist 数，包含聊天前缀，不含问题和生成部分。逐题 `context` 按文档记录固定布局。续评只剩超窗题时仍可与早先的记录合并。通过正文的 `document_id` 排除全部题目均跳过的文档，存储均值只计实际预填的前缀。
+
+每个输出 token 取一个预测行，首行是问题后缀的最后一个查询。对任意步、层和 KV 组，记基础 mask 可见原文为 B，可见 gist 为 A，第 0 级组选择集合为 S，块 j 的原文位置为 Rⱼ。
+
+- 基础层访问 `|B|` 个原文和 `|A|` 个 gist。第 0 层固定是基础层，关闭 selective 后所有层都是基础层。
+- 选择层访问 `|B| + Σ(j∈S) |Rⱼ ∖ B|` 个原文。块长按实际位置计算，边界移位、尾块、sink 及最近块重叠均已计入。各级 gist 都在父块筛选前参与打分，计所有 gist 位置各一次。
+- 参考路径及后缀预填直接读取最终 mask。CUDA 解码用传给内核的 `sel0_any` 和预存的 `|Rⱼ ∖ B|` 计算相同的并集大小，无需重建逐头全长掩码。各步、各层、各 KV 组等权平均后报告两类访问量及其和。时间与汇总字段见 [README](README.md#kv-统计)。
+
+[离线行为测试](../../tests/test_ssa_reproduction.py) 使用微型 Qwen2 比较共享前缀与独立完整预填的逐步 logits、输出 token 和 KV 快照，并从实际注意力掩码独立核对访问计数。

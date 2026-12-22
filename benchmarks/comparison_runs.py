@@ -63,6 +63,22 @@ def run_identity(summary):
         checkpoint = settings["checkpoint"]
         values = (settings["compr_rate"], settings["enc_window"])
         setting = f"cr{values[0]}_w{values[1]}"
+    elif method == "sedem":
+        checkpoint = settings["checkpoint"]
+        if settings["selection_mode"] == "learned":
+            values, selection = (0, settings["top_k"]), f"k{settings['top_k']}"
+        else:
+            values, selection = (1, 0), "all"
+        values += (settings["memory_slots"], settings["compression_factor"])
+        setting = f"{selection}_m{values[2]}_c{values[3]}"
+    elif method == "activation-beacon":
+        checkpoint = settings["checkpoint"]
+        values = (settings["beacon_ratio"], settings["beacon_window"])
+        setting = f"cr{values[0]}_w{values[1]}"
+    elif method == "ssa":
+        checkpoint = settings["checkpoint"]
+        values = (tuple(settings["chunk_size"]), settings["decode_select"])
+        setting = f"chunk{'-'.join(map(str, values[0]))}_{values[1]}"
     elif method in ("lact", "e2-ttt"):
         checkpoint = settings["checkpoint"]
         values, setting = (), ""

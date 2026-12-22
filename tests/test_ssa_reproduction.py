@@ -1,0 +1,456 @@
+"""用离线微型 GistQwen2 验证 SSA 的文档缓存、窗口预算和公共评估入口。"""
+
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+from tokenizers import Tokenizer, decoders, models
+import torch
+from torch.overrides import TorchFunctionMode
+from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen2Config
+
+from benchmarks.comparison_runs import run_identity
+from benchmarks.documents import (
+    QuestionInput, add_method_metrics, evaluate_documents, skipped_answer,
+)
+from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONG_BENCH_PRO_SYSTEM
+from latent_working_memory.prompts import QA_SYSTEM_PROMPT
+from reproductions.ssa.evaluation import model
+from reproductions.ssa.evaluation.adapter import KVAccess, summarize_metrics
+from reproductions.ssa.source.ssa.attn_candidate import _DecodeKernelStepCache
+from reproductions.ssa.source.ssa.gist_utils import Global_data
+from reproductions.ssa.source.ssa.src.data import gist
+from reproductions.ssa.source.ssa.gist_qwen2 import (
+    GistQwen2ForCausalLM, eager_attention_forward_decoding,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+METHOD = ROOT / "reproductions/ssa"
+TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong", "longbench_pro")
+GIST_TOKENS = ["<gist>", "<Gist>", "<MGist>"]
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-ssa")
+    vocab = ["<pad>", "<eos>", "<unk>", "\n", *(chr(i) for i in range(32, 127)), "ab"]
+    bpe = models.BPE({s: i for i, s in enumerate(vocab)}, [("a", "b")], unk_token="<unk>")
+    raw = Tokenizer(bpe)
+    raw.decoder = decoders.Fuse()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=raw, pad_token="<pad>", eos_token="<eos>", unk_token="<unk>",
+        additional_special_tokens=GIST_TOKENS,
+        chat_template=(
+            "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}"
+            "{{ '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' }}{% endif %}"
+            "{{ message.role + '|' + message.content + eos_token }}{% endfor %}"
+            "{% if add_generation_prompt %}assistant|{% endif %}"
+        ),
+    )
+    tokenizer.save_pretrained(path)
+    config = Qwen2Config(
+        vocab_size=len(tokenizer), hidden_size=32, intermediate_size=64,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=1024, attn_implementation="eager",
+        eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        GistQwen2ForCausalLM(config).bfloat16().eval().save_pretrained(path)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def cpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def load_reader(checkpoint, system_prompt="S", **options):
+    settings = model.checkpoint_settings(checkpoint, **options)
+    return model.load_adapter({**settings, "system_prompt": system_prompt})
+
+
+@pytest.mark.parametrize(("chunk_size", "meta_gist"), [([8], 0), ([4, 4], 1)])
+def test_cpu_checkpoint_and_runtime(checkpoint, chunk_size, meta_gist):
+    reader = load_reader(checkpoint, chunk_size=chunk_size, meta_gist=meta_gist)
+    assert isinstance(reader.model, GistQwen2ForCausalLM)
+    assert not reader.model.training and reader.model.device.type == "cpu"
+    assert reader.model.dtype == torch.bfloat16
+    assert reader.window == 1024
+    assert reader.gist_ids == reader.tokenizer.convert_tokens_to_ids(GIST_TOKENS[:len(chunk_size)])
+    history = "x" * 48
+    sample = QuestionInput("q", history + "?", 2)
+    doc, = reader.prepare_contexts([(history, [sample])])
+    assert doc.statistics["attn_impl"] == "ref"
+    assert doc.statistics["prefill_kernel"] == "dense"
+    assert doc.statistics["chunk_size"] == chunk_size
+    assert doc.statistics["meta_gist"] == meta_gist
+    assert isinstance(doc.state.cache, DynamicCache)
+    assert doc.state.ids.shape == (1, doc.state.cache.get_seq_length())
+    assert set(reader.gist_ids) <= set(doc.state.ids[0].tolist())
+    raw = [i for i in doc.state.ids[0].tolist() if i not in reader.gist_ids]
+    assert raw == reader.tokenizer.encode("system|S<eos>user|" + history)
+    assert raw + doc.questions[0].inputs == reader.prompt.encode(sample.prompt)
+
+
+def test_longbench_pro_without_implicit_system_message(checkpoint):
+    reader = load_reader(checkpoint, system_prompt=LONG_BENCH_PRO_SYSTEM)
+    assert reader.prompt.system_prompt is None
+    history = "The capital of Norway is Oslo."
+    sample = QuestionInput("pro", history + "\n\n\n\nCity?", 1)
+    doc, = reader.prepare_contexts([(history, [sample])])
+    raw = [i for i in doc.state.ids[0].tolist() if i not in reader.gist_ids]
+    assert raw == reader.tokenizer.encode("user|" + history)
+    assert raw + doc.questions[0].inputs == reader.tokenizer.encode(
+        "user|" + sample.prompt + "<eos>assistant|"
+    )
+
+
+def test_window_planning_and_mixed_batch(checkpoint):
+    reader = load_reader(checkpoint, max_positions=78)
+    assert reader.window == 78
+    history = "x" * 40
+    long_history = "z" * 1024
+    long_sample = QuestionInput("long", long_history + "?", 1)
+    overflow = QuestionInput("over", history + "?", reader.window)
+    calls = []
+
+    def observe(module, args):
+        assert not torch.is_autocast_enabled("cpu")
+        calls.append(module)
+
+    with reader.model.register_forward_pre_hook(observe):
+        skipped = reader.prepare_contexts([(long_history, [long_sample]), (history, [overflow])])
+        assert all(doc.state is None for doc in skipped)
+        assert not calls
+        expected = {}
+        for doc, sample, text in zip(
+            skipped, [long_sample, overflow], [long_history, history], strict=True,
+        ):
+            answer = doc.questions[0].inputs
+            gist = answer["gist_tokens"]
+            assert gist > 0
+            expected[sample.id] = skipped_answer(
+                "model_window_exceeded",
+                prompt_tokens=len(reader.prompt.encode(sample.prompt)) + gist,
+                context_tokens=len(text), gist_tokens=gist, model_window=reader.window,
+                max_new_tokens=sample.max_new_tokens,
+            )
+            assert answer == expected[sample.id]
+
+        # 相同正文和问题，生成预算恰好用完窗口与超出一个位置。
+        budget = reader.window - expected["over"]["prompt_tokens"]
+        assert budget > 0
+        exact = QuestionInput("fit", overflow.prompt, budget)
+        above = QuestionInput("above", overflow.prompt, budget + 1)
+        rows = {}
+        contexts = {}
+
+        def collect(sample, answer, stats):
+            rows[sample.id] = answer
+            contexts[sample.id] = stats
+
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            evaluate_documents(
+                [(long_history, [long_sample]), (history, [overflow, exact, above])],
+                reader, 4, collect,
+            )
+    # 模拟同一文档的可答题已完成，续评只剩超窗题。公共汇总要求前后布局一致。
+    assert contexts["over"] == skipped[1].statistics == contexts["fit"]
+    report = {}
+    add_method_metrics(
+        report, [{**rows[name], "context": contexts[name]} for name in ("long", "fit", "over")],
+        ["long", "short", "short"], summarize_metrics,
+    )
+    stored = report["method_metrics"]["mean_total_stored_kv_tokens"]
+    assert stored == contexts["fit"]["total_stored_kv_tokens"] < reader.window
+    fit = rows.pop("fit")
+    assert isinstance(fit["prediction"], str)
+    assert fit["prompt_tokens"] + budget == reader.window
+    assert 1 <= fit["generated_tokens"] <= budget
+    assert rows == {**expected, "above": {**expected["over"], "max_new_tokens": budget + 1}}
+    assert calls
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_benchmark_entrypoint(checkpoint, task, monkeypatch):
+    entry = import_module(f"reproductions.ssa.evaluation.eval_{task}")
+    assert entry.run_evaluation is import_module(f"benchmarks.{task}.evaluate").run_evaluation
+    launch = Mock()
+    monkeypatch.setattr(entry, "run_evaluation", launch)
+    options = ["--checkpoint", str(checkpoint)]
+    if task == "longbench_pro":
+        options += ["--chunk-size", "4", "4", "--meta-gist", "1", "--decode-select", "group",
+                    "--no-selective", "--top-k", "2", "--max-positions", "256"]
+        chunks, select, label = [4, 4], "group", "chunk4-4_group"
+    else:
+        chunks, select, label = [8], "head", "chunk8_head"
+    entry.main(options)
+    launch.assert_called_once()
+    args, method, settings, factory = launch.call_args.args
+    assert args.output_root == ROOT / "artifacts/reproductions/ssa"
+    assert method == "ssa" and factory is model.load_adapter
+    system = (QA_SYSTEM_PROMPT if task in ("locomo", "longmemeval")
+              else import_module(f"benchmarks.{task}.data").SYSTEM_PROMPT)
+    assert settings["system_prompt"] == system
+    assert settings["chunk_size"] == chunks and settings["decode_select"] == select
+    assert settings["meta_gist"] == len(chunks) - 1
+    assert settings["selective"] is (task != "longbench_pro")
+    assert settings["top_k"] == (2 if task == "longbench_pro" else None)
+    assert launch.call_args.kwargs == {
+        "output_name": label, "checkpoint_name": checkpoint.name,
+        "summarize_method": summarize_metrics,
+    }
+    assert run_identity({"method": method, "settings": settings}) == (
+        str(checkpoint.resolve()), checkpoint.name, (tuple(chunks), select), label,
+    )
+    json.dumps(settings, allow_nan=False)
+
+
+def test_executable_scripts():
+    scripts = sorted((METHOD / "scripts").glob("*.sh"))
+    assert {script.stem for script in scripts} == {f"eval_{task}" for task in TASKS}
+    for script in scripts:
+        text = script.read_text()
+        assert f'exec python -u -m reproductions.ssa.evaluation.{script.stem} "$@"' in text
+        assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"' in text
+    for script in [*scripts, METHOD.parent / "setup_eval_env.sh"]:
+        assert os.access(script, os.X_OK)
+        subprocess.run(["bash", "-n", script], check=True)
+
+
+@torch.inference_mode()
+def full_prefill(reader, prefix, question):
+    """每题从空缓存开始，用原版完整 gist mask 预填，随后逐 token 生成。"""
+    ids = torch.cat((prefix, torch.tensor([question.inputs])), dim=1)
+    make_mask = (gist.make_gist_mask if len(reader.gist_ids) == 1
+                 else gist.make_hierarchical_gist_mask_greedy)
+    mask = make_mask(ids, reader.gist_ids, reader.chunks[0], attention_sink_size=3,
+                     num_previous_chunks=1, pad_token=reader.tokenizer.pad_token_id)
+    cache = None
+    generated, logits = [], []
+    with reader._runtime():
+        for _ in range(question.sample.max_new_tokens):
+            output = reader.model(
+                input_ids=ids, attention_mask=torch.ones((1, mask.size(-1))),
+                attention_mask_gist=mask, past_key_values=cache, use_cache=True, logits_to_keep=1,
+            )
+            cache = output.past_key_values
+            logits.append(output.logits[0, -1].clone())
+            scores = logits[-1].clone()
+            scores[reader.tokenizer.additional_special_tokens_ids] = -torch.inf
+            ids = scores.argmax().view(1, 1)
+            generated.append(ids.item())
+            if generated[-1] in reader.eos:
+                break
+            mask = torch.nn.functional.pad(mask[:, :, -1:, :], (0, 1), value=True)
+    return generated, logits
+
+
+@pytest.mark.parametrize(("chunks", "meta", "mode"), [
+    ([8], 0, "head"), ([4, 4], 1, "head"), ([4, 4], 1, "group"),
+])
+def test_fork_matches_independent_full_prefill(checkpoint, chunks, meta, mode):
+    reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta, decode_select=mode)
+    text = "A short line. " * 7 + "a"
+    samples = [QuestionInput(str(i), text + suffix, 4)
+               for i, suffix in enumerate(["b?", " longer?", "b?"])]
+    calls, observed = [], []
+
+    def trace(module, args, kwargs, output):
+        calls.append(kwargs["input_ids"].size(1))
+        observed.append(output.logits[0, -1].clone())
+
+    with reader.model.register_forward_hook(trace, with_kwargs=True):
+        doc, = reader.prepare_contexts([(text, samples)])
+        state = doc.state
+        assert calls == [state.ids.size(1)]
+        assert doc.questions[0].inputs[0] == reader.tokenizer.convert_tokens_to_ids("ab")
+        snapshot = [(k.clone(), v.clone()) for k, v in state.cache]
+        assert all(k.dtype == v.dtype == torch.bfloat16 for k, v in snapshot)
+        results = []
+        reader.answer_batch([state] * 3, doc.questions, lambda q, a: results.append(a))
+    assert calls.count(state.ids.size(1)) == 1
+    assert state.cache.get_seq_length() == state.ids.size(1)
+    for (k, v), (key, value) in zip(state.cache, snapshot, strict=True):
+        assert torch.equal(k, key) and torch.equal(v, value)
+    assert reader.model.tmp_ids is Global_data.last_pos is Global_data.gist_token_id is None
+    assert _DecodeKernelStepCache.input_ids_ref is None
+    assert all(getattr(layer.self_attn, "_gist_decode_cache", None) is None
+               for layer in reader.model.model.layers)
+    cursor = 1
+    for question, answer in zip(doc.questions, results, strict=True):
+        tokens, expected = full_prefill(reader, state.ids, question)
+        assert tokens == answer["generated_token_ids"]
+        assert answer["generated_tokens"] == len(tokens)
+        assert answer["prompt_tokens"] == state.ids.size(1) + len(question.inputs)
+        assert answer["generation_seconds"] >= 0 and answer["decode_batch_size"] == 1
+        for logits in expected:
+            torch.testing.assert_close(observed[cursor], logits, atol=0, rtol=0)
+            cursor += 1
+    assert cursor == len(observed)
+    assert results[0]["generated_token_ids"] == results[-1]["generated_token_ids"]
+    assert results[0]["accessed_raw_kv_tokens"] == results[-1]["accessed_raw_kv_tokens"]
+
+
+@torch.inference_mode()
+def test_greedy_suppresses_all_gist_ids(checkpoint):
+    reader = load_reader(checkpoint)
+    # 让三个控制 token 在每步都排在正常答案和 EOS 之前。
+    model = reader.model
+    model.model.embed_tokens.weight.fill_(1)
+    for layer in model.model.layers:
+        layer.self_attn.o_proj.weight.zero_()
+        layer.mlp.down_proj.weight.zero_()
+    model.lm_head.weight.zero_()
+    model.lm_head.weight[reader.tokenizer.additional_special_tokens_ids] = 2
+    answer_id = reader.tokenizer.convert_tokens_to_ids("X")
+    model.lm_head.weight[answer_id] = 1
+    text = "xyz" * 20
+    doc, = reader.prepare_contexts([(text, [QuestionInput("q", text + "?", 3)])])
+    results = []
+    reader.answer_batch([doc.state], doc.questions, lambda q, a: results.append(a))
+    model.lm_head.weight[reader.tokenizer.eos_token_id] = 1.5
+    reader.answer_batch([doc.state], doc.questions, lambda q, a: results.append(a))
+    assert results[0]["generated_token_ids"] == [answer_id] * 3
+    assert results[0]["prediction"] == "XXX" and results[0]["stop_reason"] == "max_new_tokens"
+    assert results[1]["generated_token_ids"] == [reader.tokenizer.eos_token_id]
+    assert results[1]["stop_reason"] == "eos"
+
+
+class AttentionRows(TorchFunctionMode):
+    """旁观真实 SDPA 调用，保留每层实际用于预测的最后一行。"""
+
+    def __init__(self):
+        self.rows = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.nn.functional.scaled_dot_product_attention:
+            mask = kwargs["attn_mask"]
+            row = mask[0, :, -1]
+            self.rows.append(row if row.dtype == torch.bool else row == 0)
+        return func(*args, **kwargs)
+
+
+@pytest.mark.parametrize(("chunks", "meta", "selective", "mode"), [
+    ([8], 0, True, "head"), ([4, 4], 1, True, "head"),
+    ([4, 4], 1, True, "group"), ([4, 4], 1, False, "head"),
+])
+def test_exact_kv_positions(checkpoint, chunks, meta, selective, mode):
+    reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta, selective=selective,
+                         top_k=2, decode_select=mode)
+    text = "New York and London. " * 6
+    doc, = reader.prepare_contexts([(text, [QuestionInput("q", text + " Where?", 3)])])
+    state = doc.state
+    ids = state.ids[0]
+    is_gist = torch.isin(ids, torch.tensor(reader.gist_ids))
+    n = len(ids)
+    assert doc.statistics["context_tokens"] == len(reader.tokenizer.encode(text))
+    assert doc.statistics["gist_tokens"] == is_gist.sum()
+    assert doc.statistics["raw_kv_tokens"] == (~is_gist).sum()
+    assert doc.statistics["total_stored_kv_tokens"] == n == state.cache.get_seq_length()
+    for key, value in state.cache:
+        assert key.shape == value.shape == (1, 2, n, 8)
+    # 从官方完整 mask 独立取出基础可见集。
+    make_mask = gist.make_hierarchical_gist_mask_greedy if meta else gist.make_gist_mask
+    full = torch.cat((ids, torch.tensor(doc.questions[0].inputs)))
+    base = make_mask(full[None], reader.gist_ids, chunks[0], attention_sink_size=3,
+                     num_previous_chunks=1, pad_token=reader.tokenizer.pad_token_id)[0, 0, -1, :n]
+    assert torch.equal(base, state.suffix_mask)
+    results = []
+    with AttentionRows() as calls:
+        reader.answer_batch([state], doc.questions, lambda q, a: results.append(a))
+    answer, = results
+    steps = answer["generated_tokens"]
+    assert steps > 1
+    assert len(calls.rows) == (2 if selective else 0) * steps
+    # 第 0 层为 eager，其余层直接读取 SDPA 的 mask，排除问题和答案位置。
+    base_layers = 1 if selective else 3
+    raw = (base & ~is_gist).sum().item() * steps * base_layers
+    scored = (base & is_gist).sum().item() * steps * base_layers
+    for row in calls.rows:
+        assert torch.equal(row[0::2], row[1::2])
+        raw += (row[::2, :n] & ~is_gist).sum().item() / 2
+        scored += is_gist.sum().item()
+    assert answer["accessed_raw_kv_tokens"] == pytest.approx(raw / (3 * steps))
+    assert answer["accessed_gist_kv_tokens"] == pytest.approx(scored / (3 * steps))
+    assert answer["total_accessed_kv_tokens"] == pytest.approx((raw + scored) / (3 * steps))
+
+    # 直接按 CUDA compaction 的逐位置谓词核对同一组选择的加权计数，含首尾重叠。
+    chunk = (ids == reader.gist_ids[0]).long().cumsum(0)
+    selected = torch.zeros(2, int(chunk[-1]) + 1, dtype=torch.uint8)
+    selected[0, [0, 1, -2]] = 1
+    selected[1, [2, 3]] = 1
+    access = KVAccess(state)
+    access.record_chunks(selected)
+    unfolded = (selected[:, chunk].bool() | base) & ~is_gist
+    assert access.raw_counts[0].item() == unfolded.sum().item() / 2
+
+
+def test_method_metrics():
+    skipped = skipped_answer("model_window_exceeded", generated_tokens=20, stop_reason="eos")
+    assert summarize_metrics([], {}) == {}
+    empty = {"context_tokens": 200, "total_stored_kv_tokens": 0}
+    assert summarize_metrics([skipped], {"long": empty}) == {}
+    contexts = {
+        "a": {"gist_tokens": 4, "raw_kv_tokens": 32, "total_stored_kv_tokens": 36},
+        "b": {"gist_tokens": 6, "raw_kv_tokens": 48, "total_stored_kv_tokens": 54},
+        "long": empty,
+    }
+    first = {"accessed_gist_kv_tokens": 4, "accessed_raw_kv_tokens": 10.5,
+             "total_accessed_kv_tokens": 14.5, "generated_tokens": 4,
+             "stop_reason": "max_new_tokens"}
+    second = {"accessed_gist_kv_tokens": 6, "accessed_raw_kv_tokens": 15,
+              "total_accessed_kv_tokens": 21, "generated_tokens": 1, "stop_reason": "eos"}
+    assert summarize_metrics([first, first, skipped, second], contexts) == {
+        "mean_gist_tokens": 5, "mean_raw_kv_tokens": 40, "mean_total_stored_kv_tokens": 45,
+        "mean_accessed_gist_kv_tokens": 14 / 3, "mean_accessed_raw_kv_tokens": 12,
+        "mean_total_accessed_kv_tokens": 50 / 3, "mean_generated_tokens": 3,
+        "max_new_tokens_samples": 2, "max_new_tokens_rate": 2 / 3,
+    }
+
+
+@pytest.mark.parametrize(("mode", "top_k", "expected"), [
+    ("head", None, [0, 2]), ("group", None, [2]), ("group", 2, [0, 2]),
+])
+def test_selection_and_top_k_override(checkpoint, mode, top_k, expected):
+    reader = load_reader(checkpoint, decode_select=mode, top_k=top_k)
+    module = reader.model.model.layers[1].self_attn
+    ids = torch.tensor([[11, reader.gist_ids[0]] * 4 + [23]])
+    # 每组两个查询头依次最偏好块 0、1，组内分数之和在块 1 达到最大。
+    q = torch.zeros(1, 4, 1, 8)
+    q[0, ::2, 0, 0] = 1
+    q[0, 1::2, 0, 1] = 1
+    k = torch.zeros(1, 2, 9, 8)
+    k[:, :, 1, 0] = 2
+    k[:, :, 3, 1] = 3
+    mask = torch.full((1, 1, 1, 9), -torch.inf)
+    mask[..., -1] = 0
+    with reader._runtime(), AttentionRows() as calls:
+        eager_attention_forward_decoding(
+            module, q, k, k, mask, module.scaling, tmp_ids=ids, causal_mask=torch.zeros_like(mask),
+        )
+    row, = calls.rows
+    for head in row:
+        assert [i for i in range(0, 8, 2) if head[i]] == expected
+
+
+@pytest.mark.parametrize(("chunks", "meta"), [([8], 0), ([4, 4], 1)])
+def test_sparse_dispatcher_dense_prefill_on_cpu(checkpoint, chunks, meta):
+    # 优化版 prefill 的 dense 分支只依赖 PyTorch。生成首个 token 无需运行 CUDA decode。
+    reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta)
+    text = "Notes from Berlin. " * 6
+    sample = QuestionInput("q", text + " Where?", 1)
+    reader.runtime["attn_impl"] = "sparse"
+    doc, = reader.prepare_contexts([(text, [sample])])
+    actual = []
+    reader.answer_batch([doc.state], doc.questions, lambda q, a: actual.append(a))
+    reader.runtime["attn_impl"] = "ref"
+    tokens, _ = full_prefill(reader, doc.state.ids, doc.questions[0])
+    assert actual[0]["generated_token_ids"] == tokens
+    assert _DecodeKernelStepCache.input_ids_ref is None

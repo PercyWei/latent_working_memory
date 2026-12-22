@@ -1,6 +1,6 @@
 # 论文复现
 
-最后修订时间：20261221 20:28:16 Asia/Shanghai
+最后修订时间：20261222 22:40:33 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
@@ -14,6 +14,9 @@
 | GMSA | [gmsa](gmsa/README.md) | 两阶段自编码与指令微调、官方及自训权重的五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
 | COCOM | [cocom](cocom/README.md) | Qwen3 共享 LoRA 分窗压缩、两阶段训练、公开及自训权重的五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
 | PISCO | [pisco](pisco/README.md) | Qwen3-0.6B 分窗压缩与 Qwen3-4B-Instruct-2507 读出，两阶段训练、五个公共 QA 评估和 v3.3 诊断 exp1、exp1p、exp2、exp3、exp7、exp7p |
+| SeDeM | [sedem](sedem/README.md) | 两阶段压缩与问答训练、选择器训练，支持 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans、LongBench-QA、BABILong 和 LongBench Pro 评估 |
+| Activation Beacon | [activation_beacon](activation_beacon/README.md) | 官方 Qwen2-7B Instruct 和 Pretrain 权重的流式 KV 压缩，支持 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans、LongBench-QA、BABILong 和 LongBench Pro 评估 |
+| SSA | [ssa](ssa/README.md) | 官方 Qwen2-7B-Instruct 权重的单层与两层 gist 稀疏注意力，支持 LoCoMo、LongMemEval、QASPER、MuSiQue-Ans、LongBench-QA、BABILong 和 LongBench Pro 评估 |
 | C-DIC | [cdic](cdic/README.md) | 多轮记忆、MSC 训练与评估 |
 | LaCT | [lact](lact/README.md) | 760M 模型的 RULER、LoCoMo 和 LongMemEval 评估 |
 | E²-TTT | [e2_ttt](e2_ttt/README.md) | 1.3B 模型的 RULER、SQuAD completion、SWDE、LoCoMo 和 LongMemEval 评估 |
@@ -27,7 +30,7 @@
 | [评估数据准备](20261108_ttt_data_preparation.md) | 三种 TTT 方法的数据规模、下载和构造命令 |
 | [评估环境](20261109_environment_setup.md) | 三种 TTT 方法的依赖版本、环境安装及安装记录 |
 | [复现状态](20261110_ttt_reproduction_status.md) | 正式评估进度、小样本验证结论、数值差异、资源测量及历史 B1 耗时外推 |
-| [setup_eval_env.sh](setup_eval_env.sh) | 安装 ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、LaCT、E²-TTT 或 In-Place TTT 的独立评估环境 |
+| [setup_eval_env.sh](setup_eval_env.sh) | 安装 ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、SeDeM、Activation Beacon、SSA、LaCT、E²-TTT 或 In-Place TTT 的独立评估环境 |
 | [evaluation_runtime.py](evaluation_runtime.py) | 三方法共用的进程清理、时间、严格 JSON、基础 Git 来源、worker 进度快照与统一展示 |
 | [reporting/](reporting/comparison.py) | 三方法共用的论文对比图表与 HTML 渲染 |
 
@@ -49,6 +52,9 @@
 | `gmsa` | 3.11 | `~/envs/gmsa` |
 | `cocom` | 3.11 | `~/envs/cocom` |
 | `pisco` | 3.11 | `~/envs/pisco` |
+| `sedem` | 3.11 | `~/envs/sedem` |
+| `activation_beacon` | 3.11 | `~/envs/activation_beacon` |
+| `ssa` | 3.11 | `~/envs/ssa` |
 | `lact` | 3.11 | `~/envs/lact` |
 | `in_place_ttt` | 3.11 | `~/envs/in_place_ttt` |
 | `e2_ttt` | 3.12 | `~/envs/e2_ttt` |
@@ -69,13 +75,13 @@ source /data/envs/icae-v2/bin/activate
 
 ## 软上下文压缩的 LoCoMo 评估
 
-[ICAE](icae/README.md)、[AutoCompressors](autocompressors/README.md)、[SDCC](sdcc/README.md)、[LCLM](lclm/README.md)、[LatentPress](latentpress/README.md)、[GMSA](gmsa/README.md)、[COCOM](cocom/README.md) 和 [PISCO](pisco/README.md) 共用[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。各方法的 README 提供源码、权重、独立环境和评估命令。用以下命令准备数据。
+[ICAE](icae/README.md)、[AutoCompressors](autocompressors/README.md)、[SDCC](sdcc/README.md)、[LCLM](lclm/README.md)、[LatentPress](latentpress/README.md)、[GMSA](gmsa/README.md)、[COCOM](cocom/README.md)、[PISCO](pisco/README.md)、[SeDeM](sedem/README.md)、[Activation Beacon](activation_beacon/README.md) 和 [SSA](ssa/README.md) 共用[公共 LoCoMo 框架](../benchmarks/locomo/README.md)。各方法的 README 提供源码、权重、独立环境和评估命令。用以下命令准备数据。
 
 ```bash
 bash benchmarks/scripts/download_benchmarks.sh --benchmark locomo
 ```
 
-每段对话按时间顺序准备一次共享前缀，再独立回答所属问题；QA 系统提示和问题留在读出端。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `full_context_locomo`、LatentPress 的 `cr8_w512_locomo`、GMSA 的 `cr16_w0_locomo`、COCOM 的 `cr4_w128_locomo` 和 PISCO 的 `cr16_w128_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
+每段对话按时间顺序准备一次共享前缀，再独立回答所属问题。Activation Beacon 和 SSA 将系统提示写入共享前缀，各题的问题文本只进入自己的生成分支。通过 `CUDA_VISIBLE_DEVICES` 分配 GPU，`--batch-size-per-gpu` 设置每卡批量。结果按 `<output-root>/eval/<checkpoint_name>/<output-id>/` 保存，默认 ID 为 `<压缩设置>_locomo`，例如 ICAE 的 `mem128_cr4_locomo`、AutoCompressors 的 `seg2048_locomo`、SDCC 的 `scale0_locomo`、LCLM 的 `cr8_locomo` 和 `full_context_locomo`、LatentPress 的 `cr8_w512_locomo`、GMSA 的 `cr16_w0_locomo`、COCOM 的 `cr4_w128_locomo`、PISCO 的 `cr16_w128_locomo`、SeDeM 的 `k8_m32_c4_locomo`、Activation Beacon 的 `cr4_w2048_locomo` 和 SSA 的 `chunk8_head_locomo`。显式指定 `--output-id` 时以该值作为完整目录名。用相同命令加 `--resume` 可续评，自定义 ID 须沿用原值。
 
 | 产物 | 内容 |
 |---|---|
@@ -99,21 +105,27 @@ COCOM 使用同一套 LoRA 压缩和解码，压缩倍率由 checkpoint 固定�
 
 PISCO 用独立的压缩器对正文分窗编码，通过两层 MLP 将记忆槽映射到解码器。窗长须至少为 checkpoint 的压缩倍率。每窗槽数为 `L // compr_rate + 1`，其中 `L` 是该窗的正文 token 数。默认 128 个 token 在 16× 设置下对应 9 个槽。[训练与评估参数](pisco/README.md#公共评估)
 
+SeDeM 默认连续切分 128 个 token 为一块，每块压缩为 32 个记忆槽。同一正文的各题共享记忆，按题选择得分最高的 K 块或读出全部块。读出时按所选块的实际 token 数展开，超出模型窗口的题目单独跳过。
+
+Activation Beacon 默认按 4× 压缩，窗口和步长取自 checkpoint。同一对话的所有问题共享预填充后的 KV 缓存快照，保留位置数包括 beacon、未压缩的尾部和注意力汇聚位置（sink）。
+
+SSA 在同一文档的各题间共享原文和 gist 的 KV 缓存，默认按查询头选择原文块，在同一 KV 头内取并集。评估分别统计缓存保留和解码访问的位置数。
+
 ## LongMemEval-S 与 Oracle
 
-已接入 LoCoMo 的复现方法，均可通过各自的 `scripts/eval_longmemeval.sh` 评估 S 或 Oracle。先用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longmemeval` 准备数据，并配置裁判 API。脚本生成全部回答后自动评分。ICAE、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 在 checkpoint 下使用默认目录名 `<压缩设置>_longmemeval_s_cleaned` 或 `<压缩设置>_longmemeval_oracle`，可用 `--output-id` 指定完整目录名；用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。三个 TTT 方法续评时须指定原 `--output-id`。各方法 README 给出对应的 checkpoint、评估命令和结果看板入口。[LongMemEval 公共评估协议](../benchmarks/longmemeval/README.md#评估约定)
+已接入 LoCoMo 的复现方法，均可通过各自的 `scripts/eval_longmemeval.sh` 评估 S 或 Oracle。先用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longmemeval` 准备数据，并配置裁判 API。脚本生成全部回答后自动评分。ICAE、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、SeDeM、Activation Beacon 和 SSA 在 checkpoint 下使用默认目录名 `<压缩设置>_longmemeval_s_cleaned` 或 `<压缩设置>_longmemeval_oracle`，可用 `--output-id` 指定完整目录名；用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。三个 TTT 方法续评时须指定原 `--output-id`。各方法 README 给出对应的 checkpoint、评估命令和结果看板入口。[LongMemEval 公共评估协议](../benchmarks/longmemeval/README.md#评估约定)
 
 ## QASPER
 
-ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 通过各自的 `scripts/eval_qasper.sh` 评估 QASPER test，可与 Full-context 比较。预测和 Answer F1 默认保存到 `<output-root>/eval/<checkpoint_name>/<压缩设置>_qasper_test/`；`--output-id` 可替换最后一级目录名。用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。[评估入口](../benchmarks/README.md#公共-qasper-评估) · [QASPER 公共评估协议](../benchmarks/qasper/README.md#评估约定)
+ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、SeDeM、Activation Beacon 和 SSA 通过各自的 `scripts/eval_qasper.sh` 评估 QASPER test，可与 Full-context 比较。预测和 Answer F1 默认保存到 `<output-root>/eval/<checkpoint_name>/<压缩设置>_qasper_test/`；`--output-id` 可替换最后一级目录名。用相同命令加 `--resume` 续评，自定义 ID 须沿用原值。[评估入口](../benchmarks/README.md#公共-qasper-评估) · [QASPER 公共评估协议](../benchmarks/qasper/README.md#评估约定)
 
 ## MuSiQue-Ans
 
-八种压缩方法通过各自的 `scripts/eval_musique.sh` 评估完整 dev，按总体和跳数汇总 Answer F1、EM。结果默认写入 `<output-root>/eval/<checkpoint_name>/<压缩设置>_musique_dev/`。用 `--output-id` 可指定末级目录，用相同命令加 `--resume` 可续评。[评估入口](../benchmarks/README.md#公共-musique-评估) · [MuSiQue 评估协议](../benchmarks/musique/README.md#评估约定) · [公共看板](../benchmarks/musique/README.md#跨运行比较)
+上述方法通过各自的 `scripts/eval_musique.sh` 评估完整 dev，按总体和跳数汇总 Answer F1、EM。结果默认写入 `<output-root>/eval/<checkpoint_name>/<压缩设置>_musique_dev/`。用 `--output-id` 可指定末级目录，用相同命令加 `--resume` 可续评。[评估入口](../benchmarks/README.md#公共-musique-评估) · [MuSiQue 评估协议](../benchmarks/musique/README.md#评估约定) · [公共看板](../benchmarks/musique/README.md#跨运行比较)
 
 ## LongBench-QA
 
-八种压缩方法通过各自的 `scripts/eval_longbench_qa.sh` 评估六个英文 QA 子集的 test 数据。用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longbench_qa` 准备数据。默认按子集使用官方生成预算，`--subsets` 可选取部分子集，`--max-new-tokens` 可统一指定上限。总体 Answer F1 与 Judge Accuracy 均按子集等权平均，`--no-llm-as-judge` 仅计算 F1。
+上述方法通过各自的 `scripts/eval_longbench_qa.sh` 评估六个英文 QA 子集的 test 数据。用 `bash benchmarks/scripts/download_benchmarks.sh --benchmark longbench_qa` 准备数据。默认按子集使用官方生成预算，`--subsets` 可选取部分子集，`--max-new-tokens` 可统一指定上限。总体 Answer F1 与 Judge Accuracy 均按子集等权平均，`--no-llm-as-judge` 仅计算 F1。
 
 默认结果目录为 `<output-root>/eval/<checkpoint_name>/<压缩设置>_longbench_qa/`。不同子集组合用 `--output-id` 区分，原命令追加 `--resume` 可续评。[数据与评估协议](../benchmarks/longbench_qa/README.md)
 
