@@ -93,6 +93,8 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         if continuous:
             metrics["quality"] = quality
             metrics["r0_quality"] = quality[0]
+            if cfg.stage == "stage_b":
+                metrics["qa_expanded_tokens"] = sum(len(sample["chunks"][j].token_ids) for j in expanded)
     if not halts:
         return answer
 

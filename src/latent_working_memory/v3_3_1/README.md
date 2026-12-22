@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261222 11:27:00 Asia/Shanghai
+最后修订时间：20261222 17:07:14 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -79,6 +79,20 @@ Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B-Explicit 的 `mod
 | `stage_c` | 联合训练写入与读取。主 QA 按样本选择教师或自主展开，支持覆盖停机和在线收益停机。Dense 的硬展开组按实际选择作答，软门控组在候选池上作答时使用从 1.0 退火至 0.4 的门控温度。 |
 
 `training.objective` 中的 `qa_ratio`、`zero_expand_ratio`、`instruct_ratio` 调节三个阅读任务的微批比例，覆盖停机配置分别为 0.60、0.25、0.15，在线收益配置分别为 0.75、0.10、0.15。覆盖停机 Stage C 的 `training.objective.attribution_control` 可取 `full`、`c1_frozen_comp`、`c2_no_route_grad`、`c3_single_step_q`、`c4_route_only`、`c4_soft_gate_only`、`no_route_kl`、`dense`、`dense_hard`。`model.lora.encoder.dropout` 默认为 0，启用时 GradCache 保存并重放写入端的逐块随机状态。
+
+### DAT 干扰增强训练
+
+[DAT](../../../notes/v3-3/memory_coupled_latent_loop/20261222_dat_training_plan.md) 仅改变 Stage A 主 QA 的额外展开块。先按原流程排段、分块和映射真值证据，再从同题非标注块中无放回抽样。保留全部真值块，每题只按文档顺序原位展开一次，仍用含 EOS 的答案 NLL 训练。
+
+| `training.objective.dat_strategy` | 额外块数量 | 额外块来源 |
+| --- | --- | --- |
+| `baseline`（默认） | 0–2，受可选块数限制 | 均匀随机 |
+| `random` | 四档抽取 | 均匀随机 |
+| `mixed` | 与 `random` 逐题相同 | 有额外块时，每题以相等概率选均匀随机或 BM25 |
+
+设总块数为 `N`，真值块数为 `G`。额外块上限为 `K = max(0, min(N, 4 × min(3, ceil(0.2N))) − G)`。将 0、1–2、3–5、6–K 四档裁剪到 `[0, K]`，按 2∶2∶1∶1 的相对权重抽取非空档，再在档内均匀抽取整数 `k`。BM25 仅用原问题检索本题非标注块，随机打破同分，从前 `2k` 个正命中中随机取 `k` 块。命中不足时全部保留，从其余候选均匀补齐。
+
+两组从各自的 Stage A 终点进入相同的连续收益 Stage B。[运行指南](scripts/README.md#dat-配对训练)给出两阶段命令。Stage A 和连续收益 Stage B 的 `train/qa_expanded_tokens` 记录每步主 QA 在最终作答时平均展开的原文 token 数，包含真值和额外块，不计包裹标记。
 
 ### Stage B / C 方案选择
 

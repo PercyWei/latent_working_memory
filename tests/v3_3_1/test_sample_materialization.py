@@ -9,7 +9,8 @@ import pytest
 
 from latent_working_memory.v3_3_1 import (
     STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig,
-    OnlineStageCObjectiveConfig, TrainingConfig, TrainingDataConfig, TrainingLoopConfig,
+    OnlineStageCObjectiveConfig, StageAObjectiveConfig, TrainingConfig, TrainingDataConfig,
+    TrainingLoopConfig,
 )
 from latent_working_memory.v3_3_1.chunking import Chunk, chunk_text
 from latent_working_memory.v3_3_1.config import MULTIHOP_SOURCES, QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
@@ -33,6 +34,9 @@ class ByteTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert not add_special_tokens
         return list(text.encode())
+
+    def decode(self, ids):
+        return bytes(ids).decode()
 
     def __call__(self, texts, add_special_tokens=False):
         self.batches.append(texts)
@@ -333,13 +337,18 @@ def test_interleaved_lm_requires_both_prefix_and_continuation():
         interleaved_lm_sample([Chunk((0,))], random.Random(0))
 
 
-@pytest.mark.parametrize("stage", STAGES)
-def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monkeypatch):
-    def pool(name, rows):
+@pytest.fixture
+def pool(tmp_path):
+    def write_pool(name, rows):
         path = tmp_path / f"{name}.jsonl"
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return str(path)
 
+    return write_pool
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_cursor_rank_materialization_matches_global_cursor(pool, stage, monkeypatch):
     evidence = [{"title": "map", "text": "bridge"}, {"title": "river", "text": "Nile"}]
     large = {"title": "evidence", "text": "x" * 48}
     noise = [{"title": "elsewhere", "text": "a detail"}]
@@ -403,6 +412,88 @@ def test_cursor_rank_materialization_matches_global_cursor(tmp_path, stage, monk
     finally:
         for cursor in (global_cursor, *workers):
             cursor.close()
+
+
+@pytest.mark.parametrize(("n", "gold", "limit"), [
+    (5, 5, 0), (5, 3, 1), (6, 2, 4), (10, 3, 5), (11, 2, 9), (64, 2, 10), (64, 13, 0),
+])
+def test_dat_clips_tiers_and_renormalizes(n, gold, limit):
+    rng = random.Random(42)
+    counts = [sampling._dat_extra_count(n, gold, rng) for _ in range(6000)]
+    assert set(counts) == set(range(limit + 1))
+    groups = [(0, 0, 2), (1, 2, 2), (3, 5, 1), (6, limit, 1)]
+    total = sum(weight for low, _, weight in groups if low <= limit)
+    for low, high, weight in groups:
+        for k in range(low, min(high, limit) + 1):
+            expected = weight / total / (min(high, limit) - low + 1)
+            assert counts.count(k) / len(counts) == pytest.approx(expected, abs=0.02)
+
+
+def test_dat_mixed_samples_top_hits_and_fills_shortfalls():
+    texts = ["river", "river river", "river river", "river river", "river river",
+             "river mouth", "bridge", "plain", "hill", "town", "port", "lake"]
+    sample = {"chunks": [Chunk(tuple(text.encode())) for text in texts], "evidence": [0]}
+    # 这些种子均抽到 k=2 的 BM25 分支。重复的原文块作为独立候选。
+    for seed in (4, 8, 15, 28, 46, 75):
+        hits = sampling._stage_a_extras(sample, "river", ByteTokenizer(), "mixed", seed)
+        assert len(set(hits)) == 2 and set(hits) <= {1, 2, 3, 4}
+        partial = sampling._stage_a_extras(sample, "bridge", ByteTokenizer(), "mixed", seed)
+        assert len(set(partial)) == 2 and 6 in partial and 0 not in partial
+        missing = sampling._stage_a_extras(sample, "desert", ByteTokenizer(), "mixed", seed)
+        assert len(set(missing)) == 2 and 0 not in missing
+
+
+def test_stage_a_dat_paired_sampling_and_rank_resume(pool):
+    paragraphs = [
+        {"title": f"{i:02}", "text": ("river " if i % 3 else "field ") * 4 + "."}
+        for i in range(24)
+    ]
+    data = TrainingDataConfig.for_stage(
+        "stage_a", length_curriculum=(192, 512, 1024),
+        lm_path=pool("lm", [{"split": "train", "paragraphs": ["First item. Second item." * 4]}]),
+        qa_path=pool("qa", [
+            qa_row(paragraphs, [1, 2], question="Which river?"),
+            qa_row(paragraphs, [0, 3], question="Which field?"),
+        ]),
+        instruct_path=pool("instruct", [{"split": "train", "question": "Say A.", "answer": "A"}]),
+    )
+    model = ModelConfig.for_stage("stage_a", encoding=EncodingConfig(max_chunk_tokens=32))
+    loop = TrainingLoopConfig(total_steps=3, gradient_accumulation_steps=32)
+
+    def cursor(strategy):
+        training = TrainingConfig.for_stage(
+            "stage_a", data=data, loop=loop, objective=StageAObjectiveConfig(dat_strategy=strategy),
+        )
+        cfg = ExperimentConfig(stage="stage_a", model=model, training=training)
+        return MixedSampleCursor(cfg, ByteTokenizer())
+
+    cursors = [cursor(s) for s in ("baseline", "random", "mixed", "mixed")]
+    baseline, uniform, mixed, worker = cursors
+    counts, changed = set(), False
+    try:
+        for rank in (0, 1, 0):
+            worker.load_state_dict(mixed.state_dict())
+            batches = mixed.next_step(2)
+            assert worker.next_step(2, rank) == [
+                [sample if i == rank else None for i, sample in enumerate(batch)] for batch in batches
+            ]
+            for batch in zip(baseline.next_step(2), uniform.next_step(2), batches, strict=True):
+                for base, rand, mix in zip(*batch, strict=True):
+                    if base["kind"] == "qa_collab":
+                        gold = set(base["evidence"])
+                        original = set(base.pop("expanded"))
+                        assert gold <= original and len(original - gold) <= 2
+                        a, b = rand.pop("expanded"), mix.pop("expanded")
+                        assert len(a) == len(set(a)) == len(b) == len(set(b))
+                        assert gold.issubset(a) and gold.issubset(b)
+                        counts.add(len(a) - len(gold))
+                        changed |= set(a) != set(b)
+                    assert base == rand == mix
+            assert all(c.state_dict() == baseline.state_dict() for c in (uniform, mixed, worker))
+        assert 0 in counts and max(counts) >= 6 and changed
+    finally:
+        for c in cursors:
+            c.close()
 
 
 def test_continuous_gain_rank_order_and_roll_in(tmp_path):

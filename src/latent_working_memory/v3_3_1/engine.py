@@ -172,6 +172,8 @@ class TrainingEngine(BaseEngine):
                 keys += ("r0_quality", "covered_stop_rate")
         elif stage == "stage_c":
             keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
+        if stage == "stage_a" or (stage == "stage_b" and training.continuous_gain):
+            keys += ("qa_expanded_tokens",)
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         trajectories = []
         _, self_probability = schedule.stage_b_schedule(self.config, self.completed_steps)
@@ -195,6 +197,9 @@ class TrainingEngine(BaseEngine):
                 ))
             if stage == "stage0":
                 components[f"{sample['kind']}_loss"] = components["loss"]
+            elif stage == "stage_a" and sample["kind"] == "qa_collab":
+                expanded = sample.get("expanded", sample["evidence"])
+                components["qa_expanded_tokens"] = sum(len(sample["chunks"][j].token_ids) for j in expanded)
             for index, key in enumerate(keys):
                 if key in components:
                     totals[index, 0] += weight * components[key]
@@ -206,7 +211,7 @@ class TrainingEngine(BaseEngine):
         # 在线收益与 Stage C 的分项只在产生该项的样本上取均值，反传仍按全局样本数归一化。
         per_component = stage in {"stage0", "stage_c"} or training.online_gain
         metrics = {
-            key: total / (count if per_component else self._normalizer)
+            key: total / (count if per_component or key == "qa_expanded_tokens" else self._normalizer)
             for key, (total, count) in zip(keys, values, strict=True)
             if count
         }

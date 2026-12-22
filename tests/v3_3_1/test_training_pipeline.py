@@ -48,7 +48,7 @@ from latent_working_memory.v3_3_1.training.balancing import sample_work
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.pools import SamplePool
 from latent_working_memory.v3_3_1.training.dev import validate
-from latent_working_memory.v3_3_1.training.run import _c1_config
+from latent_working_memory.v3_3_1.training.run import _c1_config, _dat_config
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
 from latent_working_memory.v3_3_1.training.train import train
@@ -110,6 +110,44 @@ def local_model(tmp_path):
         compute=ComputeConfig(dtype="float32", attention_implementation="sdpa"),
     )
     return config, tokenizer, teacher
+
+
+@pytest.mark.parametrize("strategy", ["random", "mixed"])
+def test_dat_reuses_baseline_plans_and_pairs_checkpoints(tmp_path, strategy):
+    base = Path("configs/v3_3_1")
+    a = load_config(base / "stage_a/cr8_mean-pool_r64_bs64_s1500.json")
+    b = load_config(base / "stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json")
+    plan = tmp_path / "plan/config.json"
+    plan.parent.mkdir()
+    save_config(a, plan)
+    with pytest.raises(ValueError, match="DAT Stage A"):
+        _dat_config(None, tmp_path, 4)
+    with pytest.raises(ValueError, match="global batch 64"):
+        _dat_config(strategy, None, 4)
+    with pytest.raises(ValueError, match="dat_strategy"):
+        replace(a.training.objective, dat_strategy="adaptive")
+
+    dat_a, tag_a = _dat_config(strategy, None, 2)
+    save_config(dat_a, plan)
+    with pytest.raises(ValueError, match="global batch 64"):
+        _dat_config(None, tmp_path, 2)
+    dat_b, tag_b = _dat_config(None, tmp_path, 4)
+    assert tag_a == tag_b == strategy
+    expected_a, expected_b = map(config_to_dict, (a, b))
+    expected_a["compute"]["max_cached_expanded"] = 8
+    expected_a["training"]["run"]["init_checkpoint"] = (
+        "artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1250_stage0_20261207"
+        "/train/checkpoints/global_step_1250/state.pt"
+    )
+    expected_a["training"]["objective"]["dat_strategy"] = strategy
+    expected_b["compute"]["encode_batch_size"] = 80
+    expected_b["training"]["run"]["init_checkpoint"] = str(
+        tmp_path / "train/checkpoints/global_step_1500/state.pt"
+    )
+    for config, expected in ((dat_a, expected_a), (dat_b, expected_b)):
+        expected["training"]["swanlab"]["tags"].append(f"control:dat-{strategy}")
+        assert config_to_dict(config) == expected
+        assert config_from_dict(expected) == config
 
 
 def test_c1_reuses_continuous_dense_hard_plan(tmp_path):

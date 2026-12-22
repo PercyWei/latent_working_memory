@@ -23,6 +23,7 @@ from latent_working_memory.v3_3_1 import (
     MemoryCoupledLatentLoopModel,
     ModelConfig,
     ModelLoraConfig,
+    StageAObjectiveConfig,
     StageCObjectiveConfig,
     TrainingConfig,
     TrainingEngine,
@@ -758,6 +759,8 @@ def test_online_qa_and_auxiliary_loss_weights(template, variant):
     expected = (expected + obj.route_weight * metrics["route_loss"]
                 + obj.halt_weight * metrics["halt_loss"])
     assert torch.equal(loss, expected)
+    if stage == "stage_b" and variant == "continuous-gain":
+        assert metrics["qa_expanded_tokens"] == sum(len(sample["chunks"][i].token_ids) for i in sample["evidence"])
 
     for kind in ("general_instruct", "zero_expand_reg"):
         aux = dict(sample, kind=kind)
@@ -874,6 +877,23 @@ def test_stage0_rank_load_balancing(monkeypatch):
         assert max(loads) < max(baseline_loads)
         assert count == single_count
         assert torch.equal(sum(partial_grads), single_grad)
+
+
+def test_dat_full_view_exceeds_cache_without_changing_update():
+    sample = tiny_sample(16) | {"expanded": list(range(12))}
+    results = []
+    for strategy, capacity in (("baseline", 12), ("random", 8), ("mixed", 8)):
+        model = tiny_model(
+            "stage_a", objective=StageAObjectiveConfig(dat_strategy=strategy),
+            compute=ComputeConfig(dtype="float32", attention_implementation="sdpa",
+                                  max_cached_expanded=capacity, gradient_checkpointing=True),
+        )
+        engine = TrainingEngine(model)
+        metrics = engine.step([sample, dict(sample, kind="zero_expand_reg")])
+        assert metrics["qa_expanded_tokens"] == 12 * 5
+        results.append((metrics, model.trainable_state_dict()))
+    for actual in results[1:]:
+        torch.testing.assert_close(actual, results[0], atol=0, rtol=0)
 
 
 def test_engine_step_and_stage_checkpoints(tmp_path):

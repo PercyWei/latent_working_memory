@@ -73,7 +73,8 @@
     "objective": {
       "qa_ratio": 0.6,
       "zero_expand_ratio": 0.25,
-      "instruct_ratio": 0.15
+      "instruct_ratio": 0.15,
+      "dat_strategy": "baseline"
     },
     "loop": {
       "total_steps": 1500,

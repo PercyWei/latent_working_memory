@@ -1,4 +1,4 @@
-"""使用 Okapi BM25 检索高相关干扰段并过滤答案泄漏。"""
+"""用 Okapi BM25 检索同题原文块或构造语料中的干扰段。"""
 
 from collections import Counter, defaultdict
 import heapq
@@ -15,24 +15,17 @@ _STOPWORDS = {
 }
 
 
-class BM25:
-    def __init__(self, passages, k1=1.5, b=0.75, filter_title_answers=False):
-        self.passages = []
-        self.texts = []
-        self.titles = []
+class BM25Text:
+    """按输入顺序为每段文本建索引，排名仅返回命中查询词的下标。"""
+
+    def __init__(self, texts, k1=1.5, b=0.75):
+        self._index(map(normalized, texts), k1, b)
+
+    def _index(self, normalized_texts, k1, b):
         self.postings = defaultdict(list)
-        lengths, seen = [], set()
-        for paragraph in passages:
-            title = normalized(paragraph["title"])
-            if title in seen or not paragraph["text"].strip():
-                continue
-            seen.add(title)
-            idx = len(self.passages)
-            body = normalized(paragraph["text"])
-            terms = f"{title} {body}".split()
-            self.titles.append(title)
-            self.passages.append(paragraph)
-            self.texts.append(f" {title} {body} " if filter_title_answers else f" {body} ")
+        lengths = []
+        for idx, text in enumerate(normalized_texts):
+            terms = text.split()
             lengths.append(len(terms))
             for word, frequency in Counter(terms).items():
                 self.postings[word].append((idx, frequency))
@@ -46,7 +39,7 @@ class BM25:
             for word in sorted(set(normalized(query).split()))
             if word in self.postings
         }
-        n = len(self.passages)
+        n = len(self.norms)
         filtered = [
             posting for word, posting in postings.items()
             if word not in _STOPWORDS and (n < 1000 or len(posting) <= 0.5 * n)
@@ -59,6 +52,29 @@ class BM25:
         if limit is not None and limit < len(scores):
             return heapq.nsmallest(limit, scores, key=lambda i: (-scores[i], i))
         return sorted(scores, key=lambda i: (-scores[i], i))
+
+
+class BM25(BM25Text):
+    """构造干扰段时按标题去重，保留原始段落与答案过滤文本。"""
+
+    def __init__(self, passages, k1=1.5, b=0.75, filter_title_answers=False):
+        self.passages = []
+        self.texts = []
+        self.titles = []
+        self._index(self._normalized_passages(passages, filter_title_answers), k1, b)
+
+    def _normalized_passages(self, passages, filter_title_answers):
+        seen = set()
+        for paragraph in passages:
+            title = normalized(paragraph["title"])
+            if title in seen or not paragraph["text"].strip():
+                continue
+            seen.add(title)
+            body = normalized(paragraph["text"])
+            self.titles.append(title)
+            self.passages.append(paragraph)
+            self.texts.append(f" {title} {body} " if filter_title_answers else f" {body} ")
+            yield f"{title} {body}"
 
     def negative_filter(self, excluded_titles, answers):
         titles = {normalized(title) for title in excluded_titles}

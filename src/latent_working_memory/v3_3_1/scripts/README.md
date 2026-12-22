@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261222 11:27:00 Asia/Shanghai
+最后修订时间：20261222 17:07:14 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -355,6 +355,34 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
   --config configs/v3_3_1/stage_a/cr8_gist_r64_s4000.json --run-id <run_stagea> \
   --init-checkpoint artifacts/v3-3-1/<run_stage0>/train/checkpoints/global_step_1000/state.pt
 ```
+
+#### DAT 配对训练
+
+[DAT-Random 和 DAT-Mixed](../README.md#dat-干扰增强训练) 共用 CR8 mean-pool Stage 0 第 1,250 步。入口读取 [Stage A 模板](../../../../configs/v3_3_1/stage_a/cr8_mean-pool_r64_bs64_s1500.json)和[连续收益 Stage B 模板](../../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json)，按 Baseline 实际运行值设置 A 的 `max_cached_expanded=8` 和 B 的 `encode_batch_size=80`。A 用两卡、B 用四卡，入口校验全局 batch 为 64。
+
+先分别训练两组 Stage A。保留 `series` 的值，供后续 Stage B 定位运行目录。
+
+```bash
+train=src/latent_working_memory/v3_3_1/scripts/train.sh
+series="mean-pool_cr8-r64-bs64_dat_$(TZ=Asia/Shanghai date +%Y%m%d)"
+for strategy in random mixed; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$train" --dat-stage-a "$strategy" \
+    --run-id "${series}_stage-a_${strategy}" --swanlab-group "$series" --swanlab-tag study:dat
+done
+```
+
+在固定干扰验证题上比较两组后，用 `--dat-stage-b-from` 指向各自的 Stage A 运行目录。入口从 `plan/config.json` 读取策略，固定加载第 1,500 步的 `state.pt`，沿用原连续收益训练 1,600 步。下例的 `gpus` 填写已分配的四张物理卡。
+
+```bash
+gpus=1,3,5,7
+for strategy in random mixed; do
+  CUDA_VISIBLE_DEVICES="$gpus" LWM_ALLOWED_PHYSICAL_GPUS="$gpus" bash "$train" \
+    --dat-stage-b-from "artifacts/v3-3-1/${series}_stage-a_${strategy}" \
+    --run-id "${series}_stage-b_${strategy}" --swanlab-group "$series" --swanlab-tag study:dat
+done
+```
+
+两阶段自动记录 `control:dat-random` 或 `control:dat-mixed`。续训沿用原计划，只传 `--resume --checkpoint <state.pt>`。
 
 ### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 

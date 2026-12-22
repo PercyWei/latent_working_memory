@@ -499,9 +499,11 @@ class StageAObjectiveConfig:
     qa_ratio: float = 0.60
     zero_expand_ratio: float = 0.25
     instruct_ratio: float = 0.15
+    dat_strategy: str = "baseline"
 
     def __post_init__(self):
         _validate_mix(self)
+        _choice("dat_strategy", self.dat_strategy, ("baseline", "random", "mixed"))
 
 
 @dataclass(frozen=True)

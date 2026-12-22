@@ -23,6 +23,41 @@ def _now():
     return datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
+def _dat_config(strategy, stage_a_dir, world_size):
+    """复用 CR8 mean-pool 模板，计算参数取 Baseline 实际运行值。"""
+    configs = Path("configs/v3_3_1")
+    if stage_a_dir is None:
+        config = load_config(configs / "stage_a/cr8_mean-pool_r64_bs64_s1500.json")
+        training = config.training
+        checkpoint = (
+            Path(training.run.output_root) / "mean-pool_cr8-r64-bs64-s1250_stage0_20261207"
+            / "train/checkpoints/global_step_1250/state.pt"
+        )
+        compute = replace(config.compute, max_cached_expanded=8)
+        training = replace(training, objective=replace(training.objective, dat_strategy=strategy))
+    else:
+        stage_a_dir = stage_a_dir.expanduser()
+        source = load_config(stage_a_dir / "plan/config.json")
+        if (
+            source.stage != "stage_a" or source.training.objective.dat_strategy == "baseline"
+            or source.training.loop.total_steps != 1500
+        ):
+            raise ValueError("--dat-stage-b-from requires a 1500-step DAT Stage A run")
+        strategy = source.training.objective.dat_strategy
+        checkpoint = stage_a_dir / "train/checkpoints/global_step_1500/state.pt"
+        config = load_config(configs / "stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json")
+        compute = replace(config.compute, encode_batch_size=80)
+        training = config.training
+
+    loop = training.loop
+    batch = world_size * loop.micro_batch_size * loop.gradient_accumulation_steps
+    if batch != 64:
+        raise ValueError(f"DAT {config.stage} requires global batch 64, got {batch}")
+    run = replace(training.run, init_checkpoint=str(checkpoint))
+    swanlab = replace(training.swanlab, tags=(*training.swanlab.tags, f"control:dat-{strategy}"))
+    return replace(config, compute=compute, training=replace(training, run=run, swanlab=swanlab)), strategy
+
+
 def _c1_config(source, world_size):
     """复用连续收益 Dense Hard 的计划和 B 起点，卡数取自实际 torchrun 命令。"""
     config = load_config(source / "plan/config.json")
@@ -56,8 +91,17 @@ def _c1_config(source, world_size):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path)
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--config", type=Path)
+    source.add_argument(
+        "--dat-stage-a", choices=("random", "mixed"),
+        help="从共用的 Stage 0 第 1250 步启动双卡 DAT Stage A",
+    )
+    source.add_argument(
+        "--dat-stage-b-from", type=Path, metavar="RUN_DIR",
+        help="从指定 DAT Stage A 运行的第 1500 步启动四卡连续收益 Stage B",
+    )
+    source.add_argument(
         "--c1-from", type=Path, metavar="RUN_DIR",
         help="沿用连续收益 Stage C Dense Hard 的训练计划和 Stage B 起点，冻结 M1–M3",
     )
@@ -71,16 +115,14 @@ def main(argv=None):
     )
     parser.add_argument("--swanlab-group")
     parser.add_argument("--swanlab-tag", action="append", default=[])
-    parser.add_argument("--resume", action="store_true")
+    source.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint")
     add_execution_args(parser)
     args = parser.parse_args(argv)
     if args.resume != bool(args.checkpoint):
         parser.error("--resume and --checkpoint must be used together")
     if args.resume and (
-        args.config
-        or args.c1_from
-        or args.use_liger_rmsnorm
+        args.use_liger_rmsnorm
         or args.use_liger_swiglu
         or args.init_checkpoint
         or args.run_id
@@ -88,10 +130,11 @@ def main(argv=None):
         or args.swanlab_tag
     ):
         parser.error("--resume uses the configuration from the existing plan")
-    if args.c1_from and (
-        args.config or args.init_checkpoint or args.use_liger_rmsnorm or args.use_liger_swiglu
+    dat = args.dat_stage_a or args.dat_stage_b_from
+    if (dat or args.c1_from) and (
+        args.init_checkpoint or args.use_liger_rmsnorm or args.use_liger_swiglu
     ):
-        parser.error("--c1-from inherits the config, initialization and kernels from Stage C")
+        parser.error("DAT and C-1 inherit the initialization and kernels from their training plans")
     devices = visible_devices()
     allowed = {
         v.strip() for v in os.environ.get("LWM_ALLOWED_PHYSICAL_GPUS", "0,1").split(",")
@@ -109,7 +152,9 @@ def main(argv=None):
             raise ValueError("resume requires train/checkpoints/global_step_<step>/state.pt")
         run_dir = checkpoint.parents[3]
     else:
-        if args.c1_from:
+        if dat:
+            config, strategy = _dat_config(args.dat_stage_a, args.dat_stage_b_from, len(devices))
+        elif args.c1_from:
             config = _c1_config(args.c1_from.expanduser(), len(devices))
         else:
             config = load_config(args.config or "configs/v3_3_1/stage0.json")
@@ -121,7 +166,9 @@ def main(argv=None):
         run = config.training.run
         stamp = _now().strftime("%Y%m%d-%H%M")
         variant = "_continuous-gain" if config.training.continuous_gain else ""
-        if args.c1_from:
+        if dat:
+            variant = f"_dat-{strategy}" + variant
+        elif args.c1_from:
             variant = "_c1-frozen-comp" + variant
         run_id = args.run_id or run.run_id or (
             f"latent-loop_m{config.model.encoding.num_coarse_tokens}_{config.stage}{variant}_{stamp}"

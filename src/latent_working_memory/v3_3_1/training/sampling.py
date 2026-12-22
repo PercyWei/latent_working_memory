@@ -4,6 +4,7 @@ import math
 import random
 
 from ..config import QA_LENGTHS, QA_SOURCES, SINGLEHOP_SOURCES
+from ..preparation.bm25 import BM25Text
 from .samples import (
     ContextBudgetError, _select_qa_paragraphs, _supporting_lengths, compressed_instruct_sample,
     continuation_sample, draw_reconstruction, interleaved_lm_sample, lm_chunks,
@@ -223,6 +224,38 @@ def _coverage_group(cursor, kind, b2):
     return group
 
 
+def _dat_extra_count(n, gold_count, rng):
+    """按连续收益 Stage B 的四次展开预算裁剪各档，再按剩余权重抽档。"""
+    budget = min(n, 4 * min(3, math.ceil(0.2 * n)))
+    limit = max(0, budget - gold_count)
+    tiers = [(0, 0), (1, 2), (3, 5), (6, limit)]
+    available = [(low, min(high, limit)) for low, high in tiers if low <= limit]
+    low, high = rng.choices(available, weights=(2, 2, 1, 1)[:len(available)])[0]
+    return rng.randint(low, high)
+
+
+def _stage_a_extras(sample, question, tokenizer, strategy, sample_seed):
+    chunks, evidence = sample["chunks"], sample["evidence"]
+    other = sorted(set(range(len(chunks))) - set(evidence))
+    rng = random.Random(sample_seed + 1)
+    if strategy == "baseline":
+        return rng.sample(other, rng.randint(0, min(len(other), 2)))
+
+    k = _dat_extra_count(len(chunks), len(evidence), rng)
+    # 来源单独掷一次硬币。Mixed 的均匀分支与 Random 逐题取到相同的块。
+    if not k or strategy == "random" or random.Random(sample_seed + 2).random() < 0.5:
+        return rng.sample(other, k)
+
+    # 先洗牌打破同分，再在本题非标注块的前 2k 个正命中中无放回抽样。
+    rng.shuffle(other)
+    index = BM25Text(tokenizer.decode(chunks[i].token_ids) for i in other)
+    hits = [other[i] for i in index.rank(question, limit=2 * k)]
+    if len(hits) >= k:
+        return rng.sample(hits, k)
+    remaining = [i for i in other if i not in hits]
+    return hits + rng.sample(remaining, k - len(hits))
+
+
 def _sample_qa(cursor, kind, cap, materialize):
     cfg, tok, rng = cursor.config, cursor.tokenizer, cursor.rng
     stage = cfg.stage
@@ -267,8 +300,6 @@ def _sample_qa(cursor, kind, cap, materialize):
         # 每次抽样只决定一次整条硬轨迹的策略，不消耗分片游标的随机流。
         sample["self_expand"] = random.Random(sample_seed + 1).random() < objective.self_expand_prob
     elif stage == "stage_a":
-        other = sorted(set(range(len(sample["chunks"]))) - set(sample["evidence"]))
-        extra_rng = random.Random(sample_seed + 1)
-        extra = extra_rng.sample(other, extra_rng.randint(0, min(len(other), 2)))
+        extra = _stage_a_extras(sample, row["question"], tok, objective.dat_strategy, sample_seed)
         sample["expanded"] = [*sample["evidence"], *extra]
     return sample
