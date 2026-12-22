@@ -6,16 +6,19 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from unittest.mock import Mock
 
 import pytest
 
+from benchmarks import answer_judge, judge_score
 from benchmarks.babilong.data import (
     SYSTEM_PROMPT, babilong_data_identity, load_babilong, normalize_lengths, normalize_tasks,
     question_suffix,
 )
 from benchmarks.babilong.evaluate import add_evaluation_arguments, run_evaluation, summarize_scores
+from benchmarks.dashboard_data import judge_groups
 from benchmarks.documents import PreparedConversation, PreparedQuestion
-from benchmarks.io import write_json
+from benchmarks.io import write_json, write_jsonl
 from benchmarks.vendor.babilong import (
     DATASET_REVISION, DEFAULT_LENGTHS, DEFAULT_TASKS, EVALUATOR_REVISION, SUPPORTED_TASKS,
     TASK_INSTRUCTIONS, TASK_LABELS, TASK_POST_PROMPTS, preprocess_output, score_answer,
@@ -174,7 +177,8 @@ def evaluate(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHONPATH", str(ROOT / "tests") + os.pathsep + os.getenv("PYTHONPATH", ""))
     parser = argparse.ArgumentParser()
     add_evaluation_arguments(parser, tmp_path)
-    argv = ["--benchmark-data", str(tmp_path), "--output-id", "run", "--batch-size-per-gpu", "2"]
+    argv = ["--benchmark-data", str(tmp_path), "--output-id", "run",
+            "--batch-size-per-gpu", "2", "--no-llm-as-judge"]
 
     def run(*options):
         args = parser.parse_args([*argv, *options])
@@ -255,6 +259,102 @@ def test_resume_interrupted_history(tmp_path, monkeypatch, evaluate):
     assert [q["id"] for q in remaining] == ["qa1:0k:1", "qa1:0k:2"]
     assert all(q["max_new_tokens"] == 15 for q in remaining)
     assert not list((directory / "progress").glob("*.json"))
+
+
+def test_default_judge_launch_and_skip(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "tests") + os.pathsep + os.getenv("PYTHONPATH", ""))
+    _write_data(tmp_path, "qa1", "0k", [_row()])
+    parser = argparse.ArgumentParser()
+    add_evaluation_arguments(parser, tmp_path)
+    argv = ["--benchmark-data", str(tmp_path), "--output-id", "run",
+            "--tasks", "qa1", "--lengths", "0k"]
+    params = ("test", {"trace": str(tmp_path)}, _Reader, "test")
+    directory = tmp_path / "eval/run/babilong"
+    launch = Mock()
+    monkeypatch.setattr("benchmarks.babilong.evaluate.run_answer_judge", launch)
+
+    run_evaluation(parser.parse_args(argv), *params)
+    launch.assert_called_once_with(directory, False, None)
+    launch.reset_mock()
+    run_evaluation(parser.parse_args([*argv, "--resume", "--judge-provider", "official"]), *params)
+    launch.assert_called_once_with(directory, True, "official")
+    launch.reset_mock()
+    run_evaluation(parser.parse_args([*argv, "--resume", "--no-llm-as-judge"]), *params)
+    launch.assert_not_called()
+
+
+def test_judge_score_macro_micro_and_resume(tmp_path, monkeypatch):
+    tasks, lengths = ["qa1", "qa8"], ["0k", "8k"]
+    rows = [
+        {"question_id": f"{task}:{length}:{index}", "task": task, "length": length,
+         "question": question, "target": target, "predicted_answer": prediction, "score": 1.0}
+        for task, length, index, question, target, prediction in [
+            ("qa1", "0k", 0, "Where is Mary?", "garden", "Garden."),
+            ("qa1", "0k", 1, "Where is John?", "office", "Office."),
+            ("qa1", "8k", 0, "Where is Bill?", "kitchen", "office"),
+            ("qa8", "8k", 0, "What does Mary carry?", "apple,milk", "milk"),
+        ]
+    ]
+    metrics = summarize_scores(rows, tasks, lengths)
+    summary = {"benchmark": "babilong", "tasks": tasks, "lengths": lengths, "metrics": metrics,
+               "data": {"samples": len(rows), "fingerprint": "tiny"}}
+    write_jsonl(tmp_path / "details.jsonl", rows)
+    requests = []
+
+    def completion(model, messages, **options):
+        assert messages[0] == {"role": "system",
+                               "content": answer_judge.judge_system_prompt("babilong")}
+        item = json.loads(messages[1]["content"])
+        requests.append(item)
+        if len(requests) == 3:
+            raise TimeoutError
+        result = {"correct": item["prediction"] in ("Garden.", "Office."), "reason": "test"}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]}
+
+    monkeypatch.setattr(answer_judge, "chat_completion", completion)
+    argv = ["--run-dir", str(tmp_path), "--concurrency", "1"]
+    missing = metrics["groups"].pop()
+    write_json(tmp_path / "summary.json", summary)
+    with pytest.raises(ValueError, match="group"):
+        judge_score.main(argv)
+    assert not requests
+
+    metrics["groups"].append(missing)
+    write_json(tmp_path / "summary.json", summary)
+    with pytest.raises(TimeoutError):
+        judge_score.main(argv)
+    assert [r["question_id"] for r in _lines(tmp_path / "judge_details.jsonl")] == [
+        r["question_id"] for r in rows[:2]
+    ]
+    judge_score.main([*argv, "--resume"])
+    assert requests == [
+        {"task": r["task"], "question": r["question"], "references": [r["target"]],
+         "prediction": r["predicted_answer"]}
+        for r in [*rows[:3], *rows[2:]]
+    ]
+    judge = json.loads((tmp_path / "judge_summary.json").read_text())
+    assert judge["metrics"] == {
+        "metric": "judge_accuracy", "aggregation": "macro_by_task_length",
+        "score": 1 / 3, "micro_score": 1 / 2, "samples": 4,
+        "groups": [
+            {"task": "qa1", "length": "0k", "samples": 2, "score": 1.0},
+            {"task": "qa1", "length": "8k", "samples": 1, "score": 0.0},
+            {"task": "qa8", "length": "0k", "samples": 0, "score": None},
+            {"task": "qa8", "length": "8k", "samples": 1, "score": 0.0},
+        ],
+        "by_task": [
+            {"task": "qa1", "samples": 3, "score": 0.5, "micro_score": 2 / 3},
+            {"task": "qa8", "samples": 1, "score": 0.0, "micro_score": 0.0},
+        ],
+        "by_length": [
+            {"length": "0k", "samples": 2, "score": 1.0, "micro_score": 1.0},
+            {"length": "8k", "samples": 2, "score": 0.0, "micro_score": 0.0},
+        ],
+    }
+    assert [label for label, _ in judge_groups({"summary": judge})] == [
+        "总体", "qa1 · 0k", "qa1 · 8k", "qa8 · 0k", "qa8 · 8k",
+    ]
 
 
 def test_offline_download(tmp_path):

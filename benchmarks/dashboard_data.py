@@ -83,6 +83,8 @@ def judge_groups(judge):
             label = QASPER_ANSWER_TYPE_LABELS[group["answer_type"]]
         elif benchmark == "longbench_qa":
             label = LONGBENCH_QA_SUBSET_LABELS[group["dataset"]]
+        elif benchmark == "babilong":
+            label = f"{group['task']} · {group['length']}"
         else:
             label = f"{group['hops']}-hop"
         yield label, group

@@ -7,6 +7,7 @@ import time
 
 from benchmarks.documents import group_by_document, shard_groups
 from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.judge_launch import add_judge_arguments, run_answer_judge
 from benchmarks.output import add_output_arguments, evaluation_directory
 from benchmarks.parallel import resolve_generation_devices, run_workers
 from benchmarks.progress import QuestionTimer
@@ -34,6 +35,7 @@ def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS,
                         help="每题最多生成的新 token 数，默认 20")
     parser.add_argument("--resume", action="store_true", help="核对配置后补齐未评估的问题")
+    add_judge_arguments(parser)
 
 
 def summarize_scores(rows, tasks=None, lengths=None) -> dict:
@@ -147,4 +149,6 @@ def run_evaluation(args, method, settings, load_adapter, output_name, checkpoint
     print(f"BABILong | Macro accuracy {metrics['score']:.2%} | "
           f"Micro accuracy {metrics['micro_score']:.2%} ({metrics['samples']} questions)",
           flush=True)
+    if args.judge:
+        run_answer_judge(directory, args.resume, args.judge_provider)
     return summary

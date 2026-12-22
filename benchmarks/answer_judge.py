@@ -71,6 +71,16 @@ related entity is incorrect. When a reference says "unanswerable", as
 in qasper, accept a clear statement that the provided text does not
 contain enough information. For answerable references, an empty answer
 or abstention is incorrect.""",
+    "babilong": """Check the final factual answer to the reasoning question against
+the reference target. Ignore case, punctuation, and the official
+answer format. In "The most recent location of X is Y." and
+"Before Z, X was in Y.", the answer is Y. Exclude locations and
+entities mentioned only as conditions in the question, such as
+"kitchen" in "before the kitchen".
+
+For a comma-separated target such as a qa8 list, require every target
+item and no incorrect extras. An empty answer, refusal, or unresolved
+set of competing guesses is incorrect.""",
 }
 
 
@@ -88,6 +98,14 @@ def judge_answer(benchmark, row, system_prompt, provider=None):
             "category": row["metadata"]["category_name"],
             "references": row["references"],
             "prediction": row["prediction"],
+        }
+    elif benchmark == "babilong":
+        question_id = row["question_id"]
+        item = {
+            "task": row["task"],
+            "question": row["question"],
+            "references": [row["target"]],
+            "prediction": row["predicted_answer"],
         }
     else:
         question_id = row["question_id"]

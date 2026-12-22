@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261222 17:00:26 Asia/Shanghai
+最后修订时间：20261222 17:23:36 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue、LongBench-QA、BABILong 和 LongBench Pro 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -271,9 +271,9 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、CO
 
 ### Judge Accuracy
 
-LoCoMo、QASPER、MuSiQue-Ans 和 LongBench-QA 的公共评估脚本先生成答案并保存官方 F1／EM，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
+LoCoMo、QASPER、MuSiQue-Ans、LongBench-QA 和 BABILong 的公共评估脚本先生成答案并保存官方指标，再默认调用 `gpt-6-luna` 计算 Judge Accuracy。加 `--no-llm-as-judge` 可只计算官方指标，`--judge` 可显式启用裁判评分。
 
-裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、人工参考及模型预测。LongBench-QA 另提交子集名称，总体 Judge Accuracy 对各非空子集的准确率等权平均，微平均记录全部题目的正确率。其他任务按题统计总体正确率。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
+裁判评分默认并发 8 个请求。每题通过公共 API 提交问题、参考答案及模型预测。LongBench-QA 另提交子集名称，BABILong 另提交任务名称。总体 Judge Accuracy 在 LongBench-QA 上按非空子集、在 BABILong 上按非空任务与长度组合做宏平均，两者另存按题计算的微平均。其他任务按题统计总体正确率。[公共 API](chat_api.py) · [各任务判分提示](answer_judge.py)
 
 #### 裁判 API 渠道
 
