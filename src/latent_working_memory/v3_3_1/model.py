@@ -42,9 +42,6 @@ from .training import objectives, schedule
 from .training.samples import ntp_layout
 
 
-_STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS = 28_000
-
-
 def _attention_implementation(compute, device):
     if device.type == "cuda" and compute.dtype != "bfloat16":
         raise ValueError("CUDA execution requires compute.dtype=bfloat16")
@@ -225,17 +222,22 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         return [self.m4.fine(block) for block in embedded]
 
     def _activation_budget(self):
-        if self.training and torch.is_grad_enabled() and self.config.training.continuous_gain:
+        if not self.training or not torch.is_grad_enabled():
+            return None
+        if self.config.stage == "stage_a":
+            # 单次阅读共享预算，粗块和原文预填各取至多一半剩余量，给作答留出空间。
+            limit = 112_000
+        elif self.config.training.continuous_gain:
             limit = 40_000 if self.config.stage == "stage_c" else 80_000
-            return ActivationBudget(len(self.decoder.layers), limit)
-        return None
+        else:
+            return None
+        return ActivationBudget(len(self.decoder.layers), limit)
 
-    def _checkpoint_keep_layers(self, total_tokens: int, budget=None, units=(), reserve_half=False) -> int:
-        if budget is not None:
-            return budget.take(total_tokens, units, reserve_half) if torch.is_grad_enabled() else 0
-        if self.config.stage != "stage_a" or total_tokens <= 0:
+    @staticmethod
+    def _checkpoint_keep_layers(total_tokens: int, budget, units=(), reserve_half=False) -> int:
+        if budget is None or not torch.is_grad_enabled():
             return 0
-        return min(len(self.decoder.layers), _STAGE_A_UNCHECKPOINTED_TOKEN_LAYERS // total_tokens)
+        return budget.take(total_tokens, units, reserve_half)
 
     def encode_chunks(self, chunks, chunk_indices=None, pooled=None, budget=None):
         """可选的 pooled 列表按编码批次收集投影前的表示，供写入诊断复用。"""
