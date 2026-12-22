@@ -23,6 +23,8 @@ ruler_revision=c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a
 longmemeval_revision=98d7416c24c778c2fee6e6f3006e7a073259d48f
 musique_revision=a7d9f9adf6191604fc67cde318ee1a86fcf7babc
 longbench_revision=5e628be450b7e67fb7ae6e201bd6d8f7056f7672
+babilong_revision=ee0d588794c7ac098062ee0d247c733d62e94fe2
+longbench_pro_revision=4996884deae51f5e5d23c88da9d857fc54e5fa15
 hf_endpoint="${HF_ENDPOINT:-https://hf-mirror.com}"
 
 while [[ $# -gt 0 ]]; do
@@ -35,8 +37,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$benchmark" in
-  all|ruler|locomo|longmemeval|qasper|musique|longbench_qa) ;;
-  *) fail '--benchmark 只能为 all、ruler、locomo、longmemeval、qasper、musique 或 longbench_qa' ;;
+  all|ruler|locomo|longmemeval|qasper|musique|longbench_qa|babilong|longbench_pro) ;;
+  *) fail '--benchmark 只能为 all、ruler、locomo、longmemeval、qasper、musique、longbench_qa、babilong 或 longbench_pro' ;;
 esac
 raw_root="$(expand_user_path "$raw_root")"
 data_root="$(expand_user_path "$data_root")"
@@ -209,4 +211,26 @@ PY
     link_benchmark_file "$longbench_raw_dir/$subset.jsonl" "$longbench_link_dir"
   done
   printf 'LongBench-QA test 数据已准备：%s（源：%s）\n' "$longbench_link_dir" "$longbench_raw_dir"
+fi
+
+if [[ $benchmark == all || $benchmark == babilong ]]; then
+  base_url="${hf_endpoint%/}/datasets/RMT-team/babilong/resolve/$babilong_revision/data"
+  for task in qa1 qa2 qa3; do
+    mkdir -p "$raw_root/babilong/data/$task"
+    for length in 0k 8k 16k; do
+      raw_file="$raw_root/babilong/data/$task/$length.json"
+      download_file "$base_url/$task/$length.json" "$raw_file"
+      link_benchmark_file "$raw_file" "$data_root/babilong/$task"
+    done
+  done
+  printf 'BABILong 数据已准备：%s/babilong（源：%s/babilong/data）\n' "$data_root" "$raw_root"
+fi
+
+if [[ $benchmark == all || $benchmark == longbench_pro ]]; then
+  base_url="${hf_endpoint%/}/datasets/caskcsg/LongBench-Pro/resolve/$longbench_pro_revision"
+  raw_file="$raw_root/longbench_pro/longbench_pro.json"
+  mkdir -p "$raw_root/longbench_pro"
+  download_file "$base_url/longbench_pro.json" "$raw_file"
+  link_benchmark_file "$raw_file" "$data_root/longbench_pro"
+  printf 'LongBench Pro 数据已准备：%s/longbench_pro/longbench_pro.json（源：%s）\n' "$data_root" "$raw_file"
 fi

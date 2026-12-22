@@ -2,9 +2,9 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261221 20:31:58 Asia/Shanghai
+最后修订时间：20261222 17:00:26 Asia/Shanghai
 
-本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue 和 LongBench-QA 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
+本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue、LongBench-QA、BABILong 和 LongBench Pro 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
 ## 1. 数据概览
 
@@ -18,6 +18,8 @@
 | QASPER v0.3 | JSON 对象，以论文 ID 为键，每篇论文含多道题 | `full_text` 中的 `section_name` 与 `paragraphs`，按章节原顺序拼接 | `qas[].question` | `qas[].answers`，每题可有多份人工标注 |
 | MuSiQue-Ans v1.0 | JSONL，每行一道题及其候选段落 | `paragraphs` 中全部段落的 `title`、`paragraph_text`；dev 每题 17–20 段，保留原始顺序 | `question` | `answer` 及别名 `answer_aliases` |
 | LongBench-QA | 每个英文问答子集一个 JSONL，每行一道题 | 原始 `context`，相同正文共享预填或编码状态 | `input` | `answers` 中的全部参考答案 |
+| BABILong | 每个任务和长度组合一个 JSON 数组，每条一道题 | `input`，含用于推理的事实 | `question` | `target`，单个标签或逗号分隔的标签 |
+| LongBench Pro | test 共用一个 JSON 数组，每条一道题 | 原始 `context` | 项目使用 `question_nonthinking`，另有 `question_thinking` | `answer` 字符串列表 |
 
 ### 评估属性
 
@@ -29,10 +31,14 @@
 | QASPER v0.3 | 4 种答案类型：抽取片段、自由文本、是非、不可回答 | **[Answer F1](https://github.com/allenai/qasper-led-baseline/blob/afd0fb96bf78ce8cd8157639c6f6a6995e4f9089/scripts/evaluator.py)**：预测与数据集参考答案归一化后计算词级 F1，多份参考答案取最高分。<br>**Evidence F1**：预测与数据集参考证据按条目精确匹配计算 F1，多组参考证据取最高分。 |
 | MuSiQue-Ans v1.0 | 按推理跳数分 3 组：2 跳、3 跳、4 跳 | **[Answer F1／EM](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/evaluate_v1.0.py)**：答案归一化后，F1 按词级匹配计算，EM 在字符串完全相同时计 1，否则计 0；两项分别取主答案及别名中的最高分。<br>**[Support F1](https://github.com/StonyBrookNLP/musique/blob/922ac98f19a201998dbdae6d7f2887a5258dbdeb/metrics/support.py)**：按预测与参考支持段落索引集合的交集计算 F1。 |
 | LongBench-QA | 3 个单文档、3 个多文档英文问答子集 | **[Answer F1](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/metrics.py)** 按词计算 F1，多参考取最高分。本项目对非空子集等权平均，另存按题平均值。 |
+| BABILong | 默认评估人物位置、物品位置与先前位置追踪 | **[准确率](https://github.com/booydar/babilong/blob/7a6efee29f5cac03c3c410e6799c80fd2ffe3610/babilong/metrics.py)** 排除题面已有的标签，剩余预测标签须恰好匹配目标。项目对非空任务与长度组合等权平均，另存按题平均值。 |
+| LongBench Pro | 11 个一级任务、25 个二级任务，区分全文整合与局部检索 | **[逐题评分与 pass@1](https://github.com/caskcsg/longcontext/blob/49ee3192bd2f9176515444370348aa55db5348ce/LongBench-Pro/modules/utils.py)** 按二级任务采用 NDCG、成对排序准确率、准确率、集合 F1、SubEM 或摘要分数，按题平均。摘要题得分大于 0.65 通过，其余题须满分。 |
 
 ### 规模与长度
 
 [LongBench-QA](longbench_qa/README.md#评估约定) 使用 LongBench test 的 1,150 道英文问答题，MultiFieldQA-en 有 150 题，其余五个子集各 200 题。其 `length` 沿用上游定义，未纳入下表的 token 统计。
+
+[BABILong](babilong/README.md) 默认使用 `qa1/qa2/qa3` 的 `0k/8k/16k` 共 900 题。[LongBench Pro](longbench_pro/README.md) 默认使用英文 `8k/16k` 共 250 题，其中 `Full` 140 题、`Partial` 110 题。两者的长度档均沿用上游标记，未纳入下表统计。
 
 长度使用 [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507) tokenizer 统计，单位为 tokens，不加特殊 token、不截断。RULER 统计完整题面，其余统计正文（不含问题和聊天模板），正文按表中单位计数，同一对话或论文只计一次；P50、P95 采用线性插值。
 
@@ -145,14 +151,16 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark all
 - **QASPER v0.3**：从[测试集压缩包](https://qasper-dataset.s3.us-west-2.amazonaws.com/qasper-test-and-evaluator-v0.3.tgz)提取 `qasper-test-v0.3.json` 至 `data/raw/qasper/`，并链接至 `data/benchmarks/qasper/`。
 - **MuSiQue-Ans v1.0**：由于 test 未公开答案标签，因此使用完整 dev 的 2,417 道题作为当前评估划分。从固定提交的 [`voidful/MuSiQue` 第三方镜像](https://huggingface.co/datasets/voidful/MuSiQue/tree/a7d9f9adf6191604fc67cde318ee1a86fcf7babc)下载原始 `musique_ans_v1.0_dev.jsonl` 至 `data/raw/musique/`，并链接至 `data/benchmarks/musique/`。[官方来源](https://github.com/StonyBrookNLP/musique#data)
 - **LongBench-QA** 从 [THUDM/LongBench](https://huggingface.co/datasets/THUDM/LongBench/tree/5e628be450b7e67fb7ae6e201bd6d8f7056f7672) 的 `data.zip` 按需提取六个英文问答子集至 `data/raw/longbench/`，链接至 `data/benchmarks/longbench_qa/`。[单独下载与本地压缩包用法](longbench_qa/README.md#数据准备)
+- **BABILong** 从 [RMT-team/babilong](https://huggingface.co/datasets/RMT-team/babilong/tree/ee0d588794c7ac098062ee0d247c733d62e94fe2) 下载默认组合的九个 JSON 到 `data/raw/babilong/data/<任务>/`，链接至 `data/benchmarks/babilong/<任务>/`。[单独下载](babilong/README.md#数据准备)
+- **LongBench Pro** 从 [caskcsg/LongBench-Pro](https://huggingface.co/datasets/caskcsg/LongBench-Pro/tree/4996884deae51f5e5d23c88da9d857fc54e5fa15) 下载完整 `longbench_pro.json` 到 `data/raw/longbench_pro/`，链接至 `data/benchmarks/longbench_pro/`。T4 评分另需[准备嵌入模型](longbench_pro/README.md#数据与评分模型)。
 
 | 参数 | 填法与默认值 |
 |---|---|
-| `--benchmark` | 支持 `all`（默认）、`ruler`、`locomo`、`longmemeval`、`qasper`、`musique` 或 `longbench_qa` |
+| `--benchmark` | 支持 `all`（默认）、`ruler`、`locomo`、`longmemeval`、`qasper`、`musique`、`longbench_qa`、`babilong` 或 `longbench_pro` |
 | `--raw-root` | 所有上游原始下载与素材的存放根目录，默认 `data/raw` |
 | `--data-root` | 各公共评估入口的软链接父目录，默认 `data/benchmarks` |
 
-RULER 的 HotpotQA 素材、LongMemEval、MuSiQue 和 LongBench-QA 默认从 `https://hf-mirror.com` 下载，可通过 `HF_ENDPOINT` 统一覆盖。
+RULER 的 HotpotQA 素材、LongMemEval、MuSiQue、LongBench-QA、BABILong 和 LongBench Pro 默认从 `https://hf-mirror.com` 下载，可通过 `HF_ENDPOINT` 统一覆盖。
 
 通过 ModelScope 分发或还原数据时，保留下列完整目录：
 
@@ -170,6 +178,10 @@ data/
 │   │   └── musique_ans_v1.0_dev.jsonl
 │   ├── longbench/
 │   │   └── <子集>.jsonl          # 六个英文问答子集
+│   ├── babilong/data/<任务>/
+│   │   └── <长度>.json
+│   ├── longbench_pro/
+│   │   └── longbench_pro.json
 │   ├── ruler-v1-source/          # RULER 源码与已下载素材
 │   └── nltk_data/                # punkt、punkt_tab 及其目录结构
 └── benchmarks/
@@ -182,8 +194,12 @@ data/
     │   └── qasper-test-v0.3.json -> ../../raw/qasper/qasper-test-v0.3.json
     ├── musique/
     │   └── musique_ans_v1.0_dev.jsonl -> ../../raw/musique/musique_ans_v1.0_dev.jsonl
-    └── longbench_qa/
-        └── <子集>.jsonl -> ../../raw/longbench/<子集>.jsonl
+    ├── longbench_qa/
+    │   └── <子集>.jsonl -> ../../raw/longbench/<子集>.jsonl
+    ├── babilong/<任务>/
+    │   └── <长度>.json -> ../../../raw/babilong/data/<任务>/<长度>.json
+    └── longbench_pro/
+        └── longbench_pro.json -> ../../raw/longbench_pro/longbench_pro.json
 ```
 
 **RULER 样本生成：[generate_ruler.sh](scripts/generate_ruler.sh)**
@@ -244,6 +260,14 @@ Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、CO
 ### 公共 LongBench-QA 评估
 
 Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均提供 `scripts/eval_longbench_qa.sh`。默认评估六个英文问答子集，也可通过 `--subsets` 选择部分子集。用 `benchmarks/longbench_qa/scripts/dashboard.sh` 比较同一组子集的运行。[生成预算、评分与看板](longbench_qa/README.md)
+
+### 公共 BABILong 评估
+
+[BABILong 公共接口](babilong/README.md) 通过 `--tasks` 和 `--lengths` 选择组合。相同正文共享预填状态，随后追加零样本任务指令、输出要求和问题。各卡逐题计算准确率，汇总按任务和长度分组。不同方法的逐题结果只在同任务、同长度内配对。
+
+### 公共 LongBench Pro 评估
+
+[LongBench Pro 公共接口](longbench_pro/README.md) 按语言、长度、上下文需求和一级任务筛选。每题使用 `question_nonthinking` 贪心生成一次，全部生成进程退出后启动评分。用 `--skip-scoring` 可先保存预测，稍后在另一台机器[独立评分](longbench_pro/README.md#独立评分)。如果所选样本包含摘要题，评分进程会加载 Qwen3-Embedding-8B。
 
 ### Judge Accuracy
 
