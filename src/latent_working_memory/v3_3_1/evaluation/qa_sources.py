@@ -9,7 +9,11 @@ from pathlib import Path
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
 
 from ..preparation.records import read_rows
+from ..scoring import ANSWER_VIEWS, PREFILL_VIEWS
 from .halting_grid import round_views
+
+
+FIXED_VIEWS = {ANSWER_VIEWS: ("A", "D"), PREFILL_VIEWS: ("P0",)}
 
 
 def _question_views(config, detail):
@@ -92,7 +96,7 @@ class ScoredRun:
                     raise ValueError(f"{directory}: invalid judgment for {row['id']}")
                 judgments[i] = label
         else:
-            tasks = ("qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation")
+            tasks = ("qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation", "qa_block_prefill")
             if summary["task"] not in tasks or judge["task"] != summary["task"]:
                 raise ValueError(f"{directory}: expected scored QA predictions")
             judgments = _load_judgments(path, details, judge)
@@ -139,20 +143,21 @@ def matching_judgments(pending, runs):
     return found, conflicts
 
 
-def attach_answer_judgments(details, runs):
-    """固定 A/D。其余判定仅在同一评分协议、题目、预测完全一致且无冲突时复用。"""
+def attach_answer_judgments(details, runs, views=ANSWER_VIEWS):
+    """固定原评估的判定。同题同答案优先沿用固定判定，其余从无冲突的同协议来源复用。"""
+    fixed = FIXED_VIEWS[views]
     pending = defaultdict(list)
     unresolved = set()
     for row in details:
         cache = row["cached_judgments"]
-        for v in ("B", "C"):
+        for v in views:
             if v in cache:
                 continue
             prediction = row[f"{v}_prediction"]
             if v in row.get("judge_conflicts", ()):
                 unresolved.add((_question_key(row), prediction))
                 continue
-            anchors = [cache[k] for k in ("A", "D") if prediction == row[f"{k}_prediction"]]
+            anchors = [cache[k] for k in fixed if prediction == row[f"{k}_prediction"]]
             if anchors and len({a["correct"] for a in anchors}) == 1:
                 cache[v] = anchors[0]
             else:

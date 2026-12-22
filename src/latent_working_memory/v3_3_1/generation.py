@@ -174,7 +174,7 @@ class GenerationMixin:
         )
 
     @torch.inference_mode()
-    def prefill_memory_batch(self, samples, coarse, skip_sets=None):
+    def prefill_memory_batch(self, samples, coarse, skip_sets=None, keep_coarse=False):
         """批量预填系统提示和粗块，多种读取方式共享同一份 Pre-RoPE KV。"""
         self._activate("decoder")
         coarse_kv = [[None] * len(sample["chunks"]) for sample in samples]
@@ -205,7 +205,7 @@ class GenerationMixin:
             ContextMemory(
                 tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in sample["chunks"]),
                 system_kv.get(sys_ids, []), caches,
-                slots if isinstance(self.m8, SimilarityRouter) else None,
+                slots if keep_coarse or isinstance(self.m8, SimilarityRouter) else None,
                 (0,) * len(caches), False,
             )
             for sample, sys_ids, slots, caches in zip(samples, systems, coarse, coarse_kv, strict=True)

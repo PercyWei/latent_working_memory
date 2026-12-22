@@ -14,10 +14,12 @@ from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..scoring import ANSWER_VIEWS, summarize_answer_ablation, summarize_qa_groups
+from ..scoring import (
+    ANSWER_VIEWS, PREFILL_VIEWS, summarize_answer_ablation, summarize_block_prefill, summarize_qa_groups,
+)
 from .halting_grid import print_grid, round_views, summarize_grid
 from .qa_sources import (
-    ScoredRun, _load_judgments, _question_key, _question_views, attach_answer_judgments,
+    FIXED_VIEWS, ScoredRun, _load_judgments, _question_key, _question_views, attach_answer_judgments,
     matching_judgments,
 )
 
@@ -133,10 +135,12 @@ def score_qa_run(
     directory = Path(run_dir).expanduser().resolve()
     with evaluation_lock(directory.parent, directory.name, "judge"):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-        if summary.get("task") not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation"):
+        task = summary.get("task")
+        prefill = task == "qa_block_prefill"
+        ablation = prefill or task == "qa_answer_ablation"
+        if not ablation and task not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr"):
             raise ValueError(f"{directory}: expected a QA evaluation summary")
-        matched = summary["task"] == "qa_equal_ecr"
-        ablation = summary["task"] == "qa_answer_ablation"
+        matched = task == "qa_equal_ecr"
         if not (matched or ablation) and judge_provider is not None:
             resolve_credentials(judge_provider)
         content = (directory / "details.jsonl").read_bytes()
@@ -150,10 +154,10 @@ def score_qa_run(
         if len({(row["source"], row["id"]) for row in details}) != total:
             raise ValueError(f"{directory}: details contain duplicate (source, id) pairs")
 
-        compare_halting = summary["task"] == "qa_halting"
-        grid = summary["task"] == "qa_halting_grid"
+        compare_halting = task == "qa_halting"
+        grid = task == "qa_halting_grid"
         if ablation:
-            views = ANSWER_VIEWS
+            views = PREFILL_VIEWS if prefill else ANSWER_VIEWS
         elif matched:
             views = ("adaptive_expand",)
         elif grid:
@@ -169,7 +173,7 @@ def score_qa_run(
         benchmark = summary.get("benchmark", "musique")
         system_prompt = judge_system_prompt(benchmark)
         config = {
-            "task": summary["task"], "benchmark": benchmark, "views": list(views),
+            "task": task, "benchmark": benchmark, "views": list(views),
             "model": JUDGE_MODEL, **JUDGE_OPTIONS, "system_prompt": system_prompt,
             "details_sha256": details_sha256,
         }
@@ -177,20 +181,20 @@ def score_qa_run(
             if summary["judge_protocol"] != {k: config[k] for k in ("model", "system_prompt", *JUDGE_OPTIONS)}:
                 raise ValueError("Judge settings changed since replay")
         for row in details:
-            if ablation and not {"A", "D"} <= row["cached_judgments"].keys():
-                raise ValueError("answer ablation requires both saved reference judgments")
+            if ablation and not all(v in row["cached_judgments"] for v in FIXED_VIEWS[views]):
+                raise ValueError(f"{directory}: missing saved reference judgments for {FIXED_VIEWS[views]}")
             for view in _question_views(config, row):
                 if f"{view}_prediction" not in row:
                     raise ValueError(f"{directory}: details lack {view}_prediction for one or more questions")
         sources = [Path(path).expanduser().resolve() for path in reuse_from]
         if sources:
-            if not (grid or ablation or summary["task"] == "qa"):
-                raise ValueError("--reuse-judge-from requires QA, a halting grid or answer ablation")
+            if not (grid or ablation or task == "qa"):
+                raise ValueError("--reuse-judge-from requires QA, a halting grid or a paired ablation")
             if directory in sources:
                 raise ValueError("use --resume to continue scoring the same directory")
             config["reuse_from"] = list(map(str, sources))
         cached = _cached_judgments(sources, config) if grid else {}
-        reuse_qa = bool(sources) and summary["task"] == "qa"
+        reuse_qa = bool(sources) and task == "qa"
         if reuse_qa:
             pending = {
                 (_question_key(row), row[f"{view}_prediction"])
@@ -206,7 +210,7 @@ def score_qa_run(
         if ablation:
             judge_cache = summary["judge_cache"]
             if sources:
-                judge_cache = attach_answer_judgments(details, (ScoredRun.load(d, benchmark) for d in sources))
+                judge_cache = attach_answer_judgments(details, (ScoredRun.load(d, benchmark) for d in sources), views)
         config_path = directory / "judge_config.json"
         details_path = directory / "judge_details.jsonl"
         summary_path = directory / "judge_summary.json"
@@ -290,11 +294,14 @@ def score_qa_run(
         score_pending(total, rows, details_path, f"v3_3_1:{directory.name}", concurrency, judge_row)
         if ablation:
             graded = [{**detail, **rows[i]} for i, detail in enumerate(details)]
-            result = {**config, **summarize_answer_ablation(graded, judged=True)}
+            summarize = summarize_block_prefill if prefill else summarize_answer_ablation
+            result = {**config, **summarize(graded, judged=True)}
             result["judge_cache"] = judge_cache
             result["judge_requests"] = sum(row["judge_requests"] for row in rows.values())
-            for label, stats in (("overall", result["overall"]), *result["by_expansion"].items()):
-                print(f"[answer-ablation] {label} n={stats['samples']} Judge "
+            tag = "block-prefill" if prefill else "answer-ablation"
+            groups = result["by_evidence_blocks" if prefill else "by_expansion"]
+            for label, stats in (("overall", result["overall"]), *groups.items()):
+                print(f"[{tag}] {label} n={stats['samples']} Judge "
                       + " ".join(f"{v}={stats['scores'][v]['judge_acc']:.2%}" for v in views), flush=True)
         elif grid:
             result = {**config, **summarize_grid(details, summary, rows)}
@@ -322,7 +329,7 @@ def main(argv=None) -> Path:
     add_judge_provider_argument(parser)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
-    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、停机联合诊断或作答对照可复用的已评分目录")
+    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、停机联合诊断、作答或预填对照可复用的已评分目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--overwrite", action="store_true")

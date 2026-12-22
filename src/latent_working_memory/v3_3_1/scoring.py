@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 import re
 import string
 
+from benchmarks.qasper.evaluate import summarize_scores as summarize_qasper
+
 
 def _words(text):
     stripped = text.lower().translate(str.maketrans("", "", string.punctuation))
@@ -51,6 +53,11 @@ def summarize_qa_groups(rows, summarize):
 
 
 ANSWER_VIEWS = ("A", "B", "C", "D")
+PREFILL_VIEWS = ("P0", "P1", "P2", "P3", "P4", "P5", "P6")
+_PREFILL_PAIRS = (
+    ("P1", "P0"), ("P2", "P0"), ("P3", "P0"), ("P4", "P0"),
+    ("P3", "P1"), ("P3", "P2"), ("P4", "P3"), ("P5", "P0"), ("P6", "P5"),
+)
 
 
 def summarize_answer_ablation(rows, judged=False):
@@ -89,4 +96,50 @@ def summarize_answer_ablation(rows, judged=False):
         subset = [r for r in rows if bool(r["extra_chunks"]) == extra]
         if subset:
             result["by_expansion"][label] = summarize(subset)
+    return result
+
+
+def summarize_block_prefill(rows, judged=False):
+    """按同题差值比较预填方式。证据块数与原自主轨迹的覆盖情况均取自原评估。"""
+    def summarize(group):
+        metrics = {"f1": "f1"}
+        if "P0_em" in group[0]:
+            metrics["em"] = "em"
+        if judged:
+            metrics["judge_acc"] = "judge_correct"
+        averages = {**metrics, "ecr": "ecr", "confidence": "confidence", "margin": "margin"}
+        scores = {}
+        for view in PREFILL_VIEWS:
+            scores[view] = {
+                name: sum(row[f"{view}_{suffix}"] for row in group) / len(group)
+                for name, suffix in averages.items()
+            }
+            if f"{view}_answer_type" in group[0]:
+                scores[view]["by_answer_type"] = summarize_qasper([
+                    {"score": row[f"{view}_f1"], "answer_type": row[f"{view}_answer_type"]}
+                    for row in group
+                ])["groups"]
+        effects = {
+            name: {f"{new}-{old}": scores[new][name] - scores[old][name] for new, old in _PREFILL_PAIRS}
+            for name in metrics
+        }
+        paired = {}
+        for new, old in _PREFILL_PAIRS:
+            pair = f"{new}-{old}"
+            paired[pair] = {
+                "prediction_changes": sum(r[f"{new}_prediction"] != r[f"{old}_prediction"] for r in group),
+            }
+            if judged:
+                delta = [r[f"{new}_judge_correct"] - r[f"{old}_judge_correct"] for r in group]
+                paired[pair].update(gains=delta.count(1), losses=delta.count(-1))
+        return {"samples": len(group), "scores": scores, "effects": effects, "paired": paired}
+
+    result = summarize_qa_groups(rows, summarize)
+    by_blocks = defaultdict(list)
+    by_coverage = defaultdict(list)
+    for row in rows:
+        by_blocks["single" if len(row["evidence_chunks"]) == 1 else "multiple"].append(row)
+        by_coverage["covered" if row["covered"] else "uncovered"].append(row)
+    result["by_evidence_blocks"] = {k: summarize(group) for k, group in sorted(by_blocks.items())}
+    result["by_coverage"] = {k: summarize(group) for k, group in sorted(by_coverage.items())}
     return result

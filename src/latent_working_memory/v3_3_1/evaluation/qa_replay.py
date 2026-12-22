@@ -3,11 +3,14 @@
 import argparse
 from dataclasses import asdict
 from itertools import islice
+import json
 import math
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+from benchmarks.io import write_json, write_jsonl
 
 from ..config import config_from_dict
 from ..preparation.records import read_rows
@@ -58,21 +61,37 @@ def replay_batches(summary, details, indices, batch_size, device):
     model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, (checkpoint["stage"],))
     if step != checkpoint["step"]:
         raise ValueError("QA checkpoint step changed")
+    prefill = summary["task"] == "qa_block_prefill"
+    if prefill:
+        if not config.training.continuous_gain or step != config.training.loop.total_steps:
+            raise ValueError("expected the final continuous-gain Stage B checkpoint")
+        if (config.compute.dtype != summary["config"]["dtype"]
+                or model.decoder.config._attn_implementation != summary["config"]["attention_implementation"]):
+            raise ValueError("replay precision or attention backend differs from the QA run")
+    # 正式 gold_expand 先按完整题集分卡、分批，再在批内排除无标注题。P4 还需复用原始粗向量。
+    subset = None if prefill else indices
     path = Path(args.data)
     if args.benchmark in DOCUMENT_FILES:
-        work = document_batches(args, path, model, tokenizer, rank, world, indices)
+        work = document_batches(args, path, model, tokenizer, rank, world, subset, keep_coarse=prefill)
     else:
         work = (
             (batch, None)
-            for batch in musique_replay_batches(args, path, config, tokenizer, indices, rank, world)
+            for batch in musique_replay_batches(args, path, config, tokenizer, subset, rank, world)
         )
     for batch, memories in work:
+        if prefill:
+            keep = [k for k, (i, _, _) in enumerate(batch) if i in indices]
+            if not keep:
+                continue
+            batch = [batch[k] for k in keep]
+            if memories is not None:
+                memories = [memories[k] for k in keep]
         for i, row, sample in batch:
             check_sample(details[i], row, sample)
         if memories is None:
             samples = [sample for _, _, sample in batch]
             coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-            memories = model.prefill_memory_batch(samples, coarse)
+            memories = model.prefill_memory_batch(samples, coarse, keep_coarse=prefill)
             del coarse
         yield model, tokenizer, batch, memories
         del memories
@@ -123,3 +142,60 @@ def extend_stopped_batch(model, batch, memories, details):
                 continuing.append(i)
         active = continuing
     return rows
+
+
+def paired_question(base, index):
+    data = {k: base[k] for k in ("id", "source", "question", "references", "document_id", "group",
+                                 "num_chunks", "evidence_chunks", "evidence_sets") if k in base}
+    data.update(index=index, source_index=base["index"])
+    return data
+
+
+def _completed(directory):
+    records = {}
+    for path in (directory / "batches").glob("[0-9]*.jsonl"):
+        for update in read_rows(path):
+            i = update.pop("index")
+            if i in records:
+                raise ValueError(f"duplicate replay index {i}")
+            records[i] = update
+    return records
+
+
+def copy_answer(target, dst, row, src):
+    for metric in ("prediction", "f1", "em", "answer_type", "confidence", "margin"):
+        key = f"{src}_{metric}"
+        if key in row:
+            target[f"{dst}_{metric}"] = row[key]
+
+
+def collect_replay(directory, plan, required, resume, replay, summary):
+    """按原题号断点续跑。所有条件完成的整批记录才可参与汇总。"""
+    plan_path = directory / "plan.json"
+    if resume:
+        previous = json.loads(plan_path.read_text())
+        if any(previous[k] != v for k, v in plan.items() if k != "batch_size"):
+            raise ValueError("source or plan changed since replay")
+    (directory / "batches").mkdir(exist_ok=True)
+    saved = _completed(directory)
+    if not saved.keys() <= required:
+        raise ValueError("unexpected replay indices")
+    plan["pending"] = sorted(required - saved.keys())
+    write_json(plan_path, plan)
+    print(f"[qa-replay] {plan['selection']} pending={len(plan['pending'])}", flush=True)
+    if plan["pending"]:
+        checkpoint_config(summary)
+        replay()
+        saved = _completed(directory)
+    if saved.keys() != required:
+        raise ValueError("incomplete replay")
+    return saved
+
+
+def publish_replay(directory, details, result):
+    write_jsonl(directory / "details.jsonl", details)
+    write_json(directory / "summary.json", result)
+    for pattern in ("[0-9]*.jsonl", "[0-9]*.jsonl.tmp"):
+        for path in (directory / "batches").glob(pattern):
+            path.unlink()
+    (directory / "batches").rmdir()

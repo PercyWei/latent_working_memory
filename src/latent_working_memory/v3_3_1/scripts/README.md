@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261222 10:32:22 Asia/Shanghai
+最后修订时间：20261222 11:27:00 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -26,6 +26,7 @@
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
 | `eval_equal_ecr.sh` | `evaluation.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
 | `eval_answer_ablation.sh` | `evaluation.answer_ablation` | 固定已收齐证据的轨迹，补评去掉 latent 或撤回额外原文块后的作答 |
+| `eval_block_prefill.sh` | `evaluation.block_prefill` | 在第三版 Stage B 真值展开上配对比较 P0–P6 的预填方式及输入内容 |
 | `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
@@ -885,3 +886,47 @@ done
 | `interaction` | `(D-C) - (B-A)`，衡量额外展开块是否改变了移除 latent 的效果 |
 
 额外块可能含有未标注的有用信息。对照衡量最终读取方式的影响，无法单独确定哪一轮的 latent 更新或训练损失导致了差异。跨阶段比较同题效果时，用 `source` 和 `id` 取交集，并同时报告两阶段各自的覆盖样本量。
+
+### 4.13 第三版 Stage B 的 Block Prefill 对照
+
+读取第 1,600 步已完成 Judge 的正式 QA 目录。按原始题号和 `evidence_chunks` 配对所有有真值展开的题，QASPER 固定原评估实际采用的那一组标注。P0 直接复用 `gold_expand` 的答案、自动指标和判定。P1–P6 共用原分块、问题、系统提示、解码器 LoRA 和贪心解码预算。所有组均无 latent，不运行选块或停机。原自主轨迹仅用于事后分组。
+
+| 条件 | 保留的记忆 | 原文块预填时可见的前文 | 粗块预填时可见的前文 |
+|---|---|---|---|
+| P0 | 真值原文与其余粗块 | 无 | 无 |
+| P1 | 同 P0 | 之前的原文块 | 无 |
+| P2 | 同 P0 | 之前的粗块 | 无 |
+| P3 | 同 P0 | 之前的全部记忆块 | 无 |
+| P4 | 同 P0 | 之前的全部记忆块 | 之前的全部记忆块 |
+| P5 | 仅真值块原文 | 无 | 无粗块 |
+| P6 | 同 P5 | 之前的全部原文块 | 无粗块 |
+
+块内始终采用因果注意力。P1–P4 不压缩被跳过的块所占的位置间隔。P4 使用原始粗向量，对全部记忆块做因果预填，每个粗块的临时 sink 只在本块生效。P5、P6 按正文顺序紧凑排列原文块，保留每个原文块的起止边界。七组均独立预填系统提示与记忆起始标记，问题后缀读取系统提示和整个保留视图。ECR 的分子为原始全文长度，分母按实际保留长度计入系统提示和记忆边界。程序逐题核对 P0–P4 的 ECR 相同、P5 与 P6 的 ECR 相同。
+
+| 正式 QA 目录 | 有效题数 / 总数 | 每卡批量 | 最大生成 tokens |
+|---|---:|---:|---:|
+| `musique_dev` | 2,417 / 2,417 | 20 | 32 |
+| `musique-dev-ext` | 2,417 / 2,417 | 9 | 32 |
+| `locomo` | 1,527 / 1,540 | 10 | 50 |
+| `qasper_test` | 1,221 / 1,451 | 12 | 128 |
+
+在原评估所在机器运行。数据路径、样本上限、种子、32,768 tokens 上下文上限、每卡批量及生成上限均读取原记录。GPU 推理使用 BF16、FlashAttention 2，核对原评估的精度和注意力后端。独立目录首次运行须为空。推理中断时给对应命令加 `--resume`，只复用与原计划一致且已完成全部条件的批次。
+
+```bash
+set -euo pipefail
+scripts=src/latent_working_memory/v3_3_1/scripts
+root=artifacts/v3-3-1
+b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
+out=$root/compare/continuous-gain_block-prefill_b1600
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_block_prefill.sh" \
+    --source "$b/$ds" --run-dir "$out/$ds"
+done
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  bash "$scripts/eval_qa_judge.sh" --run-dir "$out/$ds" --resume --judge-provider official
+done
+```
+
+推理或补评可用 `--reuse-judge-from` 增加同协议评分来源。预测与同题 P0 完全相同时沿用原判。其他预测按 §4.7 核对来源并去重，冲突时重判。异机补评的同步方式见 §4.11。
+
+`plan.json` 记录原评估与输入设置，`details.jsonl` 用 `source_index` 保留原题号。`summary.json` 和 `judge_summary.json` 在 `overall.scores` 逐组汇总，`effects` 中的差值按前者减后者计算，`paired` 报告预测文本变化数及评分后的错转对、对转错题数。优先看 `P1-P0`、`P2-P0`、`P4-P3` 和 `P6-P5`。`by_evidence_blocks.single` 中的 P1 对 P0、P6 对 P5 是单块负对照。`by_coverage.covered` 单列原自主轨迹收齐指定真值块的题。P5 与 P0 同时改变背景内容和位置跨度，解读时需考虑两者的影响。

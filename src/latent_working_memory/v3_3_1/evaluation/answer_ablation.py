@@ -11,14 +11,14 @@ import sys
 import torch
 
 from benchmarks.answer_judge import JUDGE_OPTIONS
-from benchmarks.io import write_json, write_jsonl
+from benchmarks.io import write_jsonl
 from latent_working_memory.v4_1.execution import evaluation_lock
 
 from ..preparation.records import read_rows
 from ..scoring import summarize_answer_ablation
 from ._common import run_on_devices
 from .qa import _qa_ecr, _score_prediction
-from .qa_replay import checkpoint_config, replay_batches
+from .qa_replay import collect_replay, copy_answer, paired_question, publish_replay, replay_batches
 from .qa_sources import ScoredRun, _question_key, attach_answer_judgments
 
 
@@ -108,35 +108,16 @@ def _replay(directory, device):
         print(f"[answer-ablation] rank={os.getenv('RANK', '0')} saved={len(results)} first={batch[0][0]}", flush=True)
 
 
-def _completed(directory):
-    records = {}
-    for path in (directory / "batches").glob("[0-9]*.jsonl"):
-        for update in read_rows(path):
-            i = update.pop("index")
-            if i in records:
-                raise ValueError(f"duplicate replay index {i}")
-            records[i] = update
-    return records
-
-
-def _copy_answer(target, dst, row, src):
-    for metric in ("prediction", "f1", "em", "answer_type", "confidence", "margin"):
-        key = f"{src}_{metric}"
-        if key in row:
-            target[f"{dst}_{metric}"] = row[key]
-
-
 def _paired_rows(source, original, selected, updates):
     details = []
     for i, extras in selected.items():
         base = source.details[i]
-        data = {k: base[k] for k in ("id", "source", "question", "references", "document_id", "group",
-                                     "num_chunks", "evidence_chunks", "evidence_sets") if k in base}
-        data.update(index=len(details), source_index=i, extra_chunks=extras,
-                    expansions=base["adaptive_expand_expansions"], stop_reason=base["adaptive_expand_stop_reason"])
+        data = paired_question(base, len(details))
+        data.update(extra_chunks=extras, expansions=base["adaptive_expand_expansions"],
+                    stop_reason=base["adaptive_expand_stop_reason"])
         cache = {}
         for view, run, key in (("A", source, "adaptive_expand"), ("D", original, "gold_expand")):
-            _copy_answer(data, view, run.details[i], key)
+            copy_answer(data, view, run.details[i], key)
             label = run.judgments[i]
             cache[view] = {"source": str(run.directory), "correct": label[f"{key}_judge_correct"],
                            "reason": label[f"{key}_judge_reason"]}
@@ -145,8 +126,8 @@ def _paired_rows(source, original, selected, updates):
         if extras:
             data.update(updates[i])
         else:
-            _copy_answer(data, "B", data, "D")
-            _copy_answer(data, "C", data, "A")
+            copy_answer(data, "B", data, "D")
+            copy_answer(data, "C", data, "A")
             cache.update(B=cache["D"], C=cache["A"])
         data["cached_judgments"] = cache
         details.append(data)
@@ -194,26 +175,9 @@ def main(argv=None):
             "inputs": summary["inputs"], "config": summary["config"],
             "reuse_judge_from": list(map(str, extra_dirs)),
         }
-        plan_path = directory / "plan.json"
-        if args.resume:
-            previous = json.loads(plan_path.read_text())
-            if any(previous[k] != v for k, v in plan.items()):
-                raise ValueError("source or plan changed since replay")
-        (directory / "batches").mkdir(exist_ok=True)
-        saved = _completed(directory)
         required = {i for i, extra in selected.items() if extra}
-        if not saved.keys() <= required:
-            raise ValueError("unexpected replay indices")
-        plan["pending"] = sorted(required - saved.keys())
         plan["batch_size"] = args.batch_size or summary["inputs"]["batch_size"]
-        write_json(plan_path, plan)
-        print(f"[answer-ablation] {counts} pending={len(plan['pending'])}", flush=True)
-        if plan["pending"]:
-            checkpoint_config(original.summary)
-            replay()
-            saved = _completed(directory)
-        if saved.keys() != required:
-            raise ValueError("incomplete replay")
+        saved = collect_replay(directory, plan, required, args.resume, replay, original.summary)
         details = _paired_rows(source, original, selected, saved)
         cache = attach_answer_judgments(details, _judge_sources(source, original, extra_dirs))
         result = {
@@ -222,13 +186,7 @@ def main(argv=None):
             "judge_protocol": {k: source.judge[k] for k in ("model", "system_prompt", *JUDGE_OPTIONS)},
             **summarize_answer_ablation(details),
         }
-        write_jsonl(directory / "details.jsonl", details)
-        write_json(directory / "summary.json", result)
-        for path in (directory / "batches").glob("[0-9]*.jsonl"):
-            path.unlink()
-        for path in (directory / "batches").glob("[0-9]*.jsonl.tmp"):
-            path.unlink()
-        (directory / "batches").rmdir()
+        publish_replay(directory, details, result)
         print(f"[answer-ablation] paired={len(details)} Judge {cache} -> {directory}", flush=True)
     return directory
 

@@ -112,7 +112,7 @@ def document_sample_batches(args, path, config, tokenizer, rank, world, indices=
         yield batch
 
 
-def document_batches(args, path, model, tokenizer, rank, world, indices=None):
+def document_batches(args, path, model, tokenizer, rank, world, indices=None, keep_coarse=False):
     """只跨批保留末篇的只读粗表示，每题单独持有展开缓存。"""
     contexts = {}
     for batch in document_sample_batches(args, path, model.config, tokenizer, rank, world, indices):
@@ -124,7 +124,7 @@ def document_batches(args, path, model, tokenizer, rank, world, indices=None):
         if new:
             states = model.encode_chunks_batch([s["chunks"] for s in new.values()])
             if model.config.stage != "stage0":
-                states = model.prefill_memory_batch(list(new.values()), states)
+                states = model.prefill_memory_batch(list(new.values()), states, keep_coarse=keep_coarse)
             contexts.update(zip(new, states, strict=True))
             del states
         prepared = []
