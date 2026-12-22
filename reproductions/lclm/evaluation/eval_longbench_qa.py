@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 from benchmarks.longbench_qa.evaluate import add_evaluation_arguments, run_evaluation
+from .locomo_adapter import summarize_metrics
 from .model import add_arguments, configuration, load_adapter, output_name
 
 
@@ -16,7 +17,8 @@ def main(argv=None):
     settings = configuration(parser, args)
     return run_evaluation(args, "lclm", settings, load_adapter,
                           checkpoint_name=Path(settings["checkpoint"]).name,
-                          output_name=output_name(settings))
+                          output_name=output_name(settings),
+                          summarize_method=summarize_metrics)
 
 
 if __name__ == "__main__":

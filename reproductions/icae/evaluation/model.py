@@ -1,5 +1,6 @@
 """使用 ICAE v2 的预训练或指令微调权重压缩完整历史并回答问题。"""
 
+from dataclasses import dataclass
 
 import torch
 
@@ -15,6 +16,13 @@ from reproductions.icae.source.icae.code.icae_v2.modeling_icae_multi_span import
 
 
 UPSTREAM_COMMIT = "469a46886a92dd5e76b2d12a8bac0fb7ed7d4cdd"
+
+
+@dataclass
+class HistoryPlan:
+    segments: list[list[int]]
+    writer_length: int
+    stats: dict[str, int]
 
 
 class ICAELoCoMo:
@@ -37,25 +45,34 @@ class ICAELoCoMo:
         ids = self.model.tokenizer.encode(question_prompt, add_special_tokens=False)
         return self.input_format["question_prefix_ids"] + ids + self.input_format["answer_prefix_ids"]
 
-    @torch.inference_mode()
-    def encode_histories(self, histories):
-        # 沿用官方 _compress 的逐篇分段尺寸。每轮并行处理各正文的下一段。
-        segments = []
-        stats = []
-        for text in histories:
-            body = self.model.tokenizer.encode(text, add_special_tokens=False, truncation=False)
-            ids = self.model.tokenizer.build_inputs_with_special_tokens(body)
-            count = self.model.compute_num_segments(len(ids))
-            width = (len(ids) + count - 1) // count
-            writer_length = width + self.model.mem_size
-            memory_tokens = count * self.model.mem_size
-            if writer_length > self.window:
-                raise ValueError(f"ICAE writer needs {writer_length} positions (window {self.window})")
-            if len(self.prefix_ids) + memory_tokens >= self.window:
-                raise ValueError(f"ICAE reader prefix exceeds position window {self.window}")
-            segments.append([ids[i:i + width] for i in range(0, len(ids), width)])
-            stats.append({"context_tokens": len(body), "memory_tokens": memory_tokens})
+    def plan_history(self, text):
+        # 沿用官方 _compress 的逐篇分段尺寸，先在 CPU 上确定两侧窗口预算。
+        body = self.model.tokenizer.encode(text, add_special_tokens=False, truncation=False)
+        ids = self.model.tokenizer.build_inputs_with_special_tokens(body)
+        count = self.model.compute_num_segments(len(ids))
+        width = (len(ids) + count - 1) // count
+        return HistoryPlan(
+            segments=[ids[i:i + width] for i in range(0, len(ids), width)],
+            writer_length=width + self.model.mem_size,
+            stats={"context_tokens": len(body), "memory_tokens": count * self.model.mem_size},
+        )
 
+    def encode_histories(self, histories):
+        plans = [self.plan_history(text) for text in histories]
+        for plan in plans:
+            if plan.writer_length > self.window:
+                raise ValueError(
+                    f"ICAE writer needs {plan.writer_length} positions (window {self.window})"
+                )
+            if len(self.prefix_ids) + plan.stats["memory_tokens"] >= self.window:
+                raise ValueError(f"ICAE reader prefix exceeds position window {self.window}")
+        return self.encode_planned_histories(plans)
+
+    @torch.inference_mode()
+    def encode_planned_histories(self, plans):
+        # 每轮并行处理各正文的下一段。
+        segments = [plan.segments for plan in plans]
+        stats = [plan.stats for plan in plans]
         prefix = self.model.tokens_to_embeddings(self.token_tensor(self.prefix_ids))[0]
         prefixes = [prefix.new_empty((len(self.prefix_ids) + row["memory_tokens"], prefix.size(-1)))
                     for row in stats]
@@ -85,7 +102,10 @@ class ICAELoCoMo:
 
         with self.model.icae.disable_adapter():
             caches = prefill_prefixes(self.decoder, prefixes)
-        return [((cache, len(embeds)), row) for cache, embeds, row in zip(caches, prefixes, stats, strict=True)]
+        return [
+            ((cache, len(embeds)), row)
+            for cache, embeds, row in zip(caches, prefixes, stats, strict=True)
+        ]
 
 
 def load_adapter(model_path, checkpoint, stage, mean_compression_rate, fixed_mem_size,

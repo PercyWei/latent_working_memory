@@ -1,5 +1,6 @@
 """为同一段对话或论文共享前缀 KV，再从该前缀独立回答各题。"""
 
+from statistics import fmean
 import time
 
 import torch
@@ -111,6 +112,8 @@ class FullContextLoCoMo:
 
 
 def load_adapter(settings, prefill_chunk_size=None, encode_document=_encode_document):
+    if prefill_chunk_size is None:
+        prefill_chunk_size = settings.get("prefill_chunk_size")
     device = torch.device("cuda", 0)
     tokenizer, model, generation = load_model(settings["model"], settings["seed"], device)
     if qa_input_format(tokenizer) != settings["input_format"]:
@@ -119,3 +122,23 @@ def load_adapter(settings, prefill_chunk_size=None, encode_document=_encode_docu
                             mixed_precision=settings["model"]["mixed_precision"],
                             system_prompt=settings.get("system_prompt", QA_SYSTEM_PROMPT),
                             prefill_chunk_size=prefill_chunk_size, encode_document=encode_document)
+
+
+def generation_metrics(records, extra_means=()):
+    """各基线按已回答题目统计生成长度和耗尽回答预算的比例。"""
+    answered = [row for row in records if isinstance(row, dict) and row.get("status") != "skipped"]
+    metrics = {}
+    for field in ("generated_tokens", *extra_means):
+        values = [row[field] for row in answered if field in row]
+        if values:
+            metrics[f"mean_{field}"] = fmean(values)
+    reasons = [row["stop_reason"] for row in answered if "stop_reason" in row]
+    if reasons:
+        count = reasons.count("max_new_tokens")
+        metrics["max_new_tokens_samples"] = count
+        metrics["max_new_tokens_rate"] = count / len(reasons)
+    return metrics
+
+
+def summarize_metrics(records, contexts):
+    return generation_metrics(records, extra_means=("prompt_tokens", "generation_seconds"))

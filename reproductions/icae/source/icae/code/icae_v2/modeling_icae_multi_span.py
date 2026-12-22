@@ -1,7 +1,6 @@
 # ICAE that supports multi span concat
 
 import math
-from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
@@ -9,10 +8,8 @@ from typing import Optional
 import torch
 import torch.nn as nn
 import transformers
-from cut_cross_entropy import linear_cross_entropy
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file
-from torch.nn.utils.rnn import pad_sequence
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
@@ -177,64 +174,6 @@ class ICAE(torch.nn.Module):
 
     def compute_num_segments(self, total_length):
         return segment_count(total_length, self.mem_size, self.mean_compression_rate)
-
-    def forward(
-        self, input_ids, prompt_answer_ids, labels, document_lengths=None, num_items_in_batch=None
-    ):
-        if document_lengths is None:
-            document_lengths = input_ids.ne(self.pad_token_id).sum(dim=1).tolist()
-        segments = []
-        for document, length in zip(input_ids, document_lengths, strict=True):
-            width = math.ceil(length / self.compute_num_segments(length))
-            segments.extend(document[:length].split(width))
-        padded = pad_sequence(
-            segments, batch_first=True, padding_value=self.pad_token_id, padding_side="left"
-        )
-        writer_ids = torch.cat((padded, self.append_sequence.expand(len(segments), -1)), dim=1)
-        base = self.icae.get_base_model()
-        writer_mask = writer_ids.ne(self.pad_token_id)
-        hidden = base.model(
-            inputs_embeds=self.tokens_to_embeddings(writer_ids),
-            attention_mask=writer_mask,
-            position_ids=writer_mask.long().cumsum(dim=1).sub_(1).clamp_min_(0),
-            use_cache=False,
-            return_dict=True,
-        ).last_hidden_state
-        # 按正文、段、槽位顺序展平，恰好对应 Reader 占位符的行优先顺序。
-        memories = hidden[:, -self.mem_size :].reshape(-1, self.dim)
-        reader_embeddings = self.tokens_to_embeddings(prompt_answer_ids)
-        slots = (prompt_answer_ids >= self.vocab_size) & (
-            prompt_answer_ids < self.vocab_size_with_mem
-        )
-        reader_embeddings[slots] = memories.to(reader_embeddings)
-        reader_mask = prompt_answer_ids.ne(self.pad_token_id)
-        reader = self.decoder if self.model_args.train else base
-        with nullcontext() if self.model_args.train else self.icae.disable_adapter():
-            reader_hidden = reader.model(
-                inputs_embeds=reader_embeddings,
-                attention_mask=reader_mask,
-                position_ids=reader_mask.long().cumsum(dim=1).sub_(1).clamp_min_(0),
-                use_cache=False,
-                return_dict=True,
-            ).last_hidden_state
-            targets = labels[:, 1:]
-            supervised = targets.ne(-100) & reader_mask[:, 1:]
-            rows, positions = supervised.nonzero(as_tuple=True)
-            # PAD 是首个扩展 ID，Reader 的交叉熵只在原词表上归一化。
-            bias = reader.lm_head.bias
-            token_losses = linear_cross_entropy(
-                reader_hidden[rows, positions],
-                reader.lm_head.weight[: self.pad_token_id],
-                targets[rows, positions],
-                bias=bias[: self.pad_token_id] if bias is not None else None,
-                reduction="none",
-                impl="cce_exact",
-            )
-        # 原实现每篇正文内先对监督 token 求均值，再按正文等权累积梯度。
-        token_counts = supervised.sum(dim=1)
-        documents = labels.size(0) if num_items_in_batch is None else num_items_in_batch
-        loss = (token_losses / token_counts[rows]).sum() / documents
-        return {"loss": loss}
 
     def tokens_to_embeddings(self, token_ids):
         embeddings = self.icae.get_base_model().model.embed_tokens(token_ids)

@@ -1,12 +1,15 @@
 """ICAE v2 的正文压缩、共享前缀和问答批处理。"""
 
 from pathlib import Path
+from statistics import fmean
+
 import torch
 from transformers import AutoConfig, AutoTokenizer
 
-from benchmarks.documents import PreparedConversation, PreparedQuestion
+from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import read_prefixes
 from benchmarks.locomo.records import file_identity
+from latent_working_memory.full_context.locomo import generation_metrics
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.icae.formatting import icae_input_format
 from .model import (
@@ -26,30 +29,64 @@ class ICAEAdapter:
             self.read = read_mistral_prefixes
 
     def prepare_contexts(self, documents):
-        encoded = self.adapter.encode_histories([history for history, _ in documents])
-        contexts = []
-        for (history, questions), (state, stats) in zip(documents, encoded, strict=True):
-            prepared = []
+        window = self.adapter.window
+        contexts, active, plans = [], [], []
+        for history, questions in documents:
+            plan = self.adapter.plan_history(history)
+            prefix_length = len(self.adapter.prefix_ids) + plan.stats["memory_tokens"]
+            context = PreparedConversation(None, [], plan.stats)
+            contexts.append(context)
             for sample in questions:
-                ids = self.adapter.question_ids(sample.prompt.removeprefix(history))
-                if state[1] + len(ids) + sample.max_new_tokens > self.adapter.window:
-                    raise ValueError(f"ICAE reader exceeds position window: {sample.id}")
-                prepared.append(PreparedQuestion(sample, ids))
-            contexts.append(PreparedConversation(state, prepared, stats))
+                if plan.writer_length > window:
+                    inputs = skipped_answer(
+                        "writer_window_exceeded", writer_tokens=plan.writer_length,
+                        model_window=window, max_new_tokens=sample.max_new_tokens, **plan.stats,
+                    )
+                else:
+                    inputs = self.adapter.question_ids(sample.prompt.removeprefix(history))
+                    prompt_tokens = prefix_length + len(inputs)
+                    if prompt_tokens + sample.max_new_tokens > window:
+                        inputs = skipped_answer(
+                            "model_window_exceeded", prompt_tokens=prompt_tokens,
+                            model_window=window, max_new_tokens=sample.max_new_tokens, **plan.stats,
+                        )
+                context.questions.append(PreparedQuestion(sample, inputs))
+            if any(not isinstance(q.inputs, dict) for q in context.questions):
+                active.append(context)
+                plans.append(plan)
+        if active:
+            encoded = self.adapter.encode_planned_histories(plans)
+            for context, (state, _) in zip(active, encoded, strict=True):
+                context.state = state
         return contexts
 
     @torch.inference_mode()
     def answer_batch(self, states, questions, complete):
+        active = []
+        for state, question in zip(states, questions, strict=True):
+            if isinstance(question.inputs, dict):
+                complete(question, question.inputs)
+            else:
+                active.append((state, question))
+        if not active:
+            return
+        states, questions = zip(*active)
+        caches, lengths = zip(*states, strict=True)
         model = self.adapter.model
-        embeddings = [model.tokens_to_embeddings(self.adapter.token_tensor(q.inputs))[0] for q in questions]
+        embeddings = [
+            model.tokens_to_embeddings(self.adapter.token_tensor(q.inputs))[0] for q in questions
+        ]
 
         def completed(index, result):
+            question = questions[index]
             tokens = result["generated_token_ids"]
-            result.update(prediction=model.tokenizer.decode(tokens, skip_special_tokens=True).strip(),
-                          generated_tokens=len(tokens), decode_batch_size=len(questions))
-            complete(questions[index], result)
+            result.update(
+                prediction=model.tokenizer.decode(tokens, skip_special_tokens=True).strip(),
+                generated_tokens=len(tokens), decode_batch_size=len(active),
+                prompt_tokens=lengths[index] + len(question.inputs),
+            )
+            complete(question, result)
 
-        caches, lengths = zip(*states)
         with model.icae.disable_adapter():
             self.read(self.adapter.decoder, caches, lengths, embeddings,
                       [q.sample.max_new_tokens for q in questions], self.adapter.eos_id,
@@ -100,8 +137,11 @@ def load_longmemeval_adapter(settings):
 
 
 def summarize_metrics(records, conversations):
-    return {
-        "mean_memory_tokens": sum(s["memory_tokens"] for s in conversations.values()) / len(conversations),
-        "mean_retention_ratio": sum(s["memory_tokens"] / s["context_tokens"]
-                                    for s in conversations.values()) / len(conversations),
-    }
+    metrics = generation_metrics(records)
+    valid = [s for s in conversations.values() if s.get("context_tokens", 0) > 0]
+    if valid:
+        metrics.update(
+            mean_memory_tokens=fmean(s["memory_tokens"] for s in valid),
+            mean_retention_ratio=fmean(s["memory_tokens"] / s["context_tokens"] for s in valid),
+        )
+    return metrics

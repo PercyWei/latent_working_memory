@@ -22,8 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks import checkpoint_dashboard, comparison_runs
 from benchmarks.data import LOCOMO_COMMIT
-from benchmarks.documents import QuestionInput
+from benchmarks.documents import QuestionInput, skipped_answer
 from benchmarks.locomo.records import file_identity, summarize
+from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONGBENCH_PRO_SYSTEM_PROMPT
 from benchmarks.output import evaluation_directory
 from latent_working_memory.prompts import qa_input_format
 from reproductions.lclm.evaluation import dashboard, locomo_adapter, model
@@ -41,7 +42,7 @@ CONFIG = {
     "compression_ratio": 4, "encoder_window_size": 8, "pooling": "mean",
     "encoder_mask_type": "causal", "boundary_overlap": 0, "adapter_type": "mlp",
 }
-TASKS = ("locomo", "longmemeval", "qasper", "musique")
+TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong", "longbench_pro")
 MODES = ("compressed", "full_context")
 
 
@@ -216,14 +217,70 @@ def test_empty_history_and_exact_decoder_budget(tokenizer, mode):
     prepared = reader.prepare_contexts(doc)[0]
     window = prepared.state[1] + len(prepared.questions[0].inputs) + q.max_new_tokens
     reader.decoder.config.max_position_embeddings = window
-    reader.prepare_contexts(doc)
+    assert reader.prepare_contexts(doc)[0].state is not None
     reader.decoder.config.max_position_embeddings -= 1
-    with pytest.raises(ValueError, match="window|exceeds"):
-        reader.prepare_contexts(doc)
+    forwards = []
+
+    def track_forward(module, inputs):
+        forwards.append(module)
+
+    reader.decoder.base_model.register_forward_pre_hook(track_forward)
+    extra = {}
     if mode == "compressed":
+        reader.model.encoder.register_forward_pre_hook(track_forward)
+        reader.model.adapter.register_forward_pre_hook(track_forward)
+        extra["memory_tokens"] = 2
+    skipped = reader.prepare_contexts(doc)[0]
+    assert skipped.state is None and skipped.statistics == prepared.statistics
+    expected = skipped_answer(
+        "model_window_exceeded", prompt_tokens=window - q.max_new_tokens, context_tokens=5,
+        model_window=window - 1, max_new_tokens=q.max_new_tokens, **extra,
+    )
+    assert skipped.questions[0].inputs == expected
+    answers = {}
+
+    def complete(question, answer):
+        answers[question.sample.id] = answer
+
+    reader.answer_batch([None], skipped.questions, complete)
+    assert answers == {"q": expected}
+    assert not forwards
+
+    short = QuestionInput("short", q.prompt, q.max_new_tokens - 1)
+    mixed = reader.prepare_contexts([("12345", [q, short])])[0]
+    assert mixed.state is not None
+    answers.clear()
+    reader.answer_batch([mixed.state] * 2, mixed.questions, complete)
+    assert answers["q"] == expected
+    assert answers["short"]["decode_batch_size"] == 1
+    assert answers["short"]["prompt_tokens"] == window - q.max_new_tokens
+    assert isinstance(answers["short"]["prediction"], str)
+    assert reader.decoder.base_model in forwards
+    if mode == "compressed":
+        assert reader.model.encoder in forwards
         reader.decoder.config.max_position_embeddings = prepared.state[1]
         with pytest.raises(ValueError, match="prefix"):
             reader.encode_histories(["12345"])
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_longbench_pro_without_system_prompt(checkpoint, tokenizer, mode, monkeypatch):
+    settings = configure(checkpoint, "--mode", mode)
+    settings["system_prompt"] = LONGBENCH_PRO_SYSTEM_PROMPT
+    with monkeypatch.context() as patch:
+        patch.setattr(model.AutoModelForCausalLM, "from_pretrained",
+                      Mock(return_value=Qwen3ForCausalLM(tiny_config(tokenizer))))
+        patch.setattr(model.AutoModel, "from_pretrained",
+                      Mock(return_value=Qwen3Model(tiny_config(tokenizer))))
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        reader = model.load_adapter(settings)
+    assert reader.prompt.system_prompt is None
+    assert reader.prompt.render("text") == "user|text<eos>assistant|"
+    question = QuestionInput("q", "text\n\n\n\nwhere?", 1)
+    context = reader.prepare_contexts([("text", [question])])[0]
+    answers = []
+    reader.answer_batch([context.state], context.questions, lambda q, row: answers.append(row))
+    assert len(answers) == 1 and answers[0]["generated_tokens"] == 1
 
 
 def test_compressed_frame_and_projection_contract(tokenizer, monkeypatch):
@@ -257,6 +314,20 @@ def test_summary_weights_conversations_equally():
     assert summarize_metrics(["a", "a", "b"], conversations) == pytest.approx(
         {"mean_memory_tokens": 2, "mean_retention_ratio": (0.25 + 0.3) / 2}
     )
+
+
+def test_summary_excludes_skipped_answers_and_empty_contexts():
+    skipped = skipped_answer("model_window_exceeded", generated_tokens=99, stop_reason="eos")
+    assert summarize_metrics([skipped], {}) == {}
+    rows = [
+        {"generated_tokens": 1, "stop_reason": "eos"}, skipped,
+        {"generated_tokens": 5, "stop_reason": "max_new_tokens"},
+    ]
+    contexts = {"empty": {"context_tokens": 0}, "a": {"context_tokens": 5, "memory_tokens": 2}}
+    assert summarize_metrics(rows, contexts) == {
+        "mean_memory_tokens": 2, "mean_retention_ratio": 0.4, "mean_generated_tokens": 3,
+        "max_new_tokens_samples": 1, "max_new_tokens_rate": 0.5,
+    }
 
 
 @pytest.fixture
@@ -386,12 +457,11 @@ def test_benchmark_entry_points(checkpoint, task, mode, monkeypatch):
     assert factory is (model.load_longmemeval_adapter if task == "longmemeval" else model.load_adapter)
     assert args.output_root == ROOT / "artifacts/reproductions/lclm"
     options = run.call_args.kwargs
-    if task == "locomo":
-        assert options["summarize_method"] is summarize_metrics
+    assert options["summarize_method"] is summarize_metrics
     name = "cr4" if mode == "compressed" else "full_context"
     assert options["output_name"] == name and options["checkpoint_name"] == checkpoint.name
-    suffix = {"locomo": "locomo", "longmemeval": "longmemeval_s_cleaned",
-              "qasper": "qasper/test", "musique": "musique/dev"}[task]
+    suffix = {"longmemeval": "longmemeval_s_cleaned",
+              "qasper": "qasper/test", "musique": "musique/dev"}.get(task, task)
     directory = evaluation_directory(args, suffix, options["output_name"], options["checkpoint_name"])
     assert directory == args.output_root / "eval" / checkpoint.name / f"{name}_{suffix.replace('/', '_')}"
 

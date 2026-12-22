@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261222 19:58:05 Asia/Shanghai
+最后修订时间：20261222 21:22:56 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -200,7 +200,9 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/instruction_finetune.sh
 
 - **运行方式**：在项目根目录使用 ICAE 环境运行。每张可见 GPU 加载一个模型副本。[环境准备](#一环境准备) · [数据下载](../../benchmarks/README.md)
 - **历史压缩**：Writer 按 `ceil(输入 token 数 / (每块记忆槽数 × 平均压缩率))` 确定块数，再将历史尽量均分到各块。默认每块最多把 512 个输入 token 压成 128 个记忆 token。
-- **输入与解码**：Reader 按基座 tokenizer 的聊天模板读入系统提示、记忆和问题，从模板的回答起点贪心生成。指令微调阶段在记忆后插入 `[FT]`。Reader 输入与回答预算之和须在基座的位置窗口内。
+- **输入与解码**：Reader 按基座 tokenizer 的聊天模板读入任务指定的系统提示、记忆和问题，从模板的回答起点贪心生成。指令微调阶段在记忆后插入 `[FT]`。
+- **超窗处理**：压缩前先计算最长分段与记忆槽的总长度。超出基座窗口时整篇标记为 `writer_window_exceeded`。Reader 的提示长度加回答预算超窗时，仅跳过对应问题，记为 `model_window_exceeded`。整篇跳过时不执行 Writer 压缩或 Reader 预填充。跳过的题计入覆盖率的分母，不参与评分。
+- **方法指标**：七个任务的评估入口在评分完成后将方法统计写入 `summary.json` 的 `method_metrics`。对非空正文等权统计计划记忆长度 `mean_memory_tokens` 和记忆与正文 token 数之比 `mean_retention_ratio`，包括整篇跳过的正文。仅对已作答题统计平均生成长度 `mean_generated_tokens`、触及生成上限的题数 `max_new_tokens_samples` 和比例 `max_new_tokens_rate`。
 - **产物保存**：评估结果写入 `<output_root>/eval/<checkpoint_name>/<output_id>/`。`<checkpoint_name>` 取 `--checkpoint` 指向的文件名，去掉 `.safetensors` 后缀。`<output_id>` 默认值中的 `<task>` 标识评估任务，具体路径见各任务小节。
 
 <a id="locomo-评估"></a>
@@ -314,6 +316,27 @@ CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/eval_musique.sh \
 #### 5. LongBench-QA
 
 运行 `reproductions/icae/scripts/eval_longbench_qa.sh`，沿用上例的模型参数和每卡批量，省略 `--split dev`。默认评估[六个英文 QA 子集](../../benchmarks/longbench_qa/README.md)，也可用 `--subsets` 指定子集。总体 Answer F1 和 Judge Accuracy 均按子集等权平均。
+
+#### 6. BABILong
+
+默认评估 [BABILong](../../benchmarks/babilong/README.md) 的 `qa1 qa2 qa3` 和 `0k 8k 16k`，可用 `--tasks` 和 `--lengths` 选择其他组合。每题默认最多生成 20 个 token。下例只计算官方准确率，按有作答的任务与长度组合等权平均。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/eval_babilong.sh \
+  --stage finetuned --model-path ~/models/Mistral-7B-Instruct-v0.2 \
+  --checkpoint ~/models/reproductions/icae/mistral_7b_ft_icae.safetensors \
+  --no-llm-as-judge
+```
+
+#### 7. LongBench Pro
+
+默认评估 [LongBench Pro](../../benchmarks/longbench_pro/README.md) 英文 `8k`、`16k` 子集。Reader 使用 `question_nonthinking`，聊天模板仅传入用户消息（`system_prompt=None`），每题最多生成 1,024 个 token。默认子集的摘要题需要本地评分模型，可用 `--embedding-model-path` 指定其目录。仅生成时加 `--skip-scoring`，准备好评分模型后在原命令中用 `--resume` 替换该选项。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/eval_longbench_pro.sh \
+  --stage finetuned --model-path ~/models/Mistral-7B-Instruct-v0.2 \
+  --checkpoint ~/models/reproductions/icae/mistral_7b_ft_icae.safetensors
+```
 
 <a id="33-结果展示"></a>
 

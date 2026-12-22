@@ -2,9 +2,9 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261222 20:06:08 Asia/Shanghai
+最后修订时间：20261222 21:21:57 Asia/Shanghai
 
-Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval-S、LongMemEval-Oracle、QASPER、MuSiQue-Ans、LongBench-QA 和 RULER。[公共数据准备](../../../benchmarks/README.md)
+Full-context 基线用原始模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval（S 和 Oracle）、QASPER、MuSiQue-Ans、LongBench-QA、BABILong、LongBench Pro 和 RULER。[公共数据准备](../../../benchmarks/README.md)
 
 ## 一、运行环境
 
@@ -15,7 +15,7 @@ Full-context 基线用原始模型读取完整输入，贪心生成答案。支�
 | 完整评估脚本共同参数 | 用途与默认值 |
 |---|---|
 | `--resume` | 在原评估命令后添加即可续评，沿用原模型、输出根目录和自定义 ID |
-| `--judge-provider` | 默认用无后缀配置。指定 `official` 时读取 `_OFFICIAL` 这组配置，续评可切换[裁判 API 渠道](../../../benchmarks/README.md#裁判-api-渠道) |
+| `--judge-provider` | 仅用于调用裁判的任务。默认用无后缀配置。指定 `official` 时读取 `_OFFICIAL` 这组配置，续评可切换[裁判 API 渠道](../../../benchmarks/README.md#裁判-api-渠道) |
 | `--model-path` | 本地基座模型目录，默认 `~/models/Qwen3-4B-Instruct-2507` |
 | `--dtype` | 权重精度，支持 `bf16`（默认）和 `fp32` |
 | `--attention-implementation` | 注意力实现，支持 `flash_attention_2`（默认）和 `sdpa`。FP32 权重使用 FlashAttention 2 时须开启 `--mixed-precision` |
@@ -26,7 +26,8 @@ Full-context 基线用原始模型读取完整输入，贪心生成答案。支�
 | `--output-id` | 默认 `<task>` |
 | `--batch-size-per-gpu` | 每卡批处理数，默认 `1` |
 
-- **运行方式**：每张可见 GPU 加载一个模型副本。对使用公共文档适配器的问答任务，完整输入加回答预算超出模型位置窗口时逐题跳过，记录 `skip_reason="model_window_exceeded"`、`prompt_tokens`、`max_new_tokens` 和 `model_window`。整篇均超窗时跳过预填。已答题按原任务规则计分，汇总同时报告[覆盖率](../../../benchmarks/README.md#问答适配器与覆盖率)。[运行环境](#一运行环境) · [数据下载](../../../benchmarks/README.md)
+- **运行方式**：每张可见 GPU 加载一个模型副本。下列七个问答任务中，完整输入加回答预算超出模型位置窗口时逐题跳过，记录 `skip_reason="model_window_exceeded"`、`prompt_tokens`、`max_new_tokens` 和 `model_window`。整篇均超窗时跳过预填。已答题按原任务规则计分，汇总同时报告[覆盖率](../../../benchmarks/README.md#问答适配器与覆盖率)。
+- **方法指标**：评估入口在评分后将已答题的平均输入长度（`mean_prompt_tokens`）、平均生成长度（`mean_generated_tokens`）、平均生成耗时（`mean_generation_seconds`，含分摊的预填时间），以及耗尽回答预算的题数和比例（`max_new_tokens_samples`、`max_new_tokens_rate`）写入 `summary.json` 的 `method_metrics`。全部跳过时省略该字段。
 - **输入与解码**：使用基座模型的聊天模板和对应任务的系统提示，将完整会话历史或文档正文与问题放在同一条 user 消息中，从 assistant 起始标记贪心生成回答。Qwen Instruct 关闭 thinking。[输入构造](../prompts.py)
 - **产物保存**：每次评估的配置、进度和结果统一写入 `<output_root>/eval/<model_name>/<output_id>/`。`<model_name>` 取 `--model-path` 指向的目录名，`<task>` 标识评估任务，默认路径见各任务小节。
 
@@ -141,6 +142,28 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 ```
 
 总体 Answer F1 和 Judge Accuracy 均对有作答的子集等权平均。加 `--no-llm-as-judge` 可只计算 F1。结果默认写入 `<output_root>/eval/<model_name>/longbench_qa/`。只评部分子集时可追加 `--subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa`，将结果与全量评估分开保存。
+
+### 6. BABILong
+
+默认从 `data/benchmarks/babilong` 读取 `qa1`、`qa2`、`qa3` 在 `0k`、`8k`、`16k` 三档长度上的 900 道 test 题。每块最多预填 4,096 个 token，每题默认最多生成 20 个 token。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_babilong.sh \
+  --tasks qa1 qa2 qa3 --lengths 0k 8k 16k --no-llm-as-judge
+```
+
+示例只计算官方准确率，对有作答的任务与长度组合等权平均。去掉 `--no-llm-as-judge` 可同时计算 Judge Accuracy。结果默认写入 `<output_root>/eval/<model_name>/babilong/`。[BABILong 评估协议](../../../benchmarks/babilong/README.md)
+
+### 7. LongBench Pro
+
+默认从 `data/benchmarks/longbench_pro` 读取英文 `8k` 和 `16k` 的 250 道 test 题。输入仅含 user 消息（`system_prompt=None`），在原始正文后追加四个换行和 `question_nonthinking`。每块最多预填 4,096 个 token，每题单次贪心生成，默认上限为 1,024 个新 token。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_longbench_pro.sh \
+  --languages English --token-lengths 8k 16k
+```
+
+生成完成后自动启动独立评分。默认子集含 T4 摘要题，需提前准备[本地嵌入模型](../../../benchmarks/longbench_pro/README.md#数据与评分模型)。加 `--skip-scoring` 可先生成，再用原命令去掉该参数并加 `--resume` 补评。结果默认写入 `<output_root>/eval/<model_name>/longbench_pro/`。
 
 ## 三、RULER 评估
 

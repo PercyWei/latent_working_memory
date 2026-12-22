@@ -2,9 +2,9 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261222 19:58:05 Asia/Shanghai
+最后修订时间：20261222 21:22:48 Asia/Shanghai
 
-Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在五个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
+Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在七个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
 ## 环境与权重
 
@@ -26,14 +26,14 @@ hf download "latent-context/$name" --local-dir "$checkpoint"
 | `compressed`（默认） | 编码器只读完整正文，按窗口做因果编码和均值池化。投影槽置于 `<|memory_start|>` 与 `<|memory_end|>` 之间 | `cr4`、`cr8` 或 `cr16`。正文长 `N`，倍率 `C`，记忆占 `ceil(N/C)` 个位置 |
 | `full_context` | 仅加载同一 checkpoint 的解码器，直接读取完整正文，不加记忆标记 | `full_context`。实际倍率为 1，`checkpoint_compression_ratio` 仍记录原倍率 |
 
-两种模式都使用解码器聊天模板、任务对应的系统提示和贪心解码。生成时只保留三个记忆控制 token 中最小 ID 之前的词表，官方权重的上界为 `151669`（不含）。正文、模板、问题和回答预算合计超出解码器位置窗口时会报错。压缩模式按投影后的序列长度计算。
+两种模式都使用解码器聊天模板、任务指定的系统提示和贪心解码。LongBench Pro 仅传入用户消息。生成时只保留三个记忆控制 token 中最小 ID 之前的词表，官方权重的上界为 `151669`（不含）。
 
 ## 公共评估
 
-数据通过[公共入口](../../benchmarks/README.md)准备。下例使用 8× 权重，分别执行压缩和纯文本评估。LoCoMo、QASPER、MuSiQue-Ans 和 LongBench-QA 示例只计算官方指标，去掉 `--no-llm-as-judge` 可启用默认的 Judge Accuracy。LongMemEval 在生成后自动调用项目主环境评分，须按[裁判配置](../../benchmarks/longmemeval/README.md#问答评分)设置凭据。
+数据通过[公共入口](../../benchmarks/README.md)准备。下例使用 8× 权重，分别执行压缩和纯文本评估。传入 `--no-llm-as-judge` 的示例只计算官方指标，去掉该参数可启用默认的 Judge Accuracy。LongMemEval 在生成后自动调用项目主环境评分，须按[裁判配置](../../benchmarks/longmemeval/README.md#问答评分)设置凭据。LongBench Pro 默认子集含摘要题，需准备[本地评分模型](../../benchmarks/longbench_pro/README.md#数据与评分模型)，只生成回答时可加 `--skip-scoring`。
 
 ```bash
-for task in locomo longmemeval qasper musique longbench_qa; do
+for task in locomo longmemeval qasper musique longbench_qa babilong longbench_pro; do
   bash benchmarks/scripts/download_benchmarks.sh --benchmark "$task"
 done
 
@@ -47,6 +47,8 @@ for mode in compressed full_context; do
   bash "$scripts/eval_qasper.sh" "${args[@]}" --split test --no-llm-as-judge
   bash "$scripts/eval_musique.sh" "${args[@]}" --split dev --no-llm-as-judge
   bash "$scripts/eval_longbench_qa.sh" "${args[@]}" --no-llm-as-judge
+  bash "$scripts/eval_babilong.sh" "${args[@]}" --tasks qa1 qa2 qa3 --lengths 0k 8k 16k --no-llm-as-judge
+  bash "$scripts/eval_longbench_pro.sh" "${args[@]}" --languages English --token-lengths 8k 16k
 done
 ```
 
@@ -57,8 +59,12 @@ done
 | [QASPER](../../benchmarks/qasper/README.md) | test，官方 Answer F1 | `qasper_test` |
 | [MuSiQue-Ans v1.0](../../benchmarks/musique/README.md) | test 无公开标签，使用完整 dev 的 2,417 题，报告 Answer F1 和 EM | `musique_dev`，指定 `--input-variant ext` 时为 `musique_dev_ext` |
 | [LongBench-QA](../../benchmarks/longbench_qa/README.md) | 英文六子集 test，按子集等权平均 Answer F1 | `longbench_qa` |
+| [BABILong](../../benchmarks/babilong/README.md) | 默认评估 qa1–qa3 的 0k、8k、16k，按任务与长度组合等权平均准确率 | `babilong` |
+| [LongBench Pro](../../benchmarks/longbench_pro/README.md) | 默认评估英文 8k、16k 的 Full 和 Partial，按题平均官方得分并报告单次通过率 | `longbench_pro` |
 
-同一正文的各题复用只读前缀 KV 缓存。纯文本评估对完整聊天输入分词，把跨过正文末尾的 BPE token 留给逐题后缀。LoCoMo 的 `mean_memory_tokens` 和 `mean_retention_ratio` 按对话等权汇总，后者为各段记忆位置数与正文 token 数之比的均值。
+同一正文的各题复用只读前缀 KV 缓存。纯文本评估对完整聊天输入分词，把跨过正文末尾的 BPE token 留给逐题后缀。压缩模式按记忆槽数和控制标记计算前缀长度。若前缀、问题后缀与生成预算合计超出解码器窗口，该题记为 `skipped`，原因为 `model_window_exceeded`。整篇跳过时保留正文统计，省去编码和预填。评分只统计已答题，另报覆盖率。
+
+七项评估均在 `summary.json` 的 `method_metrics` 中按正文等权汇总平均记忆位置数 `mean_memory_tokens` 和保留比例 `mean_retention_ratio`（记忆位置数除以正文 token 数）。按已答题统计平均生成长度 `mean_generated_tokens`、因达到生成上限而停止的题数 `max_new_tokens_samples` 及其占比 `max_new_tokens_rate`。
 
 | 公共参数 | 用途 |
 |---|---|
@@ -66,7 +72,7 @@ done
 | `--prefill-chunk-size` | 解码器按块预填共享前缀，默认每块 4,096 个位置 |
 | `--batch-size-per-gpu` | 默认每卡 1 题。指定 `CUDA_VISIBLE_DEVICES=0,1` 时两张卡各加载一套模型 |
 | `--benchmark-data` | 默认读取 `data/benchmarks/<任务>/` |
-| `--max-new-tokens` | LongMemEval、QASPER 默认 128，MuSiQue-Ans 默认 32，LongBench-QA 默认为各子集官方预算 |
+| `--max-new-tokens` | LongMemEval、QASPER 默认 128，MuSiQue-Ans 默认 32，LongBench-QA 默认为各子集官方预算，BABILong 默认 20，LongBench Pro 默认 1,024 |
 | `--output-root`、`--output-id` | 默认写入 `artifacts/reproductions/lclm/eval/<checkpoint 目录名>/<模式或倍率>_<任务后缀>/`，显式 ID 替换末级目录名 |
 | `--resume` | 在原命令后追加，沿用同一配置和输出目录续评 |
 

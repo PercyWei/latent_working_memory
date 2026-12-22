@@ -1,12 +1,13 @@
 """LCLM 的记忆槽与同一 decoder 的纯文本对照，共享预填缓存和回答协议。"""
 
 import math
+from statistics import fmean
 
 import torch
 
-from benchmarks.documents import PreparedConversation, PreparedQuestion
+from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
-from latent_working_memory.full_context.locomo import _encode_document
+from latent_working_memory.full_context.locomo import _encode_document, generation_metrics
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
 
 
@@ -50,18 +51,45 @@ class _LCLMReader:
         self.prefill_chunk_size = prefill_chunk_size
         self.prompt = QAInputBuilder(decoder_tokenizer, input_format, system_prompt)
 
+    def _mark_overflows(self, turns, prefix_length, **stats):
+        window = self.decoder.config.max_position_embeddings
+        active = False
+        for turn in turns:
+            length = prefix_length + len(turn.inputs)
+            if length + turn.sample.max_new_tokens > window:
+                turn.inputs = skipped_answer(
+                    "model_window_exceeded", prompt_tokens=length, **stats,
+                    model_window=window, max_new_tokens=turn.sample.max_new_tokens,
+                )
+            else:
+                active = True
+        return active
+
     @torch.inference_mode()
     def answer_batch(self, states, questions, complete):
+        active = []
+        for state, question in zip(states, questions, strict=True):
+            if isinstance(question.inputs, dict):
+                complete(question, question.inputs)
+            else:
+                active.append((state, question))
+        if not active:
+            return
+        states, questions = zip(*active)
+        caches, lengths = zip(*states, strict=True)
         embed = self.decoder.get_input_embeddings()
         embeddings = [embed(torch.tensor(q.inputs, device=self.decoder.device)) for q in questions]
 
         def completed(index, result):
+            question = questions[index]
             tokens = result["generated_token_ids"]
-            result.update(prediction=self.decoder_tokenizer.decode(tokens, skip_special_tokens=True).strip(),
-                          generated_tokens=len(tokens), decode_batch_size=len(questions))
-            complete(questions[index], result)
+            result.update(
+                prediction=self.decoder_tokenizer.decode(tokens, skip_special_tokens=True).strip(),
+                generated_tokens=len(tokens), decode_batch_size=len(active),
+                prompt_tokens=lengths[index] + len(question.inputs),
+            )
+            complete(question, result)
 
-        caches, lengths = zip(*states, strict=True)
         read_prefixes(self.decoder, caches, lengths, embeddings,
                       [q.sample.max_new_tokens for q in questions], self.decoder_tokenizer.eos_token_id,
                       completed, vocab_size=self.vocab_size)
@@ -108,30 +136,46 @@ class LCLMLoCoMo(_LCLMReader):
     def encode_history_ids(self, ids):
         return self.encode_token_ids([ids])[0]
 
+    def _plan_history(self, history):
+        ids = self.embed_tokenizer.encode(history, add_special_tokens=False)
+        if not ids:
+            raise ValueError("LCLM requires a nonempty history")
+        stats = {
+            "context_tokens": len(ids), "encoder_tokens": len(ids),
+            "memory_tokens": math.ceil(len(ids) / self.compression_ratio),
+            "compression_factor": self.compression_ratio,
+        }
+        return ids, stats
+
     @torch.inference_mode()
-    def encode_histories(self, histories):
-        documents = [self.embed_tokenizer.encode(history, add_special_tokens=False) for history in histories]
+    def _prefill_memories(self, documents):
         memories = self.encode_token_ids(documents)
         embed = self.decoder.get_input_embeddings()
         sink = embed(torch.tensor(self.sink_ids, device=self.decoder.device))
         end = embed(torch.tensor([self.end_id], device=self.decoder.device))
-        prefixes = []
-        stats = []
-        for ids, slots in zip(documents, memories, strict=True):
-            length = len(sink) + len(slots) + 1
+        prefixes = [torch.cat((sink, slots.to(sink.dtype), end)) for slots in memories]
+        caches = prefill_prefixes(self.decoder, prefixes, chunk_size=self.prefill_chunk_size)
+        return [(cache, len(prefix)) for cache, prefix in zip(caches, prefixes, strict=True)]
+
+    def encode_histories(self, histories):
+        documents, stats = [], []
+        for history in histories:
+            ids, row = self._plan_history(history)
+            length = len(self.sink_ids) + row["memory_tokens"] + 1
             if length >= self.decoder.config.max_position_embeddings:
                 raise ValueError(f"LCLM memory prefix fills decoder window: {length} positions")
-            prefixes.append(torch.cat((sink, slots.to(sink.dtype), end)))
-            stats.append({"context_tokens": len(ids), "encoder_tokens": len(ids),
-                          "memory_tokens": len(slots), "compression_factor": self.compression_ratio})
-        caches = prefill_prefixes(self.decoder, prefixes, chunk_size=self.prefill_chunk_size)
-        return [((cache, len(prefix)), row) for cache, prefix, row in zip(caches, prefixes, stats, strict=True)]
+            documents.append(ids)
+            stats.append(row)
+        return list(zip(self._prefill_memories(documents), stats, strict=True))
 
-    def question_ids(self, state, prompt, max_new_tokens):
+    def _question_suffix(self, prompt):
         ids = self.prompt.encode(_MEMORY_FRAME + prompt)
         if ids[:len(self.prefix_frame)] != self.prefix_frame:
             raise ValueError("question changes LCLM memory prefix")
-        suffix = ids[len(self.prefix_frame):]
+        return ids[len(self.prefix_frame):]
+
+    def question_ids(self, state, prompt, max_new_tokens):
+        suffix = self._question_suffix(prompt)
         length = state[1] + len(suffix) + max_new_tokens
         window = self.decoder.config.max_position_embeddings
         if length > window:
@@ -139,15 +183,25 @@ class LCLMLoCoMo(_LCLMReader):
         return suffix
 
     def prepare_contexts(self, documents):
-        encoded = self.encode_histories([history for history, _ in documents])
-        contexts = []
-        for (history, questions), (state, stats) in zip(documents, encoded, strict=True):
-            prepared = []
-            for question in questions:
-                task = question.prompt.removeprefix(history)
-                ids = self.question_ids(state, task, question.max_new_tokens)
-                prepared.append(PreparedQuestion(question, ids))
-            contexts.append(PreparedConversation(state, prepared, stats))
+        contexts, active, token_ids = [], [], []
+        for history, questions in documents:
+            ids, stats = self._plan_history(history)
+            memory_tokens = stats["memory_tokens"]
+            prefix_length = len(self.sink_ids) + memory_tokens + 1
+            turns = [
+                PreparedQuestion(q, self._question_suffix(q.prompt.removeprefix(history)))
+                for q in questions
+            ]
+            context = PreparedConversation(None, turns, stats)
+            contexts.append(context)
+            if self._mark_overflows(
+                turns, prefix_length, context_tokens=len(ids), memory_tokens=memory_tokens,
+            ):
+                active.append(context)
+                token_ids.append(ids)
+        if active:
+            for context, state in zip(active, self._prefill_memories(token_ids), strict=True):
+                context.state = state
         return contexts
 
 
@@ -158,26 +212,32 @@ class LCLMFullContextLoCoMo(_LCLMReader):
     @torch.inference_mode()
     def prepare_contexts(self, documents):
         # 共享前缀对齐完整聊天模板分词，跨正文与问题边界的 token 留给对应问题。
-        window = self.decoder.config.max_position_embeddings
-        prefixes, turns, stats = [], [], []
+        contexts, active, prefixes = [], [], []
         for history, questions in documents:
             count = len(self.decoder_tokenizer.encode(history, add_special_tokens=False))
             if not count:
                 raise ValueError("LCLM requires a nonempty history")
-            prefix, prepared = _encode_document(history, questions, self.prompt, window)
-            prefixes.append(torch.tensor(prefix, device=self.decoder.device))
-            turns.append(prepared)
-            stats.append({"context_tokens": count, "encoder_tokens": count,
-                          "memory_tokens": count, "compression_factor": 1})
-        caches = prefill_prefixes(self.decoder, prefixes, chunk_size=self.prefill_chunk_size)
-        return [PreparedConversation((cache, len(prefix)), prepared, row)
-                for cache, prefix, prepared, row in zip(caches, prefixes, turns, stats, strict=True)]
+            prefix, turns = _encode_document(history, questions, self.prompt)
+            stats = {"context_tokens": count, "encoder_tokens": count,
+                     "memory_tokens": count, "compression_factor": 1}
+            context = PreparedConversation(None, turns, stats)
+            contexts.append(context)
+            if self._mark_overflows(turns, len(prefix), context_tokens=count):
+                active.append(context)
+                prefixes.append(torch.tensor(prefix, device=self.decoder.device))
+        if active:
+            caches = prefill_prefixes(self.decoder, prefixes, chunk_size=self.prefill_chunk_size)
+            for context, cache, prefix in zip(active, caches, prefixes, strict=True):
+                context.state = (cache, len(prefix))
+        return contexts
 
 
 def summarize_metrics(records, conversations):
-    stats = conversations.values()
-    return {
-        "mean_memory_tokens": sum(s["memory_tokens"] for s in stats) / len(conversations),
-        "mean_retention_ratio": sum(s["memory_tokens"] / s["context_tokens"] for s in stats)
-        / len(conversations),
-    }
+    metrics = generation_metrics(records)
+    stats = [s for s in conversations.values() if s.get("context_tokens", 0) > 0]
+    if stats:
+        metrics["mean_memory_tokens"] = fmean(s["memory_tokens"] for s in stats)
+        metrics["mean_retention_ratio"] = fmean(
+            s["memory_tokens"] / s["context_tokens"] for s in stats
+        )
+    return metrics

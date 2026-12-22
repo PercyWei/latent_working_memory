@@ -13,12 +13,12 @@ from transformers import set_seed
 from latent_working_memory.prompts import qa_input_format
 from reproductions.icae.collator import ICAECollator
 from reproductions.icae.source.icae.code.icae_v2.modeling_icae_multi_span import (
-    ICAE,
     ModelArguments,
     TrainingArguments,
     adapter_config,
 )
 from reproductions.icae.source.icae.code.icae_v2.training_utils import (
+    ICAEForTraining,
     ICAETrainingInputs,
     train_model,
 )
@@ -200,7 +200,7 @@ def run_training(stage, argv=None):
 
     set_seed(args.seed)
     lora = adapter_config()
-    model = ICAE(
+    model = ICAEForTraining(
         ModelArguments(model_name_or_path=str(base), lora_r=lora.r, train=True),
         training_args,
         lora,
