@@ -21,7 +21,7 @@ from benchmarks.data import LOCOMO_COMMIT
 from benchmarks.documents import QuestionInput
 from benchmarks.locomo.records import summarize
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
-from reproductions.cocom import training
+from reproductions.cocom import prepare_data, training
 from reproductions.cocom.evaluation import dashboard, model
 from reproductions.cocom.evaluation.locomo_adapter import summarize_metrics
 from reproductions.cocom.modeling import (
@@ -245,7 +245,103 @@ def test_session_spans_cover_shared_and_separator_only_windows(sep, expected):
     assert set().union(*(range(a, b) for a, b in spans)) == set(range(expected[-1][1]))
 
 
-def test_only_target_and_eos_contribute_to_loss(base, tmp_path):
+def test_prepare_finetune_data_filters_and_isolates_labels(base, tmp_path):
+    source = tmp_path / "pisco.jsonl"
+    output = tmp_path / "cocom" / "finetune_multi_qa.jsonl"
+    metadata = output.parent / "preparation.json"
+    args = ["--model-path", str(base[0]), "--source", str(source), "--output", str(output)]
+    row = {
+        "q_id": 0, "docs": [" A ", "", "B", "C", "D", "E", "F"], "query": "q" * 128,
+        "labels": ["", " " + "a" * 64, "b" * 65], "mistral_label": "teacher", "extra": True,
+    }
+    rows = [
+        row, {**row, "query": "q" * 129}, {**row, "labels": ["b" * 65, "short"]},
+        {**row, "query": " "}, {**row, "docs": [""]},
+        {"docs": "A", "query": "Q", "mistral_label": "teacher"},
+        {"q_id": None, "docs": " A ", "question": " Q ", "label": " A "},
+        {"docs": "B", "prompt": "P", "answer": ["B"]},
+    ]
+    raw = "".join(json.dumps(record) + "\n" for record in rows)
+    source.write_text(raw)
+    prepare_data.main(args)
+    assert source.read_text() == raw
+    before = output.read_text()
+    assert [json.loads(line) for line in before.splitlines()] == [
+        {"q_id": 0, "docs": list("ABCDE"), "query": "q" * 128, "labels": ["a" * 64, "b" * 65]},
+        {"docs": ["A"], "query": "Q", "labels": ["A"]},
+        {"docs": ["B"], "query": "P", "labels": ["B"]},
+    ]
+    stats = json.loads(metadata.read_text())
+    assert stats.pop("elapsed_seconds") >= 0
+    assert stats == {
+        "source": str(source), "output": str(output), "model_path": str(base[0]),
+        "topk_docs": 5, "max_query_tokens": 128, "max_label_tokens": 64,
+        "input_rows": 8, "kept_rows": 3, "dropped_empty": 3,
+        "dropped_query_len": 1, "dropped_label_len": 1,
+    }
+    prepare_data.main([*args, "--topk-docs", "1"])
+    assert output.read_text() == before
+    assert json.loads(metadata.read_text())["topk_docs"] == 5
+    prepare_data.main([*args, "--overwrite", "--topk-docs", "1", "--max-samples", "1"])
+    assert json.loads(output.read_text())["docs"] == ["A"]
+    assert json.loads(metadata.read_text())["kept_rows"] == 1
+    source.write_text(raw + "invalid\n")
+    with pytest.raises(json.JSONDecodeError):
+        prepare_data.main([*args, "--overwrite"])
+    assert json.loads(output.read_text())["docs"] == ["A"]
+    assert not Path(str(output) + ".tmp").exists()
+    for option in ("--topk-docs", "--max-query-tokens", "--max-label-tokens", "--max-samples"):
+        with pytest.raises(SystemExit):
+            prepare_data.main([*args, option, "0"])
+
+
+def test_finetuning_answer_fields_and_length_limits(base):
+    row = {"context": "abc", "question": "Q?", "labels": ["", " A "], "label": "B",
+           "answer": "C", "mistral_label": ["teacher"]}
+    assert training.load_answer(row) == "A"
+    assert training.load_answer(row, "labels") == "A"
+    assert training.load_answer(row, "answer") == "C"
+    assert training.load_answer(row, "mistral_label") == "teacher"
+    cocom = COCOMModel(base[0], CPU, lora_r=2)
+    collate = training.FineTuningCollator(cocom, max_query_tokens=2, max_label_tokens=1)
+    labels = collate([row])["labels"]
+    assert cocom.tokenizer.decode(labels[labels != -100]) == "A<eos>"
+    with pytest.raises(ValueError, match="max-query-tokens"):
+        collate([{**row, "question": "Q??"}])
+    with pytest.raises(ValueError, match="max-label-tokens"):
+        collate([{**row, "labels": ["AB", "A"]}])
+    with pytest.raises(ValueError, match="document"):
+        collate([{**row, "context": " "}])
+    del row["labels"]
+    assert training.load_answer(row) == training.load_answer(row, "labels") == "B"
+    del row["label"]
+    assert training.load_answer(row) == "C"
+    with pytest.raises(ValueError, match="answer"):
+        training.load_answer(row, "labels")
+    del row["answer"]
+    with pytest.raises(ValueError, match="answer"):
+        collate([row])
+    teacher = training.FineTuningCollator(cocom, answer_field="mistral_label")
+    labels = teacher([row])["labels"]
+    assert cocom.tokenizer.decode(labels[labels != -100]) == "teacher<eos>"
+
+
+@torch.no_grad()
+def reference_token_losses(cocom, docs, prefix, suffix, target):
+    """用既有推理接口逐篇压缩，单样本无补齐地解码。"""
+    embed = cocom.decoder.get_input_embeddings()
+    parts = [embed(torch.tensor([prefix], dtype=torch.long))]
+    for i, doc in enumerate(docs):
+        if i and cocom.sep:
+            parts.append(embed(torch.tensor([[cocom.sep_id]])))
+        parts.append(cocom.encode_windowed(torch.tensor([doc]), 8))
+    parts.append(embed(torch.tensor([suffix + target])))
+    logits = cocom.decoder(inputs_embeds=torch.cat(parts, dim=1), use_cache=False).logits
+    return F.cross_entropy(logits[0, -len(target) - 1:-1].float(), torch.tensor(target),
+                           reduction="none")
+
+
+def test_only_target_and_eos_contribute_to_loss(base):
     cocom = COCOMModel(base[0], CPU, lora_r=2, lora_dropout=0).train()
     tok = cocom.tokenizer
     ids = list(range(2, 18))
@@ -254,14 +350,17 @@ def test_only_target_and_eos_contribute_to_loss(base, tmp_path):
     lm = training.pretrain_example(ids, tok, 8, 0, rng)
     assert ae == (ids[:8], [tok.convert_tokens_to_ids("<AE>")], [], ids[:8] + [tok.eos_token_id])
     assert lm == (ids[:8], [], [], ids[8:] + [tok.eos_token_id])
-    qa_file = tmp_path / "qa.jsonl"
-    qa_file.write_text(json.dumps({
-        "docs": ["Ed lives", "in Oslo."], "query": "Where?", "mistral_label": ["", "Oslo", "Norway"],
-    }))
-    [qa] = training.load_examples(qa_file, tok, "finetune")
-    assert [tok.decode(x) for x in qa] == [
-        "Ed lives\n\nin Oslo.", f"system|{QA_SYSTEM_PROMPT}|user|", "\n\nWhere?|assistant|", "Oslo<eos>",
-    ]
+    assert training.pretrain_example(ids[:7], tok, 8, 0, rng) == (
+        ids[:3], [], [], ids[3:7] + [tok.eos_token_id],
+    )
+    ae_batch = training.PretrainingCollator(cocom, 8, 1)([{"text": tok.decode(ids[:8])}])
+    lm_batch = training.PretrainingCollator(cocom, 8, 0)([{"input": tok.decode(ids)}])
+    qa_batch = training.FineTuningCollator(cocom, 8)([{
+        "docs": ["Ed lives", "in Oslo."], "query": "Where?", "labels": ["", "Oslo", "Norway"],
+    }])
+    qa = [tok.encode(s, add_special_tokens=False) for s in (
+        "Ed lives", "in Oslo.", f"system|{QA_SYSTEM_PROMPT}|user|", "\n\nWhere?|assistant|", "Oslo<eos>",
+    )]
     encoder = cocom.decoder.get_base_model().model
     compressed = []
 
@@ -271,21 +370,17 @@ def test_only_target_and_eos_contribute_to_loss(base, tmp_path):
             output.last_hidden_state.retain_grad()
             compressed.append(output.last_hidden_state)
 
-    for context, prefix, suffix, target in (ae, lm, qa):
+    for batch, docs, prefix, suffix, target in (
+        (ae_batch, [ae[0]], *ae[1:]), (lm_batch, [lm[0]], *lm[1:]), (qa_batch, qa[:2], *qa[2:]),
+    ):
         cocom.zero_grad(set_to_none=True)
         compressed.clear()
         with encoder.register_forward_hook(retain_encoder_output, with_kwargs=True):
-            loss = training.training_loss(cocom, context, prefix, suffix, target, 8)
-        with torch.no_grad():
-            embed = cocom.decoder.get_input_embeddings()
-            memory = cocom.encode_windowed(torch.tensor([context]), 8)
-            inputs = torch.cat((
-                embed(torch.tensor([prefix], dtype=torch.long)), memory,
-                embed(torch.tensor([suffix + target])),
-            ), dim=1)
-            logits = cocom.decoder(inputs_embeds=inputs, use_cache=False).logits
-            expected = F.cross_entropy(logits[0, -len(target) - 1:-1].float(), torch.tensor(target))
-            torch.testing.assert_close(loss, expected)
+            loss = cocom(**batch).loss
+        assert batch["labels"][0, -len(target):].tolist() == target
+        assert (batch["labels"][0, :-len(target)] == -100).all()
+        expected = reference_token_losses(cocom, docs, prefix, suffix, target)
+        torch.testing.assert_close(loss, expected.mean())
         loss.backward()
         assert compressed and all(h.grad is not None and h.grad[:, -1].count_nonzero()
                                   for h in compressed)
@@ -293,16 +388,152 @@ def test_only_target_and_eos_contribute_to_loss(base, tmp_path):
                    for name, p in cocom.named_parameters() if "lora_B" in name)
 
 
+@pytest.mark.parametrize("sep", [False, True])
+def test_batched_independent_documents_loss_and_gradients(base, sep):
+    cocom = COCOMModel(base[0], CPU, lora_r=2, lora_dropout=0, sep=sep).train()
+    tok = cocom.tokenizer
+    tok.pad_token = None  # 右补齐与受监督的 EOS 共用 ID。
+    rows = [
+        {"docs": ["Ed", " ", "in Oslo.", "ignored"], "query": "Where?", "labels": ["Oslo"]},
+        {"docs": ["Bo", "likes <MEM> tea."], "query": "Who likes <MEM>?", "labels": ["Bo"]},
+    ]
+    collate = training.FineTuningCollator(cocom, enc_window=8, topk_docs=2)
+    batch = collate(rows)
+    # 第一条的两篇文档分别占 1、2 个槽。第二条的长文跨窗，正文内的 <MEM> 不取槽。
+    assert batch["encoder_mem_mask"].sum(1).tolist() == [1, 2, 1, 2, 1]
+    assert batch["decoder_mem_mask"].sum(1).tolist() == [3, 4]
+    for side in ("encoder", "decoder"):
+        mask = batch[f"{side}_attention_mask"]
+        assert (mask == 0).any() and (mask[:, :-1] >= mask[:, 1:]).all()
+        assert (batch[f"{side}_input_ids"][mask == 0] == tok.eos_token_id).all()
+        memory = batch[f"{side}_mem_mask"]
+        assert memory.dtype == torch.bool and not memory[mask == 0].any()
+    assert (batch["labels"][batch["decoder_attention_mask"] == 0] == -100).all()
+
+    # 共享 LoRA 的两次调用都必须收到梯度，且所有窗口应合并为一次编码。
+    lora_b = cocom.decoder.get_base_model().model.layers[0].self_attn.v_proj.lora_B["default"]
+    activations = []
+
+    def retain_lora_output(module, args, output):
+        output.retain_grad()
+        activations.append(output)
+
+    with lora_b.register_forward_hook(retain_lora_output):
+        output = cocom(**batch)
+    assert [x.size(0) for x in activations] == [5, 2]
+    output.loss.backward()
+    assert all(x.grad is not None and x.grad.count_nonzero() for x in activations)
+    assert lora_b.weight.grad.count_nonzero()
+
+    expected = []
+    prefix = tok.encode(f"system|{QA_SYSTEM_PROMPT}|user|", add_special_tokens=False)
+    for i, (docs, counts) in enumerate([(["Ed", "in Oslo."], [1, 2]), (rows[1]["docs"], [1, 2, 1])]):
+        suffix = tok.encode("\n\n" + rows[i]["query"] + "|assistant|", add_special_tokens=False)
+        target = tok.encode(rows[i]["labels"][0], add_special_tokens=False) + [tok.eos_token_id]
+        memory = []
+        for count in counts:
+            if sep and memory:
+                memory.append(cocom.sep_id)
+            memory.extend([cocom.mem_id] * count)
+        valid = batch["decoder_attention_mask"][i].bool()
+        assert batch["decoder_input_ids"][i, valid].tolist() == prefix + memory + suffix + target
+        assert batch["decoder_mem_mask"][i, valid].tolist() == (
+            [False] * len(prefix) + [v == cocom.mem_id for v in memory]
+            + [False] * (len(suffix) + len(target))
+        )
+        assert batch["labels"][i, valid].tolist() == [-100] * (valid.sum().item() - len(target)) + target
+        doc_ids = [tok.encode(doc, add_special_tokens=False) for doc in docs]
+        losses = reference_token_losses(cocom, doc_ids, prefix, suffix, target)
+        logits = output.logits[i, valid][-len(target) - 1:-1].float()
+        actual = F.cross_entropy(logits, torch.tensor(target), reduction="none")
+        torch.testing.assert_close(actual, losses)
+        expected.append(losses)
+    torch.testing.assert_close(output.loss, torch.cat(expected).mean())
+
+    def slots(batch):
+        return cocom._encode_padded(batch["encoder_input_ids"], batch["encoder_attention_mask"],
+                                    batch["encoder_mem_mask"])
+
+    with torch.no_grad():
+        original = slots(batch)
+        changed = slots(collate([{**rows[0], "docs": ["Al", "in Oslo."]}, rows[1]]))
+        assert not torch.equal(original[0], changed[0])
+        assert torch.equal(original[1:], changed[1:])
+        sizes = []
+        with lora_b.register_forward_pre_hook(lambda module, args: sizes.append(args[0].size(0))):
+            split = cocom(**batch, max_encode_batch_size=1)
+        assert sizes == [1, 1, 1, 1, 1, 2]
+        torch.testing.assert_close(split.logits, output.logits)
+        torch.testing.assert_close(split.loss, output.loss)
+
+
+def test_batched_forward_checks_capacity_and_slot_counts(base):
+    cocom = COCOMModel(base[0], CPU, lora_r=2)
+    batch = training.FineTuningCollator(cocom)([{"input": "abc", "prompt": "Q", "answer": "A"}])
+    for limit in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="max_encode_batch_size"):
+            cocom(**batch, max_encode_batch_size=limit)
+    with pytest.raises(ValueError, match="mismatch"):
+        cocom(**{**batch, "decoder_mem_mask": torch.zeros_like(batch["decoder_mem_mask"])})
+    for side in ("decoder", "encoder"):
+        cocom.decoder.config.max_position_embeddings = batch[f"{side}_input_ids"].size(1) - 1
+        with pytest.raises(ValueError, match="max_position_embeddings"):
+            cocom(**batch)
+
+
+def test_training_defaults_and_duration(base, tmp_path):
+    text = tmp_path / "train.jsonl"
+    text.write_text('{"text":"abc"}\n')
+    common = ["--model-path", str(base[0]), "--train-file", str(text), "--output-dir", str(tmp_path)]
+    pretrain = training.parse_args([*common, "--stage", "pretrain"])
+    qa_args = [*common, "--stage", "finetune", "--init-checkpoint", str(base[0])]
+    finetune = training.parse_args(qa_args)
+    teacher = training.parse_args([*qa_args, "--answer-field", "mistral_label"])
+    assert teacher.answer_field == "mistral_label"
+    assert (pretrain.epochs, finetune.epochs) == (1, 2)
+    for args in (pretrain, finetune):
+        assert args.steps is None
+        assert (args.lr, args.warmup_ratio, args.weight_decay, args.max_grad_norm) == (1e-4, 0.05, 0.1, 1)
+        assert (args.batch_size, args.grad_accum, args.max_encode_batch_size) == (8, 8, 0)
+        assert (args.compr_rate, args.enc_window, args.lora_r, args.lora_dropout) == (4, 128, 16, 0.1)
+        assert (args.answer_field, args.topk_docs) == ("auto", 5)
+        assert args.max_query_tokens is None and args.max_label_tokens is None
+    with pytest.raises(SystemExit):
+        training.parse_args([*common, "--stage", "pretrain", "--steps", "2", "--epochs", "1"])
+    with pytest.raises(SystemExit):
+        training.parse_args([*common, "--stage", "finetune"])
+
+
+def test_epoch_flush_and_applied_lr_warmup_then_linear_decay(base, tmp_path):
+    text = tmp_path / "train.jsonl"
+    text.write_text('{"text":"one"}\n{"text":"two"}\n{"input":"three"}\n')
+    common = [
+        "--model-path", str(base[0]), "--stage", "pretrain", "--train-file", str(text),
+        "--batch-size", "2", "--ae-ratio", "1", "--lora-r", "2", "--warmup-ratio", "0.4",
+    ]
+    # 每轮恰有两批。累积上限为 3 时，轮末更新应与固定累积 2 批完全相同。
+    epochs, steps = tmp_path / "epochs", tmp_path / "steps"
+    training.main([*common, "--epochs", "5", "--grad-accum", "3", "--output-dir", str(epochs)])
+    training.main([*common, "--steps", "5", "--grad-accum", "2", "--output-dir", str(steps)])
+    records = [json.loads(line) for line in (epochs / "metrics.jsonl").read_text().splitlines()]
+    assert [r["lr"] for r in records] == pytest.approx([0, 5e-5, 1e-4, 2e-4 / 3, 1e-4 / 3])
+    reference = [json.loads(line) for line in (steps / "metrics.jsonl").read_text().splitlines()]
+    assert [r["loss"] for r in records] == [r["loss"] for r in reference]
+    torch.testing.assert_close(load_file(epochs / "model.safetensors"),
+                               load_file(steps / "model.safetensors"), rtol=0, atol=0)
+
+
 def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
     path, tokenizer = base
     text = tmp_path / "text.jsonl"
     text.write_text('{"text":"Ed lives in Oslo."}\n{"input":"Bo likes tea."}\n')
     qa = tmp_path / "qa.jsonl"
-    qa.write_text('{"context":"Ed lives in Oslo.","question":"Where?","answer":["Oslo"]}\n'
+    qa.write_text('{"docs":["Ed lives","in Oslo."],"query":"Where?","labels":["Oslo"]}\n'
                   '{"input":"Bo likes tea.","prompt":"Who?","answer":"Bo"}\n')
     pretrain, finetune = tmp_path / "pretrain", tmp_path / "finetune"
     common = [
-        "--model-path", str(path), "--enc-window", "8", "--steps", "2", "--grad-accum", "2",
+        "--model-path", str(path), "--enc-window", "8", "--steps", "2", "--batch-size", "2",
+        "--grad-accum", "2", "--max-encode-batch-size", "1",
         "--lr", "0.002", "--logging-steps", "1", "--save-steps", "1", "--max-samples", "2",
     ]
     training.main([*common, "--stage", "pretrain", "--output-dir", str(pretrain),
@@ -321,7 +552,15 @@ def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
         }
         metrics = [json.loads(line) for line in (directory / "metrics.jsonl").read_text().splitlines()]
         assert [row["step"] for row in metrics] == [1, 2]
+        assert [row["lr"] for row in metrics] == pytest.approx([0.002, 0.001])
         assert all(isfinite(row["loss"]) and row["grad_norm"] > 0 for row in metrics)
+        summary = json.loads((directory / "training_summary.json").read_text())
+        assert summary.items() >= {
+            "stage": directory.name, "epochs": None, "steps": 2, "num_samples": 2,
+            "global_batch_size": 4, "world_size": 1, "max_encode_batch_size": 1,
+            "compr_rate": 4, "lora_r": 2, "sep": True, "answer_field": "auto",
+            "topk_docs": 5, "max_query_tokens": None, "max_label_tokens": None,
+        }.items()
         settings = model.checkpoint_settings(path, directory, enc_window=8)
         adapter = model.load_adapter(settings)
         assert len(adapter.tokenizer) == len(tokenizer) + 4

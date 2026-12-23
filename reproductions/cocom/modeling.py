@@ -183,6 +183,44 @@ class COCOMModel(nn.Module):
             parts[-1] = parts[-1][:-1]
         return torch.cat(parts).unsqueeze(0)
 
+    def _encode_padded(self, input_ids, attention_mask, mem_mask, max_encode_batch_size=0):
+        """各行独立编码，按窗口和槽位顺序提取右补齐批次中的记忆。"""
+        if type(max_encode_batch_size) is not int or max_encode_batch_size < 0:
+            raise ValueError("max_encode_batch_size must be a nonnegative integer")
+        if input_ids.size(1) > self.decoder.config.max_position_embeddings:
+            raise ValueError("COCOM encoder window with special tokens exceeds max_position_embeddings")
+        batch_size = max_encode_batch_size or len(input_ids)
+        parts = []
+        for start in range(0, len(input_ids), batch_size):
+            batch = slice(start, start + batch_size)
+            batch_ids = input_ids[batch]
+            positions = torch.arange(batch_ids.size(1), device=batch_ids.device).expand_as(batch_ids)
+            hidden = self.decoder.get_base_model().model(
+                input_ids=batch_ids, attention_mask=attention_mask[batch], position_ids=positions,
+                use_cache=False, return_dict=True,
+            ).last_hidden_state
+            parts.append(hidden[mem_mask[batch]])
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    @torch.autocast("cuda", enabled=False)
+    def forward(self, encoder_input_ids, encoder_attention_mask, encoder_mem_mask,
+                decoder_input_ids, decoder_attention_mask, decoder_mem_mask, labels,
+                max_encode_batch_size=0):
+        slots = self._encode_padded(
+            encoder_input_ids, encoder_attention_mask, encoder_mem_mask, max_encode_batch_size,
+        )
+        placeholders = int(decoder_mem_mask.sum().item())
+        if placeholders != slots.size(0):
+            raise ValueError(
+                f"COCOM memory mismatch: {placeholders} placeholders for {slots.size(0)} slots"
+            )
+        inputs = self.decoder.get_input_embeddings()(decoder_input_ids).clone()
+        inputs[decoder_mem_mask] = slots.to(inputs.dtype)
+        if inputs.size(1) > self.decoder.config.max_position_embeddings:
+            raise ValueError("COCOM training sequence exceeds decoder max_position_embeddings")
+        return self.decoder(inputs_embeds=inputs, attention_mask=decoder_attention_mask,
+                            labels=labels, use_cache=False)
+
     def save_checkpoint(self, output_dir):
         root = Path(output_dir)
         root.mkdir(parents=True, exist_ok=True)

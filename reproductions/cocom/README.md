@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:27:12 Asia/Shanghai
 
-最后修订时间：20261222 16:17:32 Asia/Shanghai
+最后修订时间：20261223 16:42:19 Asia/Shanghai
 
 COCOM 用同一套 Qwen3 解码器和 LoRA 先压缩正文，再从连续记忆槽生成答案。可直接评估 janbakker 的 Qwen3 权重，也可用本地 JSONL 预训练并微调。[上游版本与因果顺序](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -31,28 +31,60 @@ hf download janbakker/cocom-wikipedia-4-qwen3-4b \
 
 ## 两阶段训练
 
-训练文件为 UTF-8 JSONL，每行一条样本。预训练读取 `text` 或 `input`。微调从 `input`、`context` 或 `docs` 读取正文，文档列表用两个换行符拼接。问题字段可用 `prompt`、`question` 或 `query`。答案字段可用 `answer` 或 `mistral_label`，字符串列表取首个非空答案。
+### Stage 1 预训练
 
-| 文件 | 示例行 |
-|---|---|
-| `pretrain.jsonl` | `{"text":"Ed moved to Oslo in June. He works at the museum."}` |
-| `finetune.jsonl` | `{"docs":["Ed moved to Oslo in June.","He works at the museum."],"question":"Where does Ed live?","answer":["Oslo","Oslo, Norway"]}` |
+准备 UTF-8 文件 `data/reproductions/cocom/pretrain.jsonl`，每行一个含 `text` 或 `input` 的对象，例如 `{"text":"Ed moved to Oslo in June."}`。默认以相同概率抽取自编码和续写任务。自编码用 `<AE>` 和一窗记忆重构该窗原文，续写用上一窗记忆预测下一窗。正文不超过一窗时按中点切分，启用续写时每篇至少需要两个 token。
+
+两阶段都用 AdamW 更新共享 LoRA，前 5% 的更新步线性预热，随后线性衰减。命令行默认每卡每批 8 条，累积 8 批。为匹配[论文附录表 10](https://arxiv.org/html/2407.09252v3#A1.T10) 的预训练全局批量 256，单卡示例将累积批次设为 32，并用 `--sep` 为后续微调启用窗间分隔。
 
 ```bash
 data=data/reproductions/cocom
-train=(--model-path "$model" --enc-window 128 --grad-accum 4 --lr 1e-5
-       --weight-decay 0.01 --max-grad-norm 1 --lora-dropout 0.1 --seed 42)
-"$scripts/train.sh" "${train[@]}" --stage pretrain \
+train=(--model-path "$model" --enc-window 128 --lr 1e-4 --warmup-ratio 0.05
+       --weight-decay 0.1 --max-grad-norm 1 --lora-dropout 0.1 --seed 42)
+CUDA_VISIBLE_DEVICES=0 "$scripts/train.sh" "${train[@]}" --stage pretrain \
   --train-file "$data/pretrain.jsonl" --output-dir "$root/train/pretrain" \
-  --compr-rate 4 --lora-r 16 --ae-ratio 0.5 --steps 5000
-"$scripts/train.sh" "${train[@]}" --stage finetune \
-  --init-checkpoint "$root/train/pretrain" --train-file "$data/finetune.jsonl" \
-  --output-dir "$root/train/finetune" --steps 10000
+  --compr-rate 4 --lora-r 16 --ae-ratio 0.5 --sep --epochs 1 --batch-size 8 --grad-accum 32
 ```
 
-- 预训练每次抽一篇正文。默认以 0.5 的概率做自编码，给解码器输入 `<AE>` 与一窗记忆，目标为该窗原文加 EOS。续写任务只输入前一窗记忆，目标为同篇的下一窗加 EOS。正文不足或恰好一窗时，续写按中点切开。启用续写时每篇至少需要两个 token。
-- 微调从 `--init-checkpoint` 加载模型，沿用其中的压缩倍率、LoRA 秩和 `sep`。记忆放在 QA 聊天模板的用户消息开头，随后是两个换行符和问题。只对答案加 EOS 计算损失。两阶段均只更新共享 LoRA，每次前向使用一条样本，按 `--grad-accum` 累积后执行一次 AdamW 更新。
-- 新建模型默认 `--compr-rate 4 --lora-r 16`，加 `--sep` 启用窗间分隔。小规模验证可用 `--max-samples 8 --steps 2 --logging-steps 1`。输出目录保存最终 `config.json`、`model.safetensors`、`metrics.jsonl` 与 `training_summary.json`。`--save-steps` 默认 0，设正数时按间隔另存 `checkpoint-<step>/`。各 checkpoint 均含完整模型，初始化下一阶段时优化器和步数从头开始。
+### Stage 2 数据准备（方案二，Option 2）
+
+[准备脚本](scripts/prepare_finetune_data.sh) 只读 [maxoul/pisco_finetuning_data](https://huggingface.co/datasets/maxoul/pisco_finetuning_data) 的本地文件 `data/reproductions/pisco/finetune_pisco_rag.jsonl`。若缺少该文件，先执行 `bash reproductions/pisco/scripts/download_data.sh --dataset finetune`。
+
+```bash
+"$scripts/prepare_finetune_data.sh" --model-path "$model" \
+  --topk-docs 5 --max-query-tokens 128 --max-label-tokens 64
+```
+
+脚本取前 5 篇非空文档，跳过缺少文档、问题或答案的样本。用本地 tokenizer 分词时不加特殊标记，保留问题（`query`）不超过 128 个 token、首个非空答案（`labels[0]`）不超过 64 个 token 的样本。
+
+脚本剔除 `mistral_label`，将结果独立写入 `data/reproductions/cocom/finetune_multi_qa.jsonl`，有 `q_id` 时一并保留。同目录的 `preparation.json` 记录来源、过滤参数与计数。`--max-samples` 限制过滤后写入的样本数。已有非空输出时跳过，需重新生成时加 `--overwrite`。
+
+```json
+{"q_id":"q1","docs":["Ed moved to Oslo in June.","He works at the museum."],"query":"Where does Ed live?","labels":["Oslo","Oslo, Norway"]}
+```
+
+### Stage 2 问答微调
+
+微调沿用 `--init-checkpoint` 中的压缩倍率、LoRA 秩和 `sep`。每篇文档独立分词、压缩，超过窗长（默认 128 个 token）时无重叠切分，保留尾窗。启用 `sep` 时仅在相邻窗口的记忆之间插入 `<SEP>`。QA 模板的用户消息依次包含记忆、两个换行符和问题，只对首个非空答案和 EOS 计算损失。
+
+复用 Stage 1 中的 `data` 和 `train` 变量，以下单卡与双卡命令任选其一。两者都按[论文附录表 11](https://arxiv.org/html/2407.09252v3#A1.T11) 训练 2 轮，全局批量均为 64（卡数 × 每卡批量 × 累积批次）。
+
+```bash
+finetune=("${train[@]}" --stage finetune --init-checkpoint "$root/train/pretrain"
+          --train-file "$data/finetune_multi_qa.jsonl" --output-dir "$root/train/finetune"
+          --epochs 2 --topk-docs 5 --answer-field labels --max-query-tokens 128 --max-label-tokens 64)
+
+# 单卡
+CUDA_VISIBLE_DEVICES=0 "$scripts/train.sh" "${finetune[@]}" --batch-size 8 --grad-accum 8
+
+# 双卡 DDP
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 -m reproductions.cocom.training \
+  "${finetune[@]}" --batch-size 8 --grad-accum 4
+```
+
+- 自备数据也可用单篇 `input` 或 `context`，问题可用 `query`、`question` 或 `prompt`。默认 `--answer-field auto` 依次查找 `labels`、`label`、`answer`，只有显式指定 `--answer-field mistral_label` 才会读取该字段。训练时仅在指定长度上限时检查，超限即报错。
+- 训练按批读取 JSONL。默认 `--max-encode-batch-size 0` 一次编码当前批次的所有窗口，正数限制单次编码的窗口数。每轮结束时用剩余批次完成最后一次更新。小规模验证可将 `--epochs` 及其值替换为 `--steps 2 --max-samples 8 --logging-steps 1`。
+- 仅 rank 0 写入最终 `config.json`、`model.safetensors`、逐步记录损失与实际学习率的 `metrics.jsonl` 和 `training_summary.json`。`--save-steps` 默认 0，设为正数时按间隔另存 `checkpoint-<step>/`。各 checkpoint 均含完整模型，初始化下一阶段时优化器和步数从头开始。
 
 ## 公共评估
 
