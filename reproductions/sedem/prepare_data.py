@@ -15,7 +15,15 @@ from transformers import AutoTokenizer
 from benchmarks.io import write_json, write_jsonl
 
 
+RAW_DIR = Path("data/raw")
 DATA_DIR = Path("data/reproductions/sedem")
+LOCAL_SOURCES = {
+    "squad": RAW_DIR / "squad/train-v1.1.json",
+    "hotpotqa": RAW_DIR / "hotpotqa/hotpot_train_v1.json",
+    "musique": RAW_DIR / "musique/musique_ans_v1.0_train.jsonl",
+    "longalpaca": RAW_DIR / "long-llm/longalpaca/train.json",
+    "twowiki": RAW_DIR / "2wikimultihopqa/train.parquet",
+}
 SLIMPAJAMA = "DKYoon/SlimPajama-6B"
 SOURCES = {
     "squad": ("rajpurkar/squad", {}),
@@ -47,7 +55,7 @@ def parse_args(argv=None):
         for source in sources:
             stage.add_argument(f"--{source}-file", type=Path, help="本地 train 文件")
     for name, stage in stages.choices.items():
-        stage.add_argument("--output", type=Path, default=DATA_DIR / f"{name}.jsonl")
+        stage.add_argument("--output", type=Path, default=DATA_DIR / name / "train.jsonl")
         stage.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     if args.output.name == "preparation.json":
@@ -248,10 +256,15 @@ def _examples(stage, source, rows):
             yield {"context": context.strip(), **qa}
 
 
+def _local_source(source):
+    path = LOCAL_SOURCES[source]
+    return path if path.is_file() else None
+
+
 def _mix(args, stats):
     records = []
     for source in MIXES[args.stage]:
-        path = getattr(args, f"{source}_file")
+        path = getattr(args, f"{source}_file") or _local_source(source)
         if path and path.resolve() == args.output.resolve():
             raise ValueError("--output must differ from the input files")
         repo, options = SOURCES[source]

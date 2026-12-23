@@ -17,7 +17,7 @@ source ~/envs/ssa/bin/activate
 
 ## Qwen3 两阶段训练
 
-复用 [Activation Beacon 提取的 long-llm 文件](../activation_beacon/README.md#qwen3-两阶段训练)，默认根目录为 `data/reproductions/long-llm`。已有这六个文件时直接运行下面的命令。示例中每个阶段只保留一个 checkpoint。
+复用 [Activation Beacon 提取的 long-llm 文件](../activation_beacon/README.md#qwen3-两阶段训练)，默认根目录为 `data/raw/long-llm`。已有这六个文件时直接运行下面的命令。示例中每个阶段只保留一个 checkpoint。
 
 ```bash
 scripts=reproductions/ssa/scripts

@@ -609,6 +609,14 @@ def test_qwen3_checkpointed_suffix_loss_and_gradients(qwen3_checkpoint):
             torch.testing.assert_close(parameter.grad, gradients[name])
 
 
+def test_qwen3_prepare_defaults():
+    assert prepare_data.RAW == Path("data/raw/long-llm")
+    for mode in ("pt", "ft"):
+        args = prepare_data.parse_args(["--mode", mode, "--model-path", "m", "--output-dir", "o"])
+        assert args.train_file
+        assert all(path.startswith("data/raw/long-llm/") for path in args.train_file)
+
+
 @pytest.mark.parametrize("marker", GIST_TOKENS)
 def test_qwen3_rejects_reserved_input(qwen3_base, tmp_path, marker):
     raw = tmp_path / "train.jsonl"

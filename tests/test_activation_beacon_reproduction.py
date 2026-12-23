@@ -3,10 +3,12 @@
 import argparse
 from copy import deepcopy
 from importlib import import_module
+import io
 import json
 import math
 from pathlib import Path
 import subprocess
+import tarfile
 from unittest.mock import Mock
 
 import pytest
@@ -312,6 +314,36 @@ def test_executable_scripts():
     for script in [*scripts, METHOD.parent / "setup_eval_env.sh"]:
         assert script.stat().st_mode & 0o111
         subprocess.run(["bash", "-n", script], check=True)
+
+
+def test_extract_long_llm_defaults_and_skip(tmp_path):
+    script = METHOD / "scripts/extract_long_llm.sh"
+    text = script.read_text()
+    assert 'data/raw/long-llm' in text
+    assert 'https://hf-mirror.com' in text
+    archive = tmp_path / "long-llm.tar.gz"
+    members = (
+        "long-llm/redpajama/train.json",
+        "long-llm/longalpaca/train.json",
+        "long-llm/booksum/train.16K.json",
+        "long-llm/gpt/one_detail_book.train.16K.json",
+        "long-llm/gpt/one_detail_paper.train.16K.json",
+        "long-llm/needle/train.16K.json",
+    )
+    with tarfile.open(archive, "w:gz") as tar:
+        for name in members:
+            payload = b'{"text":"ok"}\n'
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    output = tmp_path / "out"
+    subprocess.run([str(script), "--archive", str(archive), "--output-dir", str(output)],
+                   check=True)
+    for name in members:
+        assert (output / name.removeprefix("long-llm/")).is_file()
+    rerun = subprocess.run([str(script), "--output-dir", str(output)],
+                           check=True, capture_output=True, text=True)
+    assert "跳过提取" in rerun.stdout
 
 
 @pytest.fixture(scope="module")

@@ -462,6 +462,30 @@ def test_entrypoints_and_identity(paths, name, learned, monkeypatch):
     )
 
 
+def test_prepare_data_defaults_and_local_sources(tmp_path, monkeypatch):
+    assert (
+        prepare_data.parse_args(["stage1", "--model-path", "m"]).output
+        == Path("data/reproductions/sedem/stage1/train.jsonl")
+    )
+    for stage in ("stage2", "selector"):
+        assert (
+            prepare_data.parse_args([stage]).output
+            == Path("data/reproductions/sedem") / stage / "train.jsonl"
+        )
+    script = (ROOT / "reproductions/sedem/scripts/prepare_data.sh").read_text()
+    assert 'HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"' in script
+    monkeypatch.chdir(tmp_path)
+    for source in prepare_data.LOCAL_SOURCES:
+        assert prepare_data._local_source(source) is None
+    parquet = Path("data/raw/squad/plain_text/train-00000-of-00001.parquet")
+    parquet.parent.mkdir(parents=True)
+    parquet.write_bytes(b"p")
+    assert prepare_data._local_source("squad") is None
+    official = Path("data/raw/squad/train-v1.1.json")
+    official.write_text("{}")
+    assert prepare_data._local_source("squad") == official
+
+
 def test_scripts():
     scripts = ROOT / "reproductions/sedem/scripts"
     names = {f"eval_{task}.sh" for task in BENCHMARKS}

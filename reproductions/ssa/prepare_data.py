@@ -16,7 +16,7 @@ from .modeling_qwen3 import GIST_TOKENS, add_gist_tokens
 from .source.ssa.src.data import gist
 
 
-RAW = Path("data/reproductions/long-llm")
+RAW = Path("data/raw/long-llm")
 DEFAULT_FILES = {
     "pt": ["redpajama/train.json"],
     "ft": [

@@ -25,12 +25,12 @@ hf download namespace-Pt/beacon-qwen-2-7b-instruct-pretrain \
 
 ## Qwen3 两阶段训练
 
-从项目根目录运行。下例从本地归档提取六个训练文件。没有归档时，将 `--archive /data/long-llm.tar.gz` 换成 `--url 'https://huggingface.co/datasets/namespace-Pt/projects/resolve/main/long-llm.tar.gz?download=true'`。两种方式均顺序读取压缩流，跳过评估目录，取齐六个文件后停止。`--output-dir` 默认为 `data/reproductions/long-llm`。
+从项目根目录运行。`extract_long_llm.sh` 默认从 `https://hf-mirror.com/datasets/namespace-Pt/projects/resolve/main/long-llm.tar.gz?download=true` 流式提取六个训练文件（可通过 `HF_ENDPOINT`、`--url` 或本地 `--archive /data/long-llm.tar.gz` 覆盖来源），跳过评估目录和已存在的非空文件，取齐后停止。`--output-dir` 默认为 `data/raw/long-llm`。
 
 ```bash
 scripts=reproductions/activation_beacon/scripts
-data=data/reproductions/long-llm
-"$scripts/extract_long_llm.sh" --archive /data/long-llm.tar.gz --output-dir "$data"
+data=data/raw/long-llm
+"$scripts/extract_long_llm.sh" --output-dir "$data"
 
 export CUDA_VISIBLE_DEVICES=0,1
 model="$HOME/models/Qwen3-4B-Instruct-2507"

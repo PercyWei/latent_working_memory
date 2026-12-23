@@ -29,7 +29,7 @@ out=artifacts/reproductions/sedem/train
 "$scripts/prepare_data.sh" selector
 ```
 
-默认从 Hugging Face 流式读取各来源的 `train`，按下表写入 `$data`，同目录的 `preparation.json` 按阶段记录来源、参数、数量与耗时。各命令均可用 `--output` 指定 JSONL 路径，`--seed` 默认 42。本地输入仅提供训练集，支持 JSON、JSONL 和 Parquet。
+默认写入 `$data/<stage>/train.jsonl`，并在同目录的 `preparation.json` 记录来源、参数、数量与耗时。`scripts/prepare_data.sh` 默认将 `HF_ENDPOINT` 设为 `https://hf-mirror.com`（可通过环境变量覆盖）。各命令均可用 `--output` 指定 JSONL 路径，`--seed` 默认 42。Stage 2 和 Selector 未显式传入 `--<source>-file` 时，会自动优先复用 `data/raw/` 下已存在的本地训练文件（`squad/train-v1.1.json`、`hotpotqa/hotpot_train_v1.json`、`musique/musique_ans_v1.0_train.jsonl`、`2wikimultihopqa/train.parquet`、`long-llm/longalpaca/train.json`），缺失时再回退到 Hugging Face 流式读取。本地输入仅提供训练集，支持 JSON、JSONL 和 Parquet。
 
 - **Stage 1** 使用 `DKYoon/SlimPajama-6B`，也可传入 `--input-files` 后接多个分片或 `--input-dir`。用基座 tokenizer 计数，跳过短于 128 token 的正文（`--min-tokens`），每篇最多保留 4096 token（`--max-doc-tokens`）。逐篇写入，累计达到 `--target-tokens 300000000` 后停止，最后一篇可能使总量略超目标。
 - **Stage 2** 混合 SQuAD、HotpotQA-Distractor、MuSiQue 和 LongAlpaca-12k。可分别用 `--squad-file`、`--hotpotqa-file`、`--musique-file`、`--longalpaca-file` 替换来源。HotpotQA 保留干扰段，MuSiQue 仅取证据段。LongAlpaca 支持原始指令和 long-llm 的 `conversations`，跳过无法拆出正文与问题的样本。
@@ -39,9 +39,9 @@ Stage 2 和 Selector 可用 `--max-per-source N` 限制每个来源的有效样�
 
 | 文件 | 示例记录 |
 |---|---|
-| `stage1.jsonl` | `{"text":"Ed moved to Oslo in June."}` |
-| `stage2.jsonl` | `{"context":"Ed lives in Oslo.","question":"Where does Ed live?","answer":"Oslo","source":"squad"}` |
-| `selector.jsonl` | `{"paragraphs":["Tea: Bo likes tea.","Ed: Ed lives in Oslo."],"question":"Where does Ed live?","answer":"Oslo","supporting_indices":[1],"source":"hotpotqa"}` |
+| `stage1/train.jsonl` | `{"text":"Ed moved to Oslo in June."}` |
+| `stage2/train.jsonl` | `{"context":"Ed lives in Oslo.","question":"Where does Ed live?","answer":"Oslo","source":"squad"}` |
+| `selector/train.jsonl` | `{"paragraphs":["Tea: Bo likes tea.","Ed: Ed lives in Oslo."],"question":"Where does Ed live?","answer":"Oslo","supporting_indices":[1],"source":"hotpotqa"}` |
 
 - Stage 1 接收 `text` 或 `paragraphs`。Stage 2 和 Selector 接收 `context` 或 `paragraphs`，以及非空的 `question` 和 `answer`。
 - `paragraphs` 是字符串列表，以两个换行符拼接。`--max-length` 默认 4096，只限制拼接后正文的总 token 数。整篇连续分词，默认每 128 个 token 一块，跨段继续填充。评估保留完整正文。
@@ -51,11 +51,11 @@ Stage 2 和 Selector 可用 `--max-per-source N` 限制每个来源的有效样�
 
 ```bash
 common=(--model-path "$model" --epochs 1 --batch-size 1 --grad-accum 4 --seed 42)
-"$scripts/train_stage1.sh" "${common[@]}" --train-file "$data/stage1.jsonl" \
+"$scripts/train_stage1.sh" "${common[@]}" --train-file "$data/stage1/train.jsonl" \
   --output-dir "$out/stage1" --memory-slots 32 --compression-factor 4
-"$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/stage2.jsonl" \
+"$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/stage2/train.jsonl" \
   --checkpoint "$out/stage1" --output-dir "$out/stage2" --lora-r 64 --lora-alpha 128
-"$scripts/train_selector.sh" "${common[@]}" --train-file "$data/selector.jsonl" \
+"$scripts/train_selector.sh" "${common[@]}" --train-file "$data/selector/train.jsonl" \
   --checkpoint "$out/stage2" --output-dir "$out/selector"
 ```
 
@@ -71,7 +71,7 @@ DDP 各进程按 rank 依次加载模型，降低主机内存峰值。双卡训�
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
   -m reproductions.sedem.training stage1 "${common[@]}" \
-  --train-file "$data/stage1.jsonl" --output-dir "$out/stage1-dual"
+  --train-file "$data/stage1/train.jsonl" --output-dir "$out/stage1-dual"
 ```
 
 ## 公共评估
