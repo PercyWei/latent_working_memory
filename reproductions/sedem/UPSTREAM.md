@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:06:36 Asia/Shanghai
 
-最后修订时间：20261222 22:06:36 Asia/Shanghai
+最后修订时间：20261223 17:14:38 Asia/Shanghai
 
 [上游仓库 maryamhgf/SeDeM](https://github.com/maryamhgf/SeDeM/tree/3aa56af18143ed2ee58338c0b60d6ef46bd2e4a2) 固定于 [`3aa56af18143ed2ee58338c0b60d6ef46bd2e4a2`](source/revision)。作者为 Maryam Haghifam、Jason Cong 和 Yizhou Sun，使用 [MIT 许可](source/sedem/LICENSE)。
 
@@ -23,13 +23,17 @@
 
 [连续分窗](windowing.py) 将全文按 `memory_slots × compression_factor` 切成互不重叠的等长块。每块对应一个选择单元。尾块右侧补齐，编码后将无效隐状态清零，保留固定槽数。解压和重构损失只覆盖真实位置。段落边界用于映射证据，长段落可跨多个块，短段落可共享一个块。
 
-[训练入口](training.py) 采用本地 JSONL、AdamW、梯度累积与 torchrun 分布式数据并行。每批逐样本处理无填充的读端序列。CUDA 前反向权重使用 BF16，关闭全局 autocast，优化器在 FP32 主权重上累积更新。
+[训练入口](training.py) 采用本地 JSONL、AdamW、梯度累积与 torchrun 分布式数据并行。训练脚本默认使用 GPU 0、1，每批逐样本处理无填充的读端序列。CUDA 前反向权重使用 BF16，关闭全局 autocast，优化器在 FP32 主权重上累积更新。损失权重沿用[上游 Qwen3 示例](source/sedem/README.md#L83-L90)。
 
 | 阶段 | 项目监督与参数范围 |
 |---|---|
-| Stage 1 | 由全文记忆重构随机连续的至多 128 个 token，优化自回归交叉熵（含 EOS）与真实位置的隐状态余弦损失。训练 SegmentCompressor、Decompressor、归一化、缩放和特殊嵌入，不启用上游可选的教师蒸馏。 |
-| Stage 2 | 使用全量记忆和项目 QA 模板，交叉熵覆盖答案与 EOS。继续训练 Stage 1 模块，在解码器四个注意力投影上增加 LoRA，默认秩 64、alpha 128、dropout 0.05。 |
-| Selector | 仅训练 LateInteractionSelector。用显式证据或答案字符匹配映射的正例块计算上游多正例 InfoNCE，温度 0.07。仅在最终块分数向量上用 FP64 计算两个 logsumexp 的差，避免小损失舍入为零。 |
+| Stage 1 | 按[上游窗口采样](source/sedem/sedem/data.py#L690-L772)预测随机文本窗口和 EOS，叠加隐状态重构、正文 token 重构和全文教师蒸馏。训练 SegmentCompressor、Decompressor、归一化、缩放和特殊嵌入。 |
+| Stage 2 | 使用全量记忆和项目 QA 模板，预测答案和 EOS，保留两项重构损失。继续训练 Stage 1 模块，在解码器四个注意力投影上增加 LoRA，默认秩 64、alpha 128、dropout 0.05。 |
+| Selector | 仅训练 LateInteractionSelector。使用[上游多正例 InfoNCE 和间隔损失](source/sedem/sedem/selector.py#L184-L220)。以 FP64 计算块分数上的损失，避免两个接近的 logsumexp 相减时丢失精度，分项转回 FP32 后加权。 |
+
+两阶段读端沿用[上游注入与损失定义](source/sedem/sedem/modeling.py#L1500-L1666)。隐状态重构直接使用归一化和缩放之前的解压结果。每段取有效位置的平均余弦距离，加上 0.5 倍的分组均值余弦距离，再对各段等权平均。分组时按槽数均分，舍去不足整组的余数，尾段短于槽数时仅计算逐位置项。
+
+注入时对解压结果做归一化和缩放。正文位置按因果移位预测下一词，默认每 512 个位置分块计算词表投影与 FP32 交叉熵之和，再除以有效预测数。反向时用非重入检查点逐块重算。Stage 1 教师使用不带 LoRA 的冻结基座读取全文和 EOS，仅将窗口对应的隐状态投影到词表。学生跳过 AE 位置，逐位置计算 FP32 的 `T² × KL(教师 || 学生)` 并取均值。两条路径均避免保存整篇正文的词表 logits。
 
 Stage 1 和 Stage 2 使用 `model.safetensors`、`sedem_config.json`。Selector 使用 `selector.safetensors`、`selector_config.json`。权重文件仅保存当前阶段的可训练参数，格式为 FP32，加载时转为目标精度。配置记录层、维度、窗口、LoRA 参数及阶段。阶段间只加载权重，优化器重新初始化。原作者数据集协议、联合训练、跨模型消融和独立评估脚本的结果不能与这些设置直接等同。
 

@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:42:17 Asia/Shanghai
 
-最后修订时间：20261223 00:25:19 Asia/Shanghai
+最后修订时间：20261223 17:13:41 Asia/Shanghai
 
 [论文](https://arxiv.org/abs/2604.20920) · [上游仓库](https://github.com/yuzhenmao/simplified-sparse-attention/tree/c47ca56ef550847c821d127078e14bb9dc32355f) · [MIT 许可证](source/ssa/LICENSE) · [官方模型](https://huggingface.co/collections/gist-sparse-attention/ssa)
 
@@ -33,7 +33,9 @@
 
 [training.py](training.py) 按长度分组读取 JSONL，在目标设备调用上游单级或分层 collator。PT 用基础掩码，FT 由 `attn_dispatcher` 进入可微参考实现。非重入梯度检查点按层和 KV 组重算。仅将移位后标签有效的隐藏状态分块投影到词表，每块至多 1,024 个位置，按本次更新跨批、跨进程的有效标签总数归一化。
 
-双卡使用 PyTorch FSDP `FULL_SHARD`。rank 0 将权重直接加载到本卡，其他进程从 meta 参数按层分配并同步。参数为 BF16，梯度归约用 FP32，RoPE 频率保留 FP32。可选 Adafactor 在完整行组成的本地矩阵上分解二阶矩。保存时仅 rank 0 将完整权重汇集到 CPU 并写成 Hugging Face checkpoint。启动示例见 [Qwen3 两阶段训练](README.md#qwen3-两阶段训练)。
+两阶段的后缀监督和超参数参考[论文 §3.4 与表 2](https://arxiv.org/html/2604.20920v1#S3.SS4)及[上游训练入口](source/ssa/gist_trainer_long.py)。AdamW 与可选的 Adafactor 共用学习率调度及权重衰减分组。偏置、归一化参数及其他低于二维的参数免衰减。FSDP 暴露的一维分片按所属投影层或嵌入层识别原始矩阵，Adafactor 在完整行组成的本地矩阵上分解二阶矩。
+
+CUDA 下的 `torchrun` 使用 PyTorch FSDP，双卡采用 `FULL_SHARD`。rank 0 在 CPU 加载 FP32 权重，其他进程在 meta 设备创建同精度模型。注册 gist 后按层分配和同步，保留输入嵌入与输出头的共享关系。优化器更新 FP32 主权重，计算参数和普通缓冲区使用 BF16，梯度以 FP32 归约，RoPE 频率在本卡保持 FP32。单进程直接运行时以 FP32 训练。CUDA 训练由 rank 0 在 CPU 将权重转为 BF16 并写入 Hugging Face checkpoint，CPU 训练保留 FP32。启动示例见 [Qwen3 两阶段训练](README.md#qwen3-两阶段训练)。
 
 ## 评估路径
 

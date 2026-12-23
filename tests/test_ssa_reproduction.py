@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -607,6 +608,78 @@ def test_qwen3_checkpointed_suffix_loss_and_gradients(qwen3_checkpoint):
         result.loss.backward()
         for name, parameter in network.named_parameters():
             torch.testing.assert_close(parameter.grad, gradients[name])
+
+
+@pytest.mark.parametrize("optimizer", ["adamw", "adafactor"])
+def test_ssa_weight_decay(optimizer):
+    network = torch.nn.Module()
+    network.embed = torch.nn.Embedding(5, 4)
+    network.proj = torch.nn.Linear(4, 3)
+    network.scale = torch.nn.Parameter(torch.ones(3))
+    network.output = torch.nn.LayerNorm((3, 4))
+    network.q_norm = torch.nn.Linear(4, 4, bias=False)
+    args = SimpleNamespace(optimizer=optimizer, lr=0.1, weight_decay=0.2)
+    opt, _ = training._optimizer(network, args)
+    groups = {group["weight_decay"]: set(group["params"]) for group in opt.param_groups}
+    assert groups[0.2] == {network.embed.weight, network.proj.weight}
+    assert groups[0.0] == set(network.parameters()) - groups[0.2]
+    # 零梯度时只有衰减组发生更新，覆盖多维 norm 和不含 norm 字样的一维参数。
+    for param in network.parameters():
+        torch.nn.init.ones_(param)
+        param.grad = torch.zeros_like(param)
+    opt.step()
+    for name, param in network.named_parameters():
+        expected = 0.98 if name in {"embed.weight", "proj.weight"} else 1.0
+        torch.testing.assert_close(param, torch.full_like(param, expected))
+
+
+@pytest.mark.parametrize(("device", "dtype"), [("cuda", torch.bfloat16), ("cpu", torch.float32)])
+def test_ssa_checkpoint_precision(qwen3_checkpoint, tmp_path, device, dtype):
+    network = GistQwen3ForCausalLM.from_pretrained(qwen3_checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(qwen3_checkpoint)
+    args = SimpleNamespace(output_dir=tmp_path, save_total_limit=1)
+    saved = []
+    training._save(network, tokenizer, args, 0, 1, saved, torch.device(device))
+    path, = saved
+    weights = load_file(path / "model.safetensors")
+    assert Qwen3Config.from_pretrained(path).dtype == dtype
+    assert "lm_head.weight" not in weights
+    for name, param in network.named_parameters():
+        assert param.dtype == torch.float32
+        assert weights[name].dtype == dtype
+        assert torch.equal(weights[name], param.to(dtype))
+    restored = GistQwen3ForCausalLM.from_pretrained(path, dtype="auto")
+    assert restored.lm_head.weight is restored.model.embed_tokens.weight
+    assert restored.lm_head.weight.dtype == dtype
+
+
+@pytest.mark.parametrize(("rank", "world_size"), [(0, 2), (1, 2), (0, 1)])
+def test_ssa_fsdp_master_weights(qwen3_base, tmp_path, rank, world_size, monkeypatch):
+    Qwen3ForCausalLM.from_pretrained(qwen3_base, dtype=torch.bfloat16).save_pretrained(tmp_path)
+    AutoTokenizer.from_pretrained(qwen3_base).save_pretrained(tmp_path)
+    device = torch.device("cuda", rank)
+    # 只替换 GPU 上的 RoPE 分配和 FSDP 封装，检查交给 FSDP 的真实模型。
+    rotary_cls = training.Qwen3RotaryEmbedding
+    rotary = Mock(side_effect=lambda config, device: rotary_cls(config, device="cpu"))
+    wrap = Mock(side_effect=lambda model, **kwargs: model)
+    monkeypatch.setattr(training, "Qwen3RotaryEmbedding", rotary)
+    monkeypatch.setattr(training, "FSDP", wrap)
+    monkeypatch.setattr(training.dist, "is_initialized", lambda: True)
+    args = SimpleNamespace(stage="pt", model_path=tmp_path, gradient_checkpointing=True)
+    network, tokenizer, ids = training._load_model(args, device, rank, world_size)
+    assert ids == tokenizer.convert_tokens_to_ids(GIST_TOKENS)
+    assert network.lm_head.weight is network.model.embed_tokens.weight
+    for param in network.parameters():
+        assert param.dtype == torch.float32
+        assert param.device.type == ("meta" if rank else "cpu")
+    rotary.assert_called_once_with(network.config, device=device)
+    assert network.model.rotary_emb.inv_freq.dtype == torch.float32
+    options = wrap.call_args.kwargs
+    assert options["device_id"] == device and options["sync_module_states"]
+    assert options["ignored_modules"] == [network.model.rotary_emb]
+    precision = options["mixed_precision"]
+    assert precision.param_dtype == precision.buffer_dtype == torch.bfloat16
+    assert precision.reduce_dtype == torch.float32
 
 
 def test_qwen3_prepare_defaults():

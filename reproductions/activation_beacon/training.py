@@ -133,9 +133,11 @@ def _records(path):
 def _encode(row, tokenizer, stage, min_length, max_length):
     if "text" in row:
         ids = tokenizer.encode(row["text"], add_special_tokens=False)
-        if not min_length <= len(ids) <= max_length:
+        if len(ids) < min_length:
             return None
-        if len(ids) < max_length:
+        if len(ids) >= max_length:
+            ids = ids[:max_length]
+        elif not ids or ids[-1] != tokenizer.eos_token_id:
             ids.append(tokenizer.eos_token_id)
         return ids, ids
 
@@ -296,7 +298,7 @@ def _train(args, device, rank, world_size):
         # 上游训练时不在最后一窗插入 Beacon，单窗样本无法更新 Beacon 权重。
         if args.only_train_beacon and length <= args.beacon_window:
             continue
-        key = math.ceil(length / args.beacon_window) if args.batch_size > 1 else 0
+        key = math.ceil(length / args.beacon_window) if args.batch_size * world_size > 1 else 0
         groups[key].append(i)
     if not groups:
         raise ValueError("no trainable examples after length, supervision and Beacon filters")

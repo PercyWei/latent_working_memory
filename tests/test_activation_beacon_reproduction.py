@@ -472,6 +472,19 @@ def test_qwen3_checkpointed_beacon_gradients_and_sparse_loss(qwen3_base, first_t
     assert all(p.grad is None or not p.grad.count_nonzero() for p in network.parameters())
 
 
+@pytest.mark.parametrize(("text", "expected"), [("xyz123", "xyz1"), ("xy<eos>", "xy<eos>")])
+def test_qwen3_text_truncation_and_eos(qwen3_tokenizer, text, expected):
+    ids, labels = training._encode({"text": text}, qwen3_tokenizer, "pretrain", 1, 4)
+    assert ids == labels == qwen3_tokenizer.encode(expected, add_special_tokens=False)
+
+
+def test_qwen3_finetune_skips_overlong_conversation(qwen3_tokenizer):
+    messages = [{"role": "user", "content": "where?"}, {"role": "assistant", "content": "Oslo"}]
+    length = len(qwen3_tokenizer.apply_chat_template(messages, tokenize=True))
+    row = {"conversations": messages}
+    assert training._encode(row, qwen3_tokenizer, "finetune", 1, length - 1) is None
+
+
 def test_qwen3_finetune_mixed_data_cap_and_assistant_masks(tmp_path, qwen3_tokenizer):
     chat = tmp_path / "chat.jsonl"
     turns = [("user", "where?"), ("assistant", "Oslo"), ("user", "when?"), ("assistant", "May")]

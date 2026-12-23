@@ -194,21 +194,23 @@ def _load_model(args, device, rank, world_size):
     if args.stage == "ft" and not set(GIST_TOKENS).issubset(tokenizer.additional_special_tokens):
         raise ValueError("--checkpoint must contain the PT gist tokens")
     config._attn_implementation = "sdpa" if device.type == "cuda" else "eager"
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    use_fsdp = device.type == "cuda" and (world_size > 1 or dist.is_initialized())
+    # BF16 只用于 FSDP 计算。分片前在 CPU 加载，保留优化器更新所需的 FP32 主权重。
     if rank == 0:
         model = GistQwen3ForCausalLM.from_pretrained(
-            path, config=config, dtype=dtype, device_map={"": device}, local_files_only=True,
+            path, config=config, dtype=torch.float32, local_files_only=True,
+            device_map={"": "cpu" if use_fsdp else device},
         )
     else:
         with torch.device("meta"):
-            model = GistQwen3ForCausalLM(config).to(dtype=dtype)
+            model = GistQwen3ForCausalLM(config).float()
     ids = ensure_gist_tokens(model, tokenizer)
     model.selective = model.config.selective = args.stage == "ft"
     model.train()
     if args.gradient_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    if world_size > 1 and device.type == "cuda":
+    if use_fsdp:
         model = _wrap_fsdp(model, device)
     elif world_size > 1:
         if rank:
@@ -219,39 +221,57 @@ def _load_model(args, device, rank, world_size):
 
 
 def _optimizer(model, args):
-    kwargs = {"lr": args.lr, "weight_decay": args.weight_decay}
-    if args.optimizer == "adamw":
-        return torch.optim.AdamW(model.parameters(), foreach=False, **kwargs), {}
-    # FSDP use_orig_params 暴露一维分片，直接传入会为每个元素分配 FP32 二阶矩。
-    # 对整行组成的分片按原列宽建立共享存储的局部矩阵，跨行切断的分片保留一维。
+    decay, no_decay = [], []
     matrices = {}
-    if isinstance(model, FSDP):
-        for layer in model.modules():
-            if isinstance(layer, (torch.nn.Linear, torch.nn.Embedding)):
-                cols = (layer.in_features if isinstance(layer, torch.nn.Linear)
-                        else layer.embedding_dim)
-                weight = layer.weight
-                if weight.numel() and weight.numel() % cols == 0:
-                    matrices[weight] = weight.detach().view(-1, cols)
-    params = [matrices.get(p, p) for p in model.parameters()]
-    optimizer = Adafactor(params, relative_step=False, scale_parameter=False, warmup_init=False,
-                          **kwargs)
+    for name, param in model.named_parameters():
+        layer_name, _, field = name.rpartition(".")
+        layer = model.get_submodule(layer_name)
+        # FSDP use_orig_params 暴露一维分片，按所属层识别原本的矩阵。
+        matrix_shard = (isinstance(model, FSDP) and field == "weight"
+                        and isinstance(layer, (torch.nn.Linear, torch.nn.Embedding)))
+        if args.optimizer == "adafactor" and matrix_shard:
+            # 完整行分片可用共享存储的二维视图分解二阶矩，跨行切断的分片保留一维。
+            cols = layer.in_features if isinstance(layer, torch.nn.Linear) else layer.embedding_dim
+            if param.numel() and param.numel() % cols == 0:
+                matrices[param] = param.detach().view(-1, cols)
+        exempt = (
+            field == "bias" or "norm" in name.lower() or "norm" in type(layer).__name__.lower()
+            or (param.ndim < 2 and not matrix_shard)
+        )
+        group = no_decay if exempt else decay
+        group.append(matrices.get(param, param))
+    groups = [{"params": decay, "weight_decay": args.weight_decay},
+              {"params": no_decay, "weight_decay": 0.0}]
+    if args.optimizer == "adamw":
+        return torch.optim.AdamW(groups, lr=args.lr, foreach=False), matrices
+    optimizer = Adafactor(groups, lr=args.lr, relative_step=False, scale_parameter=False,
+                          warmup_init=False)
     return optimizer, matrices
 
 
-def _save(model, tokenizer, args, rank, step, saved):
+def _save(model, tokenizer, args, rank, step, saved, device):
     path = args.output_dir / f"checkpoint-{step}"
     state = None
     if isinstance(model, FSDP):
         options = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
         with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, options):
             state = model.state_dict()
-        if rank == 0 and model.module.config.tie_word_embeddings:
-            # FULL_STATE_DICT 可能把同一权重返回为两个独立的张量。
-            del state["lm_head.weight"]
     if rank == 0:
         base = model.module if isinstance(model, (FSDP, DistributedDataParallel)) else model
+        if device.type == "cuda":
+            if state is None:
+                state = base.state_dict()
+            if base.config.tie_word_embeddings:
+                # 汇集或转换时共享权重可能变成两个独立张量。
+                del state["lm_head.weight"]
+            for name, value in state.items():
+                state[name] = value.cpu().bfloat16()
+            base.config.dtype = torch.bfloat16
         base.save_pretrained(path, state_dict=state, max_shard_size="1GB")
+        if device.type == "cuda":
+            # Transformers 4.57 的 save_pretrained 按训练参数的 dtype 覆盖了配置。
+            base.config.dtype = torch.bfloat16
+            base.config.save_pretrained(path)
         tokenizer.save_pretrained(path)
         saved.append(path)
         if len(saved) > args.save_total_limit:
@@ -346,7 +366,8 @@ def _train(args, device, rank, world_size):
                     progress = (step - warmup) / (steps - warmup)
                     scale = 0.5 * (1 + math.cos(math.pi * progress))
                 lr = args.lr * scale
-                optimizer.param_groups[0]["lr"] = lr
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
                 loss, norm = _update(
                     model, optimizer, matrices, stream, batches[i:i + args.grad_accum],
                     offsets, args, device, world_size,
@@ -359,7 +380,7 @@ def _train(args, device, rank, world_size):
                     print(f"step={step}/{steps} | loss={loss:.5f} | grad_norm={norm:.4f} "
                           f"| lr={lr:.3g}", flush=True)
                 if step == steps or (args.save_steps and step % args.save_steps == 0):
-                    _save(model, tokenizer, args, rank, step, saved)
+                    _save(model, tokenizer, args, rank, step, saved, device)
                 if step == steps:
                     break
 
@@ -382,13 +403,14 @@ def main(argv=None):
     if torch.cuda.is_available():
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))
         torch.cuda.set_device(device)
-    if world_size > 1:
+    distributed = world_size > 1 or (device.type == "cuda" and "LOCAL_RANK" in os.environ)
+    if distributed:
         dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
     try:
         with torch.autocast(device.type, enabled=False):
             _train(args, device, rank, world_size)
     finally:
-        if world_size > 1:
+        if distributed:
             dist.destroy_process_group()
 
 

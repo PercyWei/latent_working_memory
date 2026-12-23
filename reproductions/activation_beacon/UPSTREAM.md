@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261223 00:09:40 Asia/Shanghai
+最后修订时间：20261223 17:11:14 Asia/Shanghai
 
 [Activation Beacon 论文](https://arxiv.org/abs/2401.03462) · [固定提交的上游目录](https://github.com/FlagOpen/FlagEmbedding/tree/897baa67c0ffddbfccf4e6776ff55310d67809d4/research/Long_LLM/activation_beacon) · [评估命令](README.md)
 
@@ -26,7 +26,9 @@
 
 加载普通 Qwen3 时，缺失的 Beacon 投影按层复制对应普通投影，独立嵌入从 EOS 或指定的 BOS 初始化。训练中，非重入梯度检查点显式接收历史 K/V，末窗的监督可回传到前窗。`Memory` 在分窗前左移标签，插入的 Beacon 标签为 `-100`。词表投影仅计算有效目标位置，跨窗按有效 token 总数归一化，全掩码时损失为零。
 
-[选择性提取脚本](scripts/extract_long_llm.sh) 只写出[上游两阶段配方](source/activation_beacon/examples/training.md)用到的六份训练文件。[训练入口](training.py) 按文件偏移建立内存索引，使用 Qwen3 聊天模板定位助手回复。各 DDP 进程依次加载权重，以降低主机内存峰值。仅主进程保存 Hugging Face 权重和 tokenizer，下一阶段从该目录重新建立优化器。命令见 [README](README.md#qwen3-两阶段训练)。
+[选择性提取脚本](scripts/extract_long_llm.sh) 只写出[上游两阶段配方](source/activation_beacon/examples/training.md)用到的六份训练文件。[训练入口](training.py) 按文件偏移建立内存索引，沿用[上游数据处理](source/activation_beacon/src/data.py)的长度规则。分词后长度低于下限的样本一律跳过。`text` 达到上限时按前缀截断，仅在有剩余空间且末尾缺少 EOS 时补 EOS。`conversations` 使用 Qwen3 聊天模板定位助手回复，超长时整条跳过。
+
+与上游 [StrideGroupedSampler](source/activation_beacon/src/trainer.py) 一致，按每卡微批大小乘以进程数确定全局微批大小，先按窗口数分组再分配到各 rank。各 DDP 进程依次加载权重，以降低主机内存峰值。仅主进程保存 Hugging Face 权重和 tokenizer，下一阶段从该目录重新建立优化器。命令见 [README](README.md#qwen3-两阶段训练)。
 
 ## 评估接入
 

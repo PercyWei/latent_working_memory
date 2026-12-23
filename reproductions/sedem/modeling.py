@@ -10,6 +10,7 @@ from peft import LoraConfig, TaskType, get_peft_model
 from safetensors.torch import load_file
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig
 
 from latent_working_memory.prompts import qa_input_format
@@ -114,11 +115,64 @@ class SeDeM(SeDeMModel):
         questions = [states[count + i:count + i + 1, :len(q)] for i, q in enumerate(queries)]
         return self.compressor(hidden), hidden, questions
 
-    def decompress(self, bank, positions):
+    def decompress_raw(self, bank, positions):
         # 所选块已按原文排序，只有末块可能不完整。
-        hidden = self.decompressor(bank).reshape(1, -1, self.dim)[:, :positions]
+        return self.decompressor(bank).reshape(1, -1, self.dim)[:, :positions]
+
+    def normalize_memory(self, raw):
         scale = self.mem_scale.clamp(0.01, 25.0 / math.sqrt(self.dim))
-        return (self.mem_norm(hidden) * scale).to(self._backbone_dtype)
+        return (self.mem_norm(raw) * scale).to(self._backbone_dtype)
+
+    def decompress(self, bank, positions):
+        return self.normalize_memory(self.decompress_raw(bank, positions))
+
+    def forward_training_injection(self, text_embs, decompressed_hs, inject_layer,
+                                   context_ids=None, tok_chunk_size=512):
+        """两段注入后，仅对上下文重构的词表投影和交叉熵分块重算。"""
+        layers, final_norm, lm_head, rotary_emb = self._get_decoder_internals()
+        recon = decompressed_hs.size(1)
+        positions = torch.arange(recon + text_embs.size(1), device=text_embs.device)
+        positions = positions[None].expand(text_embs.size(0), -1)
+
+        def run_phase(hidden, blocks, pos):
+            mask = self._injection_mask(hidden)
+            rope = rotary_emb(hidden, pos) if rotary_emb is not None else None
+            for block in blocks:
+                out = block(hidden, attention_mask=mask, position_ids=pos, position_embeddings=rope)
+                hidden = out[0] if isinstance(out, tuple) else out
+            return hidden
+
+        # 两个阶段的文本 RoPE 坐标均从解压前缀末端开始。
+        text = text_embs
+        if inject_layer > 0:
+            text = run_phase(text, layers[:inject_layer], positions[:, recon:])
+        hidden = torch.cat([decompressed_hs.to(text_embs.dtype), text], dim=1)
+        hidden = run_phase(hidden, layers[inject_layer:], positions)
+        text_logits = lm_head(final_norm(hidden[:, recon:]))
+        align = min(recon, len(context_ids)) if context_ids is not None else 0
+        if align <= 1:
+            return text_logits, None
+
+        def token_loss(chunk, labels):
+            logits = lm_head(final_norm(chunk)).float()
+            return F.cross_entropy(logits[0], labels, reduction="sum")
+
+        targets = torch.as_tensor(context_ids[1:align], device=hidden.device, dtype=torch.long)
+        loss_tok = hidden.new_zeros((), dtype=torch.float32)
+        for start in range(0, align - 1, tok_chunk_size):
+            end = min(start + tok_chunk_size, align - 1)
+            chunk, labels = hidden[:, start:end], targets[start:end]
+            if self.training and torch.is_grad_enabled():
+                loss_tok = loss_tok + checkpoint(token_loss, chunk, labels, use_reentrant=False)
+            else:
+                loss_tok = loss_tok + token_loss(chunk, labels)
+        return text_logits, loss_tok / (align - 1)
+
+    @torch.no_grad()
+    def teacher_logits_slice(self, input_ids, start, length):
+        ids = torch.as_tensor(input_ids, device=self.mem_scale.device, dtype=torch.long)
+        output = self.backbone.model(input_ids=ids.view(1, -1), use_cache=False)
+        return self.backbone.lm_head(output.last_hidden_state[:, start:start + length])
 
     def prompt_embeddings(self, ids, token):
         text = self._decoder_embed_tokens(

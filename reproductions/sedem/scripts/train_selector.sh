@@ -2,8 +2,10 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$project_root:$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 cd "$project_root"
-exec python -u -m reproductions.sedem.training selector "$@"
+IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:-cpu}"
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-${#devices[@]}}" \
+    -m reproductions.sedem.training selector "$@"

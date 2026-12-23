@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 from safetensors.torch import load_file
 import torch
+import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3.modeling_qwen3 import eager_attention_forward
@@ -27,6 +28,9 @@ from reproductions.sedem import prepare_data, training
 from reproductions.sedem.evaluation import model
 from reproductions.sedem.evaluation.adapter import summarize_metrics
 from reproductions.sedem.modeling import load_model, load_selector, make_config
+from reproductions.sedem.source.sedem.sedem.selector import (
+    selection_infonce_loss, selection_margin_loss,
+)
 from reproductions.sedem.windowing import window_document
 from test_latentpress_reproduction import tiny_decoder
 
@@ -250,6 +254,141 @@ def test_training_checkpoints(paths):
         old = load_file(directory / "checkpoint-1" / name)
         for prefix in prefixes:
             assert any(prefix in k and not torch.equal(v, old[k]) for k, v in weights.items())
+
+
+@pytest.mark.parametrize("lambda_margin", [0.0, 0.75])
+def test_selector_loss_with_optional_margin(paths, tmp_path, lambda_margin):
+    base, second, _ = paths
+    source = base.parent / "selector.jsonl"
+    args = training.parse_args([
+        "selector", "--model-path", str(base), "--checkpoint", str(second),
+        "--train-file", str(source), "--output-dir", str(tmp_path),
+        "--selector-temperature", "0.3", "--margin", "15", "--lambda-margin", str(lambda_margin),
+    ])
+    objective = training.TrainingObjective(args, torch.device("cpu"))
+    row = json.loads(source.read_text())
+    doc = window_document(objective.tokenizer, row, objective.model.segment_length)
+    observed = []
+    with objective.selector.register_forward_hook(
+        lambda module, inputs, output: observed.append(output[0].detach().double())
+    ):
+        loss = objective([row])
+    scores, = observed
+    mask = torch.zeros_like(scores, dtype=torch.bool)
+    mask[doc.supporting_blocks] = True
+    infonce = selection_infonce_loss(scores, mask, temperature=0.3).float()
+    margin = selection_margin_loss(scores, mask, margin=15).float()
+    assert margin > 0
+    torch.testing.assert_close(loss, infonce + lambda_margin * margin)
+    components = objective._last_components
+    assert all(not value.requires_grad for value in components.values())
+    torch.testing.assert_close(components["loss_infonce"], infonce)
+    torch.testing.assert_close(components["loss_margin"], margin if lambda_margin else margin * 0)
+
+
+def test_training_loss_metrics(paths):
+    base, second, selector = paths
+    weights = {"loss_next_token": 1.0, "loss_rec": 0.25, "loss_tok": 1.0}
+    for directory, terms in [
+        (base.parent / "stage1", {**weights, "loss_distill": 0.5}),
+        (second, weights),
+        (selector, {"loss_infonce": 1.0, "loss_margin": 0.5}),
+    ]:
+        info = json.loads((directory / "training_summary.json").read_text())
+        assert info["distill_loss_weight"] == terms.get("loss_distill", 0.0)
+        for line in (directory / "metrics.jsonl").read_text().splitlines():
+            record = json.loads(line)
+            assert {k for k in record if k.startswith("loss_")} == terms.keys()
+            assert all(math.isfinite(record[k]) for k in terms)
+            expected = sum(weight * record[k] for k, weight in terms.items())
+            assert record["loss"] == pytest.approx(expected)
+
+
+def test_training_injection_matches_full_logits_and_gradients(paths):
+    base, _, _ = paths
+    reader = load_model(base, base.parent / "stage1", torch.device("cpu"), "stage1").train()
+    doc = window_document(reader.tokenizer, {"text": "Coffee in Oslo."}, reader.segment_length)
+    memory = reader.decompress(reader.encode_document(doc)[0], len(doc.ids))
+    text = reader.prompt_embeddings(doc.ids[3:8], token=0)
+    layer = reader._injection_layer
+    expected_text, full = reader.forward_with_injection(
+        text, memory, layer, return_decomp_logits=True,
+    )
+    expected_loss = F.cross_entropy(full[0, :-1].float(), torch.tensor(doc.ids[1:]))
+    widths = []
+    with reader.backbone.lm_head.register_forward_pre_hook(
+        lambda module, inputs: widths.append(inputs[0].size(1))
+    ):
+        logits, loss = reader.forward_training_injection(
+            text, memory, layer, doc.ids, tok_chunk_size=4,
+        )
+    assert widths == [text.size(1), 4, 4, 4, 2]
+    torch.testing.assert_close(logits, expected_text)
+    torch.testing.assert_close(loss, expected_loss)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, memory)[0], torch.autograd.grad(expected_loss, memory)[0],
+    )
+    with torch.no_grad():
+        _, short = reader.forward_training_injection(text, memory, layer, doc.ids[:1])
+        assert short is None
+
+
+@torch.no_grad()
+def test_teacher_slice_uses_frozen_backbone(paths):
+    base, second, _ = paths
+    reader = load_model(base, second, torch.device("cpu")).eval()
+    ids = reader.tokenizer.encode("Coffee in Oslo.", add_special_tokens=False) + [reader.eos_id]
+    start, width = 4, 6
+    expected = reader.backbone(torch.tensor([ids])).logits[:, start:start + width]
+    widths = []
+    with reader.backbone.lm_head.register_forward_pre_hook(
+        lambda module, inputs: widths.append(inputs[0].size(1))
+    ):
+        actual = reader.teacher_logits_slice(ids, start, width)
+    assert widths == [width]
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("tail", [3, 7])
+def test_raw_reconstruction_matches_upstream_segment_mean(paths, tail):
+    base, _, _ = paths
+    reader = load_model(base, base.parent / "stage1", torch.device("cpu"), "stage1")
+    width = reader.segment_length
+    doc = window_document(reader.tokenizer, {"text": "X" * width + "Y" * tail}, width)
+    bank, hidden, _ = reader.encode_document(doc)
+    raw = reader.decompress_raw(bank, len(doc.ids))
+    actual = training._hidden_state_reconstruction_loss(
+        raw, hidden, doc.lengths, reader.memory_slots,
+    )
+    expected = reader.hidden_state_reconstruction_loss(
+        bank.reshape(1, -1, reader.dim), hidden.reshape(1, -1, reader.dim),
+        len(doc.lengths), width, len(doc.ids),
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+def test_distillation_matches_upstream_window_alignment(paths):
+    base, _, _ = paths
+    reader = load_model(base, base.parent / "stage1", torch.device("cpu"), "stage1")
+    reader.distill_loss_weight = 1.0
+    reader.distill_temperature = 2.5
+    reader._fwd_step = 0
+    doc = window_document(reader.tokenizer, {"text": "Coffee in Oslo."}, reader.segment_length)
+    memory = reader.decompress(reader.encode_document(doc)[0], len(doc.ids))
+    start, width = 3, 6
+    target = [*doc.ids[start:start + width], reader.eos_id]
+    teacher_ids = [*doc.ids, reader.eos_id]
+    text = reader.prompt_embeddings(target, token=0)
+    student = reader.forward_with_injection(text, memory, reader._injection_layer)
+    expected = reader.distillation_loss(
+        student, torch.tensor([teacher_ids]), torch.tensor([[-100, *target]]),
+        teacher_offset=torch.tensor([start]),
+    )
+    actual = training._distillation_loss(
+        student[:, 1:1 + width], reader.teacher_logits_slice(teacher_ids, start, width),
+        reader.distill_temperature,
+    )
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("learned", [False, True])
