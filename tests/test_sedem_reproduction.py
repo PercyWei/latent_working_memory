@@ -208,7 +208,8 @@ def paths(tmp_path_factory):
         source.write_text(json.dumps(row) + "\n")
         training.main([
             stage, "--train-file", str(source), "--model-path", str(base), "--output-dir",
-            str(root / stage), "--steps", "2", "--save-steps", "1", "--lr", "0.001", *options,
+            str(root / stage), "--steps", "2", "--save-steps", "1", "--grad-accum", "1",
+            "--lr", "0.001", *options,
         ])
     return base, root / "stage2", root / "selector"
 
@@ -288,18 +289,25 @@ def test_selector_loss_with_optional_margin(paths, tmp_path, lambda_margin):
 
 def test_training_loss_metrics(paths):
     base, second, selector = paths
-    weights = {"loss_next_token": 1.0, "loss_rec": 0.25, "loss_tok": 1.0}
-    for directory, terms in [
-        (base.parent / "stage1", {**weights, "loss_distill": 0.5}),
-        (second, weights),
-        (selector, {"loss_infonce": 1.0, "loss_margin": 0.5}),
+    stage1_weights = {"loss_next_token": 1.0, "loss_rec": 1.0, "loss_tok": 0.0, "loss_distill": 0.5}
+    stage2_weights = {"loss_next_token": 1.0, "loss_rec": 0.25, "loss_tok": 0.0}
+    for directory, terms, max_length in [
+        (base.parent / "stage1", stage1_weights, 1536),
+        (second, stage2_weights, 4096),
+        (selector, {"loss_infonce": 1.0, "loss_margin": 0.5}, 4096),
     ]:
         info = json.loads((directory / "training_summary.json").read_text())
+        assert info["max_length"] == max_length
         assert info["distill_loss_weight"] == terms.get("loss_distill", 0.0)
+        if directory.name != "selector":
+            assert info["rec_loss_weight"] == terms["loss_rec"]
+            assert info["ctx_token_loss_weight"] == 0.0
         for line in (directory / "metrics.jsonl").read_text().splitlines():
             record = json.loads(line)
             assert {k for k in record if k.startswith("loss_")} == terms.keys()
             assert all(math.isfinite(record[k]) for k in terms)
+            if directory.name != "selector":
+                assert record["loss_tok"] == 0.0
             expected = sum(weight * record[k] for k, weight in terms.items())
             assert record["loss"] == pytest.approx(expected)
 
@@ -660,7 +668,7 @@ def test_qwen3_wider_attention_training_and_generation(tmp_path):
         source.write_text(json.dumps(row) + "\n")
         training.main([
             stage, "--model-path", str(base), "--train-file", str(source), "--steps", "1",
-            "--output-dir", str(tmp_path / stage), *options,
+            "--grad-accum", "1", "--output-dir", str(tmp_path / stage), *options,
         ])
         metric = json.loads((tmp_path / stage / "metrics.jsonl").read_text())
         assert math.isfinite(metric["loss"]) and metric["grad_norm"] > 0 and metric["lr"] > 0
@@ -679,3 +687,42 @@ def test_qwen3_wider_attention_training_and_generation(tmp_path):
     answer, = answers
     assert answer["selected_blocks"] == 1
     assert 0 < answer["generated_tokens"] == len(answer["generated_token_ids"]) <= 2
+
+
+def test_parse_args_stage_defaults(paths, tmp_path, monkeypatch):
+    base, second, _ = paths
+    source = base.parent / "stage1.jsonl"
+    expected = {
+        "stage1": (1536, 3e-4, 1.0, 0.0, 0.5, []),
+        "stage2": (4096, 5e-5, 0.25, 0.0, 0.0, ["--checkpoint", str(base.parent / "stage1")]),
+        "selector": (4096, 1e-3, 0.25, 0.0, 0.0, ["--checkpoint", str(second)]),
+    }
+    for stage, (max_len, lr, rec_w, tok_w, distill_w, extra) in expected.items():
+        for world_size, grad_accum in (("1", 8), ("2", 4)):
+            monkeypatch.setenv("WORLD_SIZE", world_size)
+            args = training.parse_args([
+                stage, "--model-path", str(base), "--train-file", str(source),
+                "--output-dir", str(tmp_path / stage), *extra,
+            ])
+            assert args.max_length == max_len
+            assert args.lr == lr
+            assert args.rec_loss_weight == rec_w
+            assert args.ctx_token_loss_weight == tok_w
+            assert args.distill_loss_weight == distill_w
+            assert args.grad_accum == grad_accum
+
+    with pytest.raises(SystemExit):
+        training.parse_args([
+            "stage1", "--model-path", str(base), "--train-file", str(source),
+            "--output-dir", str(tmp_path / "bad"), "--batch-size", "0",
+        ])
+
+    tok_args = training.parse_args([
+        "stage1", "--model-path", str(base), "--train-file", str(source),
+        "--output-dir", str(tmp_path / "tok"), "--memory-slots", "4",
+        "--ctx-token-loss-weight", "1.0",
+    ])
+    objective = training.TrainingObjective(tok_args, torch.device("cpu"))
+    loss = objective([json.loads(source.read_text())])
+    loss_tok = objective._last_components["loss_tok"]
+    assert torch.isfinite(loss) and torch.isfinite(loss_tok) and loss_tok > 0

@@ -45,12 +45,12 @@ def parse_args(argv=None):
     duration.add_argument("--epochs", type=int, help="训练轮数，默认 1")
     duration.add_argument("--steps", type=int, help="优化器更新次数")
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--max-length", type=int, default=4096, help="整篇正文的 token 上限")
+    parser.add_argument("--grad-accum", type=int, help="默认按全局 batch 8 设置")
+    parser.add_argument("--max-length", type=int, help="整篇正文的 token 上限，默认 stage1 为 1536，其余为 4096")
     parser.add_argument("--pretrain-window-size", type=int, default=128)
     parser.add_argument("--memonly-fraction", type=float, default=0.0)
-    parser.add_argument("--rec-loss-weight", type=float, default=0.25)
-    parser.add_argument("--ctx-token-loss-weight", type=float, default=1.0)
+    parser.add_argument("--rec-loss-weight", type=float, help="隐状态重构损失权重，默认 stage1 为 1.0，其余为 0.25")
+    parser.add_argument("--ctx-token-loss-weight", type=float, default=0.0)
     parser.add_argument("--distill-loss-weight", type=float)
     parser.add_argument("--distill-temperature", type=float, default=2.0)
     parser.add_argument("--selector-temperature", type=float, default=0.07)
@@ -69,8 +69,12 @@ def parse_args(argv=None):
         parser.error(f"{args.stage} requires --checkpoint")
     if args.steps is None and args.epochs is None:
         args.epochs = 1
+    if args.max_length is None:
+        args.max_length = 1536 if args.stage == "stage1" else 4096
+    if args.rec_loss_weight is None:
+        args.rec_loss_weight = 1.0 if args.stage == "stage1" else 0.25
     if args.lr is None:
-        args.lr = 1e-3 if args.stage == "selector" else 1e-4
+        args.lr = {"stage1": 3e-4, "stage2": 5e-5, "selector": 1e-3}[args.stage]
     if args.distill_loss_weight is None:
         args.distill_loss_weight = 0.5 if args.stage == "stage1" else 0.0
     if args.stage != "stage1" and args.distill_loss_weight > 0:
@@ -81,6 +85,9 @@ def parse_args(argv=None):
         value = getattr(args, name)
         if value is not None and (value <= 0 or not math.isfinite(value)):
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
+    if args.grad_accum is None:
+        global_microbatch = args.batch_size * int(os.environ.get("WORLD_SIZE", "1"))
+        args.grad_accum = max(1, 8 // global_microbatch)
     if not 0 <= args.warmup_ratio <= 1:
         parser.error("--warmup-ratio must be in [0, 1]")
     if not 0 <= args.memonly_fraction <= 1:

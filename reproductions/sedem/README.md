@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:05:55 Asia/Shanghai
 
-最后修订时间：20261223 17:14:04 Asia/Shanghai
+最后修订时间：20261223 19:37:00 Asia/Shanghai
 
 SeDeM 将正文编码为可共享的隐状态记忆。每个问题可以读出全部记忆，也可以先选择相关块再解压。当前复现从本地基座开始训练，没有配套的公开 SeDeM checkpoint。[来源与实现差异](UPSTREAM.md) · [训练](training.py) · [评估](evaluation/adapter.py)
 
@@ -44,13 +44,13 @@ Stage 2 和 Selector 可用 `--max-per-source N` 限制每个来源的有效样�
 | `selector/train.jsonl` | `{"paragraphs":["Tea: Bo likes tea.","Ed: Ed lives in Oslo."],"question":"Where does Ed live?","answer":"Oslo","supporting_indices":[1],"source":"hotpotqa"}` |
 
 - Stage 1 接收 `text` 或 `paragraphs`。Stage 2 和 Selector 接收 `context` 或 `paragraphs`，以及非空的 `question` 和 `answer`。
-- `paragraphs` 是字符串列表，以两个换行符拼接。`--max-length` 默认 4096，只限制拼接后正文的总 token 数。整篇连续分词，默认每 128 个 token 一块，跨段继续填充。评估保留完整正文。
+- `paragraphs` 是字符串列表，以两个换行符拼接。`--max-length` 仅限制拼接后正文的总 token 数，默认 Stage 1 为 `1536`，Stage 2 和 Selector 为 `4096`。整篇连续分词，默认每 128 个 token 一块，跨段继续填充。评估保留完整正文。
 - Selector 使用 fast tokenizer 的字符偏移。每个 `supporting_spans` 区间为左闭右开，基于拼接后原文。`supporting_indices` 指向段落，使用 `context` 时按双换行区分段落。两者取并集，与证据重叠的块均为正例。未标注时使用答案在原文中的精确匹配区间。截取后没有正例会报错。只有正例的样本 InfoNCE 为零，计入 `all_positive_samples`。训练选择器请提供含负例块的长文档，上表短句仅展示格式。
 
 ## 训练顺序
 
 ```bash
-common=(--model-path "$model" --epochs 1 --batch-size 1 --grad-accum 4 --seed 42)
+common=(--model-path "$model" --epochs 1 --seed 42)
 "$scripts/train_stage1.sh" "${common[@]}" --train-file "$data/stage1/train.jsonl" \
   --output-dir "$out/stage1" --memory-slots 32 --compression-factor 4
 "$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/stage2/train.jsonl" \
@@ -59,24 +59,24 @@ common=(--model-path "$model" --epochs 1 --batch-size 1 --grad-accum 4 --seed 42
   --checkpoint "$out/stage2" --output-dir "$out/selector"
 ```
 
-三个脚本均通过 `torchrun` 启动，默认每个可见设备一个进程，可用 `NPROC_PER_NODE` 覆盖。单卡训练可设置 `CUDA_VISIBLE_DEVICES=0`。DDP 各进程按 rank 依次加载模型，降低主机内存峰值。以上示例双卡全局 batch 为 8。
+三个脚本均通过 `torchrun` 启动，默认每个可见设备一个进程，可用 `NPROC_PER_NODE` 覆盖。单卡训练可设置 `CUDA_VISIBLE_DEVICES=0`。DDP 各进程按 rank 依次加载模型，降低主机内存峰值。`--batch-size` 默认为 1，`--grad-accum` 默认按全局 batch 8 自动推导（双卡为 4，单卡为 8）。
 
-1. **Stage 1** 从全文记忆预测随机连续窗口及 EOS。常规窗口长 `--pretrain-window-size 128`，以 `--memonly-fraction 0.0` 指定的概率改用 4–16 个 token 的随机短窗，均以正文长度为上限。默认在 `num_hidden_layers // 2` 层后提取，在前 `num_hidden_layers // 3` 层处理文本后注入。可用 `--extraction-layer` 和 `--injection-layer` 指定，0 表示嵌入层。
-2. **Stage 2** 继承记忆结构，新增读端 LoRA。文本交叉熵覆盖答案和 EOS，同时保留两项正文重构监督。两个阶段默认学习率均为 `1e-4`。
-3. **Selector** 冻结 Stage 2，仅训练四头 LateInteractionSelector，默认学习率 `1e-3`。若只评估全量读出，可跳过此步。
+1. **Stage 1** 从全文记忆预测随机连续窗口及 EOS，默认 `--max-length 1536`、`--lr 3e-4`（对齐上游 OOD 迁移配置 `slimpajama_stage1_3b`）。常规窗口长 `--pretrain-window-size 128`，以 `--memonly-fraction 0.0` 指定的概率改用 4–16 个 token 的随机短窗，均以正文长度为上限。默认在 `num_hidden_layers // 2` 层后提取（Qwen3-4B 为 18），在前 `num_hidden_layers // 3` 层处理文本后注入（Qwen3-4B 为 12）。可用 `--extraction-layer` 和 `--injection-layer` 指定，0 表示嵌入层。
+2. **Stage 2** 继承记忆结构，新增读端 LoRA（默认秩 64、alpha 128），默认 `--max-length 4096`、`--lr 5e-5`（对齐上游 OOD 迁移配置 `ood_transfer_qasper_3b`）。文本交叉熵覆盖答案和 EOS，默认保留隐状态重构监督。
+3. **Selector** 采用分离训练，冻结 Stage 2，仅训练四头 LateInteractionSelector，默认 `--max-length 4096`、`--lr 1e-3`。若只评估全量读出，可跳过此步。
 
 | 适用阶段 | 损失分项 | 默认设置 |
 |---|---|---|
 | Stage 1、2 | `loss_next_token`，文本下一词交叉熵 | 权重 1 |
-| Stage 1、2 | `loss_rec`，归一化前的逐位置与分组隐状态重构 | `--rec-loss-weight 0.25` |
-| Stage 1、2 | `loss_tok`，解压位置预测正文下一词的交叉熵 | `--ctx-token-loss-weight 1.0` |
+| Stage 1、2 | `loss_rec`，归一化前的逐位置与分组隐状态重构 | `--rec-loss-weight`：Stage 1 为 `1.0`，Stage 2 为 `0.25` |
+| Stage 1、2 | `loss_tok`，解压位置预测正文下一词的交叉熵 | `--ctx-token-loss-weight 0.0`（设正数时启用） |
 | Stage 1 | `loss_distill`，全文教师与窗口学生之间的 KL 散度乘温度平方 | `--distill-loss-weight 0.5 --distill-temperature 2.0` |
 | Selector | `loss_infonce`，多正例 InfoNCE | 权重 1，`--selector-temperature 0.07` |
 | Selector | `loss_margin`，最低正例分数与最高负例分数之间的间隔损失 | `--lambda-margin 0.5 --margin 2.0` |
 
 各阶段的总损失为对应分项的加权和。权重设为 0 时跳过该项计算，分项记为 0。Stage 2 和 Selector 的蒸馏权重只能为 0。每步的 `metrics.jsonl` 记录总损失和加权前的各分项，按本步所有微批、所有 rank 的样本取均值。
 
-各阶段按 `--warmup-ratio 0.03` 线性预热至 `--lr` 峰值，再按余弦衰减。AdamW 权重衰减和梯度范数上限分别由 `--weight-decay 0.01`、`--grad-clip 1.0` 控制。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。`--batch-size` 和 `--grad-accum` 分别是每卡每批样本数和累积批数，均默认 1。训练结束时保存最终可训练权重、配置和含采样与损失参数的 `training_summary.json`。`--save-steps N` 另存中间的 `checkpoint-<step>/`，默认 0。
+各阶段按 `--warmup-ratio 0.03` 线性预热至 `--lr` 峰值，再按余弦衰减。AdamW 权重衰减和梯度范数上限分别由 `--weight-decay 0.01`、`--grad-clip 1.0` 控制。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。训练结束时保存最终可训练权重、配置和含采样与损失参数的 `training_summary.json`。`--save-steps N` 另存中间的 `checkpoint-<step>/`，默认 0。
 
 ## 公共评估
 
