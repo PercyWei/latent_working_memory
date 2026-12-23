@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261223 17:11:03 Asia/Shanghai
+最后修订时间：20261223 21:23:00 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -47,7 +47,7 @@ out=artifacts/reproductions/activation_beacon/train
 | 阶段 | 输入与监督 | 默认长度（token） | 随机压缩倍率 | 初始学习率 |
 |---|---|---|---|---|
 | 预训练 | `text`，对保留的文本做下一 token 预测 | 2,400–20,000 | 2、4、8、16、32 | `5e-5` |
-| 微调 | `conversations` 仅监督助手回复和结束标记，可混入 `text` | 7,200–20,000 | 2、4、8 | `1e-5` |
+| 微调 | `conversations` 仅监督助手回复和结束标记，可混入 `text` | 7,200–20,000 | 2、4、8、16 | `1e-5` |
 
 输入支持 JSON 数组和 JSONL。两个阶段均跳过短于下限的样本。`text` 达到或超过上限时仅保留前 `max_length` 个 token，短于上限且末尾缺少 EOS 时补一个 EOS。`conversations` 接受 `from/value`（`human/gpt`）和 `role/content` 两种格式，按 tokenizer 自带模板分词，超过上限时跳过整段对话。文件名后的 `[N]` 表示从通过筛选的样本中随机选取至多 N 条，路径请加引号。
 

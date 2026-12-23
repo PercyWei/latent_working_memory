@@ -565,3 +565,16 @@ def test_qwen3_pretrain_finetune_and_forked_generation(tmp_path, qwen3_base):
     for turn, answer in zip(order, answers, strict=True):
         expected = fresh_decode(network, adapter.prompt.encode(turn.sample.prompt), 4)
         assert answer["generated_token_ids"] == expected
+
+
+def test_parse_args_default_beacon_ratios(tmp_path):
+    pre = training.parse_args([
+        "pretrain", "--model-path", str(tmp_path / "base"),
+        "--train-file", str(tmp_path / "pt.jsonl"), "--output-dir", str(tmp_path / "out_pt"),
+    ])
+    ft = training.parse_args([
+        "finetune", "--checkpoint", str(tmp_path / "out_pt"),
+        "--train-file", str(tmp_path / "ft.jsonl"), "--output-dir", str(tmp_path / "out_ft"),
+    ])
+    assert pre.beacon_ratio == [2, 4, 8, 16, 32]
+    assert ft.beacon_ratio == [2, 4, 8, 16]

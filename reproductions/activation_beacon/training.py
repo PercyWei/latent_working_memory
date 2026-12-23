@@ -39,7 +39,7 @@ def parse_args(argv=None):
         sub.add_argument("--beacon-window", type=int, default=2048 if pretrain else None)
         sub.add_argument("--beacon-stride", type=int)
         sub.add_argument("--beacon-ratio", type=int, nargs="+",
-                         default=[2, 4, 8, 16, 32] if pretrain else [2, 4, 8])
+                         default=[2, 4, 8, 16, 32] if pretrain else [2, 4, 8, 16])
         sub.add_argument("--only-train-beacon", action=argparse.BooleanOptionalAction, default=True)
         sub.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction,
                          default=True)

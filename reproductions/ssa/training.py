@@ -14,6 +14,7 @@ from time import perf_counter
 import torch
 from torch import distributed as dist
 from torch.distributed.fsdp import (
+    CPUOffload,
     FullStateDictConfig,
     FullyShardedDataParallel as FSDP,
     MixedPrecision,
@@ -52,6 +53,8 @@ def parse_args(argv=None):
     parser.add_argument("--grad-accum", type=int, help="默认按全局 batch 8 设置")
     parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction,
                         default=True)
+    parser.add_argument("--cpu-offload", action=argparse.BooleanOptionalAction, default=False,
+                        help="将 FSDP 分片参数、梯度及优化器状态卸载至 CPU 内存")
     parser.add_argument("--optimizer", choices=("adamw", "adafactor"), default="adamw")
     parser.add_argument("--lr", type=float)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
@@ -160,7 +163,7 @@ def _collate(rows, device, meta_gist):
     return batch
 
 
-def _wrap_fsdp(model, device):
+def _wrap_fsdp(model, device, cpu_offload=False):
     def materialize(module):
         # FSDP 逐模块调用 to_empty。共享权重只分配一次，不能让两端在不同 rank
         # 上得到不同数量的参数，否则 sync_module_states 无法对应。
@@ -174,6 +177,7 @@ def _wrap_fsdp(model, device):
     model.model.rotary_emb = Qwen3RotaryEmbedding(model.config, device=device)
     return FSDP(
         model, device_id=device, sharding_strategy=ShardingStrategy.FULL_SHARD,
+        cpu_offload=CPUOffload(offload_params=cpu_offload),
         auto_wrap_policy=partial(
             transformer_auto_wrap_policy, transformer_layer_cls={GistQwen3DecoderLayer},
         ),
@@ -211,7 +215,7 @@ def _load_model(args, device, rank, world_size):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     if use_fsdp:
-        model = _wrap_fsdp(model, device)
+        model = _wrap_fsdp(model, device, cpu_offload=args.cpu_offload)
     elif world_size > 1:
         if rank:
             model.to_empty(device=device)

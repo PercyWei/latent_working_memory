@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261223 17:13:41 Asia/Shanghai
+最后修订时间：20261223 21:33:00 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
@@ -34,7 +34,7 @@ export CUDA_VISIBLE_DEVICES=0,1
 "$scripts/train_pt.sh" --model-path "$model" --train-file "$data/pt/train.jsonl" \
   --output-dir "$out/pt" --epochs 1 "${chunks[@]}"
 "$scripts/train_ft.sh" --checkpoint "$out"/pt/checkpoint-* --train-file "$data/ft/train.jsonl" \
-  --output-dir "$out/ft" --epochs 1 --optimizer adafactor "${chunks[@]}"
+  --output-dir "$out/ft" --epochs 1 "${chunks[@]}"
 ```
 
 | 阶段 | 默认输入 | 监督范围 | 选择注意力 | 峰值学习率 |
@@ -45,7 +45,7 @@ export CUDA_VISIBLE_DEVICES=0,1
 - 数据准备支持 JSON 数组和 JSONL。用 `--train-file path1 'path2[500]'` 指定来源，`[N]` 取该文件通过筛选的前 N 条，`--max-samples` 限制总数。对话使用 Qwen3 聊天模板，`conversations` 接受 `from/value` 或 `role/content`。压缩前缀到首轮用户正文末尾，后续对话保留原样。原始内容不能含三个 gist 标记。
 - 默认按插入 gist 前的分词长度筛选 7,000–20,000 token。可设 `--min-length`、`--max-length`、`--prefix-ratio-min`、`--prefix-ratio-max` 和 `--seed`。每个目录生成 `train.jsonl`（`input_ids`、`labels`、`length`）和 `preparation.json`，其中 `max_augmented_length` 是插入后的实际最大长度。两级分块可用 `chunks=(--chunk-size 4 4 --meta-gist 1)`，准备、两阶段训练和评估保持一致。
 - 脚本用 `torchrun` 启动。双卡默认每卡 `--batch-size 1 --grad-accum 4`，全局 batch 为 8。CUDA 下由 FSDP 管理精度，双卡全分片，主权重、梯度归约和 RoPE 频率使用 FP32，前向和反向计算使用 BF16。默认启用非重入梯度检查点，关闭全局 autocast。直接用 Python 单进程运行时以 FP32 训练。CUDA 训练保存 BF16 权重，CPU 训练保存 FP32 权重。
-- 默认 AdamW，20K 全参数训练可用 `--optimizer adafactor` 降低优化器状态显存。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。掩码仍随增强长度平方增长。
+- 默认 `--optimizer adamw`（对齐原实现）。若 20K 全参数训练显存吃紧，可加 `--cpu-offload` 将 FSDP 分片参数、梯度及优化器状态卸载至 CPU 内存以保留 AdamW（`--optimizer adafactor` 仍保留作备选）。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。掩码仍随增强长度平方增长。
 - 默认 `--sink-size 3 --num-previous-chunks 1`，FT 可用 `--top-k K` 或 `--top-p P`。学习率预热 5% 后按余弦衰减。可用 `--steps N` 指定更新次数。`--output-dir` 下记录 `metrics.jsonl`、`training_summary.json`，最后一步及每隔 `--save-steps N` 步保存模型和分词器到 `checkpoint-<step>/`。`--save-total-limit` 默认为 1。
 
 ## 官方 Qwen2 权重

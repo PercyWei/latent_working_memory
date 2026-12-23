@@ -653,8 +653,8 @@ def test_ssa_checkpoint_precision(qwen3_checkpoint, tmp_path, device, dtype):
     assert restored.lm_head.weight.dtype == dtype
 
 
-@pytest.mark.parametrize(("rank", "world_size"), [(0, 2), (1, 2), (0, 1)])
-def test_ssa_fsdp_master_weights(qwen3_base, tmp_path, rank, world_size, monkeypatch):
+@pytest.mark.parametrize(("rank", "world_size", "cpu_offload"), [(0, 2, False), (1, 2, False), (0, 1, True)])
+def test_ssa_fsdp_master_weights(qwen3_base, tmp_path, rank, world_size, cpu_offload, monkeypatch):
     Qwen3ForCausalLM.from_pretrained(qwen3_base, dtype=torch.bfloat16).save_pretrained(tmp_path)
     AutoTokenizer.from_pretrained(qwen3_base).save_pretrained(tmp_path)
     device = torch.device("cuda", rank)
@@ -665,7 +665,9 @@ def test_ssa_fsdp_master_weights(qwen3_base, tmp_path, rank, world_size, monkeyp
     monkeypatch.setattr(training, "Qwen3RotaryEmbedding", rotary)
     monkeypatch.setattr(training, "FSDP", wrap)
     monkeypatch.setattr(training.dist, "is_initialized", lambda: True)
-    args = SimpleNamespace(stage="pt", model_path=tmp_path, gradient_checkpointing=True)
+    args = SimpleNamespace(
+        stage="pt", model_path=tmp_path, gradient_checkpointing=True, cpu_offload=cpu_offload,
+    )
     network, tokenizer, ids = training._load_model(args, device, rank, world_size)
     assert ids == tokenizer.convert_tokens_to_ids(GIST_TOKENS)
     assert network.lm_head.weight is network.model.embed_tokens.weight
@@ -676,10 +678,19 @@ def test_ssa_fsdp_master_weights(qwen3_base, tmp_path, rank, world_size, monkeyp
     assert network.model.rotary_emb.inv_freq.dtype == torch.float32
     options = wrap.call_args.kwargs
     assert options["device_id"] == device and options["sync_module_states"]
+    assert options["cpu_offload"] == training.CPUOffload(offload_params=cpu_offload)
     assert options["ignored_modules"] == [network.model.rotary_emb]
     precision = options["mixed_precision"]
     assert precision.param_dtype == precision.buffer_dtype == torch.bfloat16
     assert precision.reduce_dtype == torch.float32
+
+
+def test_ssa_parse_args_defaults():
+    base = ["--stage", "ft", "--checkpoint", "c", "--train-file", "t.jsonl", "--output-dir", "o"]
+    default_args = training.parse_args(base)
+    assert default_args.optimizer == "adamw" and default_args.cpu_offload is False
+    offload_args = training.parse_args([*base, "--cpu-offload"])
+    assert offload_args.cpu_offload is True
 
 
 def test_qwen3_prepare_defaults():
