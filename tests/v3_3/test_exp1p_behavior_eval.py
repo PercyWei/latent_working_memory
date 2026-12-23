@@ -24,6 +24,7 @@ from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks impor
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import (
     greedy_decode, greedy_decode_batch,
 )
+from latent_working_memory.v3_3.exploration.exp7p_unified_xray_probe import dashboard as dashboard7p
 from reproductions.lclm.evaluation.locomo_adapter import MEMORY_PLACEHOLDER
 from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
 from reproductions.sdcc.evaluation.model import SDCCForEvaluation
@@ -510,18 +511,101 @@ def test_full_context_pool_selection(tmp_path, monkeypatch):
     assert {k: item["condition"] for k, item in result["conditions"].items()} == expected
     app = _dashboard(root)
     assert not app.exception
-    selector = app.sidebar.radio[1]
+    assert [r.label for r in app.sidebar.radio] == ["题池", "题群"]
+    selector = app.sidebar.radio[0]
     assert selector.label == "题池" and selector.value == "common-a"
     assert selector.options == ["共同题池 · common-a", "共同题池 · common-z", "独立题池", "全部题池"]
-    assert app.sidebar.radio[2].options == ["全部", "可答题"]
+    assert app.sidebar.radio[1].options == ["可答题", "全部"]
     assert list(app.main.dataframe[0].value["题数"]) == [1]
     for bucket, pools in [("independent", {"tiny", "other"}), ("all", {"tiny", "other", "common-z", "common-a"})]:
-        app.sidebar.radio[1].set_value(bucket).run()
+        app.sidebar.radio[0].set_value(bucket).run()
         assert not app.exception
-        labels = {f"Full-context reader · s · {pool}" for pool in pools}
+        labels = {f"reader full_context · s · {pool}" for pool in pools}
         assert set(app.main.dataframe[0].value["运行"]) == labels
+        assert any(f"可答题 · {len(pools)} 个运行 · 每运行 1–2 题" in c.value for c in app.sidebar.caption)
         spec = json.loads(app.main.get("vega_lite_chart")[0].proto.spec)
-        assert {cell["序列"] for cell in spec["layer"][1]["data"]["values"]} == labels
+        cells = spec["layer"][1]["data"]["values"]
+        assert {cell["设置"] for cell in cells} == {f"Full-context · {pool}" for pool in pools}
+
+
+@pytest.mark.parametrize("method,compressions", [
+    ("full_context", ("full_context",)),
+    ("lclm", ("cr4", "cr8", "cr16")),
+    ("icae", ("cr4",)),
+    ("sdcc", ("dynamic", "ratio0.25", "ratio0.125", "ratio0.0625")),
+    ("latentpress", ("cr4", "cr8", "cr16")),
+    ("gmsa", ("cr4_w16", "cr8", "cr16", "cr32")),
+    ("cocom", ("cr4", "cr8_w16", "cr16", "cr128")),
+    ("pisco", ("cr4", "cr8_w15", "cr16")),
+])
+@pytest.mark.parametrize("variant", ["full", "text"])
+def test_dashboard_series_color_matches_exp7p(method, compressions, variant):
+    for comp in compressions:
+        for source in ("s", "oracle"):
+            c = dict(method=method, compression=comp, checkpoint=method, source=source,
+                     position="chronological", variant=variant, distractors="all")
+            expected = dashboard7p._series_color(c)
+            for d in (0, 2, 8, "all"):
+                assert dashboard._series_color({**c, "distractors": d}) == expected
+
+
+def test_dashboard_legend_titles_and_groups():
+    runs = [
+        ("full_context", "full_context"), ("lclm", "cr4"), ("lclm", "cr8"),
+        ("sdcc", "ratio0.25"), ("sdcc", "ratio0.125"), ("latentpress", "cr4"),
+    ]
+    titles = ["Full-context", "LCLM 4×", "LCLM 8×", "SDCC 4×", "SDCC 8×", "LatentPress 4×"]
+    variants = ("full", "text")
+    variant_labels = ("di=orig", "di=text")
+    # 先遍历变体，使同一运行的序列交错出现。
+    entries = {
+        (run, variant): {
+            "run": run, "option": (0, variant), "stats": {"samples": 1},
+            "condition": {
+                "method": method, "compression": comp, "model": "reader", "checkpoint": method,
+                "source": "s", "position": "chronological", "pool": "tiny", "variant": variant,
+            },
+        }
+        for variant in variants for run, (method, comp) in enumerate(runs)
+    }
+    rows, x, colors, dashes, series_field, groups, headers, labels = dashboard._chart_data(entries)
+    assert series_field == "序列" and headers == titles
+    assert groups == [[f"{title} · {v}" for v in variant_labels] for title in titles]
+    assert labels == {f"{title} · {v}": v for title in titles for v in variant_labels}
+    assert [row["序列"] for row, _ in rows] == [f"{title} · {v}" for v in variant_labels for title in titles]
+    assert list(colors) == list(dashes) == [label for group in groups for label in group]
+    spec = dashboard.interactive_bar_chart_spec(
+        x=x, y={"field": "值", "type": "quantitative"}, colors=colors, series_field=series_field,
+        legend_groups=groups, legend_group_titles=headers, legend_display_labels=labels,
+    )
+    assert [cell["序列"] for cell in spec["layer"][1]["data"]["values"]] == list(colors)
+
+    full = {run: entries[run, "full"] for run in range(len(runs))}
+    assert dashboard._run_label(full[0]["condition"]) == "reader full_context · s"
+    assert dashboard._run_label(full[2]["condition"]) == "LCLM cr8 (8×) · s"
+    assert dashboard._run_label(full[3]["condition"]) == "SDCC ratio0.25 (4×) · s"
+    rows, _, colors, dashes, series_field, groups, headers, labels = dashboard._chart_data(full)
+    assert series_field == "设置"
+    assert headers is None and labels is None
+    assert [row["设置"] for row, _ in rows] == list(colors) == list(dashes) == titles
+    assert groups == [["Full-context"], ["LCLM 4×", "LCLM 8×"], ["SDCC 4×", "SDCC 8×"], ["LatentPress 4×"]]
+    interleaved = {run: full[run] for run in (0, 1, 3, 2, 4, 5)}
+    _, _, colors, dashes, _, reordered, _, _ = dashboard._chart_data(interleaved)
+    assert reordered == groups
+    assert list(colors) == list(dashes) == titles
+
+    conditions = [
+        {**full[1]["condition"], "compression": "cr8_w512"},
+        {**full[1]["condition"], "compression": "cr8_w0", "position": "front"},
+        {**full[0]["condition"], "source": "oracle"},
+        {**full[0]["condition"], "model": "other"},
+    ]
+    assert dashboard._legend_run_titles(
+        {"run": run, "condition": c} for run, c in enumerate(conditions)
+    ) == {
+        0: "LCLM cr8_w512 · s", 1: "LCLM cr8_w0 · s · front",
+        2: "reader full_context · oracle", 3: "other full_context · s",
+    }
 
 
 def test_dashboard_views(generated):
@@ -533,12 +617,26 @@ def test_dashboard_views(generated):
         cards = [e for e in app.main.children.values()
                  if e.type == "flex_container" and e.proto.flex_container.border]
         assert [card.subheader[0].value for card in cards] == list(expected)
+        links = [f"[{title}](#section-{i})" for i, title in enumerate(expected, 1)]
+        assert any(c.value.split() == links for c in app.sidebar.caption)
 
-    assert app.sidebar.radio[0].options == ["总览与指标对比", "逐题回答对照"]
-    assert [r.label for r in app.sidebar.radio] == ["看板视图", "题群"]
+    assert [app.sidebar.button(key=f"view-option:{i}").label.strip("*") for i in range(2)] == [
+        "总览与指标对比", "逐题回答对照",
+    ]
+    assert [r.label for r in app.sidebar.radio] == ["题群"]
+    assert app.sidebar.radio[0].options == ["可答题", "不可答题", "全部"]
+    assert app.sidebar.radio[0].value == "answerable"
     assert any("独立题池" in c.value for c in app.sidebar.caption)
+    assert any("可答题 · 1 个运行 · 每运行 2 题" in c.value for c in app.sidebar.caption)
+    assert any("干扰表示" in c.value for c in app.sidebar.caption)
+    app.sidebar.button(key="sidebar-glossary-toggle").click().run()
+    assert not any("干扰表示" in c.value for c in app.sidebar.caption)
+    app.sidebar.button(key="sidebar-glossary-toggle").click().run()
+    assert any("干扰表示" in c.value and "di=orig" in c.value and "di=text" in c.value
+               for c in app.sidebar.caption)
     sections("任务表现与拒答", "异常与退化行为", "长度统计", "条件汇总", "同题配对差值")
     assert len(app.main.dataframe) == 2 and not app.main.radio and not app.main.warning
+    assert list(app.main.dataframe[0].value["条件"]) == ["D=0 · di=orig", "D=all · di=orig", "D=all · di=text"]
     charts = app.main.get("vega_lite_chart")
     titles = [m.value.strip("*") for m in app.main.markdown]
     assert len(charts) == len(titles) == 9
@@ -556,7 +654,14 @@ def test_dashboard_views(generated):
         assert plot["layer"][-2]["mark"]["yOffset"] < 0
         assert plot["layer"][-1]["mark"]["text"] == "0"
         cells = legend["data"]["values"]
-        assert [c["序列"] for c in cells] == ["LCLM cr8 · s · full", "LCLM cr8 · s · text"]
+        assert [c["序列"] for c in cells] == ["LCLM 8× · di=orig", "LCLM 8× · di=text"]
+        assert [c["_legend_tiers"][-1]["lines"] for c in cells] == [["di=orig"], ["di=text"]]
+        header = legend["layer"][-4]
+        assert header["mark"]["fontWeight"] == "bold"
+        [group] = header["data"]["values"]
+        tier = group["_legend_tiers"][-1]
+        assert tier["lines"] == ["LCLM 8×"]
+        assert tier["y0"] == cells[0]["_legend_tiers"][-1]["y0"] == cells[1]["_legend_tiers"][-1]["y0"]
         assert cells[0]["_legend_tiers"][-1]["x1"] <= 1
         if i in (1, 2):
             enc = plot["layer"][0]["encoding"]
@@ -565,9 +670,9 @@ def test_dashboard_views(generated):
             assert enc["stroke"] == enc["color"] and enc["strokeWidth"]["condition"]["value"] == 1.2
         if "delta_eos" in spec["description"]:
             assert plot["layer"][0]["encoding"]["y"]["datum"] == 0
-    app.sidebar.radio[1].set_value("guard").run()
+    app.sidebar.radio[0].set_value("guard").run()
     assert [m.value.strip("*") for m in app.main.markdown] == titles
-    app.sidebar.radio[0].set_value("逐题回答对照").run()
+    app.sidebar.button(key="view-option:1").click().run()
     sections("题目与参考答案", "回答对照")
     assert app.main.selectbox[-1].options == ["a_abs · [单会话·用户] · Which detail for a_abs?"]
     assert app.main.selectbox[1].options == ["全部", "首步 EOS", "复读", "模板拒答", "判错", "判对"]
@@ -575,7 +680,10 @@ def test_dashboard_views(generated):
         _rows(directory / name / "predictions.jsonl")[-1]["hypothesis"] or "〈空回答〉"
         for name in CONDITIONS
     ]
-    app.sidebar.radio[1].set_value("all").run()
+    app.sidebar.radio[0].set_value("answerable").run()
+    assert [q.split(" · ")[0] for q in app.main.selectbox[-1].options] == IDS[:2]
+    app.sidebar.radio[0].set_value("all").run()
+    assert [q.split(" · ")[0] for q in app.main.selectbox[-1].options] == IDS
     app.main.selectbox[0].set_value("single-session-user").run()
     assert len(app.main.selectbox[-1].options) == 2
     app.main.text_input[0].set_value(" FOR A? ").run()
@@ -607,11 +715,28 @@ def test_dashboard_single_series_refusals(tmp_path, monkeypatch):
         assert f"拒答率（{cohort}）" in spec["description"] and spec["config"]["view"]["stroke"] is None
         enc = spec["layer"][0]["encoding"]
         assert (enc["y"]["field"], enc["y2"]["field"]) == ("y1", "y0")
+        assert enc["xOffset"]["field"] == enc["tooltip"][0]["field"] == "设置"
         assert enc["color"]["field"] == "拒答构成"
         assert enc["color"]["scale"]["range"] == ["#2b6cb0", "#ed8936"]
         rows = open_stream(chart.proto.datasets[0].data.data).read_all().to_pylist()
         assert [(r["y0"], r["y1"]) for r in rows] == spans
         assert [r["拒答构成"] for r in rows] == ["模板拒答", "非模板拒答"][:len(spans)]
+
+
+def test_dashboard_invert_runs(tmp_path, monkeypatch):
+    args = _generation_args(tmp_path, monkeypatch, 1)
+    for source in ("s", "oracle"):
+        run.main([*args, "--source", source, "--levels", "0"])
+    app = _dashboard(tmp_path / "exp1p")
+    app.sidebar.button(key="exp1p-run-toggle:lclm").click().run()
+    oracle, standard = [box for box in app.sidebar.checkbox if box.key.startswith("run:")]
+    assert [oracle.label, standard.label] == ["cr8 (8×) · oracle", "cr8 (8×) · s"]
+    oracle.uncheck().run()
+    assert list(app.main.dataframe[0].value["运行"]) == ["LCLM cr8 (8×) · s"]
+    app.sidebar.button(key="exp1p-run-invert").click().run()
+    assert not app.exception
+    assert [box.value for box in app.sidebar.checkbox if box.key.startswith("run:")] == [True, False]
+    assert list(app.main.dataframe[0].value["运行"]) == ["LCLM cr8 (8×) · oracle"]
 
 
 def test_dashboard_lines_and_disagreement(tmp_path, monkeypatch):
@@ -639,8 +764,8 @@ def test_dashboard_lines_and_disagreement(tmp_path, monkeypatch):
         else:
             assert plot["layer"][-2]["mark"]["type"] == "line"
             assert plot["layer"][-1]["mark"]["type"] == "point"
-        assert [c["序列"] for c in legend["data"]["values"]] == ["LCLM cr8 · oracle", "LCLM cr8 · s"]
-    app.sidebar.radio[0].set_value("逐题回答对照").run()
+        assert [c["设置"] for c in legend["data"]["values"]] == ["LCLM 8× · oracle", "LCLM 8× · s"]
+    app.sidebar.button(key="view-option:1").click().run()
     app.main.selectbox[1].set_value("判错").run()
     assert app.main.selectbox[-1].options == ["a · [单会话·用户] · Which detail for a?"]
     app.main.selectbox[1].set_value("存在分歧").run()

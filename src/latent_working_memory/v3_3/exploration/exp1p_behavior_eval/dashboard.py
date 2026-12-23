@@ -2,6 +2,8 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import sys
 
@@ -25,10 +27,11 @@ from latent_working_memory.dashboard_charts import (
 from latent_working_memory.dashboard_sidebar import (
     sidebar_checkbox_card,
     sidebar_grouped_selector,
+    sidebar_nav_card,
     sidebar_overview_card,
     sidebar_view_card,
 )
-from latent_working_memory.v3_3.exploration import run_order_key
+from latent_working_memory.v3_3.exploration import compression_factor, run_order_key
 from latent_working_memory.v3_3.exploration.dashboard_pools import (
     disambiguate_pool_labels,
     select_pool_conditions,
@@ -48,6 +51,8 @@ from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.summarize import
 
 
 VIEWS = ("总览与指标对比", "逐题回答对照")
+COHORT_ORDER = ("answerable", "guard", "all")
+VARIANT_LABELS = {"full": "di=orig", "text": "di=text", "slice": "slice"}
 DASHES = {"full": [1, 0], "text": [6, 4], "slice": [2, 3]}
 TASK_METRICS = {"judge_accuracy": "裁判准确率", "token_f1": "Token F1"}
 BEHAVIOR_METRICS = {
@@ -68,6 +73,20 @@ METRICS = {
 }
 RATES = {k: v for k, v in METRICS.items() if k == "judge_accuracy" or k.endswith("_rate")}
 ANSWER_FLAGS = {"first_eos": "首步 EOS", "budget_repetition": "复读", "template_refusal": "模板拒答"}
+_ACTIVE_SECTIONS: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "active_sections", default=None,
+)
+
+
+@contextmanager
+def _section(title=None, *, caption=None):
+    sections = _ACTIVE_SECTIONS.get()
+    anchor = None
+    if title and sections is not None:
+        anchor = f"section-{len(sections) + 1}"
+        sections.append((title, anchor))
+    with dashboard_section(title, caption=caption, anchor=anchor):
+        yield
 
 
 def parse_args(argv=None):
@@ -81,8 +100,12 @@ def _load(root, signature, include_records):
     return collect(root, include_records=include_records)
 
 
+def _variant_label(variant):
+    return VARIANT_LABELS.get(variant, variant)
+
+
 def _option_label(option):
-    return f"D={option[0]} · {option[1]}"
+    return f"D={option[0]} · {_variant_label(option[1])}"
 
 
 def _level_key(level):
@@ -94,9 +117,92 @@ def _method_label(method):
 
 
 def _run_label(c):
-    setting = c["model"] if c["method"] == "full_context" else c["compression"]
     position = "" if c["position"] == "chronological" else f" · {c['position']}"
-    return f"{_method_label(c['method'])} {setting} · {c['source']}{position}"
+    if c["method"] == "full_context":
+        return f"{c['model']} full_context · {c['source']}{position}"
+    comp = c["compression"]
+    factor = compression_factor(comp)
+    suffix = f" ({factor:g}×)" if factor is not None else ""
+    return f"{_method_label(c['method'])} {comp}{suffix} · {c['source']}{position}"
+
+
+def _run_child_label(run, label, method):
+    return label if label == run else label.removeprefix(f"{_method_label(method)} ")
+
+
+def _legend_run_titles(entries):
+    conditions = {e["run"]: e["condition"] for e in entries}
+    models = {c["model"] for c in conditions.values() if c.get("model")}
+    sources = {c["source"] for c in conditions.values() if c.get("source")}
+    titles = {}
+    compressions = defaultdict(set)
+    for run, c in conditions.items():
+        method = c["method"]
+        if method == "full_context":
+            titles[run] = "Full-context" if len(models) <= 1 else f"{c['model']} full_context"
+        else:
+            comp = c["compression"]
+            factor = compression_factor(comp)
+            compression = f"{factor:g}×" if factor is not None else comp
+            titles[run] = f"{_method_label(method)} {compression}"
+            compressions[titles[run]].add(comp)
+
+    for run, c in conditions.items():
+        if len(compressions[titles[run]]) > 1:
+            titles[run] = f"{_method_label(c['method'])} {c['compression']}"
+        if len(sources) > 1 and c.get("source"):
+            titles[run] += f" · {c['source']}"
+        if c.get("position") and c["position"] != "chronological":
+            titles[run] += f" · {c['position']}"
+    return disambiguate_pool_labels(titles, conditions)
+
+
+def _series_color(c):
+    """以 exp7p 的 D=all 为基准，同一序列跨干扰档位保持同色。"""
+    method, comp, variant = c["method"], c["compression"], c["variant"]
+    if method in ("lclm", "latentpress", "sdcc", "gmsa", "cocom", "pisco"):
+        if method == "sdcc":
+            hue = 0.08
+            lightness = {
+                "dynamic": 0.28, "ratio0.25": 0.38, "ratio0.125": 0.49, "ratio0.0625": 0.60,
+            }.get(comp, 0.45)
+        elif method == "gmsa":
+            hue = 0.72
+            lightness = {
+                "cr4": 0.30, "cr8": 0.40, "cr16": 0.50, "cr32": 0.60,
+            }.get(comp.partition("_w")[0], 0.45)
+        elif method == "cocom":
+            hue = 0.28
+            lightness = {
+                "cr4": 0.30, "cr8": 0.40, "cr16": 0.50, "cr128": 0.60,
+            }.get(comp.partition("_w")[0], 0.45)
+        else:
+            if method == "lclm":
+                hue = _series_hue("lclm", "0.6b-4b-LCLM-16x", "cr16")
+            else:
+                hue = {"latentpress": 0.50, "pisco": 0.92}[method]
+            lightness = {"cr4": 0.33, "cr8": 0.47, "cr16": 0.60}.get(comp.partition("_w")[0], 0.45)
+        if variant == "text":
+            lightness += 0.20
+        elif variant == "slice":
+            lightness += 0.10
+    else:
+        hue = _series_hue(method, c["checkpoint"], comp)
+        lightness = 0.40
+        if variant == "text":
+            lightness += 0.26
+        elif variant == "slice":
+            lightness += 0.13
+    hue += {"chronological": 0, "front": 0.08, "middle": 0.16, "back": 0.24}[c["position"]]
+    if c["source"] == "oracle":
+        lightness += 0.04
+    return _hex(hue, min(0.82, max(0.20, lightness)))
+
+
+def _invert_runs(available_runs):
+    for run in available_runs:
+        key = f"run:{run}"
+        st.session_state[key] = not st.session_state[key]
 
 
 def _select_entries(data, cohort):
@@ -117,10 +223,14 @@ def _select_entries(data, cohort):
     selected = sidebar_grouped_selector(
         ordered_runs, title="运行", group_key_fn=lambda r: runs[r]["method"],
         group_label_fn=_method_label, item_label_fn=labels.__getitem__,
-        child_label_fn=lambda r: labels[r].removeprefix(_method_label(runs[r]["method"]) + " "),
-        key_fn=lambda r: f"run:{r}", help_fn=str, key_prefix="exp1p-run",
+        child_label_fn=lambda r: _run_child_label(r, labels[r], runs[r]["method"]),
+        key_fn=lambda r: f"run:{r}", help_fn=lambda r: None if labels[r] == r else r,
+        key_prefix="exp1p-run",
         footer_fn=lambda chosen: f"当前选中 · {len(chosen)} / {len(runs)} 个运行",
     )
+    if len(ordered_runs) > 1:
+        st.sidebar.button("反选", key="exp1p-run-invert", type="tertiary",
+                          on_click=_invert_runs, args=(ordered_runs,))
     if not selected:
         st.info("请勾选至少一个运行。")
         return {}
@@ -139,45 +249,68 @@ def _select_entries(data, cohort):
 
 
 def _chart_data(entries, metric=None, cohort=None):
+    valid = [
+        (e, stats) for e in entries.values()
+        if (stats := (e["stats"] if cohort is None else e["cohorts"].get(cohort))) is not None
+        and (metric is None or stats[metric] is not None)
+    ]
+    titles = _legend_run_titles(e for e, _ in valid)
+    multi_variant = len({e["option"][1] for e, _ in valid}) > 1
+    series_field = "序列" if multi_variant else "设置"
     rows, colors, dashes = [], {}, {}
     groups = defaultdict(list)
+    group_titles_map, display_labels = {}, {}
     levels = set()
-    variants = defaultdict(set)
-    for e in entries.values():
-        variants[e["run"]].add(e["option"][1])
-    for e in entries.values():
-        stats = e["stats"] if cohort is None else e["cohorts"].get(cohort)
-        if stats is None or (metric is not None and stats[metric] is None):
-            continue
+    for e, stats in valid:
         d, variant = e["option"]
-        series = e["label"] if len(variants[e["run"]]) == 1 else f"{e['label']} · {variant}"
+        title = titles[e["run"]]
+        vlabel = _variant_label(variant)
+        series = f"{title} · {vlabel}" if multi_variant else title
         levels.add(d)
-        rows.append(({"序列": series, "干扰": f"D={d}"}, stats))
+        rows.append(({series_field: series, "干扰": f"D={d}"}, stats))
         if series not in colors:
             c = e["condition"]
-            hue = _series_hue(c["method"], c["checkpoint"], c["compression"])
-            hue += {"chronological": 0, "front": 0.08, "middle": 0.16, "back": 0.24}[c["position"]]
-            lightness = {"full": 0.38, "text": 0.64, "slice": 0.51}[variant]
-            colors[series] = _hex(hue, lightness + (0.06 if c["source"] == "oracle" else 0))
+            colors[series] = _series_color(c)
             dashes[series] = DASHES[variant]
-            groups[e["run"]].append(series)
+            if multi_variant:
+                groups[e["run"]].append(series)
+                group_titles_map[e["run"]] = title
+                display_labels[series] = vlabel
+            else:
+                groups[c["method"]].append(series)
+
+    # ordered_groups 只接受与色标顺序一致的分组，先对齐交错输入的序列顺序。
+    domain = [label for group in groups.values() for label in group]
+    colors = {label: colors[label] for label in domain}
+    dashes = {label: dashes[label] for label in domain}
+    if multi_variant:
+        legend_groups = list(groups.values())
+        legend_group_titles = [group_titles_map[run] for run in groups]
+        legend_display_labels = display_labels
+    else:
+        legend_groups = ordered_groups(groups.values(), colors)
+        legend_group_titles = legend_display_labels = None
     order = [f"D={d}" for d in sorted(levels, key=_level_key)]
     x = {"field": "干扰", "type": "ordinal", "sort": order, "axis": {"labelAngle": 0}, "title": None}
-    return rows, x, colors, dashes, ordered_groups(groups.values(), colors)
+    return rows, x, colors, dashes, series_field, legend_groups, legend_group_titles, legend_display_labels
 
 
 def _chart(entries, metric, bars, height, legend_max_cols):
     title = METRICS[metric]
-    rows, x, colors, dashes, groups = _chart_data(entries, metric)
+    (rows, x, colors, dashes, series_field, legend_groups,
+     legend_group_titles, legend_display_labels) = _chart_data(entries, metric)
+    effective_max_cols = max(legend_max_cols, 3) if legend_group_titles else legend_max_cols
     count = "judged_samples" if metric == "judge_accuracy" else "samples"
     points = [{**label, "值": stats[metric], "题数": stats[count]} for label, stats in rows]
     y = {"field": "值", "type": "quantitative", "title": None}
     if metric in RATES:
         y.update(scale={"domain": [0, 1]}, axis={"format": ".0%"})
     options = dict(
-        x=x, y=y, colors=colors, height=height, legend_max_cols=legend_max_cols, legend_groups=groups,
+        x=x, y=y, series_field=series_field, colors=colors, height=height, legend_max_cols=effective_max_cols,
+        legend_groups=legend_groups, legend_group_titles=legend_group_titles,
+        legend_display_labels=legend_display_labels,
         y_references=(0,) if metric == "delta_eos" else (),
-        tooltip=[{"field": "序列"}, {"field": "干扰"}, {"field": "题数"},
+        tooltip=[{"field": series_field}, {"field": "干扰"}, {"field": "题数"},
                  {"field": "值", "type": "quantitative", "format": ".1%" if metric in RATES else ".4g"}],
     )
     spec = (interactive_bar_chart_spec(**options) if bars else
@@ -188,7 +321,8 @@ def _chart(entries, metric, bars, height, legend_max_cols):
 
 
 def _refusal_chart(entries, target_cohort, *, height, legend_max_cols):
-    rows, x, colors, _, groups = _chart_data(entries, cohort=target_cohort)
+    (rows, x, colors, _, series_field, legend_groups,
+     legend_group_titles, legend_display_labels) = _chart_data(entries, cohort=target_cohort)
     points = []
     for label, stats in rows:
         total = stats["semantic_refusal_rate"]
@@ -208,7 +342,7 @@ def _refusal_chart(entries, target_cohort, *, height, legend_max_cols):
     y = {"field": "总拒答率", "type": "quantitative", "title": None,
          "scale": {"domain": [0, 1]}, "axis": {"format": ".0%"}}
     tooltip = [
-        {"field": "序列"}, {"field": "干扰"}, {"field": "拒答构成"},
+        {"field": series_field}, {"field": "干扰"}, {"field": "拒答构成"},
         {"field": "段占比", "type": "quantitative", "format": ".1%"},
         {"field": "总拒答率", "type": "quantitative", "format": ".1%"}, {"field": "题数"},
     ]
@@ -218,7 +352,7 @@ def _refusal_chart(entries, target_cohort, *, height, legend_max_cols):
             "scale": {"domain": ["模板拒答", "非模板拒答"], "range": ["#2b6cb0", "#ed8936"]},
             "legend": {"title": None, "orient": "top", "direction": "horizontal"},
         }
-        offset = grouped_bar_x_offset_encoding({"field": "序列", "type": "nominal", "sort": list(colors)})
+        offset = grouped_bar_x_offset_encoding({"field": series_field, "type": "nominal", "sort": list(colors)})
         encoding = {"x": grouped_bar_x_encoding(x), "xOffset": offset, "color": color, "tooltip": tooltip}
         spec = {
             "height": height,
@@ -233,9 +367,11 @@ def _refusal_chart(entries, target_cohort, *, height, legend_max_cols):
         }
     else:
         st.caption("实心=模板拒答 · 浅色框=非模板拒答")
+        effective_max_cols = max(legend_max_cols, 3) if legend_group_titles else legend_max_cols
         spec = interactive_bar_chart_spec(
-            x=x, y=y, colors=colors, tooltip=tooltip, height=height,
-            legend_max_cols=legend_max_cols, legend_groups=groups,
+            x=x, y=y, series_field=series_field, colors=colors, tooltip=tooltip, height=height,
+            legend_max_cols=effective_max_cols, legend_groups=legend_groups,
+            legend_group_titles=legend_group_titles, legend_display_labels=legend_display_labels,
         )
         encoding = spec["layer"][0]["layer"][0]["encoding"]
         upper = {"field": "拒答构成", "equal": "非模板拒答"}
@@ -300,23 +436,23 @@ def _overview(data, entries, cohort):
     bars = True
     if len({e["option"][0] for e in entries.values()}) >= 3:
         bars = st.radio("图表类型", ("分组柱状图", "折线图"), horizontal=True) == "分组柱状图"
-    with dashboard_section(
+    with _section(
         "任务表现与拒答",
         caption="拒答率固定按可答题（误拒，越低越好）与不可答题（应拒，越高越好）分别以堆叠柱状图展示，"
                 "单柱由「模板拒答」与「非模板拒答」组成（未裁判条件仅展示模板拒答）。",
     ):
         _panels(entries, TASK_METRICS, bars, refusal_cohorts=("answerable", "guard"))
-    with dashboard_section(
+    with _section(
         "异常与退化行为",
         caption="异常率定义为首步 EOS 或复读（耗尽生成预算且 token 三元组独特率低于 0.2）的题目占比；ΔEOS > 0 触发首步空串。",
     ):
         _panels(entries, BEHAVIOR_METRICS, bars)
-    with dashboard_section("长度统计"):
+    with _section("长度统计"):
         _panels(entries, LENGTH_METRICS, bars)
-    with dashboard_section("条件汇总", caption="D=all 代表全部可用干扰。裁判与语义拒答只统计已有判定的题目。"):
+    with _section("条件汇总", caption="D=all 代表全部可用干扰。裁判与语义拒答只统计已有判定的题目。"):
         _table([({"运行": e["label"], "条件": _option_label(e["option"])}, e["stats"])
                 for e in entries.values()])
-    with dashboard_section("同题配对差值", caption="仅比较两侧都已勾选的条件，按左减右逐题作差后取均值。"):
+    with _section("同题配对差值", caption="仅比较两侧都已勾选的条件，按左减右逐题作差后取均值。"):
         run_order = {run: i for i, run in enumerate(dict.fromkeys(e["run"] for e in entries.values()))}
         rows = []
         for pair in data["paired"]:
@@ -333,7 +469,7 @@ def _overview(data, entries, cohort):
                **{title: fidelity[k] for k, title in FIDELITY.items()}}
               for e in entries.values() if (fidelity := e["stats"]["slice_fidelity"])]
     if slices:
-        with dashboard_section("证据切片保真度"):
+        with _section("证据切片保真度"):
             st.dataframe(slices, hide_index=True, width="stretch")
 
 
@@ -385,14 +521,14 @@ def _answers(entries, cohort):
         for row in e["records"]:
             if cohort == "all" or cohort == row["cohort"]:
                 questions[row["question_id"]].append((e, row))
-    with dashboard_section("题目与参考答案"):
+    with _section("题目与参考答案"):
         qid = _select_question(questions)
         if qid is None:
             return
         sample = questions[qid][0][1]
         st.text(sample["metadata"]["question"])
         st.caption(f"{COHORTS[sample['cohort']]} · 参考答案 {sample['reference']}")
-    with dashboard_section("回答对照"):
+    with _section("回答对照"):
         cards = questions[qid]
         for i in range(0, len(cards), 3):
             batch = cards[i:i + 3]
@@ -413,30 +549,77 @@ def _answers(entries, cohort):
                     st.markdown(" · ".join(labels))
 
 
+def _toggle_glossary():
+    st.session_state["sidebar-glossary-expanded"] = not st.session_state.get(
+        "sidebar-glossary-expanded", True,
+    )
+
+
+def _sidebar_glossary():
+    expanded = st.session_state.setdefault("sidebar-glossary-expanded", True)
+    with st.sidebar.container(border=True, gap="xxsmall"):
+        with st.container(
+            horizontal=True, horizontal_alignment="distribute",
+            vertical_alignment="center", gap="xsmall",
+        ):
+            st.markdown("**符号说明**", width="content")
+            st.button(
+                "▾" if expanded else "▸", key="sidebar-glossary-toggle",
+                type="tertiary", width="content",
+                help="收起符号说明" if expanded else "展开符号说明",
+                on_click=_toggle_glossary,
+            )
+        if expanded:
+            st.caption(
+                "`干扰量`：`D=all` 全干扰 · `D=0` 无干扰  \n"
+                "`干扰表示`：`di=orig` 原输入 · `di=text` 干扰换文本 · `slice` 证据切片  \n"
+                "`退化指标`：`ΔEOS` 首步 EOS 余量（> 0 触发首步空串）"
+            )
+
+
 def main(argv=None):
     root = parse_args(argv).input_root.expanduser().resolve()
     st.set_page_config(page_title="exp1p · 外显行为评测", layout="wide")
     st.title("exp1p · 外显行为评测")
+    _sidebar_glossary()
     overview = sidebar_overview_card()
-    view = sidebar_view_card(VIEWS)
+    include_records = st.session_state.get("view:selected", VIEWS[0]) == VIEWS[1]
     paths = sorted(artifact_paths(root))
-    data = _load(root, [(p, p.stat().st_mtime_ns) for p in paths], include_records=view == VIEWS[1])
-    conditions = select_pool_conditions(data["conditions"], overview)
-    overview.caption(f"{len({Path(p).parent for p in conditions})} 个运行 · {len(conditions)} 个条件")
+    data = _load(root, [(p, p.stat().st_mtime_ns) for p in paths], include_records=include_records)
     if data["incomplete_runs"]:
         overview.warning("未完成运行\n\n" + "\n\n".join(data["incomplete_runs"]))
+    conditions = select_pool_conditions(data["conditions"], overview)
     if not conditions:
         st.info(f"目录 `{root}` 下暂无已完成的评测。")
         return
-    cohorts = [key for key in COHORTS if any(key in c["cohorts"] for c in conditions.values())]
+    cohorts = [key for key in COHORT_ORDER if any(key in c["cohorts"] for c in conditions.values())]
+    view, render_outline = sidebar_nav_card(VIEWS)
     cohort = sidebar_view_card(cohorts, label="题群", format_func=COHORTS.__getitem__)
+    run_samples = {}
+    for path, item in conditions.items():
+        if cohort not in item["cohorts"]:
+            continue
+        run = str(Path(path).parent)
+        c = item["condition"]
+        if run not in run_samples or (c["distractors"], c["variant"]) == ("all", "full"):
+            run_samples[run] = item["cohorts"][cohort]["samples"]
+    counts = run_samples.values()
+    low, high = min(counts, default=0), max(counts, default=0)
+    count = str(low) if low == high else f"{low}–{high}"
+    overview.caption(f"{COHORTS[cohort]} · {len(run_samples)} 个运行 · 每运行 {count} 题")
     entries = _select_entries({**data, "conditions": conditions}, cohort)
     if not entries:
         return
-    if view == VIEWS[0]:
-        _overview(data, entries, cohort)
-    else:
-        _answers(entries, cohort)
+    sections = []
+    token = _ACTIVE_SECTIONS.set(sections)
+    try:
+        if view == VIEWS[0]:
+            _overview(data, entries, cohort)
+        else:
+            _answers(entries, cohort)
+    finally:
+        _ACTIVE_SECTIONS.reset(token)
+    render_outline(sections)
 
 
 if __name__ == "__main__":
