@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:05:55 Asia/Shanghai
 
-最后修订时间：20261222 22:05:55 Asia/Shanghai
+最后修订时间：20261223 00:00:24 Asia/Shanghai
 
 SeDeM 将正文编码为可共享的隐状态记忆。每个问题可以读出全部记忆，也可以先选择相关块再解压。当前复现从本地基座开始训练，没有配套的公开 SeDeM checkpoint。[来源与实现差异](UPSTREAM.md) · [训练](training.py) · [评估](evaluation/adapter.py)
 
@@ -21,15 +21,27 @@ out=artifacts/reproductions/sedem/train
 
 `--model-path` 指向含 tokenizer 的本地 Hugging Face 基座。模型维度和层数从配置读取。读端需要可逐层调用的 Transformer 解码器，层接口与 Qwen3 或 Llama 一致，并具有独立的 `q_proj`、`k_proj`、`v_proj`、`o_proj`。训练与评估应使用同一基座和 tokenizer。
 
-## 训练数据
+## Protocol A 训练数据
 
-每个文件使用 UTF-8 JSONL。示例中的证据位置按字符计数，段落从 0 编号。
+```bash
+"$scripts/prepare_data.sh" stage1 --model-path "$model"
+"$scripts/prepare_data.sh" stage2
+"$scripts/prepare_data.sh" selector
+```
+
+默认从 Hugging Face 流式读取各来源的 `train`，按下表写入 `$data`，同目录的 `preparation.json` 按阶段记录来源、参数、数量与耗时。各命令均可用 `--output` 指定 JSONL 路径，`--seed` 默认 42。本地输入仅提供训练集，支持 JSON、JSONL 和 Parquet。
+
+- **Stage 1** 使用 `DKYoon/SlimPajama-6B`，也可传入 `--input-files` 后接多个分片或 `--input-dir`。用基座 tokenizer 计数，跳过短于 128 token 的正文（`--min-tokens`），每篇最多保留 4096 token（`--max-doc-tokens`）。逐篇写入，累计达到 `--target-tokens 300000000` 后停止，最后一篇可能使总量略超目标。
+- **Stage 2** 混合 SQuAD、HotpotQA-Distractor、MuSiQue 和 LongAlpaca-12k。可分别用 `--squad-file`、`--hotpotqa-file`、`--musique-file`、`--longalpaca-file` 替换来源。HotpotQA 保留干扰段，MuSiQue 仅取证据段。LongAlpaca 支持原始指令和 long-llm 的 `conversations`，跳过无法拆出正文与问题的样本。
+- **Selector** 混合 HotpotQA-Distractor、2WikiMultiHopQA 和 MuSiQue，使用 `--hotpotqa-file`、`--twowiki-file`、`--musique-file` 指定本地来源。只保留同时有证据段和干扰段的问答，排除 QASPER 及所有 dev/test 数据。
+
+Stage 2 和 Selector 可用 `--max-per-source N` 限制每个来源的有效样本数，合并后按种子打乱。文件均为 UTF-8 JSONL，段落从 0 编号。
 
 | 文件 | 示例记录 |
 |---|---|
 | `stage1.jsonl` | `{"text":"Ed moved to Oslo in June."}` |
-| `qa.jsonl` | `{"paragraphs":["Bo likes tea.","Ed lives in Oslo."],"question":"Where does Ed live?","answer":"Oslo","supporting_indices":[1]}` |
-| `qa.jsonl` | `{"context":"Ed lives in Oslo.","question":"Where does Ed live?","answer":"Oslo","supporting_spans":[[12,16]]}` |
+| `stage2.jsonl` | `{"context":"Ed lives in Oslo.","question":"Where does Ed live?","answer":"Oslo","source":"squad"}` |
+| `selector.jsonl` | `{"paragraphs":["Tea: Bo likes tea.","Ed: Ed lives in Oslo."],"question":"Where does Ed live?","answer":"Oslo","supporting_indices":[1],"source":"hotpotqa"}` |
 
 - Stage 1 接收 `text` 或 `paragraphs`。Stage 2 和 Selector 接收 `context` 或 `paragraphs`，以及非空的 `question` 和 `answer`。
 - `paragraphs` 是字符串列表，以两个换行符拼接。`--max-length` 默认 4096，只限制拼接后正文的总 token 数。整篇连续分词，默认每 128 个 token 一块，跨段继续填充。评估保留完整正文。
@@ -41,9 +53,9 @@ out=artifacts/reproductions/sedem/train
 common=(--model-path "$model" --epochs 1 --batch-size 1 --grad-accum 4 --seed 42)
 "$scripts/train_stage1.sh" "${common[@]}" --train-file "$data/stage1.jsonl" \
   --output-dir "$out/stage1" --memory-slots 32 --compression-factor 4
-"$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/qa.jsonl" \
+"$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/stage2.jsonl" \
   --checkpoint "$out/stage1" --output-dir "$out/stage2" --lora-r 64 --lora-alpha 128
-"$scripts/train_selector.sh" "${common[@]}" --train-file "$data/qa.jsonl" \
+"$scripts/train_selector.sh" "${common[@]}" --train-file "$data/selector.jsonl" \
   --checkpoint "$out/stage2" --output-dir "$out/selector"
 ```
 
@@ -51,9 +63,9 @@ common=(--model-path "$model" --epochs 1 --batch-size 1 --grad-accum 4 --seed 42
 2. **Stage 2** 继承记忆结构，新增读端 LoRA，只监督答案与 EOS。两个阶段默认学习率均为 `1e-4`。
 3. **Selector** 冻结 Stage 2，仅训练四头 LateInteractionSelector，默认学习率 `1e-3`。若只评估全量读出，可跳过此步。
 
-各阶段可用 `--lr` 设置学习率。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。`--batch-size` 和 `--grad-accum` 分别是每卡每批样本数和累积批数，均默认 1。每步记入 `metrics.jsonl`，结束时将最终可训练权重、配置和 `training_summary.json` 写入输出目录。`--save-steps N` 另存中间的 `checkpoint-<step>/`，默认 0。
+各阶段按 `--warmup-ratio 0.03` 线性预热至 `--lr` 峰值，再按余弦衰减。AdamW 权重衰减和梯度范数上限分别由 `--weight-decay 0.01`、`--grad-clip 1.0` 控制。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。`--batch-size` 和 `--grad-accum` 分别是每卡每批样本数和累积批数，均默认 1。每步记入 `metrics.jsonl`，结束时将最终可训练权重、配置和 `training_summary.json` 写入输出目录。`--save-steps N` 另存中间的 `checkpoint-<step>/`，默认 0。
 
-双卡训练直接启动模块，按需将 `stage1` 改为 `stage2` 或 `selector` 并指定前一阶段的 `--checkpoint`。
+DDP 各进程按 rank 依次加载模型，降低主机内存峰值。双卡训练直接启动模块，按需将 `stage1` 改为 `stage2` 或 `selector` 并指定前一阶段的 `--checkpoint`。
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"

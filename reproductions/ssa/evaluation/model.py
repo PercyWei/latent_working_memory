@@ -1,20 +1,37 @@
-"""从本地 SSA Qwen2 checkpoint 加载分词器、BF16 权重与推理配置。"""
+"""从本地 SSA Qwen2 或 Qwen3 checkpoint 加载分词器、BF16 权重与推理配置。"""
 
 import argparse
 import os
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer, Qwen2Config
+from transformers import AutoConfig, AutoTokenizer, Qwen2Config, Qwen3Config
 
 from benchmarks.locomo.records import file_identity
 from latent_working_memory.prompts import qa_input_format
+from ..modeling_qwen3 import GIST_TOKENS, GistQwen3ForCausalLM
 from ..source.ssa.gist_qwen2 import GistQwen2ForCausalLM
 from .adapter import SSAAdapter
 
 
+MODELS = {
+    "qwen2": (Qwen2Config, GistQwen2ForCausalLM),
+    "qwen3": (Qwen3Config, GistQwen3ForCausalLM),
+}
+
+
+def _checkpoint_model(path):
+    config = AutoConfig.from_pretrained(path, local_files_only=True)
+    if config.model_type not in MODELS:
+        raise ValueError(f"unsupported SSA model_type: {config.model_type}")
+    config_class, model_class = MODELS[config.model_type]
+    if not isinstance(config, config_class):
+        raise ValueError(f"expected {config_class.__name__} for {config.model_type}")
+    return config, model_class
+
+
 def add_arguments(parser):
-    parser.add_argument("--checkpoint", type=Path, required=True, help="本地 GSA-FT-Qwen2 目录")
+    parser.add_argument("--checkpoint", type=Path, required=True, help="本地 SSA Qwen2/Qwen3 目录")
     parser.add_argument("--chunk-size", type=int, nargs="+", default=[8])
     parser.add_argument("--meta-gist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--selective", action=argparse.BooleanOptionalAction, default=True)
@@ -35,14 +52,13 @@ def checkpoint_settings(checkpoint, chunk_size=(8,), meta_gist=0, selective=True
     path = Path(checkpoint).expanduser().resolve()
     if not path.is_dir():
         raise ValueError(f"--checkpoint must be a local directory: {path}")
-    config = Qwen2Config.from_pretrained(path, local_files_only=True)
+    config, _ = _checkpoint_model(path)
     window = config.max_position_embeddings
     if max_positions is not None and not 1 <= max_positions <= window:
         raise ValueError(f"--max-positions must be between 1 and {window}")
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    tokens = ["<gist>", "<Gist>", "<MGist>"]
-    if tokenizer.additional_special_tokens[:3] != tokens:
-        raise ValueError(f"expected SSA additional_special_tokens starting with {tokens}")
+    if not set(GIST_TOKENS).issubset(tokenizer.additional_special_tokens):
+        raise ValueError(f"expected SSA additional_special_tokens to contain {GIST_TOKENS}")
 
     cuda = torch.cuda.is_available()
     attn_impl = attn_impl or ("sparse" if cuda else "ref")
@@ -56,7 +72,7 @@ def checkpoint_settings(checkpoint, chunk_size=(8,), meta_gist=0, selective=True
     return {
         "checkpoint": str(path), "checkpoint_files": file_identity(path),
         "upstream_revision": revision, "input_format": qa_input_format(tokenizer),
-        "gist_token_ids": tokenizer.convert_tokens_to_ids(tokens),
+        "gist_token_ids": tokenizer.convert_tokens_to_ids(GIST_TOKENS),
         "chunk_size": list(chunk_size), "meta_gist": meta_gist, "selective": selective,
         "top_k": top_k, "decode_select": decode_select, "attn_impl": attn_impl,
         "prefill_kernel": prefill_kernel, "max_positions": max_positions or window,
@@ -90,8 +106,10 @@ def load_adapter(settings):
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = GistQwen2ForCausalLM.from_pretrained(
-        checkpoint, local_files_only=True, dtype=torch.bfloat16,
+    tokenizer.padding_side = "left"
+    config, model_class = _checkpoint_model(checkpoint)
+    model = model_class.from_pretrained(
+        checkpoint, config=config, local_files_only=True, dtype=torch.bfloat16,
         attn_implementation=settings["attention_implementation"],
         device_map={"": 0 if cuda else "cpu"},
     )

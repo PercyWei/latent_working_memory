@@ -1,9 +1,10 @@
-"""用离线微型 Qwen2 和真实 Beacon Memory 核对压缩、共享前缀和生成。"""
+"""用离线微型 Qwen2、Qwen3 和真实 Beacon Memory 核对训练、共享前缀和生成。"""
 
 import argparse
 from copy import deepcopy
 from importlib import import_module
 import json
+import math
 from pathlib import Path
 import subprocess
 from unittest.mock import Mock
@@ -12,13 +13,20 @@ import pytest
 from safetensors.torch import load_file
 from tokenizers import Tokenizer, decoders, models
 import torch
-from transformers import PreTrainedTokenizerFast
+from torch.nn import functional as F
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from benchmarks.comparison_runs import run_identity
 from benchmarks.documents import QuestionInput, evaluate_documents, skipped_answer
 from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONG_BENCH_PRO_SYSTEM
+from reproductions.activation_beacon import training
 from reproductions.activation_beacon.evaluation import model
 from reproductions.activation_beacon.evaluation.adapter import summarize_metrics
+from reproductions.activation_beacon.modeling_qwen3 import (
+    BeaconQwen3Config,
+    BeaconQwen3ForCausalLM,
+    Qwen3BeaconRotaryEmbedding,
+)
 from reproductions.activation_beacon.source.activation_beacon.src.qwen2.modeling_qwen2 import (
     BeaconQwen2ForCausalLM,
     Qwen2Config,
@@ -30,17 +38,21 @@ REVISION = "897baa67c0ffddbfccf4e6776ff55310d67809d4"
 TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong", "longbench_pro")
 
 
-@pytest.fixture(scope="module")
-def checkpoint(tmp_path_factory):
-    path = tmp_path_factory.mktemp("tiny-beacon")
+def tiny_tokenizer():
     # 让正文末尾 a 与某一问题开头 b 跨边界合并。
     vocab = ["<pad>", "<eos>", "<unk>", "\n", *(chr(i) for i in range(32, 127)), "ab"]
     bpe = models.BPE({s: i for i, s in enumerate(vocab)}, [("a", "b")], unk_token="<unk>")
     raw = Tokenizer(bpe)
     raw.decoder = decoders.Fuse()
-    tokenizer = PreTrainedTokenizerFast(
+    return PreTrainedTokenizerFast(
         tokenizer_object=raw, pad_token="<pad>", eos_token="<eos>", unk_token="<unk>",
     )
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-beacon")
+    tokenizer = tiny_tokenizer()
     tokenizer.chat_template = (
         "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}"
         "{{ '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' }}{% endif %}"
@@ -283,12 +295,228 @@ def test_benchmark_entrypoint(checkpoint, task, monkeypatch):
 
 def test_executable_scripts():
     scripts = sorted((METHOD / "scripts").glob("*.sh"))
-    assert {p.stem for p in scripts} == {f"eval_{task}" for task in TASKS}
-    for script in scripts:
+    evaluation = [script for script in scripts if script.stem.startswith("eval_")]
+    assert {p.stem for p in evaluation} == {f"eval_{task}" for task in TASKS}
+    assert {p.stem for p in scripts if p not in evaluation} == {
+        "train_pretrain", "train_finetune", "extract_long_llm",
+    }
+    for script in evaluation:
         text = script.read_text()
         module = f"reproductions.activation_beacon.evaluation.{script.stem}"
         assert f'exec python -u -m {module} "$@"' in text
         assert "CUDA_VISIBLE_DEVICES" in text
+    for stage in ("pretrain", "finetune"):
+        text = (METHOD / "scripts" / f"train_{stage}.sh").read_text()
+        assert "CUDA_VISIBLE_DEVICES" in text and "torchrun" in text
+        assert f'reproductions.activation_beacon.training {stage} "$@"' in text
     for script in [*scripts, METHOD.parent / "setup_eval_env.sh"]:
         assert script.stat().st_mode & 0o111
         subprocess.run(["bash", "-n", script], check=True)
+
+
+@pytest.fixture(scope="module")
+def qwen3_tokenizer():
+    tokenizer = tiny_tokenizer()
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m.role + '|' + m.content + eos_token }}{% endfor %}"
+        "{% if add_generation_prompt %}assistant|{% endif %}"
+    )
+    return tokenizer
+
+
+@pytest.fixture(scope="module")
+def qwen3_base(tmp_path_factory, qwen3_tokenizer):
+    path = tmp_path_factory.mktemp("tiny-qwen3")
+    config = Qwen3Config(
+        vocab_size=len(qwen3_tokenizer), hidden_size=64, intermediate_size=128,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        attention_bias=False, tie_word_embeddings=True, max_position_embeddings=262144,
+        rope_theta=1_000_000.0, eos_token_id=qwen3_tokenizer.eos_token_id,
+        pad_token_id=qwen3_tokenizer.pad_token_id,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        Qwen3ForCausalLM(config).save_pretrained(path)
+    qwen3_tokenizer.save_pretrained(path)
+    return path
+
+
+@pytest.mark.parametrize(("attention", "scaling"), [
+    ("eager", None), ("sdpa", {"rope_type": "linear", "factor": 2.0}),
+])
+@torch.inference_mode()
+def test_native_qwen3_matches_hf(qwen3_base, attention, scaling):
+    config = BeaconQwen3Config.from_pretrained(
+        qwen3_base, rope_scaling=scaling, beacon_param=list("qkvo"),
+        beacon_window=8, beacon_stride=8, beacon_ratio=[4],
+    )
+    network = BeaconQwen3ForCausalLM.from_pretrained(
+        qwen3_base, config=config, attn_implementation=attention,
+    )
+    network._enable_beacon = False
+    reference = Qwen3ForCausalLM.from_pretrained(
+        qwen3_base, rope_scaling=scaling, attn_implementation=attention,
+    )
+    assert network.lm_head.weight is network.model.embed_tokens.weight
+    assert torch.equal(
+        network.model.beacon_embed_tokens.weight[0],
+        reference.model.embed_tokens.weight[config.eos_token_id],
+    )
+    for layer in network.model.layers:
+        for proj in "qkvo":
+            beacon = getattr(layer.self_attn, f"beacon_{proj}_proj")
+            ordinary = getattr(layer.self_attn, f"{proj}_proj")
+            assert beacon.bias is ordinary.bias is None
+            assert beacon.weight is not ordinary.weight
+            assert torch.equal(beacon.weight, ordinary.weight)
+    rotary, = [m for m in network.modules() if isinstance(m, Qwen3BeaconRotaryEmbedding)]
+    assert rotary.inv_freq.dtype == torch.float32
+    assert sum(b.numel() for b in network.buffers()) == config.head_dim // 2
+    ids = torch.arange(3, 49).reshape(2, 23)
+    expected = reference(input_ids=ids).logits
+    torch.testing.assert_close(network(input_ids=ids).logits, expected)
+    torch.testing.assert_close(network(input_ids=ids, logits_to_keep=1).logits, expected[:, -1:])
+    network._enable_beacon = True
+    for length in (8, 11):
+        # 满窗最后一个位置为 Beacon，尾窗最后一个位置为普通 token。
+        network.memory.reset()
+        full = network(input_ids=ids[:, :length]).logits
+        network.memory.reset()
+        last = network(input_ids=ids[:, :length], logits_to_keep=1).logits
+        torch.testing.assert_close(last, full[:, -1:])
+
+
+@pytest.mark.parametrize("first_target", [5, 17])
+def test_qwen3_checkpointed_beacon_gradients_and_sparse_loss(qwen3_base, first_target):
+    config = BeaconQwen3Config.from_pretrained(
+        qwen3_base, beacon_window=8, beacon_stride=8, beacon_ratio=[4],
+    )
+    network = BeaconQwen3ForCausalLM.from_pretrained(
+        qwen3_base, config=config, attn_implementation="eager",
+    ).train()
+    for name, param in network.named_parameters():
+        param.requires_grad_("beacon_" in name)
+    network.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    assert network.is_gradient_checkpointing
+    ids = torch.arange(3, 69).reshape(3, 22)
+    labels = torch.full_like(ids, -100)
+    # first_target=17 时，监督只来自无 Beacon 的尾窗，梯度必须穿过前两窗的 KV。
+    labels[0, first_target:] = ids[0, first_target:]
+    labels[1, -2:] = ids[1, -2:]
+    ordinary, projected = [], []
+
+    def capture_hidden(module, args, output):
+        ordinary.append(output.detach()[:, network.memory._beacon_indices == 0])
+
+    def count_tokens(module, args):
+        projected.append(args[0].numel() // config.hidden_size)
+
+    with (
+        network.model.norm.register_forward_hook(capture_hidden),
+        network.lm_head.register_forward_pre_hook(count_tokens),
+    ):
+        result = network(input_ids=ids, labels=labels)
+    assert network.memory._all_beacon_sizes == [2, 2, 0]
+    valid = (labels[:, 1:] != -100).sum(1)
+    assert sum(projected) == valid.sum()
+    full = network.lm_head(torch.cat(ordinary, dim=1))
+    losses = F.cross_entropy(full[:, :-1].transpose(1, 2), labels[:, 1:], reduction="none")
+    torch.testing.assert_close(result.batch_loss, losses.sum(1) / valid.clamp_min(1))
+    torch.testing.assert_close(result.loss, losses.sum() / valid.sum())
+    result.loss.backward()
+    for name, param in network.named_parameters():
+        if "beacon_" not in name:
+            assert param.grad is None
+        else:
+            assert param.grad is not None and torch.isfinite(param.grad).all()
+            # 最后一层 Beacon 查询只影响自身的输出，既无监督也不会写入下一层。
+            if name != "model.layers.1.self_attn.beacon_q_proj.weight":
+                assert param.grad.count_nonzero() > 0
+    network.zero_grad(set_to_none=True)
+    network.memory.reset()
+    ignored = network(input_ids=ids, labels=torch.full_like(ids, -100))
+    assert ignored.loss.item() == 0 and torch.equal(ignored.batch_loss, torch.zeros(3))
+    ignored.loss.backward()
+    assert all(p.grad is None or not p.grad.count_nonzero() for p in network.parameters())
+
+
+def test_qwen3_finetune_mixed_data_cap_and_assistant_masks(tmp_path, qwen3_tokenizer):
+    chat = tmp_path / "chat.jsonl"
+    turns = [("user", "where?"), ("assistant", "Oslo"), ("user", "when?"), ("assistant", "May")]
+    roles = {"user": "human", "assistant": "gpt"}
+    messages = [{"role": r, "content": s} for r, s in turns]
+    sharegpt = [{"from": roles[r], "value": s} for r, s in turns]
+    chat.write_text("".join(json.dumps({"conversations": m}) + "\n" for m in (messages, sharegpt)))
+    text = tmp_path / "train.json"
+    text.write_text(json.dumps([{"text": "x" * 30}, {"text": "y" * 35}]))
+    examples = training.load_examples([str(chat), f"{text}[1]"], qwen3_tokenizer, "finetune", 8, 80)
+    assert len(examples) == 3
+    expected = qwen3_tokenizer.apply_chat_template(messages, tokenize=True)
+    encode = qwen3_tokenizer.encode
+    targets = (
+        [-100] * len(encode("user|where?<eos>assistant|")) + encode("Oslo<eos>")
+        + [-100] * len(encode("user|when?<eos>assistant|")) + encode("May<eos>")
+    )
+    for ids, labels in (examples[0], examples[1]):
+        assert ids == expected and labels == targets
+    ids, labels = examples[2]
+    assert ids == labels and ids[-1] == qwen3_tokenizer.eos_token_id
+
+
+def test_qwen3_pretrain_finetune_and_forked_generation(tmp_path, qwen3_base):
+    data = tmp_path / "text.jsonl"
+    data.write_text("".join(json.dumps({"text": s}) + "\n" for s in ("x" * 35, "y" * 37)))
+    chat = tmp_path / "chat.json"
+    chat.write_text(json.dumps([{"conversations": [
+        {"from": "human", "value": "The city is Oslo. Where?"},
+        {"from": "gpt", "value": "Oslo"},
+    ]}]))
+    first, second = tmp_path / "pretrain", tmp_path / "finetune"
+    common = [
+        "--steps", "2", "--save-steps", "1", "--grad-accum", "1",
+        "--min-length", "9", "--max-length", "80",
+        "--beacon-window", "8", "--beacon-ratio", "4", "--lr", "0.001",
+    ]
+    training.main([
+        "pretrain", "--model-path", str(qwen3_base), "--train-file", str(data),
+        "--batch-size", "2", "--output-dir", str(first), "--save-total-limit", "2", *common,
+    ])
+    training.main([
+        "finetune", "--checkpoint", str(first), "--train-file", str(chat),
+        "--batch-size", "1", "--output-dir", str(second), *common,
+    ])
+    assert (first / "checkpoint-1" / "model.safetensors").is_file()
+    assert not list(second.glob("checkpoint-*"))
+    original = load_file(qwen3_base / "model.safetensors")
+    previous = original["model.embed_tokens.weight"][1:2]
+    for path, count in [(first, 2), (second, 1)]:
+        metrics = [json.loads(row) for row in (path / "metrics.jsonl").read_text().splitlines()]
+        assert [m["step"] for m in metrics] == [1, 2]
+        assert all(math.isfinite(m["loss"]) and m["grad_norm"] > 0 for m in metrics)
+        assert metrics[1]["lr"] < metrics[0]["lr"]
+        summary = json.loads((path / "training_summary.json").read_text())
+        assert summary["steps"] == 2 and summary["samples"] == count
+        weights = load_file(path / "model.safetensors")
+        for key, value in original.items():
+            assert torch.equal(weights[key], value.to(weights[key].dtype))
+        trained = weights["model.beacon_embed_tokens.weight"]
+        assert not torch.equal(previous.to(trained.dtype), trained)
+        previous = trained
+
+    adapter = model.load_adapter(settings_for(second, "--prefill-chunk-size", "3"))
+    network = adapter.model
+    assert isinstance(network, BeaconQwen3ForCausalLM)
+    assert network.lm_head.weight is network.model.embed_tokens.weight
+    assert torch.equal(network.model.beacon_embed_tokens.weight.cpu(), trained.bfloat16())
+    history = "x" * 24 + "a"
+    questions = [QuestionInput(q, history + q, 4) for q in ("b?", "why?")]
+    doc, = adapter.prepare_contexts([(history, questions)])
+    assert doc.state.get_memory_size() == (0, 8, 7)
+    order = [*doc.questions, doc.questions[0]]
+    answers = []
+    adapter.answer_batch([doc.state] * len(order), order, lambda q, row: answers.append(row))
+    assert network.memory.all_sequence_length == 0
+    assert doc.state.get_memory_size() == (0, 8, 7)
+    for turn, answer in zip(order, answers, strict=True):
+        expected = fresh_decode(network, adapter.prompt.encode(turn.sample.prompt), 4)
+        assert answer["generated_token_ids"] == expected

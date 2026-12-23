@@ -1,8 +1,8 @@
-# 20261222_Activation Beacon 公共问答评估
+# 20261222_Activation Beacon 训练与公共问答评估
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261222 22:22:35 Asia/Shanghai
+最后修订时间：20261223 00:08:55 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -21,15 +21,49 @@ hf download namespace-Pt/beacon-qwen-2-7b-instruct-pretrain \
   --local-dir "$base/beacon-qwen-2-7b-instruct-pretrain" --exclude '*.py'
 ```
 
-两套权重可按需任选其一。`--checkpoint` 指向包含配置、tokenizer 和权重的本地目录。模型实现固定在本仓库，加载时使用 `local_files_only=True` 和 `trust_remote_code=False`。
+以上两套 Qwen2 权重可任选其一直接评估。Qwen3 从本地 Hugging Face 模型开始训练。所有模型均从本地目录加载，关闭远程代码执行。
+
+## Qwen3 两阶段训练
+
+从项目根目录运行。下例从本地归档提取六个训练文件。没有归档时，将 `--archive /data/long-llm.tar.gz` 换成 `--url 'https://huggingface.co/datasets/namespace-Pt/projects/resolve/main/long-llm.tar.gz?download=true'`。两种方式均顺序读取压缩流，跳过评估目录，取齐六个文件后停止。`--output-dir` 默认为 `data/reproductions/long-llm`。
+
+```bash
+scripts=reproductions/activation_beacon/scripts
+data=data/reproductions/long-llm
+"$scripts/extract_long_llm.sh" --archive /data/long-llm.tar.gz --output-dir "$data"
+
+export CUDA_VISIBLE_DEVICES=0,1
+model="$HOME/models/Qwen3-4B-Instruct-2507"
+out=artifacts/reproductions/activation_beacon/train
+"$scripts/train_pretrain.sh" --model-path "$model" --train-file "$data/redpajama/train.json" \
+  --output-dir "$out/qwen3-pretrain" --epochs 1
+"$scripts/train_finetune.sh" --checkpoint "$out/qwen3-pretrain" \
+  --train-file "$data/gpt/one_detail_book.train.16K.json" \
+    "$data/gpt/one_detail_paper.train.16K.json" "$data/longalpaca/train.json" \
+    "$data/booksum/train.16K.json" "$data/needle/train.16K.json" "$data/redpajama/train.json[5000]" \
+  --output-dir "$out/qwen3-finetune" --epochs 1
+```
+
+| 阶段 | 输入与监督 | 默认长度（token） | 随机压缩倍率 | 初始学习率 |
+|---|---|---|---|---|
+| 预训练 | `text` 全文，短于上限时追加 EOS | 2,400–20,000 | 2、4、8、16、32 | `5e-5` |
+| 微调 | `conversations` 仅监督助手回复和结束标记，可混入 `text` | 7,200–20,000 | 2、4、8 | `1e-5` |
+
+输入支持 JSON 数组和 JSONL。对话接受 `from/value`（`human/gpt`）和 `role/content` 两种格式，按 tokenizer 自带模板分词。文件名后的 `[N]` 表示从通过筛选的样本中随机选取至多 N 条，路径请加引号。默认窗长和步长均为 2048，微调沿用预训练窗口。仅训练 Beacon 时跳过单窗样本，微批内按窗口数分组。
+
+两个脚本通过 `torchrun` 启动本机分布式数据并行（DDP）。默认双卡，每卡 `--batch-size 1`、`--grad-accum 4`，全局 batch 为 8。CUDA 使用 BF16、FlashAttention 2，CPU 训练用 FP32、eager。关闭全局 autocast，默认仅更新 `beacon_*` 参数并开启非重入梯度检查点。AdamW 使用 FP32 主权重，学习率线性衰减，默认 `--warmup-ratio 0 --grad-clip 1`。
+
+默认训练一轮，可改用 `--steps` 指定优化器更新次数。`--output-dir` 直接保存最终模型、tokenizer、`metrics.jsonl` 和 `training_summary.json`。`--save-steps N` 每 N 步另存 `checkpoint-<step>/`，`--save-total-limit` 默认 1，最终权重也计入保留上限。
 
 ## 公共评估
 
-七个脚本沿用公共数据准备和评分入口。下例用同一份 Instruct 权重分别固定 4×、8×，再以 4× 运行其他任务。脚本默认使用物理 GPU 0，保留调用者设置的 `CUDA_VISIBLE_DEVICES`。双卡可设为 `0,1`，每卡独立加载模型，按正文分配任务。
+七个脚本按 `config.json` 的 `model_type` 选择 Qwen2 或 Qwen3。`--checkpoint` 可指向上面的官方 Qwen2 目录或任一阶段保存的 Beacon Qwen3 目录。评估默认使用物理 GPU 0，保留调用者设置的 `CUDA_VISIBLE_DEVICES`。双卡可设为 `0,1`，每卡独立加载模型，按正文分配任务。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
 scripts=reproductions/activation_beacon/scripts
+# 评估 Qwen3 时使用训练输出。评估官方 Qwen2 时沿用“环境与权重”中的 checkpoint。
+checkpoint=artifacts/reproductions/activation_beacon/train/qwen3-finetune
 for ratio in 4 8; do
   "$scripts/eval_locomo.sh" --checkpoint "$checkpoint" --beacon-ratio "$ratio" --no-llm-as-judge
 done
@@ -48,7 +82,7 @@ MuSiQue-Ans 使用完整 dev（2,417 题），test 无公开标签。LongMemEval
 | 参数 | 口径 |
 |---|---|
 | `--beacon-ratio` | 默认 4，可选 2、4、8、16、32。每次评估固定一个倍率 |
-| `--beacon-window`、`--beacon-stride` | 默认分别读取 checkpoint 配置，两套权重均为 2048。交错模式要求窗长与步长相等，且能被倍率整除 |
+| `--beacon-window`、`--beacon-stride` | 默认读取 checkpoint 配置。交错模式要求窗长与步长相等，且能被倍率整除 |
 | `--prefill-chunk-size` | 每次送入模型的前缀 token 数，默认一个窗口。内部分窗仍由 Beacon 控制 |
 | `--max-context-tokens` | 默认不限制原文长度。正文超过指定上限时在模型前向前跳过整篇，原因是 `max_context_tokens_exceeded` |
 | `--batch-size-per-gpu` | 默认 1。公共调度器可混合多篇的题目，每张卡对各题串行恢复状态并生成 |
@@ -60,7 +94,7 @@ MuSiQue-Ans 使用完整 dev（2,417 题），test 无公开标签。LongMemEval
 
 - `beacon_tokens` 包含完整窗口的 Beacon KV 和未满窗口内已插入的 Beacon KV。`tail_tokens` 只计未满窗口中的普通 KV。`sink_tokens` 单列保留的注意力汇聚位置，官方默认 0。
 - `retained_kv_tokens = beacon_tokens + tail_tokens + sink_tokens`。正文非空时，`retention_ratio = retained_kv_tokens / context_tokens`。短正文的模板和尾窗开销可能使该比值大于 1。
-- 每题的 `prompt_tokens = retained_kv_tokens + 问题后缀长度`。若 `prompt_tokens + max_new_tokens > max_position_embeddings`，跳过该题并记录 `model_window_exceeded`。两套权重上限均为 32,768。还会在预填和生成前检查[窗口内临时位置峰值](UPSTREAM.md#位置预算)，超限时用同一原因跳过。长正文可流式跨越多个窗口，原文长度可以超过 32,768。
+- 每题的 `prompt_tokens = retained_kv_tokens + 问题后缀长度`。若 `prompt_tokens + max_new_tokens > max_position_embeddings`，跳过该题并记录 `model_window_exceeded`。官方 Qwen2 上限为 32,768，Qwen3-4B-Instruct-2507 为 262,144。预填和生成前还会检查[窗口内临时位置峰值](UPSTREAM.md#位置预算)，超限时用同一原因跳过。
 
 结果默认写入 `artifacts/reproductions/activation_beacon/eval/<checkpoint 目录名>/cr<倍率>_w<窗长>_<任务>/`，例如 `cr4_w2048_locomo`。逐题记录包含 `context`、`prompt_tokens`、`generated_tokens`、`stop_reason` 和 `generation_seconds`。生成耗时从问题后缀开始，生成长度包含触发停止的 EOS。跳过题保留原因，未执行的计算不填零。
 

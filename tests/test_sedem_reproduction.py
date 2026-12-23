@@ -10,9 +10,12 @@ import random
 import subprocess
 from unittest.mock import create_autospec
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from safetensors.torch import load_file
 import torch
+from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3.modeling_qwen3 import eager_attention_forward
 
@@ -20,7 +23,7 @@ from benchmarks.comparison_runs import run_identity
 from benchmarks.documents import QuestionInput, evaluate_documents
 from benchmarks.longbench_pro.data import SYSTEM_PROMPT
 from benchmarks.output import evaluation_directory
-from reproductions.sedem import training
+from reproductions.sedem import prepare_data, training
 from reproductions.sedem.evaluation import model
 from reproductions.sedem.evaluation.adapter import summarize_metrics
 from reproductions.sedem.modeling import load_model, load_selector, make_config
@@ -42,6 +45,124 @@ def offline_cpu():
         patch.setattr(torch.cuda, "is_available", lambda: False)
         yield
     random.setstate(state)
+
+
+def test_prepare_stage1_token_budget(tmp_path):
+    _, tok = tiny_decoder()
+    tok.save_pretrained(tmp_path / "base")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    source = raw / "train.jsonl"
+    source.write_text("".join(
+        json.dumps({"text": text}) + "\n"
+        for text in ["  ", "ab", "A\n\nBC", "abcdefgh", "unused"]
+    ))
+    output = tmp_path / "prepared" / "stage1.jsonl"
+    for flag, path in [("--input-dir", raw), ("--input-files", source)]:
+        prepare_data.main([
+            "stage1", flag, str(path), "--model-path", str(tmp_path / "base"),
+            "--target-tokens", "9", "--min-tokens", "4", "--max-doc-tokens", "5",
+            "--output", str(output),
+        ])
+        assert [json.loads(line) for line in output.read_text().splitlines()] == [
+            {"text": "A\n\nBC"}, {"text": "abcde"},
+        ]
+        stats = json.loads(output.with_name("preparation.json").read_text())["stage1"]
+        assert (stats["num_samples"], stats["num_tokens"], stats["target_tokens"]) == (2, 9, 9)
+
+
+@pytest.fixture
+def multihop_files(tmp_path):
+    qa = {"question": "Where?", "answer": "Oslo"}
+    hotpot = {
+        **qa, "context": {"title": ["Other", "City"], "sentences": [["x" * 200], ["Oslo."]]},
+        "supporting_facts": {"title": ["City"], "sent_id": [0]},
+    }
+    musique = {
+        **qa, "answerable": True, "paragraphs": [
+            {"title": "Other", "paragraph_text": "y" * 200, "is_supporting": False},
+            {"title": "Missing", "paragraph_text": " ", "is_supporting": True},
+            {"title": "City", "paragraph_text": "Oslo.", "is_supporting": True},
+        ],
+    }
+    hotpot_path = tmp_path / "hotpot.json"
+    hotpot_path.write_text(json.dumps([
+        hotpot, {**hotpot, "split": "dev"}, {**hotpot, "source": "QASPER"},
+    ]))
+    musique_path = tmp_path / "musique.jsonl"
+    musique_path.write_text("".join(json.dumps(row) + "\n" for row in [
+        {**musique, "answerable": False}, musique, {**musique, "split": "test"},
+    ]))
+    return ["--hotpotqa-file", str(hotpot_path), "--musique-file", str(musique_path)]
+
+
+def test_prepare_stage2_local_mix_and_shuffle(tmp_path, multihop_files):
+    squad = tmp_path / "squad.json"
+    squad.write_text(json.dumps({"data": [{"paragraphs": [{
+        "context": "Tea in Paris.", "qas": [
+            {"question": "Where?", "answers": [{"text": "Paris"}, {"text": "France"}]},
+            {"question": "Blank?", "answers": []},
+        ],
+    }]}]}))
+    alpaca = tmp_path / "longalpaca.json"
+    alpaca.write_text("".join(json.dumps(row) + "\n" for row in [
+        {"instruction": "What?", "input": "Study.", "output": "Tea."},
+        {"instruction": "Paper. Now the paper ends. \nQuestion: Why?", "input": None,
+         "output": "To learn."},
+        {"conversations": [
+            {"role": "user", "content": "Guide. Now the review guideline ends. How?"},
+            {"role": "assistant", "content": "Read."},
+        ]},
+        {"instruction": "No document", "input": "", "output": " "},
+    ]))
+    output = tmp_path / "stage2.jsonl"
+    args = ["stage2", *multihop_files, "--squad-file", str(squad),
+            "--longalpaca-file", str(alpaca), "--output", str(output)]
+    prepare_data.main(args)
+    original = output.read_text()
+    rows = [json.loads(line) for line in original.splitlines()]
+    assert len(rows) == 6
+    assert {(r["source"], r["context"], r["question"], r["answer"]) for r in rows} == {
+        ("squad", "Tea in Paris.", "Where?", "Paris"),
+        ("hotpotqa", "Other: " + "x" * 200 + "\n\nCity: Oslo.", "Where?", "Oslo"),
+        ("musique", "City: Oslo.", "Where?", "Oslo"),
+        ("longalpaca", "Study.", "What?", "Tea."),
+        ("longalpaca", "Paper.", "Why?", "To learn."),
+        ("longalpaca", "Guide.", "How?", "Read."),
+    }
+    prepare_data.main([*args, "--seed", "42"])
+    assert output.read_text() == original
+    prepare_data.main([*args, "--seed", "123"])
+    assert output.read_text() != original
+    squad.write_text(json.dumps({
+        "context": "In Rome.", "question": "Where?", "answers": {"text": ["Rome"]},
+    }))
+    prepare_data.main([*args, "--max-per-source", "1"])
+    capped = [json.loads(line) for line in output.read_text().splitlines()]
+    assert len(capped) == 4
+    assert [r["answer"] for r in capped if r["source"] == "squad"] == ["Rome"]
+
+
+def test_prepare_selector_evidence_blocks(tmp_path, multihop_files):
+    _, tok = tiny_decoder()
+    twowiki = tmp_path / "twowiki.parquet"
+    context = [["Other", ["z" * 200]], ["City", ["Oslo."]]]
+    pq.write_table(pa.Table.from_pylist([
+        {"question": "Where?", "answer": "Oslo", "context": json.dumps(context),
+         "supporting_facts": json.dumps(facts)}
+        for facts in [[], [["Other", 0], ["City", 0]], [["City", 0]]]
+    ]), twowiki)
+    output = tmp_path / "selector.jsonl"
+    prepare_data.main([
+        "selector", *multihop_files, "--twowiki-file", str(twowiki), "--output", str(output),
+    ])
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert sorted(row["source"] for row in rows) == ["hotpotqa", "musique", "twowiki"]
+    for row in rows:
+        assert row["question"] == "Where?" and row["answer"] == "Oslo"
+        assert row["supporting_indices"] == [1] and row["paragraphs"][1] == "City: Oslo."
+        doc = window_document(tok, row)
+        assert len(doc.lengths) == 2 and doc.supporting_blocks == [1]
 
 
 def test_continuous_windows_and_evidence():
@@ -345,7 +466,53 @@ def test_scripts():
     scripts = ROOT / "reproductions/sedem/scripts"
     names = {f"eval_{task}.sh" for task in BENCHMARKS}
     names.update(f"train_{stage}.sh" for stage in ("stage1", "stage2", "selector"))
+    names.add("prepare_data.sh")
     assert {s.name for s in scripts.glob("*.sh")} == names
     for path in [*scripts.glob("*.sh"), ROOT / "reproductions/setup_eval_env.sh"]:
         assert os.access(path, os.X_OK)
         subprocess.run(["bash", "-n", str(path)], check=True)
+
+
+def test_qwen3_wider_attention_training_and_generation(tmp_path):
+    _, tok = tiny_decoder()
+    config = Qwen3Config(
+        vocab_size=len(tok), hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32, attention_bias=False,
+        tie_word_embeddings=True, max_position_embeddings=2048, eos_token_id=tok.eos_token_id,
+    )
+    base = tmp_path / "base"
+    Qwen3ForCausalLM(config).save_pretrained(base)
+    tok.save_pretrained(base)
+    paragraphs = ["Coffee in Oslo. " * 2, "Tea in Paris."]
+    history = "\n\n".join(paragraphs)
+    qa = {"question": "Where is the tea?", "answer": "Paris"}
+    for stage, row, options in [
+        ("stage1", {"text": history},
+         ["--memory-slots", "4", "--lora-r", "2", "--lora-alpha", "4"]),
+        ("stage2", {**qa, "context": history}, ["--checkpoint", str(tmp_path / "stage1")]),
+        ("selector", {**qa, "paragraphs": paragraphs, "supporting_indices": [1]},
+         ["--checkpoint", str(tmp_path / "stage2")]),
+    ]:
+        source = tmp_path / f"{stage}.jsonl"
+        source.write_text(json.dumps(row) + "\n")
+        training.main([
+            stage, "--model-path", str(base), "--train-file", str(source), "--steps", "1",
+            "--output-dir", str(tmp_path / stage), *options,
+        ])
+        metric = json.loads((tmp_path / stage / "metrics.jsonl").read_text())
+        assert math.isfinite(metric["loss"]) and metric["grad_norm"] > 0 and metric["lr"] > 0
+
+    adapter = model.load_adapter(model.checkpoint_settings(
+        base, tmp_path / "stage2", tmp_path / "selector", top_k=1, prefill_chunk_size=8,
+    ))
+    decoder = adapter.model.decoder
+    assert decoder.get_input_embeddings().weight is decoder.get_output_embeddings().weight
+    attention = adapter.model._get_decoder_internals()[0][0].self_attn
+    assert attention.q_proj.weight.shape == (128, 64)
+    assert attention.o_proj.weight.shape == (64, 128)
+    question = QuestionInput("tea", history + "\n\n" + qa["question"], 2)
+    answers = []
+    evaluate_documents([(history, [question])], adapter, 1, lambda q, a, stats: answers.append(a))
+    answer, = answers
+    assert answer["selected_blocks"] == 1
+    assert 0 < answer["generated_tokens"] == len(answer["generated_token_ids"]) <= 2

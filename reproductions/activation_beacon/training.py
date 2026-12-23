@@ -1,0 +1,425 @@
+"""从本地 Qwen3 权重预训练 Activation Beacon，再用多来源长对话微调。"""
+
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from contextlib import nullcontext
+from itertools import islice
+import json
+import math
+from operator import itemgetter
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+from time import perf_counter
+
+import numpy as np
+import torch
+from torch import distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from transformers import AutoTokenizer
+
+from benchmarks.io import write_json
+from .modeling_qwen3 import BeaconQwen3Config, BeaconQwen3ForCausalLM
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    stages = parser.add_subparsers(dest="stage", required=True)
+    for stage in ("pretrain", "finetune"):
+        sub = stages.add_parser(stage, allow_abbrev=False)
+        pretrain = stage == "pretrain"
+        sub.add_argument("--model-path" if pretrain else "--checkpoint", type=Path, required=True)
+        sub.add_argument("--train-file", nargs="+", action="extend", required=True)
+        sub.add_argument("--output-dir", type=Path, required=True)
+        sub.add_argument("--min-length", type=int, default=2400 if pretrain else 7200)
+        sub.add_argument("--max-length", type=int, default=20000)
+        sub.add_argument("--beacon-window", type=int, default=2048 if pretrain else None)
+        sub.add_argument("--beacon-stride", type=int)
+        sub.add_argument("--beacon-ratio", type=int, nargs="+",
+                         default=[2, 4, 8, 16, 32] if pretrain else [2, 4, 8])
+        sub.add_argument("--only-train-beacon", action=argparse.BooleanOptionalAction, default=True)
+        sub.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction,
+                         default=True)
+        duration = sub.add_mutually_exclusive_group()
+        duration.add_argument("--epochs", type=int, help="完整训练轮数，默认 1")
+        duration.add_argument("--steps", type=int, help="优化器更新次数")
+        sub.add_argument("--batch-size", type=int, default=1, help="每个进程的微批大小")
+        sub.add_argument("--grad-accum", type=int, help="默认按全局 batch 8 设置")
+        sub.add_argument("--lr", type=float, default=5e-5 if pretrain else 1e-5)
+        sub.add_argument("--warmup-ratio", type=float, default=0.0)
+        sub.add_argument("--grad-clip", type=float, default=1.0)
+        sub.add_argument("--seed", type=int, default=42)
+        sub.add_argument("--save-steps", type=int, default=0)
+        sub.add_argument("--save-total-limit", type=int, default=1)
+
+    args = parser.parse_args(argv)
+    if args.epochs is None and args.steps is None:
+        args.epochs = 1
+    for name in ("epochs", "steps", "batch_size", "grad_accum", "lr", "grad_clip",
+                 "beacon_window", "beacon_stride", "save_total_limit"):
+        value = getattr(args, name)
+        if value is not None and (value <= 0 or not math.isfinite(value)):
+            parser.error(f"--{name.replace('_', '-')} must be positive and finite")
+    if not 0 <= args.warmup_ratio <= 1 or args.save_steps < 0:
+        parser.error("--warmup-ratio must be in [0, 1] and --save-steps nonnegative")
+    if not 1 <= args.min_length <= args.max_length:
+        parser.error("expected 1 <= --min-length <= --max-length")
+    if args.grad_accum is None:
+        global_microbatch = args.batch_size * int(os.environ.get("WORLD_SIZE", "1"))
+        args.grad_accum = max(1, 8 // global_microbatch)
+    return args
+
+
+def _records(path):
+    """按 UTF-8 字节偏移索引，训练时只读取本批记录。"""
+    with path.open(encoding="utf-8", newline="") as stream:
+        chunk_size = 65536
+        buf = stream.read(chunk_size)
+        offset = 0
+        if not buf.lstrip().startswith("["):
+            stream.seek(0)
+            for line in stream:
+                size = len(line.encode())
+                if line.strip():
+                    yield json.loads(line), offset, size
+                offset += size
+            return
+
+        decoder = json.JSONDecoder()
+        delimiter = "["
+        while True:
+            start = len(buf) - len(buf.lstrip())
+            if start == len(buf):
+                offset += len(buf.encode())
+                buf = stream.read(chunk_size)
+                if buf:
+                    continue
+                raise ValueError(f"{path}: unterminated JSON array")
+            if buf[start] == "]":
+                if buf[start + 1:].strip() or any(line.strip() for line in stream):
+                    raise ValueError(f"{path}: trailing data after JSON array")
+                break
+            if not buf.startswith(delimiter, start):
+                raise ValueError(f"{path}: expected {delimiter} after JSON record")
+            start += len(delimiter)
+            while True:
+                start = len(buf) - len(buf[start:].lstrip())
+                if delimiter == "[" and buf[start:start + 1] == "]":
+                    end = start
+                    break
+                try:
+                    row, end = decoder.raw_decode(buf, start)
+                    break
+                except json.JSONDecodeError as error:
+                    # 字符串、Unicode 转义和字面量可能跨块。块中间的语法错误立即报错。
+                    if error.pos + 6 < len(buf) and error.msg != "Unterminated string starting at":
+                        raise
+                    chunk = stream.read(chunk_size)
+                    if not chunk:
+                        raise
+                    buf += chunk
+            delimiter = ","
+            if end > start:
+                offset += len(buf[:start].encode())
+                size = len(buf[start:end].encode())
+                yield row, offset, size
+                offset += size
+            buf = buf[end:]
+
+
+def _encode(row, tokenizer, stage, min_length, max_length):
+    if "text" in row:
+        ids = tokenizer.encode(row["text"], add_special_tokens=False)
+        if not min_length <= len(ids) <= max_length:
+            return None
+        if len(ids) < max_length:
+            ids.append(tokenizer.eos_token_id)
+        return ids, ids
+
+    if stage != "finetune":
+        raise ValueError("pretrain requires a text field")
+    roles = {"human": "user", "gpt": "assistant"}
+    messages = []
+    for turn in row["conversations"]:
+        if "from" in turn:
+            role = roles.get(turn["from"], turn["from"])
+            turn = {"role": role, "content": turn["value"]}
+        messages.append(turn)
+
+    text = tokenizer.apply_chat_template(messages, tokenize=False)
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids = encoded.input_ids
+    if not min_length <= len(ids) <= max_length:
+        return None
+    # 整段只分词一次，按模板的字符边界排除跨界 token。
+    labels = [-100] * len(ids)
+    for i, turn in enumerate(messages):
+        if turn["role"] != "assistant":
+            continue
+        prefix = tokenizer.apply_chat_template(
+            messages[:i], tokenize=False, add_generation_prompt=True,
+        )
+        answer = tokenizer.apply_chat_template(messages[:i + 1], tokenize=False)
+        if not text.startswith(answer) or not answer.startswith(prefix):
+            raise ValueError("inconsistent assistant prefix in chat template")
+        start = bisect_left(encoded.offset_mapping, len(prefix), key=itemgetter(0))
+        stop = bisect_right(encoded.offset_mapping, len(answer.rstrip()), key=itemgetter(1))
+        labels[start:stop] = ids[start:stop]
+    if all(label == -100 for label in labels[1:]):
+        return None
+    return ids, labels
+
+
+class TrainingExamples:
+    def __init__(self, records, tokenizer, stage, min_length, max_length):
+        self.records = records
+        self.tokenizer = tokenizer
+        self.stage = stage
+        self.min_length = min_length
+        self.max_length = max_length
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, index):
+        path, offset, size, _ = self.records[index]
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            row = json.loads(stream.read(size))
+        return _encode(row, self.tokenizer, self.stage, self.min_length, self.max_length)
+
+
+def load_examples(train_files, tokenizer, stage, min_length, max_length, seed=42):
+    rng = random.Random(seed)
+    records = []
+    for spec in train_files:
+        match = re.fullmatch(r"(.+?)(?:\[(\d+)\])?", str(spec))
+        path = Path(match[1]).expanduser().resolve(strict=True)
+        selected = []
+        for row, offset, size in _records(path):
+            example = _encode(row, tokenizer, stage, min_length, max_length)
+            if example is not None:
+                selected.append((path, offset, size, len(example[0])))
+        if match[2] and int(match[2]) < len(selected):
+            selected = rng.sample(selected, int(match[2]))
+        records.extend(selected)
+    return TrainingExamples(records, tokenizer, stage, min_length, max_length)
+
+
+def _batches(groups, batch_size, seed, rank, world_size):
+    rng = random.Random(seed)
+    while True:
+        batches = []
+        # 之前的整窗会压缩为可见的 KV，padding 只能出现在尾窗。
+        for indices in groups.values():
+            rng.shuffle(indices)
+            width = batch_size * world_size
+            for start in range(0, len(indices), width):
+                batch = indices[start:start + width]
+                # 只补齐 rank 数，保留末尾不足一个 batch 的样本。
+                batch.extend(batch[i] for i in range(-len(batch) % world_size))
+                batches.append(batch[rank::world_size])
+        rng.shuffle(batches)
+        yield from batches
+
+
+def _collate(examples, indices, pad):
+    rows = [examples[index] for index in indices]
+    width = max(len(ids) for ids, _ in rows)
+    inputs = torch.full((len(rows), width), pad, dtype=torch.long)
+    labels = torch.full_like(inputs, -100)
+    mask = torch.zeros_like(inputs)
+    for i, (ids, targets) in enumerate(rows):
+        inputs[i, :len(ids)] = torch.tensor(ids)
+        labels[i, :len(ids)] = torch.tensor(targets)
+        mask[i, :len(ids)] = 1
+    return {"input_ids": inputs, "attention_mask": mask, "labels": labels}
+
+
+def _load_model(args, path, config, device):
+    cuda = device.type == "cuda"
+    model, info = BeaconQwen3ForCausalLM.from_pretrained(
+        path, config=config, local_files_only=True, trust_remote_code=False,
+        dtype=torch.bfloat16 if cuda else torch.float32, device_map={"": device},
+        attn_implementation="flash_attention_2" if cuda else "eager", output_loading_info=True,
+    )
+    missing = info["missing_keys"]
+    if args.stage == "pretrain":
+        missing = [name for name in missing if ".beacon_" not in name]
+    if missing or info["unexpected_keys"]:
+        raise ValueError(f"incompatible Qwen3 checkpoint: {info}")
+    if args.only_train_beacon:
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad_(".beacon_" in name)
+    if args.gradient_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return model.train()
+
+
+def _train(args, device, rank, world_size):
+    started = perf_counter()
+    path = args.model_path if args.stage == "pretrain" else args.checkpoint
+    path = path.expanduser().resolve(strict=True)
+    args.output_dir = args.output_dir.expanduser().resolve()
+    if args.output_dir == path:
+        raise ValueError("--output-dir must differ from the input model directory")
+    if rank == 0:
+        print(f"Activation Beacon {args.stage} | model={path} | train={args.train_file} "
+              f"| output={args.output_dir}", flush=True)
+    source = json.loads((path / "config.json").read_text())
+    if source["model_type"] != "qwen3" or (
+        args.stage == "finetune" and source.get("beacon_pos") != "interleave"
+    ):
+        raise ValueError("expected Qwen3 for pretrain or an interleaved Beacon Qwen3 for finetune")
+    if args.beacon_window is None:
+        args.beacon_window = source["beacon_window"]
+    if args.beacon_stride is None:
+        args.beacon_stride = args.beacon_window
+    if args.beacon_stride != args.beacon_window or any(
+        r <= 0 or args.beacon_stride % r for r in args.beacon_ratio
+    ):
+        raise ValueError("interleave needs equal window and stride divisible by every ratio")
+    config = BeaconQwen3Config.from_pretrained(
+        path, local_files_only=True, beacon_window=args.beacon_window,
+        beacon_stride=args.beacon_stride, beacon_ratio=args.beacon_ratio,
+        beacon_ratio_mix="step-random",
+    )
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    examples = load_examples(
+        args.train_file, tokenizer, args.stage, args.min_length, args.max_length, args.seed,
+    )
+    groups = defaultdict(list)
+    for i, (_, _, _, length) in enumerate(examples.records):
+        # 上游训练时不在最后一窗插入 Beacon，单窗样本无法更新 Beacon 权重。
+        if args.only_train_beacon and length <= args.beacon_window:
+            continue
+        key = math.ceil(length / args.beacon_window) if args.batch_size > 1 else 0
+        groups[key].append(i)
+    if not groups:
+        raise ValueError("no trainable examples after length, supervision and Beacon filters")
+    width = args.batch_size * world_size
+    batches = _batches(groups, args.batch_size, args.seed, rank, world_size)
+    batches_per_epoch = sum(math.ceil(len(rows) / width) for rows in groups.values())
+    steps_per_epoch = math.ceil(batches_per_epoch / args.grad_accum)
+    steps = args.steps or args.epochs * steps_per_epoch
+    warmup = math.ceil(steps * args.warmup_ratio)
+    samples = sum(map(len, groups.values()))
+    if rank == 0:
+        print(f"samples={samples} | ranks={world_size} | steps={steps} "
+              f"| batch={args.batch_size} | grad_accum={args.grad_accum}", flush=True)
+
+    # 逐 rank 加载到目标设备，避免两个 4B 模型同时占用 CPU 内存。
+    torch.manual_seed(args.seed)
+    for r in range(world_size):
+        if rank == r:
+            model = _load_model(args, path, config, device)
+        if world_size > 1:
+            dist.barrier()
+    train = model
+    if world_size > 1:
+        train = DistributedDataParallel(
+            model, device_ids=[device.index] if device.type == "cuda" else None,
+            find_unused_parameters=not args.only_train_beacon, gradient_as_bucket_view=True,
+        )
+    torch.manual_seed(args.seed + rank)
+    model.memory.rng = np.random.default_rng(args.seed + rank)
+    params = [p for p in model.parameters() if p.requires_grad]
+    # CUDA 上仅为可训练参数维护 FP32 主权重，CPU 上直接优化原有参数。
+    master = [p.detach().float() for p in params] if device.type == "cuda" else params
+    optimizer = torch.optim.AdamW(master, lr=args.lr, weight_decay=0.0)
+    trainable = sum(p.numel() for p in params)
+    if rank == 0:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"trainable={trainable} | dtype={model.dtype} | device={device}", flush=True)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    metrics = args.output_dir / "metrics.jsonl"
+    saved = []
+    with metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log:
+        for step in range(1, steps + 1):
+            count = args.grad_accum
+            if args.epochs and step % steps_per_epoch == 0:
+                count = batches_per_epoch - (steps_per_epoch - 1) * args.grad_accum
+            group = [_collate(examples, batch, pad) for batch in islice(batches, count)]
+            # 对整个累积批次的有效目标取平均，忽略提示和 padding。
+            counts = [(batch["labels"][:, 1:] != -100).sum().item() for batch in group]
+            tokens = torch.tensor(sum(counts), device=device)
+            if world_size > 1:
+                dist.all_reduce(tokens)
+            total = torch.zeros((), device=device)
+            optimizer.zero_grad(set_to_none=True)
+            if master is not params:
+                model.zero_grad(set_to_none=True)
+            for i, batch in enumerate(group):
+                model.memory.reset()
+                sync = world_size == 1 or i == count - 1
+                with nullcontext() if sync else train.no_sync():
+                    loss = train(**{k: v.to(device) for k, v in batch.items()}).loss
+                    scaled = loss * (counts[i] / tokens.clamp_min(1))
+                    (scaled * world_size).backward()
+                total += scaled.detach()
+            model.memory.reset()
+            if master is not params:
+                for p, weight in zip(params, master, strict=True):
+                    if p.grad is not None:
+                        weight.grad = p.grad.float()
+            norm = torch.nn.utils.clip_grad_norm_(master, args.grad_clip, error_if_nonfinite=True)
+            peak = max(1, warmup)
+            scale = step / peak if step <= peak else (steps + 1 - step) / (steps + 1 - peak)
+            lr = args.lr * scale
+            optimizer.param_groups[0]["lr"] = lr
+            optimizer.step()
+            if master is not params:
+                for p, weight in zip(params, master, strict=True):
+                    p.detach().copy_(weight)
+            if world_size > 1:
+                dist.all_reduce(total)
+            if rank == 0:
+                record = {"step": step, "loss": total.item(), "grad_norm": norm.item(),
+                          "lr": lr, "elapsed_seconds": perf_counter() - started}
+                print(json.dumps(record, allow_nan=False), file=log, flush=True)
+                if step == 1 or step % 50 == 0 or step == steps:
+                    print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
+                          f"| elapsed={record['elapsed_seconds']:.1f}s", flush=True)
+                if step == steps or (args.save_steps and step % args.save_steps == 0):
+                    dest = args.output_dir
+                    if step < steps:
+                        dest = dest / f"checkpoint-{step}"
+                        dest.mkdir()
+                    model.save_pretrained(dest, max_shard_size="2GB")
+                    # Transformers 4.57 保存时将 config.dtype 写成字符串。
+                    model.config.dtype = model.dtype
+                    tokenizer.save_pretrained(dest)
+                    saved.append(dest)
+                    if len(saved) > args.save_total_limit:
+                        shutil.rmtree(saved.pop(0))
+
+    if rank == 0:
+        summary = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+        summary.update(steps=steps, world_size=world_size, samples=samples,
+                       trainable_params=trainable, elapsed_seconds=perf_counter() - started)
+        write_json(args.output_dir / "training_summary.json", summary)
+        print(f"saved={args.output_dir} | elapsed={summary['elapsed_seconds']:.1f}s")
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
+        torch.cuda.set_device(device)
+    if world_size > 1:
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+    try:
+        with torch.autocast(device.type, enabled=False):
+            _train(args, device, int(os.environ.get("RANK", "0")), world_size)
+    finally:
+        if world_size > 1:
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

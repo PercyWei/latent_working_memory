@@ -46,6 +46,9 @@ def parse_args(argv=None):
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--max-length", type=int, default=4096, help="整篇正文的 token 上限")
     parser.add_argument("--lr", type=float)
+    parser.add_argument("--warmup-ratio", type=float, default=0.03)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-steps", type=int, default=0)
     args = parser.parse_args(argv)
@@ -57,11 +60,15 @@ def parse_args(argv=None):
         args.epochs = 1
     if args.lr is None:
         args.lr = 1e-3 if args.stage == "selector" else 1e-4
-    for name in ("epochs", "steps", "batch_size", "grad_accum", "max_length", "lr",
+    for name in ("epochs", "steps", "batch_size", "grad_accum", "max_length", "lr", "grad_clip",
                  "lora_r", "lora_alpha", "memory_slots", "compression_factor"):
         value = getattr(args, name)
         if value is not None and (value <= 0 or not math.isfinite(value)):
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
+    if not 0 <= args.warmup_ratio <= 1:
+        parser.error("--warmup-ratio must be in [0, 1]")
+    if args.weight_decay < 0 or not math.isfinite(args.weight_decay):
+        parser.error("--weight-decay must be nonnegative and finite")
     if args.save_steps < 0:
         parser.error("--save-steps must be nonnegative")
     for name in ("model_path", "checkpoint", "train_file", "output_dir"):
@@ -187,6 +194,15 @@ def _batches(stream, offsets, sampler):
         epoch += 1
 
 
+def _learning_rate(step, steps, warmup_steps, peak_lr):
+    # 更新从 1 编号。无预热时首步取峰值，余弦曲线在最后一次更新之后才降至零。
+    peak_step = max(1, warmup_steps)
+    if step <= peak_step:
+        return peak_lr * step / peak_step
+    progress = (step - peak_step) / (steps + 1 - peak_step)
+    return peak_lr * (1 + math.cos(math.pi * progress)) / 2
+
+
 def _train(args, device, stream, rank, world_size):
     started = perf_counter()
     torch.manual_seed(args.seed)
@@ -205,12 +221,18 @@ def _train(args, device, stream, rank, world_size):
     batches = _batches(stream, offsets, sampler)
     steps_per_epoch = math.ceil(len(sampler) / args.grad_accum)
     steps = args.steps or args.epochs * steps_per_epoch
+    warmup_steps = math.ceil(steps * args.warmup_ratio)
     if rank == 0:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         print(f"SeDeM {args.stage} | model={args.model_path} | checkpoint={args.checkpoint} "
               f"| train={args.train_file} | output={args.output_dir}")
 
-    objective = TrainingObjective(args, device)
+    # 各 rank 依次加载基座并迁移到各自的 GPU，避免 CPU 内存峰值叠加。
+    for r in range(world_size):
+        if rank == r:
+            objective = TrainingObjective(args, device)
+        if world_size > 1:
+            dist.barrier()
     train = objective
     if world_size > 1:
         train = DistributedDataParallel(
@@ -223,10 +245,11 @@ def _train(args, device, stream, rank, world_size):
     weights = trainable
     if device.type == "cuda":
         weights = {k: p.detach().float() for k, p in trainable.items()}
-    optimizer = torch.optim.AdamW(weights.values(), lr=args.lr)
+    optimizer = torch.optim.AdamW(weights.values(), lr=args.lr, weight_decay=args.weight_decay)
     settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     settings.update(
         objective.settings, steps=steps, world_size=world_size, num_samples=len(offsets),
+        warmup_steps=warmup_steps,
         trainable_parameters=sum(p.numel() for p in trainable.values()),
     )
     if rank == 0:
@@ -254,7 +277,11 @@ def _train(args, device, stream, rank, world_size):
             if device.type == "cuda":
                 for name, parameter in trainable.items():
                     weights[name].grad = parameter.grad.float()
-            norm = torch.nn.utils.clip_grad_norm_(weights.values(), 1.0, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(
+                weights.values(), args.grad_clip, error_if_nonfinite=True,
+            )
+            lr = _learning_rate(step, steps, warmup_steps, args.lr)
+            optimizer.param_groups[0]["lr"] = lr
             optimizer.step()
             if device.type == "cuda":
                 for name, parameter in trainable.items():
@@ -264,11 +291,11 @@ def _train(args, device, stream, rank, world_size):
                 total /= world_size
             if rank == 0:
                 record = {"step": step, "loss": total.item(), "grad_norm": norm.item(),
-                          "lr": args.lr, "elapsed_seconds": perf_counter() - started}
+                          "lr": lr, "elapsed_seconds": perf_counter() - started}
                 log.write(json.dumps(record, allow_nan=False) + "\n")
                 log.flush()
                 if step == 1 or step % 50 == 0 or step == steps:
-                    print(f"step={step}/{steps} | loss={record['loss']:.5g} "
+                    print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
                           f"| elapsed={record['elapsed_seconds']:.1f}s")
                 if args.save_steps and step % args.save_steps == 0 and step < steps:
                     objective.save(args.output_dir / f"checkpoint-{step}", weights)

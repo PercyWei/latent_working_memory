@@ -4,9 +4,14 @@ import math
 from collections import defaultdict
 from torch.nn.utils.rnn import pad_sequence
 import torch
-import src.data.gist as gist
-from gist_utils import Global_data
 from transformers import PreTrainedTokenizerBase
+
+if __package__ and __package__ != "src.data":
+    from . import gist
+    from ...gist_utils import Global_data
+else:
+    import src.data.gist as gist
+    from gist_utils import Global_data
 
 general_prompts = [
     "You are an AI assistant. Provide helpful, accurate, and clear answers. When uncertain, explain your reasoning or request clarification.",

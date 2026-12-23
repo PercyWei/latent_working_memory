@@ -1,14 +1,14 @@
-# 20261222_Activation Beacon 源码来源与推理适配
+# 20261222_Activation Beacon 源码来源与训练评估适配
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261222 22:22:35 Asia/Shanghai
+最后修订时间：20261223 00:09:40 Asia/Shanghai
 
 [Activation Beacon 论文](https://arxiv.org/abs/2401.03462) · [固定提交的上游目录](https://github.com/FlagOpen/FlagEmbedding/tree/897baa67c0ffddbfccf4e6776ff55310d67809d4/research/Long_LLM/activation_beacon) · [评估命令](README.md)
 
 ## 来源和范围
 
-[FlagOpen/FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding) 的提交 `897baa67c0ffddbfccf4e6776ff55310d67809d4` 记录于 [source/revision](source/revision)。[source/activation_beacon](source/activation_beacon/) 仅迁入该子目录的 README、`examples/training.md`、`main/train.py`、`src/` 下的参数、聊天、数据、指标、训练器、通用工具、Memory、模型工具及 Qwen2、Llama、Mistral 三个模型目录。附上仓库根目录的 [MIT LICENSE](source/activation_beacon/LICENSE)，各源文件保留原许可声明。上游训练入口与示例供溯源，本项目的独立环境只用于 Qwen2 评估。
+[FlagOpen/FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding) 的提交 `897baa67c0ffddbfccf4e6776ff55310d67809d4` 记录于 [source/revision](source/revision)。[source/activation_beacon](source/activation_beacon/) 仅迁入该子目录的 README、`examples/training.md`、`main/train.py`、`src/` 下的参数、聊天、数据、指标、训练器、通用工具、Memory、模型工具及 Qwen2、Llama、Mistral 三个模型目录。附上仓库根目录的 [MIT LICENSE](source/activation_beacon/LICENSE)，各源文件保留原许可声明。上游训练入口与示例供溯源。Qwen3 模型和本地训练入口位于 `source/` 目录外。
 
 本地加载 [namespace-Pt/beacon-qwen-2-7b-instruct](https://huggingface.co/namespace-Pt/beacon-qwen-2-7b-instruct) 或 [namespace-Pt/beacon-qwen-2-7b-instruct-pretrain](https://huggingface.co/namespace-Pt/beacon-qwen-2-7b-instruct-pretrain)。两者均使用交错插入、全覆盖因果注意力和独立的 Beacon Q/K/V 投影。固定倍率命令见 [README](README.md#公共评估)。
 
@@ -20,9 +20,17 @@
 - 模型声明 `_is_stateful=True`，由 Memory 持有每层旋转前的 KV、Beacon 数量和索引，避免生成器注入 `DynamicCache`。后续解码只传最新 token 和对应掩码。上游 [get_rope](source/activation_beacon/src/modeling_utils.py) 按每步保留 KV 与新输入重算位置，查询取末段对应的旋转角。预填和贪心生成设置 `logits_to_keep=1`，先选最后一个普通 token 再做词表投影，尤其覆盖末位恰为 Beacon 的情况。
 - CUDA 通过 `_supports_flash_attn` 和 `attn_implementation="flash_attention_2"` 选择上游 FA2 路径。固定的 2.8.3 使用右下对齐因果掩码，移除旧版方向判断，按五项返回值解包 `unpad_input`。FlashAttention 导入保留可用性条件，CPU 评估选择 `eager`。
 
+## 本地 Qwen3 与训练
+
+[modeling_qwen3.py](modeling_qwen3.py) 继承 Transformers 4.57.3 的 `Qwen3Config`、`Qwen3Attention` 和 `Qwen3RotaryEmbedding`，复用上游 `Memory`。Qwen3-4B-Instruct-2507 的 32 个查询头各宽 128，注意力输出按 4096 维拼接，经 O 投影回 2560 维。Q、K 先逐头归一化，缓存旋转前的 K 和原始 V。每窗按保留 KV 和新输入的位置计算一次 FP32 旋转角，各层共用，Q 取末段。eager、SDPA 和 FlashAttention 2 使用 Transformers 的 Qwen3 注意力接口。
+
+加载普通 Qwen3 时，缺失的 Beacon 投影按层复制对应普通投影，独立嵌入从 EOS 或指定的 BOS 初始化。训练中，非重入梯度检查点显式接收历史 K/V，末窗的监督可回传到前窗。`Memory` 在分窗前左移标签，插入的 Beacon 标签为 `-100`。词表投影仅计算有效目标位置，跨窗按有效 token 总数归一化，全掩码时损失为零。
+
+[选择性提取脚本](scripts/extract_long_llm.sh) 只写出[上游两阶段配方](source/activation_beacon/examples/training.md)用到的六份训练文件。[训练入口](training.py) 按文件偏移建立内存索引，使用 Qwen3 聊天模板定位助手回复。各 DDP 进程依次加载权重，以降低主机内存峰值。仅主进程保存 Hugging Face 权重和 tokenizer，下一阶段从该目录重新建立优化器。命令见 [README](README.md#qwen3-两阶段训练)。
+
 ## 评估接入
 
-[加载器](evaluation/model.py) 使用本地 `Qwen2Config`、本地模型类和标准 `AutoTokenizer`，显式关闭远程代码。两种设备均使用 BF16 权重、关闭全局 autocast。将运行时倍率设为单元素 `beacon_ratio=[r]`、`beacon_ratio_mix="step-random"`，按命令覆盖窗口和步长。保留 checkpoint 的 `beacon_attn`、`beacon_attend_prev`、`beacon_sink_size` 和 RoPE 配置。为使 LongBench Pro 的 `system_prompt=None` 生效，模板省去 Qwen2 无 system 消息时自动插入的默认英文提示，显式 system 消息原样保留。
+[加载器](evaluation/model.py) 根据 `config.json` 的 `model_type` 选择上游 Qwen2 或本地 Beacon Qwen3 配置和模型，标准 `AutoTokenizer` 关闭远程代码。两种设备均使用 BF16 权重、关闭全局 autocast。将运行时倍率设为单元素 `beacon_ratio=[r]`、`beacon_ratio_mix="step-random"`，按命令覆盖窗口和步长。保留 checkpoint 的 `beacon_attn`、`beacon_attend_prev`、`beacon_sink_size` 和 RoPE 配置。为使 LongBench Pro 的 `system_prompt=None` 生效，模板省去 Qwen2 无 system 消息时自动插入的默认英文提示，显式 system 消息原样保留。
 
 [适配器](evaluation/adapter.py) 实现 [DocumentAdapter](../../benchmarks/documents.py) 协议，复用公共聊天分词与前缀切分逻辑。共享前缀仅取“模板开头及正文”和各完整题面均一致的 token。每篇预填一次，每题复制 Memory 的窗口游标、压缩余数、历史列表、各层 KV 容器及随机数状态。上游通过拼接和重新赋值更新张量，因此分支可共享只读张量。预填和逐题生成结束均在 `finally` 中重置模型状态。
 
@@ -35,4 +43,4 @@
 1. 读出预算为 `retained_kv_tokens + len(问题后缀) + max_new_tokens`，后缀包含聊天模板结束和生成起始标记。
 2. 流式计算还需容纳当前窗口回收前的临时 KV。设窗长与步长同为 `W`、倍率为 `r`，累计送入 `N = kW + t` 个普通 token。最后一个满窗的峰值为 `W + kW/r`（仅当 `k > 0`），最终尾窗占 `floor(N/r) + t`。各步再计入此前已缓存的 sink，取两者最大值。预填前检查共享前缀，生成前按前缀、问题后缀和最多 `max_new_tokens - 1` 个回送 token 检查。最后一个预测无需再前向。
 
-[离线行为测试](../../tests/test_activation_beacon_reproduction.py) 覆盖权重读写、末位 logits、混合批次、跨边界分词、只读快照与整段重算的生成一致性、真实 KV 计数和七项公共入口。
+[离线行为测试](../../tests/test_activation_beacon_reproduction.py) 覆盖 Qwen3 数值对齐、跨窗梯度、掩码损失与两阶段训练，以及权重读写、末位 logits、混合批次、跨边界分词、只读快照与整段重算的生成一致性、真实 KV 计数和七项公共入口。

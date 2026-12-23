@@ -1,17 +1,22 @@
-"""用离线微型 GistQwen2 验证 SSA 的文档缓存、窗口预算和公共评估入口。"""
+"""用离线微型 Qwen2 与 Qwen3 验证 SSA 的训练、文档缓存和公共评估入口。"""
 
 from importlib import import_module
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 from unittest.mock import Mock
 
 import pytest
+from safetensors.torch import load_file
 from tokenizers import Tokenizer, decoders, models
 import torch
 from torch.overrides import TorchFunctionMode
-from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen2Config
+from transformers import (
+    AutoTokenizer, DynamicCache, PreTrainedTokenizerFast,
+    Qwen2Config, Qwen3Config, Qwen3ForCausalLM,
+)
 
 from benchmarks.comparison_runs import run_identity
 from benchmarks.documents import (
@@ -19,8 +24,10 @@ from benchmarks.documents import (
 )
 from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONG_BENCH_PRO_SYSTEM
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
+from reproductions.ssa import prepare_data, training
 from reproductions.ssa.evaluation import model
 from reproductions.ssa.evaluation.adapter import KVAccess, summarize_metrics
+from reproductions.ssa.modeling_qwen3 import GistQwen3ForCausalLM, ensure_gist_tokens
 from reproductions.ssa.source.ssa.attn_candidate import _DecodeKernelStepCache
 from reproductions.ssa.source.ssa.gist_utils import Global_data
 from reproductions.ssa.source.ssa.src.data import gist
@@ -34,15 +41,19 @@ TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong
 GIST_TOKENS = ["<gist>", "<Gist>", "<MGist>"]
 
 
-@pytest.fixture(scope="module")
-def checkpoint(tmp_path_factory):
-    path = tmp_path_factory.mktemp("tiny-ssa")
+def tiny_bpe():
     vocab = ["<pad>", "<eos>", "<unk>", "\n", *(chr(i) for i in range(32, 127)), "ab"]
     bpe = models.BPE({s: i for i, s in enumerate(vocab)}, [("a", "b")], unk_token="<unk>")
     raw = Tokenizer(bpe)
     raw.decoder = decoders.Fuse()
+    return raw
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-ssa")
     tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=raw, pad_token="<pad>", eos_token="<eos>", unk_token="<unk>",
+        tokenizer_object=tiny_bpe(), pad_token="<pad>", eos_token="<eos>", unk_token="<unk>",
         additional_special_tokens=GIST_TOKENS,
         chat_template=(
             "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}"
@@ -61,6 +72,44 @@ def checkpoint(tmp_path_factory):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(31)
         GistQwen2ForCausalLM(config).bfloat16().eval().save_pretrained(path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def qwen3_base(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-qwen3")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tiny_bpe(), pad_token="<|endoftext|>", eos_token="<|im_end|>",
+        unk_token="<unk>",
+        additional_special_tokens=["<|im_start|>", "<|im_end|>", "<|tool_call|>"],
+        chat_template=(
+            "{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' + m.content "
+            "+ eos_token + '\n' }}{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+        ),
+    )
+    tokenizer.save_pretrained(path)
+    config = Qwen3Config(
+        vocab_size=len(tokenizer) + 13, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        attention_bias=False, tie_word_embeddings=True, max_position_embeddings=262144,
+        rope_theta=1_000_000.0, eos_token_id=tokenizer.eos_token_id,
+        pad_token_id=tokenizer.pad_token_id,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        Qwen3ForCausalLM(config).save_pretrained(path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def qwen3_checkpoint(tmp_path_factory, qwen3_base):
+    path = tmp_path_factory.mktemp("tiny-ssa-qwen3")
+    tokenizer = AutoTokenizer.from_pretrained(qwen3_base)
+    network = GistQwen3ForCausalLM.from_pretrained(qwen3_base)
+    ensure_gist_tokens(network, tokenizer)
+    network.save_pretrained(path)
+    tokenizer.save_pretrained(path)
     return path
 
 
@@ -213,11 +262,20 @@ def test_benchmark_entrypoint(checkpoint, task, monkeypatch):
 
 def test_executable_scripts():
     scripts = sorted((METHOD / "scripts").glob("*.sh"))
-    assert {script.stem for script in scripts} == {f"eval_{task}" for task in TASKS}
+    names = {f"eval_{task}" for task in TASKS} | {"prepare_data", "train_pt", "train_ft"}
+    assert {script.stem for script in scripts} == names
     for script in scripts:
         text = script.read_text()
-        assert f'exec python -u -m reproductions.ssa.evaluation.{script.stem} "$@"' in text
-        assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"' in text
+        if script.stem == "prepare_data":
+            assert 'exec python -u -m reproductions.ssa.prepare_data "$@"' in text
+        elif script.stem.startswith("train_"):
+            stage = script.stem.removeprefix("train_")
+            assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"' in text
+            assert "exec torchrun --standalone" in text
+            assert f'-m reproductions.ssa.training --stage {stage} "$@"' in text
+        else:
+            assert f'exec python -u -m reproductions.ssa.evaluation.{script.stem} "$@"' in text
+            assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"' in text
     for script in [*scripts, METHOD.parent / "setup_eval_env.sh"]:
         assert os.access(script, os.X_OK)
         subprocess.run(["bash", "-n", script], check=True)
@@ -242,7 +300,7 @@ def full_prefill(reader, prefix, question):
             cache = output.past_key_values
             logits.append(output.logits[0, -1].clone())
             scores = logits[-1].clone()
-            scores[reader.tokenizer.additional_special_tokens_ids] = -torch.inf
+            scores[reader.tokenizer.convert_tokens_to_ids(GIST_TOKENS)] = -torch.inf
             ids = scores.argmax().view(1, 1)
             generated.append(ids.item())
             if generated[-1] in reader.eos:
@@ -251,10 +309,13 @@ def full_prefill(reader, prefix, question):
     return generated, logits
 
 
-@pytest.mark.parametrize(("chunks", "meta", "mode"), [
-    ([8], 0, "head"), ([4, 4], 1, "head"), ([4, 4], 1, "group"),
+@pytest.mark.parametrize(("weights", "chunks", "meta", "mode"), [
+    ("checkpoint", [8], 0, "head"), ("checkpoint", [4, 4], 1, "head"),
+    ("checkpoint", [4, 4], 1, "group"),
+    ("qwen3_checkpoint", [4], 0, "head"), ("qwen3_checkpoint", [2, 2], 1, "head"),
 ])
-def test_fork_matches_independent_full_prefill(checkpoint, chunks, meta, mode):
+def test_fork_matches_independent_full_prefill(request, weights, chunks, meta, mode):
+    checkpoint = request.getfixturevalue(weights)
     reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta, decode_select=mode)
     text = "A short line. " * 7 + "a"
     samples = [QuestionInput(str(i), text + suffix, 4)
@@ -337,11 +398,14 @@ class AttentionRows(TorchFunctionMode):
         return func(*args, **kwargs)
 
 
-@pytest.mark.parametrize(("chunks", "meta", "selective", "mode"), [
-    ([8], 0, True, "head"), ([4, 4], 1, True, "head"),
-    ([4, 4], 1, True, "group"), ([4, 4], 1, False, "head"),
+@pytest.mark.parametrize(("weights", "head_dim", "chunks", "meta", "selective", "mode"), [
+    ("checkpoint", 8, [8], 0, True, "head"), ("checkpoint", 8, [4, 4], 1, True, "head"),
+    ("checkpoint", 8, [4, 4], 1, True, "group"), ("checkpoint", 8, [4, 4], 1, False, "head"),
+    ("qwen3_checkpoint", 32, [4], 0, True, "head"),
+    ("qwen3_checkpoint", 32, [2, 2], 1, True, "head"),
 ])
-def test_exact_kv_positions(checkpoint, chunks, meta, selective, mode):
+def test_exact_kv_positions(request, weights, head_dim, chunks, meta, selective, mode):
+    checkpoint = request.getfixturevalue(weights)
     reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta, selective=selective,
                          top_k=2, decode_select=mode)
     text = "New York and London. " * 6
@@ -355,7 +419,7 @@ def test_exact_kv_positions(checkpoint, chunks, meta, selective, mode):
     assert doc.statistics["raw_kv_tokens"] == (~is_gist).sum()
     assert doc.statistics["total_stored_kv_tokens"] == n == state.cache.get_seq_length()
     for key, value in state.cache:
-        assert key.shape == value.shape == (1, 2, n, 8)
+        assert key.shape == value.shape == (1, 2, n, head_dim)
     # 从官方完整 mask 独立取出基础可见集。
     make_mask = gist.make_hierarchical_gist_mask_greedy if meta else gist.make_gist_mask
     full = torch.cat((ids, torch.tensor(doc.questions[0].inputs)))
@@ -440,9 +504,13 @@ def test_selection_and_top_k_override(checkpoint, mode, top_k, expected):
         assert [i for i in range(0, 8, 2) if head[i]] == expected
 
 
-@pytest.mark.parametrize(("chunks", "meta"), [([8], 0), ([4, 4], 1)])
-def test_sparse_dispatcher_dense_prefill_on_cpu(checkpoint, chunks, meta):
+@pytest.mark.parametrize(("weights", "chunks", "meta"), [
+    ("checkpoint", [8], 0), ("checkpoint", [4, 4], 1),
+    ("qwen3_checkpoint", [4], 0), ("qwen3_checkpoint", [2, 2], 1),
+])
+def test_sparse_dispatcher_dense_prefill_on_cpu(request, weights, chunks, meta):
     # 优化版 prefill 的 dense 分支只依赖 PyTorch。生成首个 token 无需运行 CUDA decode。
+    checkpoint = request.getfixturevalue(weights)
     reader = load_reader(checkpoint, chunk_size=chunks, meta_gist=meta)
     text = "Notes from Berlin. " * 6
     sample = QuestionInput("q", text + " Where?", 1)
@@ -454,3 +522,187 @@ def test_sparse_dispatcher_dense_prefill_on_cpu(checkpoint, chunks, meta):
     tokens, _ = full_prefill(reader, doc.state.ids, doc.questions[0])
     assert actual[0]["generated_token_ids"] == tokens
     assert _DecodeKernelStepCache.input_ids_ref is None
+
+
+@pytest.mark.parametrize(("spare", "tied"), [(13, True), (0, True), (13, False), (0, False)])
+@torch.no_grad()
+def test_qwen3_gist_token_rows(qwen3_base, spare, tied):
+    tokenizer = AutoTokenizer.from_pretrained(qwen3_base)
+    original = list(tokenizer.additional_special_tokens)
+    size = len(tokenizer) + spare
+    config = Qwen3Config.from_pretrained(qwen3_base, vocab_size=size, tie_word_embeddings=tied)
+    network = GistQwen3ForCausalLM(config)
+    if not spare:
+        tokenizer.pad_token = None
+    before = [layer.weight.clone() for layer in (network.model.embed_tokens, network.lm_head)]
+    ids = ensure_gist_tokens(network, tokenizer)
+    assert tokenizer.padding_side == "left"
+    assert tokenizer.pad_token == ("<|endoftext|>" if spare else tokenizer.eos_token)
+    assert tokenizer.additional_special_tokens == original + GIST_TOKENS
+    assert ids == tokenizer.convert_tokens_to_ids(GIST_TOKENS)
+    assert network.config.vocab_size == max(len(tokenizer), size)
+    assert (network.model.embed_tokens.weight is network.lm_head.weight) is tied
+    layers = (network.model.embed_tokens, network.lm_head)
+    keep = [i for i in range(size) if i not in ids]
+    for old, layer in zip(before, layers, strict=True):
+        assert layer.weight.size(0) == max(len(tokenizer), size)
+        assert torch.equal(layer.weight[keep], old[keep])
+        torch.testing.assert_close(layer.weight[ids], old[keep].mean(0).expand(3, -1))
+    # FT 从 PT checkpoint 恢复时应保留训练好的行。
+    for layer in layers:
+        layer.weight[ids] = 0.5
+    assert ensure_gist_tokens(network, tokenizer) == ids
+    assert all((layer.weight[ids] == 0.5).all() for layer in layers)
+
+
+@torch.inference_mode()
+def test_qwen3_causal_logits_match_hf(qwen3_checkpoint):
+    reader = load_reader(qwen3_checkpoint)
+    network = reader.model.float()
+    reference = Qwen3ForCausalLM(network.config).float().eval()
+    reference.load_state_dict(network.state_dict())
+    ids = torch.arange(3, 49).reshape(2, 23)
+    mask = torch.ones(2, 1, 23, 23, dtype=torch.bool).tril()
+    with reader._runtime():
+        actual = network(input_ids=ids, attention_mask_gist=mask, selective_inference=False)
+        torch.testing.assert_close(actual.logits, reference(input_ids=ids).logits)
+
+        # 唯一的 gist 块必定被选中，选择层应与显式平移 RoPE 的普通注意力一致。
+        ids[:, 11] = reader.gist_ids[0]
+        pos = torch.arange(23) - (ids == reader.gist_ids[0]).cumsum(1)
+        actual = network(input_ids=ids, attention_mask_gist=mask, use_cache=True)
+        torch.testing.assert_close(actual.logits, reference(input_ids=ids, position_ids=pos).logits)
+        assert torch.equal(Global_data.last_pos, pos[:, -1:])
+
+
+def test_qwen3_checkpointed_suffix_loss_and_gradients(qwen3_checkpoint):
+    reader = load_reader(qwen3_checkpoint, chunk_size=[4], top_k=2)
+    network = reader.model.float().requires_grad_(True).train()
+    prefix = reader._insert_gists(reader.tokenizer.encode("New York and London. " * 2))
+    ids = torch.tensor([prefix + [7] * 550, prefix + [11] * 550])
+    mask = gist.make_gist_mask(ids, reader.gist_ids, 4, attention_sink_size=3,
+                               num_previous_chunks=1, pad_token=reader.tokenizer.pad_token_id)
+    labels = ids.clone()
+    labels[:, :len(prefix)] = -100
+    labels[1, -40:-5] = -100
+    projected = []
+
+    def count_rows(module, args):
+        projected.append(args[0].numel() // network.config.hidden_size)
+
+    with reader._runtime():
+        inputs = dict(input_ids=ids, attention_mask_gist=mask, use_cache=False)
+        logits = network(**inputs).logits
+        expected = torch.nn.functional.cross_entropy(logits[:, :-1].transpose(1, 2), labels[:, 1:])
+        expected.backward()
+        gradients = {name: p.grad.clone() for name, p in network.named_parameters()}
+        network.zero_grad(set_to_none=True)
+        network.gradient_checkpointing_enable({"use_reentrant": False})
+        assert network.is_gradient_checkpointing
+        with network.lm_head.register_forward_pre_hook(count_rows):
+            result = network(**inputs, labels=labels)
+        assert result.past_key_values is None
+        assert sum(projected) == (labels[:, 1:] != -100).sum().item()
+        torch.testing.assert_close(result.loss, expected)
+        result.loss.backward()
+        for name, parameter in network.named_parameters():
+            torch.testing.assert_close(parameter.grad, gradients[name])
+
+
+@pytest.mark.parametrize("marker", GIST_TOKENS)
+def test_qwen3_rejects_reserved_input(qwen3_base, tmp_path, marker):
+    raw = tmp_path / "train.jsonl"
+    raw.write_text(json.dumps({"text": "x" * 40 + marker}) + "\n")
+    with pytest.raises(ValueError, match="reserved gist"):
+        prepare_data.main([
+            "--mode", "pt", "--model-path", str(qwen3_base), "--train-file", str(raw),
+            "--output-dir", str(tmp_path / "pt"), "--min-length", "10",
+        ])
+
+
+@pytest.mark.parametrize("chunks", [[4], [2, 2]])
+def test_qwen3_prepare_train_and_load(qwen3_base, tmp_path, chunks):
+    text = tmp_path / "text.json"
+    texts = ("short", "w" * 257, "x" * 40, "y" * 42, "z" * 44)
+    text.write_text(json.dumps([{"text": value} for value in texts]))
+    turns = [("user", "Where?"), ("assistant", "Oslo"), ("user", "When?"), ("assistant", "May")]
+    roles = {"user": "human", "assistant": "gpt"}
+    messages = [{"role": r, "content": s} for r, s in turns]
+    sharegpt = [{"from": roles[r], "value": s} for r, s in turns]
+    chat = tmp_path / "chat.jsonl"
+    chat.write_text("".join(json.dumps({"conversations": m}) + "\n" for m in (messages, sharegpt)))
+    meta = len(chunks) - 1
+    options = ["--chunk-size", *map(str, chunks), "--meta-gist", str(meta)]
+    common = [
+        "--model-path", str(qwen3_base), "--min-length", "12", "--max-length", "256",
+        "--prefix-ratio-min", "0.5", "--prefix-ratio-max", "0.5", *options,
+    ]
+    pt = tmp_path / "pt"
+    ft = tmp_path / "ft"
+    prepare_data.main([
+        "--mode", "pt", "--train-file", str(text), "--max-samples", "2",
+        "--output-dir", str(pt), *common,
+    ])
+    prepare_data.main([
+        "--mode", "ft", "--train-file", str(chat), f"{text}[1]", "--output-dir", str(ft), *common,
+    ])
+    tokenizer = AutoTokenizer.from_pretrained(qwen3_base)
+    tokenizer.add_special_tokens({"additional_special_tokens": GIST_TOKENS},
+                                 replace_additional_special_tokens=False)
+    reserved = tokenizer.convert_tokens_to_ids(GIST_TOKENS)
+    previous = load_file(qwen3_base / "model.safetensors")
+    source = ["--model-path", str(qwen3_base)]
+    for path, optimizer, count in [(pt, "adamw", 2), (ft, "adafactor", 3)]:
+        prepared = path / "train.jsonl"
+        metadata = json.loads((path / "preparation.json").read_text())
+        rows = [json.loads(row) for row in prepared.read_text().splitlines()]
+        assert metadata["mode"] == path.name and metadata["num_samples"] == len(rows) == count
+        assert metadata["gist_token_ids"] == reserved
+        if path == ft:
+            assert rows[0] == rows[1]
+        for index, row in enumerate(rows):
+            ids, labels = row["input_ids"], row["labels"]
+            assert len(ids) == len(labels) == row["length"]
+            assert set(ids).intersection(reserved) == set(reserved[:len(chunks)])
+            assert all(y == -100 or (x == y and x not in reserved)
+                       for x, y in zip(ids, labels, strict=True))
+            raw = [x for x in ids if x not in reserved]
+            targets = [y for y in labels if y != -100]
+            if path == ft and index < 2:
+                assert raw == tokenizer.apply_chat_template(messages, tokenize=True)
+                assert targets == tokenizer.encode("Oslo<|im_end|>May<|im_end|>")
+                assert set(ids[labels.index(targets[0]):]).isdisjoint(reserved)
+            else:
+                assert 12 <= len(raw) - 1 <= 256
+                assert ids[:3] == raw[:3] and raw[-1] == tokenizer.eos_token_id
+                assert targets == raw[(len(raw) - 1) // 2:]
+                assert labels == [-100] * (len(ids) - len(targets)) + targets
+
+        output = path / "train"
+        training.main([
+            "--stage", path.name, *source, "--train-file", str(prepared),
+            "--output-dir", str(output), "--steps", "2", "--save-steps", "1",
+            "--grad-accum", "1", "--batch-size", "2", "--lr", "0.001",
+            "--optimizer", optimizer, *options,
+        ])
+        assert Global_data.gist_token_id is Global_data.last_pos is None
+        metrics = [json.loads(row) for row in (output / "metrics.jsonl").read_text().splitlines()]
+        assert [m["step"] for m in metrics] == [1, 2]
+        assert all(math.isfinite(m["loss"]) and 0 < m["grad_norm"] < math.inf for m in metrics)
+        summary = json.loads((output / "training_summary.json").read_text())
+        assert summary["stage"] == path.name and summary["optimizer"] == optimizer
+        assert summary["gradient_checkpointing"] and summary["selective"] == (path == ft)
+        saved = output / "checkpoint-2"
+        assert list(output.glob("checkpoint-*")) == [saved]
+        weights = load_file(saved / "model.safetensors")
+        assert all(w.dtype == torch.float32 and w.isfinite().all() for w in weights.values())
+        for key in ("model.layers.1.self_attn.q_norm.weight", "model.embed_tokens.weight"):
+            assert not torch.equal(weights[key], previous[key])
+        previous = weights
+        source = ["--checkpoint", str(saved)]
+
+    reader = load_reader(saved, chunk_size=chunks, meta_gist=meta)
+    assert isinstance(reader.model, GistQwen3ForCausalLM)
+    assert reader.model.lm_head.weight is reader.model.model.embed_tokens.weight
+    assert torch.equal(reader.model.lm_head.weight, weights["model.embed_tokens.weight"].bfloat16())
+    assert reader.gist_ids == reserved[:len(chunks)]
