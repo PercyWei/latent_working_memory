@@ -2611,7 +2611,7 @@ wheels = [
 
 [[package]]
 name = "swanlab"
-version = "0.10.0"
+version = "0.10.7"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
 dependencies = [
     { name = "click" },
@@ -2633,9 +2633,9 @@ dependencies = [
     { name = "watchdog" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/1c/3f/a01a1a2dcb3d319e9366ceaf813af4822951964915fdb6549415f8cf9113/swanlab-0.10.0.tar.gz", hash = "sha256:746ca2798a4ca40a5d0cb2535993b0f4c88348b7a182da813a4b45feda24eef9" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/5e/ac/0f58c0b91424983570220908dd953133cc28af96cfbad3fb6fc0d4febd2b/swanlab-0.10.7.tar.gz", hash = "sha256:52ccecc40a2df7ec365693c3fd4fd5955e01d689feaa110c4d73e9041d9c8710" }
 wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/c5/31/f104fcb3ea90ff013499dfe97d89cafbd2e416d84e6d6790d7597157d2ab/swanlab-0.10.0-py3-none-any.whl", hash = "sha256:5467143d68925ee0968e3409174fbf25958a7736b0c6f347c90aabaf257f9057" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/3c/7e/8816d3d0168e0ec552db913f4b950cc0ead004b5f0f3dbc26f9f4096f673/swanlab-0.10.7-py3-none-any.whl", hash = "sha256:b90fe1af2719caa56f89c056400b1593f4aff005794a56c09a35b0fea369f898" },
 ]
 
 [[package]]
