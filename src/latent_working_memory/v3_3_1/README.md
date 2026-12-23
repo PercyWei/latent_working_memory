@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261222 20:59:06 Asia/Shanghai
+最后修订时间：20261223 19:48:27 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -97,6 +97,8 @@ Stage A 开启梯度检查点时，Baseline 和两组 DAT 每条样本的读取�
 设总块数为 `N`，真值块数为 `G`。额外块上限为 `K = max(0, min(N, 4 × min(3, ceil(0.2N))) − G)`。将 0、1–2、3–5、6–K 四档裁剪到 `[0, K]`，按 2∶2∶1∶1 的相对权重抽取非空档，再在档内均匀抽取整数 `k`。BM25 仅用原问题检索本题非标注块，随机打破同分，从前 `2k` 个正命中中随机取 `k` 块。命中不足时全部保留，从其余候选均匀补齐。
 
 两组从各自的 Stage A 终点进入相同的连续收益 Stage B。[运行指南](scripts/README.md#dat-配对训练)给出两阶段命令。Stage A 和连续收益 Stage B 的 `train/qa_expanded_tokens` 记录每步主 QA 在最终作答时平均展开的原文 token 数，包含真值和额外块，不计包裹标记。
+
+[Stage A 联合对照](scripts/README.md#414-第三版-stage-a-的-dat-对照)让三个最终 checkpoint 读取同一批问题，比较零展开、纯真值、固定干扰和原 Stage B 最终选块下的作答。三组均使用原位展开和 Block Prefill，直接从问题生成答案。回放不运行路由或传入 latent，衡量给定选块下的阅读能力。
 
 ### Stage B / C 方案选择
 

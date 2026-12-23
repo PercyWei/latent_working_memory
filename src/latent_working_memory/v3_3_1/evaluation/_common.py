@@ -173,11 +173,13 @@ def run_on_devices(device_name, module_name, argv, evaluate):
                 dist.destroy_process_group()
 
 
-def load_eval_model(checkpoint, device, allowed_stages=("stage0",)):
+def load_eval_model(checkpoint, device, allowed_stages=("stage0",), compute=None):
     state = torch.load(checkpoint, weights_only=False, map_location="cpu")
     config = config_from_dict(state["config"])
     if config.stage not in allowed_stages:
         raise ValueError(f"evaluation requires a {' or '.join(allowed_stages)} checkpoint, got {config.stage}")
+    if compute is not None:
+        config = replace(config, compute=compute)
     if device.type == "cuda":
         config = replace(config, compute=replace(
             config.compute, dtype="bfloat16", attention_implementation="flash_attention_2",

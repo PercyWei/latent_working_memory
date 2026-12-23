@@ -17,10 +17,11 @@ from latent_working_memory.v4_1.execution import evaluation_lock
 from ..scoring import (
     ANSWER_VIEWS, PREFILL_VIEWS, summarize_answer_ablation, summarize_block_prefill, summarize_qa_groups,
 )
+from .dat_scoring import summarize_dat
 from .halting_grid import print_grid, round_views, summarize_grid
 from .qa_sources import (
     FIXED_VIEWS, ScoredRun, _load_judgments, _question_key, _question_views, attach_answer_judgments,
-    matching_judgments,
+    dat_views, matching_judgments,
 )
 
 
@@ -136,12 +137,13 @@ def score_qa_run(
     with evaluation_lock(directory.parent, directory.name, "judge"):
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
         task = summary.get("task")
+        dat = task == "qa_dat"
         prefill = task == "qa_block_prefill"
         ablation = prefill or task == "qa_answer_ablation"
-        if not ablation and task not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr"):
+        if not (ablation or dat) and task not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr"):
             raise ValueError(f"{directory}: expected a QA evaluation summary")
         matched = task == "qa_equal_ecr"
-        if not (matched or ablation) and judge_provider is not None:
+        if not (matched or ablation or dat) and judge_provider is not None:
             resolve_credentials(judge_provider)
         content = (directory / "details.jsonl").read_bytes()
         details_sha256 = hashlib.sha256(content).hexdigest()
@@ -156,7 +158,11 @@ def score_qa_run(
 
         compare_halting = task == "qa_halting"
         grid = task == "qa_halting_grid"
-        if ablation:
+        if dat:
+            views = dat_views(summary["conditions"])
+            if views != summary["views"]:
+                raise ValueError(f"{directory}: DAT conditions and views differ")
+        elif ablation:
             views = PREFILL_VIEWS if prefill else ANSWER_VIEWS
         elif matched:
             views = ("adaptive_expand",)
@@ -177,10 +183,13 @@ def score_qa_run(
             "model": JUDGE_MODEL, **JUDGE_OPTIONS, "system_prompt": system_prompt,
             "details_sha256": details_sha256,
         }
-        if matched or ablation:
+        if matched or ablation or dat:
             if summary["judge_protocol"] != {k: config[k] for k in ("model", "system_prompt", *JUDGE_OPTIONS)}:
                 raise ValueError("Judge settings changed since replay")
         for row in details:
+            if dat and not ({"zero_expand", "replay"} <= row["expanded"].keys() <= set(summary["conditions"])
+                            and ("gold_expand" in row["expanded"]) == bool(row["evidence_chunks"])):
+                raise ValueError(f"{directory}: invalid DAT conditions for {row['id']}")
             if ablation and not all(v in row["cached_judgments"] for v in FIXED_VIEWS[views]):
                 raise ValueError(f"{directory}: missing saved reference judgments for {FIXED_VIEWS[views]}")
             for view in _question_views(config, row):
@@ -188,18 +197,18 @@ def score_qa_run(
                     raise ValueError(f"{directory}: details lack {view}_prediction for one or more questions")
         sources = [Path(path).expanduser().resolve() for path in reuse_from]
         if sources:
-            if not (grid or ablation or task == "qa"):
-                raise ValueError("--reuse-judge-from requires QA, a halting grid or a paired ablation")
+            if not (grid or ablation or dat or task == "qa"):
+                raise ValueError("--reuse-judge-from requires QA, DAT, a halting grid or a paired ablation")
             if directory in sources:
                 raise ValueError("use --resume to continue scoring the same directory")
             config["reuse_from"] = list(map(str, sources))
         cached = _cached_judgments(sources, config) if grid else {}
-        reuse_qa = bool(sources) and task == "qa"
+        reuse_qa = dat or (bool(sources) and task == "qa")
         if reuse_qa:
-            pending = {
-                (_question_key(row), row[f"{view}_prediction"])
-                for row in details for view in _question_views(config, row)
-            }
+            pending = set()
+            for row in details:
+                key = _question_key(row)
+                pending.update((key, row[f"{v}_prediction"]) for v in _question_views(config, row))
             found, conflicts = matching_judgments(pending, (ScoredRun.load(d, benchmark) for d in sources))
             for (key, prediction), judgment in found.items():
                 if (key, prediction) not in conflicts:
@@ -309,9 +318,17 @@ def score_qa_run(
             print(f"[qa-halting-grid] judge_requests={result['judge_requests']}")
             print_grid(result["overall"])
         else:
-            summarize = partial(_summarize, views=views, compare_halting=compare_halting)
             graded = [{**detail, **rows[i]} for i, detail in enumerate(details)]
-            result = {**config, **summarize_qa_groups(graded, summarize)}
+            if dat:
+                result = {**config, **summarize_dat(graded, summary["conditions"], judged=True)}
+                for condition, stats in result["overall"]["conditions"].items():
+                    if stats["samples"]:
+                        print(f"[qa-dat] {condition} n={stats['samples']} Judge " + " ".join(
+                            f"{s}={score['judge_acc']:.2%}" for s, score in stats["scores"].items()
+                        ), flush=True)
+            else:
+                summarize = partial(_summarize, views=views, compare_halting=compare_halting)
+                result = {**config, **summarize_qa_groups(graded, summarize)}
             if reuse_qa:
                 result["judge_cache"] = judge_cache
                 result["judge_requests"] = sum(row["judge_requests"] for row in rows.values())
@@ -329,7 +346,7 @@ def main(argv=None) -> Path:
     add_judge_provider_argument(parser)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
-    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、停机联合诊断、作答或预填对照可复用的已评分目录")
+    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、DAT、停机联合诊断、作答或预填对照可复用的已评分目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--overwrite", action="store_true")

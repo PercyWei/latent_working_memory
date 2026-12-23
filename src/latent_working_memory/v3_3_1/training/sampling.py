@@ -228,10 +228,14 @@ def _coverage_group(cursor, kind, b2):
     return group
 
 
-def _dat_extra_count(n, gold_count, rng):
-    """按连续收益 Stage B 的四次展开预算裁剪各档，再按剩余权重抽档。"""
+def dat_extra_limit(n, gold_count):
+    """连续收益 Stage B 四次展开后，扣除标注块的剩余预算。"""
     budget = min(n, 4 * min(3, math.ceil(0.2 * n)))
-    limit = max(0, budget - gold_count)
+    return max(0, budget - gold_count)
+
+
+def _dat_extra_count(n, gold_count, rng):
+    limit = dat_extra_limit(n, gold_count)
     tiers = [(0, 0), (1, 2), (3, 5), (6, limit)]
     available = [(low, min(high, limit)) for low, high in tiers if low <= limit]
     low, high = rng.choices(available, weights=(2, 2, 1, 1)[:len(available)])[0]
@@ -250,7 +254,11 @@ def _stage_a_extras(sample, question, tokenizer, strategy, sample_seed):
     if not k or strategy == "random" or random.Random(sample_seed + 2).random() < 0.5:
         return rng.sample(other, k)
 
-    # 先洗牌打破同分，再在本题非标注块的前 2k 个正命中中无放回抽样。
+    return dat_bm25_extras(chunks, other, question, tokenizer, k, rng)
+
+
+def dat_bm25_extras(chunks, other, question, tokenizer, k, rng):
+    """先洗牌打破同分，再在本题非标注块的前 2k 个正命中中无放回抽样。"""
     rng.shuffle(other)
     index = BM25Text(tokenizer.decode(chunks[i].token_ids) for i in other)
     hits = [other[i] for i in index.rank(question, limit=2 * k)]

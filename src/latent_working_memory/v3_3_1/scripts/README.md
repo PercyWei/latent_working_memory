@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261222 20:59:06 Asia/Shanghai
+最后修订时间：20261223 19:48:27 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -26,6 +26,7 @@
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
 | `eval_equal_ecr.sh` | `evaluation.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
 | `eval_answer_ablation.sh` | `evaluation.answer_ablation` | 固定已收齐证据的轨迹，补评去掉 latent 或撤回额外原文块后的作答 |
+| `eval_dat.sh` | `evaluation.dat` | 联合评估 Baseline、DAT-Random、DAT-Mixed 的 Stage A，按条件做同题配对 |
 | `eval_block_prefill.sh` | `evaluation.block_prefill` | 在第三版 Stage B 真值展开上配对比较 P0–P6 的预填方式及输入内容 |
 | `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
@@ -969,3 +970,48 @@ done
 推理或补评可用 `--reuse-judge-from` 增加同协议评分来源。预测与同题 P0 完全相同时沿用原判。其他预测按 §4.7 核对来源并去重，冲突时重判。异机补评的同步方式见 §4.11。
 
 `plan.json` 记录原评估与输入设置，`details.jsonl` 用 `source_index` 保留原题号。`summary.json` 和 `judge_summary.json` 在 `overall.scores` 逐组汇总，`effects` 中的差值按前者减后者计算，`paired` 报告预测文本变化数及评分后的错转对、对转错题数。优先看 `P1-P0`、`P2-P0`、`P4-P3` 和 `P6-P5`。`by_evidence_blocks.single` 中的 P1 对 P0、P6 对 P5 是单块负对照。`by_coverage.covered` 单列原自主轨迹收齐指定真值块的题。P5 与 P0 同时改变背景内容和位置跨度，解读时需考虑两者的影响。
+
+### 4.14 第三版 Stage A 的 DAT 对照
+
+[联合评估](../evaluation/dat.py)依次加载 Baseline、DAT-Random 和 DAT-Mixed 的 Stage A 最终 checkpoint。每套 benchmark 指定同一个已评分的连续收益 Stage B 正式 QA 目录。沿用原题号、排段与分块、系统提示、问题、原位展开、Block Prefill、每卡批量、生成上限和评分协议。编码批量和原文 KV 缓存上限读取 Stage B checkpoint，当前为 80 和 12。GPU 推理使用 BF16 和 FlashAttention 2。
+
+| 对照 | 展开内容 | 纳入条件 |
+| --- | --- | --- |
+| 常规阅读 | `zero_expand` 全粗表示、`gold_expand` 只展开指定真值块 | 全题做零展开，有可定位标注才做纯真值 |
+| 固定干扰 | `random_k`、`bm25_k` 在指定真值外加 2、4、8 个原文块 | 加 `--fixed-interference`，每档只纳入剩余预算足够的标注题 |
+| 真实回放 | `replay` 取 Stage B 默认阈值下各轮新增块的并集，直接作答，无 latent | 全题，包括未收齐和无标注题 |
+
+三组共用同一题的块集合。固定干扰以原评估种子加原题号初始化随机数，沿用 [DAT 的预算和 BM25 采样规则](../README.md#dat-干扰增强训练)。真值沿用正式 QA 的第一组可定位证据。额外块指该组之外的块，其中可能包含其他有效证据。逐题记录展开块号、原文 token 数和 ECR。合并时检查三模型的展开内容及用量一致，并对照 Stage B 核对零展开、纯真值和真实回放的 ECR。
+
+以下示例在四套数据上做常规阅读和真实回放，在 MuSiQue 扩长版和 LoCoMo 增加固定干扰。两套数据分别有 2,001 和 1,486 道题可同时比较全部档位。
+
+```bash
+set -euo pipefail
+scripts=src/latent_working_memory/v3_3_1/scripts
+root=artifacts/v3-3-1
+a=$root/mean-pool_cr8-r64-bs64-s1500_stage-a_20261208
+dat=$root/mean-pool_cr8-r64-bs64_dat-112k_20261222_stage-a
+b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
+out=$root/compare/dat_stage-a_a1500-b1600
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  extra=()
+  if [[ $ds == musique-dev-ext || $ds == locomo ]]; then
+    extra+=(--fixed-interference)
+  fi
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_dat.sh" \
+    --source "$b/$ds" --baseline "$a" --random "${dat}_random" --mixed "${dat}_mixed" \
+    --run-dir "$out/$ds" "${extra[@]}"
+done
+for ds in musique_dev musique-dev-ext locomo qasper_test; do
+  bash "$scripts/eval_qa_judge.sh" --run-dir "$out/$ds" --reuse-judge-from "$b/$ds"
+done
+```
+
+推理、Judge 分别支持在原命令上加 `--resume`。推理按模型和完整批次恢复。同题同模型的相同输入只生成一次。Judge 跨模型、跨条件合并同题相同预测，可从指定目录复用相同协议的判定，冲突时重新评分。
+
+[配对统计](../evaluation/dat_scoring.py)随推理和 Judge 分别写入 `summary.json` 和 `judge_summary.json`。
+
+- `overall.conditions` 按各条件有效题报告三模型的 F1、ECR、MuSiQue 的 EM 和评分后的 Judge 准确率。`paired` 按前者减后者比较 Random 与 Baseline、Mixed 与 Baseline、Mixed 与 Random。Judge 另报错转对和对转错题数。
+- `vs_zero_expand` 报告纯真值相对零展开的变化。`vs_gold_expand` 在同一批标注题上比较当前输入与纯真值。跨档曲线使用 `common_fixed` 的共同题集，同时查看绝对分和相对纯真值的变化。
+- `by_replay_coverage` 区分指定证据收齐、仅其他证据组收齐、未收齐和无标注。`covered_with_extra` 单列收齐指定证据且有额外块的题，`by_replay_extra` 在收齐指定证据的题中按 0、1–2、3–5、6+ 个额外块分层。
+- F1 和 Judge 差值用 10,000 次配对 bootstrap 估计 95% 区间。MuSiQue 按题重采样，LoCoMo 按对话、QASPER 按论文整组重采样，分数逐题等权。

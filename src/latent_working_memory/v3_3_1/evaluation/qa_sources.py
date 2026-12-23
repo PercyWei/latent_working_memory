@@ -10,13 +10,21 @@ from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_pro
 from benchmarks.qa_extension import read_qa_rows
 
 from ..scoring import ANSWER_VIEWS, PREFILL_VIEWS
+from .dat_scoring import STRATEGIES
 from .halting_grid import round_views
 
 
 FIXED_VIEWS = {ANSWER_VIEWS: ("A", "D"), PREFILL_VIEWS: ("P0",)}
 
 
+def dat_views(conditions):
+    return [f"{strategy}_{condition}" for strategy in STRATEGIES for condition in conditions]
+
+
 def _question_views(config, detail):
+    if config["task"] == "qa_dat":
+        # 三组阅读器共享同一题的可用条件，无证据题仍有零展开和真实轨迹回放。
+        return dat_views(detail["expanded"])
     if config["task"] == "qa_halting_grid":
         return round_views(len(detail["expansions"]) + 1)
     if "evidence_sets" in detail and not detail["evidence_sets"]:
@@ -100,7 +108,7 @@ class ScoredRun:
                     raise ValueError(f"{directory}: invalid judgment for {row['id']}")
                 judgments[i] = label
         else:
-            tasks = ("qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation", "qa_block_prefill")
+            tasks = ("qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation", "qa_block_prefill", "qa_dat")
             if summary["task"] not in tasks or judge["task"] != summary["task"]:
                 raise ValueError(f"{directory}: expected scored QA predictions")
             judgments = _load_judgments(path, details, judge)

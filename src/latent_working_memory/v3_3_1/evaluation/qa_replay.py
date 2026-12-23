@@ -13,7 +13,7 @@ import torch.distributed as dist
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.qa_extension import read_qa_rows
 
-from ..config import config_from_dict
+from ..config import ComputeConfig, config_from_dict
 from ._common import load_eval_model
 from .qa import musique_batches
 from .qa_documents import DOCUMENT_FILES, document_batches
@@ -58,18 +58,20 @@ def replay_batches(summary, details, indices, batch_size, device):
     args = argparse.Namespace(benchmark=summary["benchmark"], **summary["inputs"])
     args.batch_size = batch_size
     checkpoint = summary["checkpoint"]
-    model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, (checkpoint["stage"],))
+    dat = summary["task"] == "qa_dat"
+    compute = ComputeConfig(**summary["compute"]) if dat else None
+    model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, (checkpoint["stage"],), compute)
     if step != checkpoint["step"]:
         raise ValueError("QA checkpoint step changed")
     prefill = summary["task"] == "qa_block_prefill"
-    if prefill:
-        if not config.training.continuous_gain or step != config.training.loop.total_steps:
-            raise ValueError("expected the final continuous-gain Stage B checkpoint")
+    if prefill and (not config.training.continuous_gain or step != config.training.loop.total_steps):
+        raise ValueError("expected the final continuous-gain Stage B checkpoint")
+    if prefill or dat:
         if (config.compute.dtype != summary["config"]["dtype"]
                 or model.decoder.config._attn_implementation != summary["config"]["attention_implementation"]):
             raise ValueError("replay precision or attention backend differs from the QA run")
     # 正式 gold_expand 先按完整题集分卡、分批，再在批内排除无标注题。P4 还需复用原始粗向量。
-    subset = None if prefill else indices
+    subset = None if prefill or dat else indices
     path = Path(args.data)
     if args.benchmark in DOCUMENT_FILES:
         work = document_batches(args, path, model, tokenizer, rank, world, subset, keep_coarse=prefill)
@@ -79,7 +81,7 @@ def replay_batches(summary, details, indices, batch_size, device):
             for batch in musique_replay_batches(args, path, config, tokenizer, subset, rank, world)
         )
     for batch, memories in work:
-        if prefill:
+        if prefill or dat:
             keep = [k for k, (i, _, _) in enumerate(batch) if i in indices]
             if not keep:
                 continue
