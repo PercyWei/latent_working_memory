@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 from time import perf_counter
 
@@ -41,6 +42,9 @@ def parse_args(argv=None):
     parser.add_argument("--checkpoint", type=Path, help="FT 使用的 PT checkpoint")
     parser.add_argument("--train-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument("--resume", action="store_true", help="从输出目录最新的完整断点续训")
+    resume.add_argument("--resume-from", type=Path, help="从指定的 checkpoint-<step> 目录续训")
     parser.add_argument("--chunk-size", type=int, nargs="+", default=[8])
     parser.add_argument("--meta-gist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--sink-size", type=int, default=3)
@@ -265,10 +269,180 @@ def _optimizer(model, args):
     return optimizer, matrices
 
 
-def _save(model, tokenizer, args, rank, step, saved, device):
+def _to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_cpu(v) for v in obj)
+    return obj
+
+
+def _capture_rng(device):
+    state = {"torch": torch.get_rng_state()}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def _restore_rng(state, device):
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
+def _truncate_metrics(metrics_path, max_step):
+    if not metrics_path.exists():
+        return
+    temporary = metrics_path.with_suffix(".jsonl.tmp")
+    with metrics_path.open("rb") as source, temporary.open("wb") as target:
+        for line in source:
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(row, dict) and type(row.get("step")) is int and row["step"] <= max_step:
+                target.write(line.rstrip() + b"\n")
+    temporary.replace(metrics_path)
+
+
+def _list_checkpoints(output_dir):
+    paths = (p for p in output_dir.glob("checkpoint-*")
+             if re.fullmatch(r"checkpoint-[0-9]+", p.name) and p.is_dir())
+    return sorted(paths, key=lambda p: int(p.name.removeprefix("checkpoint-")))
+
+
+def _read_trainer_state(path):
+    marker = path / "trainer_state.json"
+    meta = json.loads(marker.read_text(encoding="utf-8"))
+    if meta.get("format_version") != 1:
+        raise ValueError(f"{marker}: expected format_version 1")
+    return meta
+
+
+def _find_resume_checkpoint(output_dir, resume_from=None):
+    if resume_from is not None:
+        if not re.fullmatch(r"checkpoint-[0-9]+", resume_from.name):
+            raise ValueError(f"expected a checkpoint-<step> directory: {resume_from}")
+        paths = [resume_from.expanduser()]
+    else:
+        paths = reversed(_list_checkpoints(output_dir))
+    for path in paths:
+        marker = path / "trainer_state.json"
+        if not marker.is_file():
+            if resume_from is not None:
+                raise FileNotFoundError(f"incomplete checkpoint: missing {marker}")
+            continue
+        meta = _read_trainer_state(path)
+        if meta["sharded"]:
+            files = (path / f"training_state_rank{r}.pt" for r in range(meta["world_size"]))
+        else:
+            files = [path / "training_state.pt"]
+        missing = next((file for file in files if not file.is_file()), None)
+        if missing is None:
+            return path.resolve()
+        if resume_from is not None:
+            raise FileNotFoundError(f"incomplete checkpoint: missing {missing}")
+    raise FileNotFoundError(f"no complete resumable checkpoint in {output_dir}")
+
+
+def _load_checkpoint(path, model, optimizer, matrices, device, rank, run_meta):
+    meta = _read_trainer_state(path)
+    step = meta["step"]
+    if not 0 < step < run_meta["steps"]:
+        raise ValueError(f"{path}: expected 0 < step={step} < target steps={run_meta['steps']}")
+    if step != int(path.name.removeprefix("checkpoint-")):
+        raise ValueError(f"{path}: inconsistent checkpoint step={step}")
+    previous = meta["run_meta"]
+    mismatch = previous.keys() ^ run_meta.keys()
+    mismatch.update(k for k in previous.keys() & run_meta.keys() if previous[k] != run_meta[k])
+    sharded = isinstance(model, FSDP)
+    world_size = run_meta["world_size"]
+    if meta["sharded"] != sharded:
+        mismatch.add("sharded")
+    if meta["world_size"] != world_size:
+        mismatch.add("world_size")
+    if mismatch:
+        raise ValueError(f"{path}: run_meta mismatch: {', '.join(sorted(mismatch))}")
+
+    filename = f"training_state_rank{rank}.pt" if sharded else "training_state.pt"
+    state = torch.load(path / filename, map_location="cpu", weights_only=False)
+    if sharded:
+        if state["rank"] != rank or state["world_size"] != world_size:
+            raise ValueError(f"{path}: shard rank or world_size mismatch for rank {rank}")
+        rng = state["rng"]
+    else:
+        if len(state["rng"]) != world_size:
+            raise ValueError(f"{path}: RNG count differs from world_size")
+        rng = state["rng"][rank]
+    base = model.module if isinstance(model, DistributedDataParallel) else model
+    params = dict(base.named_parameters())
+    if params.keys() != state["params"].keys():
+        raise ValueError(f"{path}: parameter names mismatch")
+    for name, param in params.items():
+        tensor = state["params"][name]
+        if tensor.shape != param.shape or tensor.dtype != param.dtype:
+            raise ValueError(f"{path}: parameter shape or dtype mismatch for {name}")
+        param.detach().copy_(tensor.to(param.device, dtype=param.dtype))
+    for param, view in matrices.items():
+        view.set_(param.detach().view_as(view))
+    optimizer.load_state_dict(state["optimizer"])
+    _restore_rng(rng, device)
+    return meta
+
+
+def _prune_resume_files(checkpoint_dir):
+    # 先撤下完成标记，清理过程中断也不会把残缺分片认作可恢复状态。
+    for name in ("trainer_state.json", "trainer_state.json.tmp", "training_state.pt",
+                 "training_state.pt.tmp", "training_state_rank*.pt", "training_state_rank*.pt.tmp"):
+        for file in checkpoint_dir.glob(name):
+            file.unlink()
+
+
+def _save_training_state(path, model, rank, step, device, resume_state):
+    sharded = isinstance(model, FSDP)
+    world_size = resume_state["run_meta"]["world_size"]
+    rng = _capture_rng(device)
+    if sharded:
+        filename = f"training_state_rank{rank}.pt"
+        state = {"rank": rank, "world_size": world_size, "rng": rng}
+    else:
+        filename = "training_state.pt"
+        rngs = [rng]
+        if dist.is_initialized():
+            rngs = [None] * world_size
+            dist.all_gather_object(rngs, rng)
+        state = {"rng": rngs}
+    if sharded or rank == 0:
+        base = model.module if isinstance(model, DistributedDataParallel) else model
+        state["params"] = {name: p.detach().cpu().clone() for name, p in base.named_parameters()}
+        state["optimizer"] = _to_cpu(resume_state["optimizer"].state_dict())
+        temporary = path / f"{filename}.tmp"
+        torch.save(state, temporary)
+        temporary.replace(path / filename)
+    if sharded:
+        dist.barrier()
+    if rank == 0:
+        write_json(path / "trainer_state.json", {
+            "format_version": 1, "step": step, "sharded": sharded, "world_size": world_size,
+            "epoch": resume_state["epoch"], "batch_offset": resume_state["batch_offset"],
+            "elapsed_seconds": resume_state["elapsed_seconds"], "run_meta": resume_state["run_meta"],
+        })
+
+
+def _save(model, tokenizer, args, rank, step, saved, device, resume_state=None):
     path = args.output_dir / f"checkpoint-{step}"
+    sharded = isinstance(model, FSDP)
+    if rank == 0:
+        if sharded:
+            for old_dir in saved:
+                _prune_resume_files(old_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        _prune_resume_files(path)
     state = None
-    if isinstance(model, FSDP):
+    if sharded:
+        dist.barrier()
         options = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
         with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, options):
             state = model.state_dict()
@@ -289,8 +463,14 @@ def _save(model, tokenizer, args, rank, step, saved, device):
             base.config.dtype = torch.bfloat16
             base.config.save_pretrained(path)
         tokenizer.save_pretrained(path)
+    del state
+    if dist.is_initialized():
+        dist.barrier()
+    if resume_state is not None:
+        _save_training_state(path, model, rank, step, device, resume_state)
+    if rank == 0:
         saved.append(path)
-        if len(saved) > args.save_total_limit:
+        while len(saved) > args.save_total_limit:
             shutil.rmtree(saved.pop(0))
         print(f"saved={path}", flush=True)
     if dist.is_initialized():
@@ -355,8 +535,10 @@ def _train(args, device, rank, world_size):
     steps_per_epoch = math.ceil(len(lengths) / (world_size * args.batch_size * args.grad_accum))
     steps = args.steps or steps_per_epoch * args.epochs
     warmup = math.ceil(steps * args.warmup_ratio)
+    resume_dir = None
+    if args.resume or args.resume_from is not None:
+        resume_dir = _find_resume_checkpoint(args.output_dir, args.resume_from)
     if rank == 0:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
         print(f"SSA {args.stage} | train={args.train_file} | output={args.output_dir} "
               f"| samples={len(lengths):,} | ranks={world_size} | steps={steps}", flush=True)
 
@@ -370,17 +552,40 @@ def _train(args, device, rank, world_size):
                 raise ValueError(f"{metadata}: expected {key}={value}, got {prepared[key]}")
     optimizer, matrices = _optimizer(model, args)
     torch.manual_seed(args.seed + rank)
+    run_meta = {key: getattr(args, key) for key in (
+        "stage", "batch_size", "grad_accum", "seed", "chunk_size", "meta_gist", "sink_size",
+        "num_previous_chunks", "top_k", "top_p", "optimizer", "lr", "warmup_ratio",
+        "weight_decay", "grad_clip",
+    )}
+    run_meta.update(world_size=world_size, num_samples=len(lengths), steps_per_epoch=steps_per_epoch,
+                    steps=steps, sharded=isinstance(model, FSDP))
     saved = []
     metrics = args.output_dir / "metrics.jsonl"
-    step = 0
+    step = start_epoch = start_offset = 0
+    elapsed_offset = 0.0
+    if resume_dir is not None:
+        meta = _load_checkpoint(resume_dir, model, optimizer, matrices, device, rank, run_meta)
+        step, start_epoch, start_offset = meta["step"], meta["epoch"], meta["batch_offset"]
+        elapsed_offset = float(meta["elapsed_seconds"])
+        if dist.is_initialized():
+            dist.barrier()
+        if rank == 0:
+            saved = [p for p in _list_checkpoints(args.output_dir)
+                     if int(p.name.removeprefix("checkpoint-")) <= step]
+            _truncate_metrics(metrics, step)
+            print(f"resumed={resume_dir} | step={step}/{steps}", flush=True)
+    if rank == 0:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+    mode = "a" if resume_dir is not None else "w"
     with (
         _runtime(args, tokenizer, ids),
         args.train_file.open("rb") as stream,
-        metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log,
+        metrics.open(mode, encoding="utf-8") if rank == 0 else nullcontext() as log,
     ):
-        for epoch in range(math.ceil(steps / steps_per_epoch)):
+        for epoch in range(start_epoch, math.ceil(steps / steps_per_epoch)):
             batches = _batches(lengths, args.batch_size, args.seed + epoch, rank, world_size)
-            for i in range(0, len(batches), args.grad_accum):
+            first_i = start_offset if epoch == start_epoch else 0
+            for i in range(first_i, len(batches), args.grad_accum):
                 if step < warmup:
                     scale = (step + 1) / warmup
                 else:
@@ -394,14 +599,25 @@ def _train(args, device, rank, world_size):
                     offsets, args, device, world_size,
                 )
                 step += 1
+                elapsed = elapsed_offset + (perf_counter() - start)
                 if rank == 0:
                     row = {"step": step, "loss": loss, "grad_norm": norm, "lr": lr,
-                           "elapsed_seconds": perf_counter() - start}
+                           "elapsed_seconds": elapsed}
                     print(json.dumps(row, allow_nan=False), file=log, flush=True)
                     print(f"step={step}/{steps} | loss={loss:.5f} | grad_norm={norm:.4f} "
                           f"| lr={lr:.3g}", flush=True)
                 if step == steps or (args.save_steps and step % args.save_steps == 0):
-                    _save(model, tokenizer, args, rank, step, saved, device)
+                    resume_state = None
+                    if step < steps:
+                        next_epoch, next_offset = epoch, i + args.grad_accum
+                        if next_offset >= len(batches):
+                            next_epoch, next_offset = epoch + 1, 0
+                        resume_state = {
+                            "optimizer": optimizer, "run_meta": run_meta,
+                            "epoch": next_epoch, "batch_offset": next_offset,
+                            "elapsed_seconds": elapsed,
+                        }
+                    _save(model, tokenizer, args, rank, step, saved, device, resume_state)
                 if step == steps:
                     break
 
@@ -410,7 +626,7 @@ def _train(args, device, rank, world_size):
         summary.update(
             steps=step, world_size=world_size, selective=args.stage == "ft", gist_token_ids=ids,
             num_samples=len(lengths), final_checkpoint=str(saved[-1]),
-            elapsed_seconds=perf_counter() - start,
+            elapsed_seconds=elapsed_offset + (perf_counter() - start),
         )
         write_json(args.output_dir / "training_summary.json", summary)
         print(f"elapsed={summary['elapsed_seconds']:.1f}s", flush=True)

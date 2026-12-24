@@ -1,11 +1,15 @@
 """用离线微型 Qwen2 与 Qwen3 验证 SSA 的训练、文档缓存和公共评估入口。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from importlib import import_module
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -799,6 +803,200 @@ def test_qwen3_prepare_train_and_load(qwen3_base, tmp_path, chunks):
     assert reader.model.lm_head.weight is reader.model.model.embed_tokens.weight
     assert torch.equal(reader.model.lm_head.weight, weights["model.embed_tokens.weight"].bfloat16())
     assert reader.gist_ids == reserved[:len(chunks)]
+
+
+def _ssa_resume_args(tmp_path, stage, source, chunks):
+    # 两个微批累积一步。第 2 步分别停在 PT 的短尾批之后和 FT 的 epoch 中间。
+    if stage == "pt":
+        rows = [{"text": (c + " ") * (15 + i)} for i, c in enumerate("xyz")]
+    else:
+        rows = [{"conversations": [
+            {"role": "user", "content": f"Repeat the word {word}."},
+            {"role": "assistant", "content": word},
+        ]} for word in ("one", "two", "three", "four", "five")]
+    raw = tmp_path / "raw.json"
+    raw.write_text(json.dumps(rows))
+    data = tmp_path / "prepared"
+    options = ["--chunk-size", *map(str, chunks), "--meta-gist", str(len(chunks) - 1)]
+    prepare_data.main([
+        "--mode", stage, "--model-path", str(source), "--train-file", str(raw),
+        "--output-dir", str(data), "--min-length", "12", *options,
+    ])
+    return [
+        "--stage", stage, "--model-path" if stage == "pt" else "--checkpoint", str(source),
+        "--train-file", str(data / "train.jsonl"), "--grad-accum", "2", "--steps", "4",
+        "--save-steps", "2", "--save-total-limit", "3", *options,
+    ]
+
+
+@pytest.mark.parametrize("optimizer", ["adamw", "adafactor"])
+@pytest.mark.parametrize("stage", ["pt", "ft"])
+@pytest.mark.parametrize("chunks", [[4], [2, 2]])
+def test_ssa_exact_resume(qwen3_base, qwen3_checkpoint, tmp_path, stage, optimizer, chunks):
+    source = qwen3_base if stage == "pt" else qwen3_checkpoint
+    args = _ssa_resume_args(tmp_path, stage, source, chunks) + ["--optimizer", optimizer]
+    full, resumed = tmp_path / "full", tmp_path / "resumed"
+    training.main([*args, "--output-dir", str(full)])
+    intermediate = full / "checkpoint-2"
+    meta = json.loads((intermediate / "trainer_state.json").read_text())
+    assert meta["format_version"] == 1 and not meta["sharded"]
+    assert (meta["epoch"], meta["batch_offset"]) == ((1, 0) if stage == "pt" else (0, 4))
+    shutil.copytree(intermediate, resumed / intermediate.name)
+    metrics = resumed / "metrics.jsonl"
+    shutil.copyfile(full / metrics.name, metrics)
+    with metrics.open("a") as stream:
+        stream.write('{"step": 3, "loss": -1}\n{"step":')
+    (resumed / "checkpoint-10").mkdir()
+    training.main([*args, "--output-dir", str(resumed), "--resume"])
+
+    expected = [json.loads(line) for line in (full / metrics.name).read_text().splitlines()]
+    actual = [json.loads(line) for line in metrics.read_text().splitlines()]
+    assert [row["step"] for row in actual] == [1, 2, 3, 4]
+    assert actual[:2] == expected[:2]
+    for row, reference in zip(actual[2:], expected[2:], strict=True):
+        for key in ("loss", "grad_norm", "lr"):
+            assert row[key] == reference[key]
+    summary = json.loads((resumed / "training_summary.json").read_text())
+    assert meta["elapsed_seconds"] <= actual[2]["elapsed_seconds"] <= summary["elapsed_seconds"]
+    for output in (full, resumed):
+        final = output / "checkpoint-4"
+        assert not (final / "trainer_state.json").exists()
+        assert not list(final.glob("training_state*.pt*"))
+    torch.testing.assert_close(
+        load_file(resumed / "checkpoint-4/model.safetensors"),
+        load_file(full / "checkpoint-4/model.safetensors"), atol=0, rtol=0,
+    )
+
+
+def test_ssa_sharded_resume(qwen3_checkpoint, tmp_path, monkeypatch):
+    # 两个 rank 各持有同一张 Q 投影矩阵的半数行。完整权重和分片共享存储。
+    class ShardedModel(torch.nn.Module):
+        def __init__(self, module, rank):
+            super().__init__()
+            self.module = module
+            weight = module.model.layers[0].self_attn.q_proj.weight
+            self.shard = torch.nn.Parameter(weight.detach().flatten().chunk(2)[rank])
+
+        def named_parameters(self):
+            yield "module.model.layers.0.self_attn.q_proj.weight", self.shard
+
+        @staticmethod
+        def state_dict_type(model, kind, options):
+            assert kind == training.StateDictType.FULL_STATE_DICT
+            assert options.offload_to_cpu and options.rank0_only
+            return nullcontext()
+
+        def state_dict(self):
+            return self.module.state_dict()
+
+    monkeypatch.setattr(training, "FSDP", ShardedModel)
+    monkeypatch.setattr(training, "dist", SimpleNamespace(
+        is_initialized=lambda: True, barrier=Barrier(2, timeout=10).wait,
+    ))
+    base = GistQwen3ForCausalLM.from_pretrained(qwen3_checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(qwen3_checkpoint)
+    args = SimpleNamespace(output_dir=tmp_path, save_total_limit=3, optimizer="adafactor",
+                           lr=0.001, weight_decay=0.1)
+    device = torch.device("cpu")
+    run_meta = {"world_size": 2, "sharded": True, "steps": 3}
+    saved, ranks = [], []
+    for rank in range(2):
+        network = ShardedModel(base, rank)
+        optimizer, matrices = training._optimizer(network, args)
+        view = matrices[network.shard]
+        view.grad = torch.full_like(view, rank + 1)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        ranks.append((network, optimizer, matrices))
+
+    def save(step):
+        def write(rank):
+            network, optimizer, _ = ranks[rank]
+            state = None if step == 3 else {
+                "optimizer": optimizer, "epoch": 0, "batch_offset": step,
+                "elapsed_seconds": 1.0, "run_meta": run_meta,
+            }
+            training._save(network, tokenizer, args, rank, step, saved, device, state)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(write, range(2)))
+        return saved[-1]
+
+    rng = torch.get_rng_state()
+    first = save(1)
+    marker = json.loads((first / "trainer_state.json").read_text())
+    assert marker["sharded"] and marker["world_size"] == 2 and marker["format_version"] == 1
+    assert training._find_resume_checkpoint(tmp_path) == first.resolve()
+    with pytest.raises(ValueError, match="world_size"):
+        training._load_checkpoint(first, *ranks[0], device, 0, {**run_meta, "world_size": 3})
+    for rank, (network, optimizer, matrices) in enumerate(ranks):
+        assert (first / f"training_state_rank{rank}.pt").is_file()
+        shard = network.shard
+        expected = shard.detach().clone()
+        view = matrices[shard]
+        expected_state = optimizer.state.pop(view)
+        shard.detach().zero_()
+        view.set_(torch.empty_like(view))
+        torch.manual_seed(rank + 100)
+        training._load_checkpoint(first, network, optimizer, matrices, device, rank, run_meta)
+        assert torch.equal(torch.get_rng_state(), rng)
+        assert network.shard is shard and view.data_ptr() == shard.data_ptr()
+        torch.testing.assert_close(shard, expected, atol=0, rtol=0)
+        torch.testing.assert_close(optimizer.state[view], expected_state, atol=0, rtol=0)
+
+    shard_path = first / "training_state_rank1.pt"
+    temporary = shard_path.rename(first / "training_state_rank1.pt.tmp")
+    with pytest.raises(FileNotFoundError, match="training_state_rank1.pt"):
+        training._find_resume_checkpoint(tmp_path, first)
+    temporary.rename(shard_path)
+    temporary.touch()
+    (first / "trainer_state.json.tmp").touch()
+    second = save(2)
+    assert not list(first.glob("training_state*")) and not list(first.glob("trainer_state*"))
+    assert training._find_resume_checkpoint(tmp_path) == second.resolve()
+    final = save(3)
+    for path in (first, second, final):
+        assert not list(path.glob("training_state*"))
+        assert not list(path.glob("trainer_state*"))
+        for name in ("model.safetensors", "config.json", "tokenizer.json"):
+            assert (path / name).is_file()
+
+
+def test_ssa_resume_from_and_validation(qwen3_base, tmp_path):
+    args = _ssa_resume_args(tmp_path, "pt", qwen3_base, [4])
+    full, resumed = tmp_path / "full", tmp_path / "resumed"
+    checkpoint = full / "checkpoint-2"
+    target = [*args, "--output-dir", str(resumed)]
+    explicit = [*target, "--resume-from", str(checkpoint)]
+    with pytest.raises(SystemExit) as error:
+        training.parse_args([*explicit, "--resume"])
+    assert error.value.code == 2
+    resumed.mkdir()
+    metrics = resumed / "metrics.jsonl"
+    metrics.write_text('{"step": 3}\n')
+    for command in ([*target, "--resume"], explicit):
+        with pytest.raises(FileNotFoundError, match="checkpoint"):
+            training.main(command)
+    training.main([*args, "--output-dir", str(full)])
+    with pytest.raises(FileNotFoundError, match="trainer_state.json"):
+        training.main([*target, "--resume-from", str(full / "checkpoint-4")])
+    with pytest.raises(ValueError, match="optimizer"):
+        training.main([*explicit, "--optimizer", "adafactor"])
+    with pytest.raises(ValueError, match="seed"):
+        training.main([*explicit, "--seed", "9"])
+    terminal = tmp_path / "checkpoint-4"
+    shutil.copytree(checkpoint, terminal)
+    marker = terminal / "trainer_state.json"
+    marker.write_text(json.dumps({**json.loads(marker.read_text()), "step": 4}))
+    with pytest.raises(ValueError, match="step"):
+        training.main([*target, "--resume-from", str(terminal)])
+    assert metrics.read_text() == '{"step": 3}\n'
+    training.main(explicit)
+    assert [json.loads(line)["step"] for line in metrics.read_text().splitlines()] == [3, 4]
+    torch.testing.assert_close(
+        load_file(resumed / "checkpoint-4/model.safetensors"),
+        load_file(full / "checkpoint-4/model.safetensors"), atol=0, rtol=0,
+    )
 
 
 def test_ssa_cpu_offload_rejects_gradient_accumulation(capsys):

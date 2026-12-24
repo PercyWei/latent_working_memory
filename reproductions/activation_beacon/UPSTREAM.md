@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261224 10:54:34 Asia/Shanghai
+最后修订时间：20261224 11:40:23 Asia/Shanghai
 
 [Activation Beacon 论文](https://arxiv.org/abs/2401.03462) · [固定提交的上游目录](https://github.com/FlagOpen/FlagEmbedding/tree/897baa67c0ffddbfccf4e6776ff55310d67809d4/research/Long_LLM/activation_beacon) · [评估命令](README.md)
 
@@ -37,6 +37,8 @@
 等长微批使用 `attention_mask=None`，省去 CPU 端的掩码构造和传输。不等长微批在 FlashAttention 2 训练时一次性统计各窗是否含填充。CUDA 训练使用 BF16 权重，关闭全局 autocast，以 fused AdamW 更新 FP32 主权重。
 
 各 DDP 进程依次加载权重，以降低主机内存峰值。仅主进程保存 Hugging Face 权重和 tokenizer，下一阶段从该目录重新建立优化器。命令见 [README](README.md#qwen3-两阶段训练)。
+
+同阶段的 `--resume` 和 `--resume-from` 使用 `training_state.pt`（`format_version: 1`）。中间保存时，所有 rank 汇集 PyTorch、CUDA 和 Memory 压缩倍率采样器的随机数状态。rank 0 将模型、分词器、可训练参数的 FP32 主权重、优化器状态、训练配置、步数、已用微批数和耗时写入 `.checkpoint-<step>.tmp`，写完后原子重命名。恢复时校验配置，按参数名还原主权重并同步 BF16 参数，按原 seed 重建批次并跳过已用微批。最终模型直接写入输出目录，不含续训状态。
 
 ## 评估接入
 

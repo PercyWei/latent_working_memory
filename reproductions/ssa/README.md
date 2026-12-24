@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261224 11:09:32 Asia/Shanghai
+最后修订时间：20261224 11:40:23 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
@@ -48,6 +48,14 @@ export CUDA_VISIBLE_DEVICES=0,1
 - 单级训练在 CPU 左填充，每批按实际 gist 位置生成紧凑元数据。PT、FT 第 0 层和 FT 其余层的前缀使用 FlexAttention，CUDA 首次调用时编译。FT 后缀每次处理至多 512 个查询，逐头选择后在共享 KV 头的组内取并集，再展开为 token 掩码。单级训练无需构造整张 `L × L` 掩码。两级训练保留四维掩码，FT 参考路径跨层复用位置索引，只读取当前查询块的掩码行。
 - 默认 `--optimizer adamw`，全部参数在 CUDA 上时使用 fused AdamW。显存吃紧时可用 `--cpu-offload --grad-accum 1` 将 FSDP 分片参数、梯度及优化器状态卸载至 CPU。卸载模式不支持梯度累积，显式指定或自动推算的 `grad_accum > 1` 都会报错。CPU 或卸载模式使用 `foreach=False`。可选 `--optimizer adafactor`。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。
 - 默认 `--sink-size 3 --num-previous-chunks 1`，FT 可用 `--top-k K` 或 `--top-p P`。学习率预热 5% 后按余弦衰减。可用 `--steps N` 指定更新次数。`--output-dir` 下记录 `metrics.jsonl`、`training_summary.json`，最后一步及每隔 `--save-steps N` 步保存模型和分词器到 `checkpoint-<step>/`。`--save-total-limit` 默认为 1。
+
+### 断点续训
+
+PT 和 FT 均可在首次启动时加 `--save-steps 100`，每 100 步保存一次。中断后沿用原命令，追加 `--resume` 自动选择输出目录中步数最大的完整断点，或追加 `--resume-from "$out/pt/checkpoint-100"` 指定同阶段断点。两者互斥。请保持初始模型、数据及顺序、进程数、分片方式、优化器、训练参数和总步数一致。缺少完整断点或配置不符时会报错。续训会清除 `metrics.jsonl` 的残行和断点之后的记录，从下一步追加。
+
+中间断点的 `trainer_state.json` 记录训练配置、下一微批位置和累计耗时。`training_state.pt` 或各进程的 `training_state_rank<rank>.pt` 保存 FP32 参数、优化器和随机数状态。最终 `checkpoint-<step>/` 只保存模型和分词器。
+
+FSDP 只保留一套续训分片。每次保存（包括最后一步）前先清除旧分片和完成标记，保留上限内的模型和分词器仍可使用。若在清除后、新断点写完前中断，当前目录可能没有可续训的断点。
 
 ## 官方 Qwen2 权重
 

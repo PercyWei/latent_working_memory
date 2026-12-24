@@ -2,7 +2,7 @@
 
 import argparse
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from itertools import islice
@@ -36,6 +36,11 @@ def parse_args(argv=None):
         sub.add_argument("--model-path" if pretrain else "--checkpoint", type=Path, required=True)
         sub.add_argument("--train-file", nargs="+", action="extend", required=True)
         sub.add_argument("--output-dir", type=Path, required=True)
+        resume = sub.add_mutually_exclusive_group()
+        resume.add_argument("--resume", action="store_true",
+                            help="从输出目录最新的完整断点续训")
+        resume.add_argument("--resume-from", type=Path,
+                            help="从指定的 checkpoint-<step> 目录续训")
         sub.add_argument("--min-length", type=int, default=2400 if pretrain else 7200)
         sub.add_argument("--max-length", type=int, default=20000)
         sub.add_argument("--num-workers", type=int, default=min(32, os.cpu_count() or 1),
@@ -336,6 +341,122 @@ def _load_model(args, path, config, device):
     return model.train()
 
 
+def _to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_cpu(v) for v in obj)
+    return obj
+
+
+def _capture_rng(device, model):
+    state = {"torch": torch.get_rng_state(), "memory_rng": model.memory.rng.bit_generator.state}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def _restore_rng(state, device, model):
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+    model.memory.rng.bit_generator.state = state["memory_rng"]
+
+
+def _truncate_metrics(metrics_path, max_step):
+    if not metrics_path.exists():
+        return
+    temporary = metrics_path.with_suffix(".jsonl.tmp")
+    with metrics_path.open("rb") as source, temporary.open("wb") as target:
+        for line in source:
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(row, dict) and type(row.get("step")) is int and row["step"] <= max_step:
+                target.write(line.rstrip() + b"\n")
+    temporary.replace(metrics_path)
+
+
+def _list_checkpoints(output_dir):
+    paths = (p for p in output_dir.glob("checkpoint-*")
+             if re.fullmatch(r"checkpoint-[0-9]+", p.name) and p.is_dir())
+    return sorted(paths, key=lambda p: int(p.name.removeprefix("checkpoint-")))
+
+
+def _find_resume_checkpoint(output_dir, resume_from=None):
+    if resume_from is not None:
+        if not re.fullmatch(r"checkpoint-[0-9]+", resume_from.name):
+            raise ValueError(f"expected a checkpoint-<step> directory: {resume_from}")
+        paths = [resume_from.expanduser()]
+    else:
+        paths = reversed(_list_checkpoints(output_dir))
+    for path in paths:
+        if (path / "training_state.pt").is_file():
+            return path.resolve()
+    raise FileNotFoundError(
+        f"no complete resumable checkpoint with training_state.pt: {resume_from or output_dir}"
+    )
+
+
+def _restore_master(state, param_names, params, master):
+    tensors = state["master"]
+    if tensors.keys() != set(param_names):
+        raise ValueError("checkpoint master parameter names do not match trainable parameters")
+    for name, weight in zip(param_names, master, strict=True):
+        tensor = tensors[name]
+        if tensor.shape != weight.shape or tensor.dtype != torch.float32:
+            raise ValueError(f"expected FP32 master weight {name} with shape {tuple(weight.shape)}")
+        weight.detach().copy_(tensor.to(weight.device, dtype=weight.dtype))
+    if master is not params:
+        for p, weight in zip(params, master, strict=True):
+            p.detach().copy_(weight)
+
+
+def _save_checkpoint(model, tokenizer, args, rank, step, saved, device, run_meta,
+                     consumed_batches, elapsed_seconds, param_names, master, optimizer):
+    world_size = run_meta["world_size"]
+    intermediate = step < run_meta["steps"]
+    if intermediate:
+        rng = _capture_rng(device, model)
+        if world_size > 1:
+            all_rngs = [None] * world_size
+            dist.all_gather_object(all_rngs, rng)
+        else:
+            all_rngs = [rng]
+
+    if rank == 0:
+        dest = staging = args.output_dir
+        if intermediate:
+            dest = args.output_dir / f"checkpoint-{step}"
+            staging = args.output_dir / f".checkpoint-{step}.tmp"
+            if staging.exists():
+                shutil.rmtree(staging)
+            staging.mkdir()
+        model.save_pretrained(staging, max_shard_size="2GB")
+        # Transformers 4.57 保存时将 config.dtype 写成字符串。
+        model.config.dtype = model.dtype
+        tokenizer.save_pretrained(staging)
+        if intermediate:
+            torch.save({
+                "format_version": 1, "step": step, "consumed_batches": consumed_batches,
+                "elapsed_seconds": elapsed_seconds, "run_meta": run_meta,
+                "master": {name: weight.detach().cpu().clone()
+                           for name, weight in zip(param_names, master, strict=True)},
+                "optimizer": _to_cpu(optimizer.state_dict()), "rng": all_rngs,
+            }, staging / "training_state.pt")
+            if dest.exists():
+                shutil.rmtree(dest)
+            staging.rename(dest)
+        saved.append(dest)
+        while len(saved) > args.save_total_limit:
+            shutil.rmtree(saved.pop(0))
+    if world_size > 1:
+        dist.barrier()
+
+
 def _train(args, device, rank, world_size):
     started = perf_counter()
     path = args.model_path if args.stage == "pretrain" else args.checkpoint
@@ -343,6 +464,9 @@ def _train(args, device, rank, world_size):
     args.output_dir = args.output_dir.expanduser().resolve()
     if args.output_dir == path:
         raise ValueError("--output-dir must differ from the input model directory")
+    resume_dir = None
+    if args.resume or args.resume_from is not None:
+        resume_dir = _find_resume_checkpoint(args.output_dir, args.resume_from)
     if rank == 0:
         print(f"Activation Beacon {args.stage} | model={path} | train={args.train_file} "
               f"| output={args.output_dir}", flush=True)
@@ -415,6 +539,7 @@ def _train(args, device, rank, world_size):
         )
     torch.manual_seed(args.seed + rank)
     model.memory.rng = np.random.default_rng(args.seed + rank)
+    param_names = [name for name, p in model.named_parameters() if p.requires_grad]
     params = [p for p in model.parameters() if p.requires_grad]
     # CUDA 上仅为可训练参数维护 FP32 主权重，CPU 上直接优化原有参数。
     master = [p.detach().float() for p in params] if device.type == "cuda" else params
@@ -422,14 +547,53 @@ def _train(args, device, rank, world_size):
         master, lr=args.lr, weight_decay=0.0, fused=(device.type == "cuda"),
     )
     trainable = sum(p.numel() for p in params)
-    if rank == 0:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"trainable={trainable} | dtype={model.dtype} | device={device}", flush=True)
+    run_meta = {key: getattr(args, key) for key in (
+        "stage", "batch_size", "grad_accum", "seed", "min_length", "max_length", "beacon_window",
+        "beacon_stride", "beacon_ratio", "only_train_beacon", "lr", "warmup_ratio", "grad_clip",
+    )}
+    run_meta.update(world_size=world_size, samples=samples, batches_per_epoch=batches_per_epoch,
+                    steps=steps, trainable_params=trainable)
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     metrics = args.output_dir / "metrics.jsonl"
     saved = []
-    with metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log:
-        for step in range(1, steps + 1):
+    start_step = consumed_batches = 0
+    elapsed_offset = 0.0
+    if resume_dir is not None:
+        state = torch.load(resume_dir / "training_state.pt", map_location="cpu", weights_only=False)
+        if state.get("format_version") != 1:
+            raise ValueError(f"{resume_dir}: expected training_state.pt with format_version 1")
+        start_step = state["step"]
+        if not 0 < start_step < steps:
+            raise ValueError(f"{resume_dir}: expected 0 < step={start_step} < target steps={steps}")
+        if start_step != int(resume_dir.name.removeprefix("checkpoint-")):
+            raise ValueError(f"{resume_dir}: inconsistent checkpoint step={start_step}")
+        previous = state["run_meta"]
+        mismatch = previous.keys() ^ run_meta.keys()
+        mismatch.update(k for k in previous.keys() & run_meta.keys() if previous[k] != run_meta[k])
+        if mismatch:
+            raise ValueError(f"{resume_dir}: run_meta mismatch: {', '.join(sorted(mismatch))}")
+        if len(state["rng"]) != world_size:
+            raise ValueError(f"{resume_dir}: RNG count differs from world_size")
+        _restore_master(state, param_names, params, master)
+        optimizer.load_state_dict(state["optimizer"])
+        _restore_rng(state["rng"][rank], device, model)
+        consumed_batches = state["consumed_batches"]
+        elapsed_offset = float(state["elapsed_seconds"])
+        del state
+        deque(islice(batches, consumed_batches), maxlen=0)
+        if world_size > 1:
+            dist.barrier()
+        if rank == 0:
+            saved = [path for path in _list_checkpoints(args.output_dir)
+                     if int(path.name.removeprefix("checkpoint-")) <= start_step]
+            _truncate_metrics(metrics, start_step)
+            print(f"resume={resume_dir} | step={start_step}", flush=True)
+    if rank == 0:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"trainable={trainable} | dtype={model.dtype} | device={device}", flush=True)
+    mode = "a" if resume_dir is not None else "w"
+    with metrics.open(mode, encoding="utf-8") if rank == 0 else nullcontext() as log:
+        for step in range(start_step + 1, steps + 1):
             count = args.grad_accum
             if args.epochs and step % steps_per_epoch == 0:
                 count = batches_per_epoch - (steps_per_epoch - 1) * args.grad_accum
@@ -470,30 +634,24 @@ def _train(args, device, rank, world_size):
                     p.detach().copy_(weight)
             if world_size > 1:
                 dist.all_reduce(total)
+            consumed_batches += count
+            elapsed_seconds = elapsed_offset + (perf_counter() - started)
             if rank == 0:
                 record = {"step": step, "loss": total.item(), "grad_norm": norm.item(),
-                          "lr": lr, "elapsed_seconds": perf_counter() - started}
+                          "lr": lr, "elapsed_seconds": elapsed_seconds}
                 print(json.dumps(record, allow_nan=False), file=log, flush=True)
                 if step == 1 or step % 50 == 0 or step == steps:
                     print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
                           f"| elapsed={record['elapsed_seconds']:.1f}s", flush=True)
-                if step == steps or (args.save_steps and step % args.save_steps == 0):
-                    dest = args.output_dir
-                    if step < steps:
-                        dest = dest / f"checkpoint-{step}"
-                        dest.mkdir()
-                    model.save_pretrained(dest, max_shard_size="2GB")
-                    # Transformers 4.57 保存时将 config.dtype 写成字符串。
-                    model.config.dtype = model.dtype
-                    tokenizer.save_pretrained(dest)
-                    saved.append(dest)
-                    if len(saved) > args.save_total_limit:
-                        shutil.rmtree(saved.pop(0))
+            if step == steps or (args.save_steps and step % args.save_steps == 0):
+                _save_checkpoint(model, tokenizer, args, rank, step, saved, device, run_meta,
+                                 consumed_batches, elapsed_seconds, param_names, master, optimizer)
 
     if rank == 0:
         summary = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
         summary.update(steps=steps, world_size=world_size, samples=samples,
-                       trainable_params=trainable, elapsed_seconds=perf_counter() - started)
+                       trainable_params=trainable,
+                       elapsed_seconds=elapsed_offset + (perf_counter() - started))
         write_json(args.output_dir / "training_summary.json", summary)
         print(f"saved={args.output_dir} | elapsed={summary['elapsed_seconds']:.1f}s")
 

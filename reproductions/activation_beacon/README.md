@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261224 10:05:00 Asia/Shanghai
+最后修订时间：20261224 11:40:23 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -60,6 +60,12 @@ out=artifacts/reproductions/activation_beacon/train
 CUDA 使用 BF16、FlashAttention 2，CPU 训练用 FP32、eager。关闭全局 autocast，默认仅更新 `beacon_*` 参数并开启非重入梯度检查点。AdamW 使用 FP32 主权重，学习率线性衰减，默认 `--warmup-ratio 0 --grad-clip 1`。
 
 默认训练一轮，可改用 `--steps` 指定优化器更新次数。`--output-dir` 直接保存最终模型、tokenizer、`metrics.jsonl` 和 `training_summary.json`。`--save-steps N` 每 N 步另存 `checkpoint-<step>/`，`--save-total-limit` 默认 1，最终权重也计入保留上限。
+
+### 断点续训
+
+预训练和微调均可在首次启动时加 `--save-steps 100`，每 100 步保存一次。中断后沿用原命令，追加 `--resume` 自动选择输出目录中步数最大的完整断点，或追加 `--resume-from "$out/qwen3-pretrain/checkpoint-100"` 指定同阶段断点。两者互斥。请保持初始模型、训练数据及顺序、进程数、训练参数和总步数一致。找不到完整断点或配置不符时会报错。
+
+中间目录的 `training_state.pt` 保存 FP32 主权重、AdamW 状态、各进程随机数状态、已用微批数和累计耗时。恢复时清除 `metrics.jsonl` 的残行和断点之后的记录，从下一步追加。最终输出目录根层不写训练状态，默认保留上限下训练结束后仅剩最终模型。
 
 ## 公共评估
 

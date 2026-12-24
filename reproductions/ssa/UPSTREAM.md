@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:42:17 Asia/Shanghai
 
-最后修订时间：20261224 11:09:32 Asia/Shanghai
+最后修订时间：20261224 11:40:23 Asia/Shanghai
 
 [论文](https://arxiv.org/abs/2604.20920) · [上游仓库](https://github.com/yuzhenmao/simplified-sparse-attention/tree/c47ca56ef550847c821d127078e14bb9dc32355f) · [MIT 许可证](source/ssa/LICENSE) · [官方模型](https://huggingface.co/collections/gist-sparse-attention/ssa)
 
@@ -40,6 +40,10 @@ FT 后缀每块至多 512 个查询，从未复制的 K 取 gist 键，以未缩
 两阶段的后缀监督和超参数参考[论文 §3.4 与表 2](https://arxiv.org/html/2604.20920v1#S3.SS4)及[上游训练入口](source/ssa/gist_trainer_long.py)。未启用 CPU 卸载且全部参数在 CUDA 上时使用 fused AdamW，其余情况 AdamW 设 `foreach=False`。FSDP 的 `--cpu-offload` 仅支持 `--grad-accum 1`。AdamW 与可选的 Adafactor 共用学习率调度及权重衰减分组。偏置、归一化参数及其他低于二维的参数免衰减。FSDP 暴露的一维分片按所属投影层或嵌入层识别原始矩阵，Adafactor 在完整行组成的本地矩阵上分解二阶矩。
 
 CUDA 下的 `torchrun` 使用 PyTorch FSDP，双卡采用 `FULL_SHARD`。rank 0 在 CPU 加载 FP32 权重，其他进程在 meta 设备创建同精度模型。注册 gist 后按层分配和同步，保留输入嵌入与输出头的共享关系。优化器更新 FP32 主权重，计算参数和普通缓冲区使用 BF16，梯度以 FP32 归约，RoPE 频率在本卡保持 FP32。可选 `--cpu-offload` 通过 `CPUOffload(offload_params=True)` 将分片参数、梯度与 AdamW 状态卸载至 CPU 内存以缓解显存压力。单进程直接运行时以 FP32 训练。CUDA 训练由 rank 0 在 CPU 将权重转为 BF16 并写入 Hugging Face checkpoint，CPU 训练保留 FP32。启动示例见 [Qwen3 两阶段训练](README.md#qwen3-两阶段训练)。
+
+同阶段的 `--resume` 和 `--resume-from` 只读取已提交的中间断点。非分片训练由 rank 0 汇集各进程的 PyTorch 和 CUDA 随机数状态，与 FP32 参数和优化器状态一起写入 `training_state.pt`。FSDP 每个 rank 独立保存本地参数、优化器和随机数状态到 `training_state_rank<rank>.pt`。各文件先写临时文件再原子重命名，所有分片就绪后 rank 0 才原子提交 `trainer_state.json`（`format_version: 1`），记录训练配置、步数、下一批的 epoch 和偏移及累计耗时。
+
+恢复时校验配置和分片布局，原位复制 FP32 参数，重新绑定 Adafactor 的矩阵视图，再加载优化器与本进程随机数状态。为限制磁盘占用，FSDP 每次保存前先清除旧断点的续训文件，只保留一套分片。最后一步也执行清理，仅导出 Hugging Face 模型和分词器。
 
 ## 评估路径
 

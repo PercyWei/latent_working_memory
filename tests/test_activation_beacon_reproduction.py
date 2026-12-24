@@ -7,6 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 from unittest.mock import Mock
@@ -758,6 +759,123 @@ def test_qwen3_pretrain_finetune_and_forked_generation(tmp_path, qwen3_base):
     for turn, answer in zip(order, answers, strict=True):
         expected = fresh_decode(network, adapter.prompt.encode(turn.sample.prompt), 4)
         assert answer["generated_token_ids"] == expected
+
+
+@pytest.fixture(scope="module")
+def beacon_training_run(tmp_path_factory, qwen3_base):
+    root = tmp_path_factory.mktemp("beacon-resume")
+    data = root / "train.json"
+    data.write_text(json.dumps([{"text": s * (17 + i)} for i, s in enumerate("vwxyz")]))
+
+    def run(output, *extra):
+        args = training.parse_args([
+            "pretrain", "--model-path", str(qwen3_base), "--train-file", str(data),
+            "--output-dir", str(output), "--steps", "4", "--grad-accum", "2",
+            "--min-length", "9", "--max-length", "32", "--beacon-window", "8",
+            "--beacon-ratio", "2", "4", "--save-steps", "2", "--save-total-limit", "3",
+            *extra,
+        ])
+        training._train(args, torch.device("cpu"), rank=0, world_size=1)
+
+    reference = root / "reference"
+    run(reference)
+    return reference, run
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen3_exact_resume(tmp_path, beacon_training_run, explicit):
+    reference, run = beacon_training_run
+    checkpoint = reference / "checkpoint-2"
+    metrics = tmp_path / "metrics.jsonl"
+    shutil.copyfile(reference / "metrics.jsonl", metrics)
+    with metrics.open("a") as stream:
+        stream.write('{"step": 3, "loss": -1}\n{"step":')
+    if explicit:
+        run(tmp_path, "--resume-from", str(checkpoint))
+    else:
+        shutil.copytree(checkpoint, tmp_path / checkpoint.name)
+        (tmp_path / "checkpoint-3").mkdir()
+        (tmp_path / ".checkpoint-4.tmp").mkdir()
+        run(tmp_path, "--resume")
+
+    expected = [json.loads(s) for s in (reference / "metrics.jsonl").read_text().splitlines()]
+    actual = [json.loads(s) for s in metrics.read_text().splitlines()]
+    assert [row["step"] for row in actual] == [1, 2, 3, 4]
+    assert actual[:2] == expected[:2]
+    assert actual[2]["elapsed_seconds"] >= expected[1]["elapsed_seconds"]
+    for row, target in zip(actual[2:], expected[2:], strict=True):
+        for key in ("loss", "grad_norm", "lr"):
+            assert row[key] == target[key]
+    torch.testing.assert_close(
+        load_file(tmp_path / "model.safetensors"), load_file(reference / "model.safetensors"),
+        atol=0, rtol=0,
+    )
+    assert not (tmp_path / "training_state.pt").exists()
+    assert not (reference / "training_state.pt").exists()
+
+
+def test_qwen3_resume_rejections_preserve_metrics(tmp_path, beacon_training_run):
+    reference, run = beacon_training_run
+    checkpoint = tmp_path / "checkpoint-4"
+    checkpoint.mkdir()
+    metrics = tmp_path / "metrics.jsonl"
+    original = '{"step": 5}\n'
+    metrics.write_text(original)
+    with pytest.raises(FileNotFoundError, match="checkpoint"):
+        run(tmp_path, "--resume")
+    with pytest.raises(FileNotFoundError, match="training_state.pt"):
+        run(tmp_path, "--resume-from", str(checkpoint))
+    source = reference / "checkpoint-2"
+    with pytest.raises(ValueError, match="lr"):
+        run(tmp_path, "--resume-from", str(source), "--lr", "0.001")
+    state = torch.load(source / "training_state.pt", map_location="cpu", weights_only=False)
+    assert state["format_version"] == 1 and state["consumed_batches"] == 4
+    state["step"] = 4
+    torch.save(state, checkpoint / "training_state.pt")
+    with pytest.raises(ValueError, match="step"):
+        run(tmp_path, "--resume")
+    assert metrics.read_text() == original
+
+
+def test_qwen3_fp32_master_resume_with_bf16_params(tmp_path, qwen3_base, qwen3_tokenizer):
+    config = BeaconQwen3Config.from_pretrained(
+        qwen3_base, beacon_window=8, beacon_stride=8, beacon_ratio=[2, 4],
+    )
+    network = BeaconQwen3ForCausalLM.from_pretrained(
+        qwen3_base, config=config, dtype=torch.bfloat16, attn_implementation="eager",
+    )
+    name = "model.beacon_embed_tokens.weight"
+    param = network.get_parameter(name)
+    weight = torch.full_like(param, 1.001, dtype=torch.float32)
+    expected = weight.clone()
+    param.detach().copy_(weight)
+    assert param.dtype == torch.bfloat16 and not torch.equal(param.float(), expected)
+    training._save_checkpoint(
+        network, qwen3_tokenizer, argparse.Namespace(output_dir=tmp_path, save_total_limit=1),
+        rank=0, step=1, saved=[], device=torch.device("cpu"), run_meta={"steps": 2, "world_size": 1},
+        consumed_batches=1, elapsed_seconds=0.5, param_names=[name], master=[weight],
+        optimizer=torch.optim.AdamW([weight]),
+    )
+    weight.zero_()
+    param.detach().zero_()
+    state = torch.load(
+        tmp_path / "checkpoint-1" / "training_state.pt", map_location="cpu", weights_only=False,
+    )
+    training._restore_master(state, [name], [param], [weight])
+    torch.testing.assert_close(weight, expected, atol=0, rtol=0)
+    torch.testing.assert_close(param, expected.bfloat16(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(("stage", "source"), [
+    ("pretrain", "--model-path"), ("finetune", "--checkpoint"),
+])
+def test_parse_args_resume(stage, source):
+    args = [stage, source, "model", "--train-file", "train.jsonl", "--output-dir", "out"]
+    assert training.parse_args([*args, "--resume"]).resume
+    explicit = ["--resume-from", "checkpoint-2"]
+    assert training.parse_args([*args, *explicit]).resume_from == Path("checkpoint-2")
+    with pytest.raises(SystemExit):
+        training.parse_args([*args, "--resume", *explicit])
 
 
 @pytest.mark.parametrize(("stage", "source"), [
