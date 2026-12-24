@@ -3,10 +3,12 @@
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from datetime import timedelta
 from itertools import islice
 import json
 import math
+import multiprocessing
 from operator import itemgetter
 import os
 from pathlib import Path
@@ -36,6 +38,8 @@ def parse_args(argv=None):
         sub.add_argument("--output-dir", type=Path, required=True)
         sub.add_argument("--min-length", type=int, default=2400 if pretrain else 7200)
         sub.add_argument("--max-length", type=int, default=20000)
+        sub.add_argument("--num-workers", type=int, default=min(32, os.cpu_count() or 1),
+                         help="数据索引分词进程数")
         sub.add_argument("--beacon-window", type=int, default=2048 if pretrain else None)
         sub.add_argument("--beacon-stride", type=int)
         sub.add_argument("--beacon-ratio", type=int, nargs="+",
@@ -59,7 +63,7 @@ def parse_args(argv=None):
     if args.epochs is None and args.steps is None:
         args.epochs = 1
     for name in ("epochs", "steps", "batch_size", "grad_accum", "lr", "grad_clip",
-                 "beacon_window", "beacon_stride", "save_total_limit"):
+                 "beacon_window", "beacon_stride", "save_total_limit", "num_workers"):
         value = getattr(args, name)
         if value is not None and (value <= 0 or not math.isfinite(value)):
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
@@ -79,8 +83,12 @@ def _records(path):
         chunk_size = 65536
         buf = stream.read(chunk_size)
         offset = 0
+        while buf.isspace():
+            offset += len(buf.encode())
+            buf = stream.read(chunk_size)
         if not buf.lstrip().startswith("["):
             stream.seek(0)
+            offset = 0
             for line in stream:
                 size = len(line.encode())
                 if line.strip():
@@ -132,12 +140,12 @@ def _records(path):
 
 def _encode(row, tokenizer, stage, min_length, max_length):
     if "text" in row:
-        ids = tokenizer.encode(row["text"], add_special_tokens=False)
+        ids = tokenizer.encode(
+            row["text"], add_special_tokens=False, truncation=True, max_length=max_length,
+        )
         if len(ids) < min_length:
             return None
-        if len(ids) >= max_length:
-            ids = ids[:max_length]
-        elif not ids or ids[-1] != tokenizer.eos_token_id:
+        if len(ids) < max_length and (not ids or ids[-1] != tokenizer.eos_token_id):
             ids.append(tokenizer.eos_token_id)
         return ids, ids
 
@@ -194,20 +202,86 @@ class TrainingExamples:
         return _encode(row, self.tokenizer, self.stage, self.min_length, self.max_length)
 
 
-def load_examples(train_files, tokenizer, stage, min_length, max_length, seed=42):
+_index_worker_args = None
+
+
+def _init_index_worker(tokenizer_path, stage, min_length, max_length):
+    global _index_worker_args
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_path, local_files_only=True, trust_remote_code=False,
+    )
+    _index_worker_args = (tokenizer, stage, min_length, max_length)
+
+
+def _index_chunk(items):
+    records = []
+    for offset, size, payload in items:
+        row = json.loads(payload) if isinstance(payload, bytes) else payload
+        example = _encode(row, *_index_worker_args)
+        if example is not None:
+            records.append((offset, size, len(example[0])))
+    return records
+
+
+def _jsonl_chunks(path, chunk_size=256):
+    with path.open("rb") as stream:
+        offset = 0
+        chunk = []
+        for raw_line in stream:
+            size = len(raw_line)
+            if not raw_line.isspace():
+                chunk.append((offset, size, raw_line))
+                if len(chunk) == chunk_size:
+                    yield chunk
+                    chunk = []
+            offset += size
+        if chunk:
+            yield chunk
+
+
+def _index_chunks(path):
+    with path.open("rb") as stream:
+        first = stream.read(1)
+        while first.isspace():
+            first = stream.read(1)
+    if first == b"[":
+        items = ((offset, size, row) for row, offset, size in _records(path))
+        while chunk := list(islice(items, 128)):
+            yield chunk
+    else:
+        yield from _jsonl_chunks(path)
+
+
+def load_examples(train_files, tokenizer, stage, min_length, max_length, seed=42, *,
+                  workers=1, tokenizer_path=None, parallel_min_bytes=1 << 20):
     rng = random.Random(seed)
     records = []
-    for spec in train_files:
-        match = re.fullmatch(r"(.+?)(?:\[(\d+)\])?", str(spec))
-        path = Path(match[1]).expanduser().resolve(strict=True)
-        selected = []
-        for row, offset, size in _records(path):
-            example = _encode(row, tokenizer, stage, min_length, max_length)
-            if example is not None:
-                selected.append((path, offset, size, len(example[0])))
-        if match[2] and int(match[2]) < len(selected):
-            selected = rng.sample(selected, int(match[2]))
-        records.extend(selected)
+    with ExitStack() as stack:
+        pool = None
+        for spec in train_files:
+            match = re.fullmatch(r"(.+?)(?:\[(\d+)\])?", str(spec))
+            path = Path(match[1]).expanduser().resolve(strict=True)
+            selected = []
+            if (workers > 1 and tokenizer_path is not None
+                    and path.stat().st_size >= parallel_min_bytes):
+                if pool is None:
+                    pool = stack.enter_context(multiprocessing.get_context("spawn").Pool(
+                        workers, initializer=_init_index_worker,
+                        initargs=(str(tokenizer_path), stage, min_length, max_length),
+                    ))
+                # 按输入顺序收集，保证固定 seed 下的 [N] 抽样与单进程一致。
+                chunks = _index_chunks(path)
+                for chunk in pool.imap(_index_chunk, chunks):
+                    selected.extend((path, *record) for record in chunk)
+            else:
+                for row, offset, size in _records(path):
+                    example = _encode(row, tokenizer, stage, min_length, max_length)
+                    if example is not None:
+                        selected.append((path, offset, size, len(example[0])))
+            if match[2] and int(match[2]) < len(selected):
+                selected = rng.sample(selected, int(match[2]))
+            records.extend(selected)
     return TrainingExamples(records, tokenizer, stage, min_length, max_length)
 
 
@@ -290,9 +364,21 @@ def _train(args, device, rank, world_size):
         beacon_ratio_mix="step-random",
     )
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-    examples = load_examples(
-        args.train_file, tokenizer, args.stage, args.min_length, args.max_length, args.seed,
-    )
+    if rank == 0:
+        index_started = perf_counter()
+        examples = load_examples(
+            args.train_file, tokenizer, args.stage, args.min_length, args.max_length, args.seed,
+            workers=args.num_workers, tokenizer_path=path,
+        )
+        print(f"indexed={len(examples)} | indexing_seconds={perf_counter() - index_started:.1f}",
+              flush=True)
+    if world_size > 1:
+        payload = [examples.records if rank == 0 else None]
+        dist.broadcast_object_list(payload, src=0)
+        if rank != 0:
+            examples = TrainingExamples(
+                payload[0], tokenizer, args.stage, args.min_length, args.max_length,
+            )
     groups = defaultdict(list)
     for i, (_, _, _, length) in enumerate(examples.records):
         # 上游训练时不在最后一窗插入 Beacon，单窗样本无法更新 Beacon 权重。
@@ -414,7 +500,11 @@ def main(argv=None):
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
         torch.cuda.set_device(device)
     if world_size > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        timeout = timedelta(minutes=30)
+        if device.type == "cuda":
+            dist.init_process_group("nccl", timeout=timeout, device_id=device)
+        else:
+            dist.init_process_group("gloo", timeout=timeout)
     try:
         with torch.autocast(device.type, enabled=False):
             _train(args, device, int(os.environ.get("RANK", "0")), world_size)

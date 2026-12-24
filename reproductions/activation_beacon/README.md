@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261223 21:23:00 Asia/Shanghai
+最后修订时间：20261224 10:05:00 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -53,7 +53,11 @@ out=artifacts/reproductions/activation_beacon/train
 
 默认窗长和步长均为 2048，微调沿用预训练窗口。仅训练 Beacon 时跳过单窗样本。每个全局微批按窗口数分组，即使每卡只有一条样本，各卡也处理相同的窗口数。
 
-两个脚本通过 `torchrun` 启动本机分布式数据并行（DDP）。默认双卡，每卡 `--batch-size 1`、`--grad-accum 4`，全局 batch 为 8。CUDA 使用 BF16、FlashAttention 2，CPU 训练用 FP32、eager。关闭全局 autocast，默认仅更新 `beacon_*` 参数并开启非重入梯度检查点。AdamW 使用 FP32 主权重，学习率线性衰减，默认 `--warmup-ratio 0 --grad-clip 1`。
+两个脚本通过 `torchrun` 启动本机分布式数据并行（DDP）。仅 rank 0 建立数据索引，再将索引广播给其他 rank。`--num-workers` 指定索引分词进程数，默认为 `min(32, os.cpu_count() or 1)`。进程数大于 1 时，rank 0 对至少 1 MiB 的文件用 `spawn` 启动子进程并行分词，按原顺序合并结果。固定 seed 时，`[N]` 抽样结果与单进程一致。
+
+默认双卡，每卡 `--batch-size 1 --grad-accum 4`，全局 batch 为 8。使用两张 80 GB GPU 时，可设 `--batch-size 4 --grad-accum 1` 或 `--batch-size 2 --grad-accum 2`，在保持全局 batch 为 8 的同时提高吞吐量。
+
+CUDA 使用 BF16、FlashAttention 2，CPU 训练用 FP32、eager。关闭全局 autocast，默认仅更新 `beacon_*` 参数并开启非重入梯度检查点。AdamW 使用 FP32 主权重，学习率线性衰减，默认 `--warmup-ratio 0 --grad-clip 1`。
 
 默认训练一轮，可改用 `--steps` 指定优化器更新次数。`--output-dir` 直接保存最终模型、tokenizer、`metrics.jsonl` 和 `training_summary.json`。`--save-steps N` 每 N 步另存 `checkpoint-<step>/`，`--save-total-limit` 默认 1，最终权重也计入保留上限。
 

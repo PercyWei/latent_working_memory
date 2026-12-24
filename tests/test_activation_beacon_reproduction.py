@@ -485,6 +485,26 @@ def test_qwen3_finetune_skips_overlong_conversation(qwen3_tokenizer):
     assert training._encode(row, qwen3_tokenizer, "finetune", 1, length - 1) is None
 
 
+def test_parallel_index_matches_sequential_sampling(tmp_path, qwen3_base, qwen3_tokenizer):
+    jsonl = tmp_path / "train.jsonl"
+    array = tmp_path / "train.json"
+    rows = [{"text": f"段落{i}" + "x" * (i % 19)} for i in range(300)]
+    jsonl.write_text("\r\n\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows),
+                     encoding="utf-8", newline="")
+    array.write_text(" \n" + json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+
+    files = [f"{jsonl}[31]", f"{array}[17]"]
+    args = (files, qwen3_tokenizer, "pretrain", 6, 16)
+    sequential = training.load_examples(*args, seed=23, workers=1)
+    parallel = training.load_examples(
+        *args, seed=23, workers=2, tokenizer_path=qwen3_base, parallel_min_bytes=0,
+    )
+    assert parallel.records == sequential.records
+    assert [r[0] for r in parallel.records] == [jsonl.resolve()] * 31 + [array.resolve()] * 17
+    for i, (_, _, _, length) in enumerate(parallel.records):
+        assert len(parallel[i][0]) == length
+
+
 def test_qwen3_finetune_mixed_data_cap_and_assistant_masks(tmp_path, qwen3_tokenizer):
     chat = tmp_path / "chat.jsonl"
     turns = [("user", "where?"), ("assistant", "Oslo"), ("user", "when?"), ("assistant", "May")]
@@ -565,6 +585,16 @@ def test_qwen3_pretrain_finetune_and_forked_generation(tmp_path, qwen3_base):
     for turn, answer in zip(order, answers, strict=True):
         expected = fresh_decode(network, adapter.prompt.encode(turn.sample.prompt), 4)
         assert answer["generated_token_ids"] == expected
+
+
+@pytest.mark.parametrize(("stage", "source"), [
+    ("pretrain", "--model-path"), ("finetune", "--checkpoint"),
+])
+def test_parse_args_num_workers(stage, source):
+    args = [stage, source, "model", "--train-file", "train.jsonl", "--output-dir", "out"]
+    assert training.parse_args(args).num_workers >= 1
+    with pytest.raises(SystemExit):
+        training.parse_args([*args, "--num-workers", "0"])
 
 
 def test_parse_args_default_beacon_ratios(tmp_path):
