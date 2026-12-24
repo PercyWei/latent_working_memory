@@ -2,7 +2,7 @@
 
 创建时间：20261222 16:57:37 Asia/Shanghai
 
-最后修订时间：20261222 20:12:10 Asia/Shanghai
+最后修订时间：20261224 17:51:18 Asia/Shanghai
 
 默认评估 [LongBench Pro test](https://huggingface.co/datasets/caskcsg/LongBench-Pro) 的英文 `8k` 和 `16k` 子集，共 250 题，其中 `Full` 140 题、`Partial` 110 题。前者要求整合全文，后者只需局部信息。项目采用**单次贪心生成**，每题默认最多生成 1,024 个 token。与[官方三次运行](https://github.com/caskcsg/longcontext/tree/49ee3192bd2f9176515444370348aa55db5348ce/LongBench-Pro)比较时，需同时注明子集、提示和运行次数。
 
@@ -31,8 +31,10 @@ hf download "$EMBEDDING_MODEL" --local-dir "$HOME/models/${EMBEDDING_MODEL##*/}"
 | `--batch-size-per-gpu`、`--max-new-tokens` | 每卡并行题数和每题生成上限，默认 `1`、`1024` |
 | `--output-root`、`--output-id` | 输出根目录与运行 ID，遵循[公共目录布局](../output.py) |
 | `--embedding-model-path`、`--embedding-batch-size` | 评分模型目录和编码批量，默认 `~/models/<评分模型名>`、`8` |
-| `--skip-scoring` | 仅生成，允许在没有嵌入模型的机器上运行 |
+| `--skip-scoring` | 仅生成，可在缺少评分模型的机器上运行 |
 | `--resume` | 核对原配置和数据，补齐缺失预测。已有完整预测时直接进入后续步骤 |
+
+[Dense-RAG](../../src/latent_working_memory/baselines/dense_rag/README.md) 的评估入口用 `--embedding-model-path` 和 `--embedding-batch-size` 配置检索，用 `--scoring-embedding-model-path` 和 `--scoring-embedding-batch-size` 配置 T4 评分。加 `--skip-scoring` 仍需本地检索模型。独立评分命令沿用上表的评分参数名。
 
 四个筛选参数均可用空格分隔多个值。配置中的 `subset_scope` 用 `project_subset` 表示项目默认子集，`full` 表示全选，其余组合为 `custom_subset`。
 

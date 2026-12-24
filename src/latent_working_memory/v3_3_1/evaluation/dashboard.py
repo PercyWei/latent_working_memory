@@ -1,4 +1,4 @@
-"""本地比较 v3.3.1 的 LM、QA 独立评估结果及同题 Full Context 基线。"""
+"""本地比较 v3.3.1 的 LM、QA 独立评估结果及同题 Vanilla 基线。"""
 
 import argparse
 from colorsys import hls_to_rgb
@@ -30,9 +30,9 @@ from latent_working_memory.v3_3_1.scoring import summarize_qa_groups
 
 
 DEFAULT_INPUT_ROOT = Path("artifacts/v3-3-1")
-FULL_CONTEXT_ROOT = Path("artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507")
-FULL_CONTEXT_COLORS = {32: "#aaaaaa", 50: "#555555", 128: "#555555"}
-FULL_CONTEXT_VARIANTS = {
+VANILLA_ROOT = Path("artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507")
+VANILLA_COLORS = {32: "#aaaaaa", 50: "#555555", 128: "#555555"}
+VANILLA_VARIANTS = {
     "official": ("musique_dev", "musique"),
     "ext": ("musique-dev-ext", "musique-dev-ext"),
 }
@@ -99,7 +99,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--input", type=Path, nargs="+", action="extend", default=[], metavar="DIRECTORY",
-        help=f"一个或多个产物目录，默认扫描 {DEFAULT_INPUT_ROOT} 和 {FULL_CONTEXT_ROOT}",
+        help=f"一个或多个产物目录，默认扫描 {DEFAULT_INPUT_ROOT} 和 {VANILLA_ROOT}",
     )
     args = parser.parse_args(argv)
     args.input = args.input or [DEFAULT_INPUT_ROOT]
@@ -113,7 +113,7 @@ def _resolve_input(path):
 
 def _scan_paths(input_paths):
     paths = list(dict.fromkeys(_resolve_input(path) for path in input_paths))
-    baseline = _resolve_input(FULL_CONTEXT_ROOT)
+    baseline = _resolve_input(VANILLA_ROOT)
     if _resolve_input(DEFAULT_INPUT_ROOT) in paths and baseline.is_dir() and baseline not in paths:
         paths.append(baseline)
     return paths
@@ -259,7 +259,7 @@ def discover_eval_entries(input_paths):
         if not isinstance(summary, dict):
             continue
         has_details = (directory / "details.jsonl").is_file()
-        if summary.get("method") == "full-context":
+        if summary.get("method") == "vanilla":
             settings = dict(summary.get("settings", {}))
             benchmark = summary.get("benchmark")
             variant = settings.get("input_variant")
@@ -273,8 +273,8 @@ def discover_eval_entries(input_paths):
                 output_id, source = "qasper_test", "qasper"
                 if settings.get("max_new_tokens") != 128:
                     continue
-            elif benchmark == "musique" and summary.get("split") == "dev" and variant in FULL_CONTEXT_VARIANTS:
-                output_id, source = FULL_CONTEXT_VARIANTS[variant]
+            elif benchmark == "musique" and summary.get("split") == "dev" and variant in VANILLA_VARIANTS:
+                output_id, source = VANILLA_VARIANTS[variant]
                 if settings.get("max_new_tokens") not in (32, 128):
                     continue
             else:
@@ -282,14 +282,14 @@ def discover_eval_entries(input_paths):
             budget = settings["max_new_tokens"]
             if (
                 settings.get("seed") != 42
-                or Path(settings["model"]["model_name_or_path"]).name != FULL_CONTEXT_ROOT.name
+                or Path(settings["model"]["model_name_or_path"]).name != VANILLA_ROOT.name
                 or summary.get("metrics", {}).get("metric") != ("f1" if benchmark == "locomo" else "answer_f1")
             ):
                 continue
             judge_summary, judge_stale = _load_judge_summary(directory, has_details, source)
             entries.append({
                 "directory": directory, "task": "qa", "output_id": output_id,
-                "run_name": f"Full Context · {budget}", "step": None, "stage": None,
+                "run_name": f"Vanilla · {budget}", "step": None, "stage": None,
                 "full_context_source": source,
                 "summary": {
                     "config": settings, "inputs": summary["data"], "benchmark": benchmark,
@@ -297,7 +297,7 @@ def discover_eval_entries(input_paths):
                 },
                 "has_details": has_details, "judge_summary": judge_summary, "judge_stale": judge_stale,
                 "has_judge_details": (directory / "judge_details.jsonl").is_file(),
-                "config_tag": FULL_CONTEXT_ROOT.name,
+                "config_tag": VANILLA_ROOT.name,
             })
             continue
         if (
@@ -464,7 +464,7 @@ def _document_scope(runs, output_id):
                 row["group"] = reference[identity][2]
                 matched[identity] = {**row, **judgments.get((source, identity), {})}
         if matched.keys() != reference.keys():
-            st.error("Full Context 缺少同题记录或参考答案不一致，请检查基线文件或取消勾选该基线。")
+            st.error("Vanilla 缺少同题记录或参考答案不一致，请检查基线文件或取消勾选该基线。")
             st.stop()
         groups = summarize_qa_groups(list(matched.values()), aggregate)
         entry["summary"].update(groups)
@@ -492,7 +492,7 @@ def _chart_legend(entries, run_indices):
         name = entry["run_name"]
         if entry["step"] is None:
             groups.setdefault("full_context", []).append(name)
-            colors[name] = FULL_CONTEXT_COLORS[entry["summary"]["config"]["max_new_tokens"]]
+            colors[name] = VANILLA_COLORS[entry["summary"]["config"]["max_new_tokens"]]
         else:
             groups.setdefault(entry["stage"], []).append(name)
             colors[name] = run_color(run_indices[name])
@@ -1000,7 +1000,7 @@ def _group_details(entries):
                 mismatches.append(key)
     if mismatches:
         st.warning(
-            f"已跳过 {len(mismatches)} 道与 Full Context 的问题或参考答案不一致的题目"
+            f"已跳过 {len(mismatches)} 道与 Vanilla 的问题或参考答案不一致的题目"
             f"（首个 ID 为 {mismatches[0][1]}）。"
         )
         for key in mismatches:

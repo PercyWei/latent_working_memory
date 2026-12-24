@@ -1,4 +1,4 @@
-"""用本地微型模型核对 Full Context 与 ICAE v2 的评估入口、模板和窗口预算。"""
+"""用本地微型模型核对 Vanilla 与 ICAE v2 的评估入口、模板和窗口预算。"""
 
 from importlib import import_module
 import json
@@ -19,7 +19,7 @@ from benchmarks.io import write_json
 from benchmarks.longbench_pro import evaluate as pro, worker
 from benchmarks.longbench_pro.data import DATASET_FILE
 from benchmarks.vendor.longbench_pro import PRIMARY_TASKS
-from latent_working_memory.full_context import locomo as full
+from latent_working_memory.baselines.vanilla import locomo as vanilla
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.icae.evaluation import locomo_adapter as icae
 from reproductions.icae.evaluation.model import ICAE, ICAELoCoMo, ModelArguments, TrainingArguments
@@ -28,7 +28,7 @@ from reproductions.icae.formatting import icae_input_format
 
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong", "longbench_pro")
-FULL = "latent_working_memory.full_context"
+VANILLA = "latent_working_memory.baselines.vanilla"
 ICAE_EVAL = "reproductions.icae.evaluation"
 QWEN = (
     "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' + m.content + eos_token + '\\n' }}"
@@ -72,22 +72,22 @@ def icae_args(path):
 
 
 @pytest.mark.parametrize("task", TASKS)
-def test_full_context_entrypoints(base, task, monkeypatch):
+def test_vanilla_entrypoints(base, task, monkeypatch):
     path, _, _ = base
-    entry = import_module(f"{FULL}.eval_{task}")
+    entry = import_module(f"{VANILLA}.eval_{task}")
     assert entry.run_evaluation is import_module(f"benchmarks.{task}.evaluate").run_evaluation
     run = Mock()
     monkeypatch.setattr(entry, "run_evaluation", run)
     entry.main(["--model-path", str(path)])
     run.assert_called_once()
     args, method, settings, factory = run.call_args.args
-    assert args.output_root == ROOT / "artifacts/baselines/full_context"
-    assert method == "full-context"
+    assert args.output_root == ROOT / "artifacts/baselines/vanilla"
+    assert method == "vanilla"
     assert run.call_args.kwargs == {
-        "output_name": "", "checkpoint_name": path.name, "summarize_method": full.summarize_metrics,
+        "output_name": "", "checkpoint_name": path.name, "summarize_method": vanilla.summarize_metrics,
     }
     if task in ("babilong", "longbench_pro"):
-        assert factory is full.load_adapter
+        assert factory is vanilla.load_adapter
         assert settings["prefill_chunk_size"] == 4096
         assert settings["model"]["backbone_dtype"] == "bfloat16"
         assert settings["model"]["attention_implementation"] == "flash_attention_2"
@@ -148,7 +148,7 @@ def load_icae_model(path, monkeypatch):
     ).eval()
 
 
-@pytest.mark.parametrize("baseline", [FULL, ICAE_EVAL])
+@pytest.mark.parametrize("baseline", [VANILLA, ICAE_EVAL])
 def test_longbench_pro_user_only_generation(base, baseline, tmp_path, monkeypatch):
     path, tokenizer, model = base
     write_json(tmp_path / DATASET_FILE, [{
@@ -159,10 +159,10 @@ def test_longbench_pro_user_only_generation(base, baseline, tmp_path, monkeypatc
     }])
     entry = import_module(f"{baseline}.eval_longbench_pro")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    if baseline == FULL:
+    if baseline == VANILLA:
         argv = ["--model-path", str(path)]
         monkeypatch.setattr(
-            full, "load_model", lambda *_: (tokenizer, model, model.generation_config),
+            vanilla, "load_model", lambda *_: (tokenizer, model, model.generation_config),
         )
 
         def load_cpu_adapter(settings):
@@ -172,7 +172,7 @@ def test_longbench_pro_user_only_generation(base, baseline, tmp_path, monkeypatc
             adapter.device = torch.device("cpu")
             return adapter
 
-        monkeypatch.setattr(full, "load_adapter", load_cpu_adapter)
+        monkeypatch.setattr(vanilla, "load_adapter", load_cpu_adapter)
     else:
         argv = icae_args(path)
         icae_model = load_icae_model(path, monkeypatch)
@@ -269,10 +269,10 @@ def test_baseline_summary_excludes_skipped_generations():
     generated = {
         "mean_generated_tokens": 3, "max_new_tokens_samples": 1, "max_new_tokens_rate": 0.5,
     }
-    assert full.summarize_metrics(rows, {}) == {
+    assert vanilla.summarize_metrics(rows, {}) == {
         **generated, "mean_prompt_tokens": 9, "mean_generation_seconds": 1.5,
     }
-    assert full.summarize_metrics([skipped], {}) == {}
+    assert vanilla.summarize_metrics([skipped], {}) == {}
     contexts = {"a": {"memory_tokens": 2, "context_tokens": 4},
                 "b": {"memory_tokens": 4, "context_tokens": 16},
                 "empty": {"context_tokens": 0, "memory_tokens": 0}}

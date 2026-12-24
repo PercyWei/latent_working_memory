@@ -1,4 +1,4 @@
-artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/qasper_test
+artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507/qasper_test
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr4_qasper_test
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr8_qasper_test
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr16_qasper_test

@@ -2,7 +2,7 @@
 
 创建时间：20261027 16:34:06 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261124 16:08:32 Asia/Shanghai
+最后修订时间：20261224 17:50:18 Asia/Shanghai
 
 计算协议与数据格式见[方法说明](../README.md)，命令行参数集中见[第 5 节](#5-调整参数)。以下命令使用项目根目录 `.venv`；正式实验先检查[配置](../../../../configs/v4-1/default.json)中的基座与数据路径。
 
@@ -175,8 +175,10 @@ bash src/latent_working_memory/v4_1/scripts/dashboard.sh \
     artifacts/v4-1/m256-d512_p1024-r256_inner-s3-oomc_outer-am_20261104-1632 \
   --dashboard-eval-id standard_20261030 standard_20261104 \
   --dashboard-baselines \
-    full-context artifacts/baselines/full-context/qwen3-4b-inst-2507_20261019/eval
+    vanilla artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507
 ```
+
+示例展示 Vanilla 目录的传入方式。当前 Vanilla 使用 QA system 消息，v4.1 的评估协议未设置该消息，看板会提示协议不一致并跳过这组对照。
 
 - **结果浏览**：
 
@@ -193,7 +195,7 @@ bash src/latent_working_memory/v4_1/scripts/dashboard.sh \
 
 - **基线接入**：
 
-  - **添加方式**：通过 `--dashboard-baselines <标签> <结果目录> ...` 添加多组基线，标签须唯一。支持 `eval/<benchmark>/summary.json` 布局的 `eval/` 目录，或含 `summary.json` 的单任务／单 checkpoint 目录；页面可勾选基线，不保存绑定。
+  - **添加方式**：通过 `--dashboard-baselines <标签> <结果目录> ...` 添加多组基线，标签须唯一。支持 `<模型名>/<benchmark>/summary.json` 布局的模型目录，或含 `summary.json` 的单任务／单 checkpoint 目录；页面可勾选基线，不保存绑定。
   - **异常提示**：缺少当前 benchmark 汇总时跳过该基线；路径、格式或比较设置不一致时在页面提示，不影响已有结果。
 
 - **比较规则**：
@@ -272,7 +274,7 @@ bash src/latent_working_memory/v4_1/scripts/dashboard.sh \
 | **看板** |
 | `--dashboard-run-dir` | 必填，一个或多个运行根目录；仅需保留各自的 `eval/` 目录结构 |
 | `--dashboard-eval-id` | 可选，一个值供所有运行共用，或按运行顺序传入等量的值；省略时各运行默认列表首项，页面可独立切换 |
-| `--dashboard-baselines` | 可选，按“标签 结果目录”成对传入；支持 benchmark 的 `eval/` 或直接含 `summary.json` 的目录 |
+| `--dashboard-baselines` | 可选，按“标签 结果目录”成对传入；支持模型目录或直接含 `summary.json` 的目录 |
 
 - **验证与保存**：除了 `--save-every` 和 `--dev-every` 所指定的 step，epoch 末和最终步也保存 checkpoint 及进行 dev 验证。
 

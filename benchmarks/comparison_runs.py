@@ -23,11 +23,27 @@ def checkpoint_stage_order(summary):
 def run_identity(summary):
     """只读取各方法当前写入的配置，不从目录或运行标签推断参数。"""
     method = summary["method"]
-    settings = summary if method == "full-context" and summary["benchmark"] == "ruler" else summary["settings"]
-    if method == "full-context":
-        checkpoint = settings["model"]["model_name_or_path"]
-        values, setting = (), ""
-    elif method == "icae":
+    settings = summary if method == "vanilla" and summary["benchmark"] == "ruler" else summary["settings"]
+    if method in ("vanilla", "bm25-rag", "dense-rag"):
+        model = settings["model"]
+        paths = [model["model_name_or_path"]]
+        if "lora_path" in model:
+            paths.append(model["lora_path"])
+        checkpoint = "+".join(paths)
+        name = "+".join(Path(path).name for path in paths)
+        if method == "vanilla":
+            return checkpoint, name, (), ""
+        retrieval = settings["retrieval"]
+        if retrieval["top_k"] is not None:
+            values = (0, retrieval["top_k"])
+        else:
+            values = (1, retrieval["budget_ratio"], retrieval["max_chunks"] or 0)
+        values += (retrieval["max_chunk_tokens"], retrieval["min_chunk_tokens"] or 0)
+        if method == "dense-rag":
+            values += (retrieval["embedding_model_path"], retrieval["embedding_max_length"],
+                       retrieval["query_instruction"])
+        return checkpoint, name, values, retrieval["budget_tag"]
+    if method == "icae":
         checkpoint = settings["checkpoint"]
         values = (settings["fixed_mem_size"], settings["mean_compression_rate"])
         setting = f"mem{values[0]}_cr{values[1]}"

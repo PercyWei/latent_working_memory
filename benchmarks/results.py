@@ -94,7 +94,7 @@ def _ruler_scope(summary, lengths):
 
 
 def _benchmark_view(summary, benchmark):
-    if summary.get("method") == "full-context" and summary["benchmark"] == "locomo":
+    if summary.get("method") == "vanilla" and summary["benchmark"] == "locomo":
         # 公共调度的配置位于 settings；综合看板使用统一的模型与质量比较视图。
         summary = {
             **summary,

@@ -261,13 +261,13 @@ def test_judge_macro_accuracy_and_resume(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("method", [
-    "full_context", "icae", "autocompressors", "sdcc", "lclm",
+    "vanilla", "icae", "autocompressors", "sdcc", "lclm",
     "latentpress", "gmsa", "cocom", "pisco",
 ])
 def test_method_entry_points(method, tmp_path, monkeypatch, capsys):
-    full = method == "full_context"
-    base = "latent_working_memory.full_context" if full else f"reproductions.{method}.evaluation"
-    folder = ROOT / (f"src/latent_working_memory/{method}" if full else f"reproductions/{method}")
+    vanilla = method == "vanilla"
+    base = "latent_working_memory.baselines.vanilla" if vanilla else f"reproductions.{method}.evaluation"
+    folder = ROOT / (f"src/latent_working_memory/baselines/{method}" if vanilla else f"reproductions/{method}")
     script = folder / "scripts/eval_longbench_qa.sh"
     module = f"{base}.eval_longbench_qa"
     assert script.is_file() and os.access(script, os.X_OK) and module in script.read_text()
@@ -287,7 +287,7 @@ def test_method_entry_points(method, tmp_path, monkeypatch, capsys):
     assert stopped.value.code == 0
     help_text = capsys.readouterr().out
     assert all(opt in help_text for opt in ("--subsets", "--max-new-tokens", *SUBSETS))
-    if method not in ("full_context", "icae", "autocompressors"):
+    if method not in ("vanilla", "icae", "autocompressors"):
         return
     model = tmp_path / "model"
     model.mkdir()
@@ -303,7 +303,7 @@ def test_method_entry_points(method, tmp_path, monkeypatch, capsys):
             "--output-root", str(tmp_path), "--output-id", "tiny", "--no-llm-as-judge"]
     if method != "autocompressors":
         args.extend(["--model-path", str(model)])
-    if not full:
+    if not vanilla:
         args.extend(["--checkpoint", str(model)])
     if method == "icae":
         args.extend(["--stage", "finetuned"])
@@ -316,7 +316,7 @@ def test_method_entry_points(method, tmp_path, monkeypatch, capsys):
     settings = plan["settings"]
     if method == "icae":
         assert settings["input_format"]["reader_prefix_ids"] == [1]
-    elif full:
+    elif vanilla:
         assert plan["adapter"]["module"] == module and settings["prefill_chunk_size"] == 4096
     else:
         assert settings["fit_segments"]

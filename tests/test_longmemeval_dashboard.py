@@ -21,7 +21,7 @@ from latent_working_memory.dashboard_charts import GROUPED_BAR_CONFIG, LEGEND_TI
 S, ORACLE = "longmemeval_s_cleaned", "longmemeval_oracle"
 SDCC = "sdcc-Qwen3-4B-Instruct-2507-compression-ratio-4-training-step-123456789"
 FULL = "Qwen3-4B-Instruct-2507"
-LABELS = ["sdcc · scale0", "sdcc · scale1", f"full-context · {FULL}"]
+LABELS = ["sdcc · scale0", "sdcc · scale1", f"vanilla · {FULL}"]
 METRICS = [
     "总体准确率", "单会话·用户", "单会话·偏好", "单会话·助手", "跨会话", "时间推理", "知识更新", "不可回答",
 ]
@@ -34,7 +34,7 @@ def paths(tmp_path):
         for alias, method, settings in (
             ("1", "sdcc", {"checkpoint": SDCC, "compress_ratio_scale": 1}),
             ("0", "sdcc", {"checkpoint": SDCC, "compress_ratio_scale": 0}),
-            ("full", "full-context", {"model": {"model_name_or_path": FULL}}),
+            ("full", "vanilla", {"model": {"model_name_or_path": FULL}}),
         ):
             directory = tmp_path / f"{prefix}-{alias}"
             directory.mkdir()

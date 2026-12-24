@@ -411,10 +411,10 @@ def _render_task(directory, task, baseline_results):
     st.subheader("质量指标")
     st.dataframe(_summary_rows(summaries, baselines), hide_index=True)
     if task == "locomo" and "system_prompt" in summaries[0]["protocol"] and any(
-        result.get("method") == "full-context" for result in baselines.values()
+        result.get("method") == "vanilla" for result in baselines.values()
     ):
-        st.caption("Full-context 基线和 v3.1.1 使用相同的 QA system 消息。基线一次编码完整题面，"
-                   "v3.1.1 分别编码对话与问题，同一段对话的各题共享压缩记忆。")
+        st.caption("Vanilla 基线和 v3.1.1 使用相同的 QA system 消息。对于同一段对话，"
+                   "Vanilla 共享完整前缀的 KV 缓存，v3.1.1 共享压缩记忆。")
     if task == "ruler" and baselines:
         st.caption("基线 Overall 按对应 checkpoint 的长度范围计算。")
     ruler_length = None

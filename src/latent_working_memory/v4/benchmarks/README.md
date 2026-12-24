@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261124 16:08:32 Asia/Shanghai
+最后修订时间：20261224 17:50:18 Asia/Shanghai
 
 数据下载、RULER 样本生成与公共评分协议见[公共 benchmark 指南](../../../../benchmarks/README.md)。本页说明 v4 的 checkpoint 评估与结果看板；每题独立初始化记忆，按 checkpoint 的窗口和写入设置流式读取。
 
@@ -38,7 +38,7 @@ bash src/latent_working_memory/v4/scripts/run.sh \
 - 复用项目的 checkpoint 加载、流式生成和资源记录，评分复用公共 benchmark 模块中的固定官方实现；不计算答案 NLL。
 
 
-## 2. 看板与 full-context 基线
+## 2. 看板与 Vanilla 基线
 
 启动 Streamlit + ECharts 看板，必须用 `--run-dir` 指定单次 run；页面内选择方法、eval-id 和 checkpoint，仅加载当前打开的评估任务，无需重跑评估：
 
@@ -47,17 +47,18 @@ bash src/latent_working_memory/v4/scripts/dashboard.sh \
   --run-dir artifacts/v4/<run-id>
 ```
 
-先按 [full-context 运行说明](../../full_context/README.md) 独立计算基线，再按“标签＋基线运行的 `eval/` 目录”成对传给看板：
+按 [Vanilla 运行说明](../../baselines/vanilla/README.md) 独立计算基线后，可按“标签＋模型目录”成对传给看板。
 
 ```bash
 bash src/latent_working_memory/v4/scripts/dashboard.sh \
   --run-dir artifacts/v4/<run-id> \
   --baseline-results \
-    full-context artifacts/baselines/full-context/qwen3-4b_full-context/eval \
-    reference artifacts/baselines/full-context/reference/eval
+    vanilla artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507
 ```
 
-- `--baseline-results` 是看板应用参数，不参与评估计算。标签用于图例且不可重复；可传入 `eval/<benchmark>/summary.json` 布局的 `eval/`，或直接含 `summary.json` 的单任务／单 checkpoint 目录，支持公共 benchmark、v4 与 v4.1 结果。
+示例展示 Vanilla 目录的传入方式。当前 Vanilla 使用 QA system 消息，v4 的评估协议未设置该消息，看板会提示协议不一致并跳过这组对照。
+
+- `--baseline-results` 是看板应用参数，不参与评估计算。标签用于图例且不可重复；可传入 `<模型名>/<benchmark>/summary.json` 布局的模型目录，或直接含 `summary.json` 的单任务／单 checkpoint 目录，支持公共 benchmark、v4 与 v4.1 结果。
 - 页面可勾选本次传入的基线；不保存绑定，不传时只展示当前方法。基线缺少当前 benchmark 的 `summary.json` 时跳过；路径、格式或比较协议错误在页面提示，已保存结果不受影响。
 - 质量对照核对基座模型标识、实际输入与参考答案、输入／解码／生成预算及评分口径；基座按路径末级名称识别，模型父目录、算法、窗口、精度、attention 实现、设备和批量不参与硬性判等。数据按比较指纹核对，旧结果沿用可核实的原指纹。
 - RULER 单 checkpoint 展示各长度 Mean 的总览折线，以及可切换长度的 13 项任务分组柱图；任务横轴使用缩写，悬停显示完整名称，只显示实际完成的长度。LoCoMo 按 QA 类别展示分组柱。

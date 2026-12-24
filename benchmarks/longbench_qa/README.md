@@ -2,7 +2,7 @@
 
 创建时间：20261221 20:31:27 Asia/Shanghai
 
-最后修订时间：20261222 20:12:10 Asia/Shanghai
+最后修订时间：20261224 17:50:51 Asia/Shanghai
 
 本目录评估 [LongBench](https://huggingface.co/datasets/THUDM/LongBench) 的六个英文问答子集，共 1,150 道 test 题。所有子集使用同一套 Answer F1 评分规则。LongBench 中的 QASPER 和 MuSiQue 独立于项目中的 [QASPER v0.3 test](../qasper/README.md) 和 [MuSiQue-Ans v1.0 dev](../musique/README.md)。
 
@@ -18,7 +18,7 @@
 | `musique` | MuSiQue | 多文档问答 | 200 | 32 |
 
 - **输入**沿用原始 `context`，在正文后追加各子集的简答要求和 `input` 问题。QASPER 要求文章无法回答时输出 `unanswerable`，是非题可回答 `yes`、`no` 或 `unanswerable`。人工参考答案只用于评分。[提示模板](data.py) · [上游提示](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2prompt.json)
-- **生成**按相同正文分配 GPU，每份正文只预填或编码一次，每题从对应状态独立贪心作答。各子集使用表中的[官方生成预算](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2maxlen.json)。
+- **生成**按相同正文分配 GPU，每份正文只预填、编码或建索引一次，各题从共享状态独立贪心作答。各子集使用表中的[官方生成预算](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2maxlen.json)。
 - **题序**按表中顺序读取选定子集，保留各文件内的题序。题号 `question_id` 为 `<子集>:<_id>`，其中 `source_id` 保留原始 `_id`。原始 `length` 是数据集给出的长度。`document_id` 由子集名和原始正文的稳定摘要组成，同一子集内完全相同的正文共用编号。`context_chars` 取 `len(context)`，包含首尾空白。两者均从原始数据派生，不影响数据指纹。实际 token 数、窗口策略和成本由适配器决定，见[公共约定](../README.md#问答适配器与覆盖率)。
 
 ## 数据准备
@@ -40,10 +40,10 @@ bash benchmarks/scripts/download_benchmarks.sh --benchmark longbench_qa
 
 ## 公共接口
 
-[Full-context](../../src/latent_working_memory/full_context/README.md) 和[八种压缩方法](../../reproductions/README.md#longbench-qa)均提供 `scripts/eval_longbench_qa.sh`。将 `MODEL_PATH` 设为本地模型目录后，可用 Full-context 评估两个子集，只计算 Answer F1。
+[Vanilla](../../src/latent_working_memory/baselines/vanilla/README.md)、[BM25-RAG](../../src/latent_working_memory/baselines/bm25_rag/README.md)、[Dense-RAG](../../src/latent_working_memory/baselines/dense_rag/README.md) 和[八种压缩方法](../../reproductions/README.md#longbench-qa)均提供 `scripts/eval_longbench_qa.sh`。将 `MODEL_PATH` 设为本地模型目录后，可用 Vanilla 评估两个子集，只计算 Answer F1。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eval_longbench_qa.sh \
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/baselines/vanilla/scripts/eval_longbench_qa.sh \
   --model-path "$MODEL_PATH" \
   --subsets qasper hotpotqa --output-id longbench_qa_qasper-hotpotqa \
   --no-llm-as-judge
@@ -69,7 +69,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/full_context/scripts/eva
 
 ## 产物与指标
 
-九种方法都使用 [checkpoint 布局](../output.py)，写入 `<output-root>/eval/<模型或 checkpoint 名>/<output-id>/`。Full-context 的默认 ID 为 `longbench_qa`，压缩方法的默认 ID 为 `<评估设置>_longbench_qa`。
+上述方法使用 [checkpoint 布局](../output.py)，写入 `<output-root>/eval/<模型或 checkpoint 名>/<output-id>/`。Vanilla 的默认 ID 为 `longbench_qa`，两种 RAG 基线为 `<预算标记>_longbench_qa`（默认 `k8_longbench_qa`），压缩方法为 `<评估设置>_longbench_qa`。
 
 | 文件 | 内容 |
 |---|---|

@@ -11,7 +11,8 @@ from transformers import DynamicCache
 
 from benchmarks.documents import PreparedConversation, document_id, skipped_answer
 from benchmarks.locomo.reader import _slice_cache
-from latent_working_memory.full_context.locomo import _encode_document, generation_metrics
+from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder
 from ..source.ssa.attn_candidate import reset_attention_caches
 from ..source.ssa.gist_utils import Global_data

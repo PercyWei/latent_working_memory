@@ -17,7 +17,7 @@ from benchmarks.musique.data import (
 )
 from benchmarks.musique.evaluate import add_evaluation_arguments, summarize_scores
 from benchmarks.musique.extend import main as extend
-from latent_working_memory.full_context.musique import _encode_document
+from latent_working_memory.baselines.vanilla.musique import _encode_document
 from latent_working_memory.prompts import QAInputBuilder, qa_input_format
 from latent_working_memory.v3_3_1 import ExperimentConfig
 from latent_working_memory.v3_3_1.evaluation.qa import _prepare_musique
@@ -225,7 +225,7 @@ def test_ext_judgment_reuse_excludes_skips(tmp_path, monkeypatch):
     ]
     write_jsonl(tmp_path / "details.jsonl", rows)
     write_json(tmp_path / "summary.json", {
-        "method": "full-context", "benchmark": "musique", "settings": {"input_variant": "ext"},
+        "method": "vanilla", "benchmark": "musique", "settings": {"input_variant": "ext"},
         "data": {"fingerprint": "fixture", "samples": 2}, "metrics": summarize_scores(rows),
     })
     calls = []

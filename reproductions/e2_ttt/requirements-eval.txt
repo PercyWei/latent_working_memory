@@ -9,6 +9,7 @@ triton==3.4.0
 flash-attn==2.8.3
 flash-linear-attention==0.4.1
 transformers==4.57.1
+peft==0.18.0
 einops==0.8.1
 numpy==2.3.3
 datasets==4.2.0

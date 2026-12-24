@@ -25,17 +25,17 @@ def validate_pair(candidate, c, fc, name):
     for key in ("data", "max_tokens", "max_new_tokens", "max_samples", "read_mode"):
         if candidate.summary["inputs"][key] != c.summary["inputs"][key]:
             raise ValueError(f"{name} and stage_c disagree on {key}")
-    if fc.summary.get("method") != "full-context":
-        raise ValueError("--full-context must point to a Full Context evaluation")
+    if fc.summary.get("method") != "vanilla":
+        raise ValueError("--full-context must point to a Vanilla evaluation")
     settings = fc.summary["settings"]
     generation = fc.summary["protocol"] if candidate.summary["benchmark"] == "locomo" else settings
     if (generation["max_new_tokens"] != candidate.summary["inputs"]["max_new_tokens"]
             or settings["seed"] != cfg["seed"]
             or Path(settings["model"]["model_name_or_path"]).name != Path(cfg["model_name_or_path"]).name):
-        raise ValueError("Full Context must use the same generation budget, seed and base model")
+        raise ValueError("Vanilla must use the same generation budget, seed and base model")
     keys = {_question_key(row) for row in candidate.details}
     if not keys or len(keys) != len(candidate.details) or len(fc.details) != len(keys) or keys != set(map(_question_key, fc.details)):
-        raise ValueError("Full Context question set or references differ")
+        raise ValueError("Vanilla question set or references differ")
     for left, right in zip(candidate.details, c.details, strict=True):
         if _question_key(left) != _question_key(right) or any(
             left.get(k) != right.get(k) for k in ("group", "document_id", "num_chunks", "evidence_sets", "zero_expand_ecr")

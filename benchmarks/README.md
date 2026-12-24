@@ -2,7 +2,7 @@
 
 创建时间：20261014 11:04:16 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261222 20:58:26 Asia/Shanghai
+最后修订时间：20261224 17:51:18 Asia/Shanghai
 
 本文介绍 RULER、LoCoMo、LongMemEval、QASPER、MuSiQue、LongBench-QA、BABILong 和 LongBench Pro 的数据格式、评估属性、规模与长度统计及准备方式。以下命令均从项目根目录执行。
 
@@ -234,13 +234,19 @@ bash benchmarks/scripts/generate_ruler.sh \
 
 ## 3. 评估入口
 
-RULER 与 LoCoMo 的评估用法见各方法文档：
+各方法的运行说明列出模型配置、评估命令与看板入口。
 
 | 方法 | 运行说明 |
 |---|---|
 | v4 | [Benchmark 评估与看板](../src/latent_working_memory/v4/benchmarks/README.md) |
 | v4.1 | [独立评估与结果看板](../src/latent_working_memory/v4_1/scripts/README.md#4-独立评估) |
-| Full-context 基线 | [基线运行说明](../src/latent_working_memory/full_context/README.md) |
+| Vanilla | [完整上下文评估，支持七项问答任务和 RULER](../src/latent_working_memory/baselines/vanilla/README.md) |
+| BM25-RAG | [按 BM25 得分检索，支持七项问答任务](../src/latent_working_memory/baselines/bm25_rag/README.md) |
+| Dense-RAG | [按向量相似度检索，支持七项问答任务](../src/latent_working_memory/baselines/dense_rag/README.md) |
+
+三种基线的入口为 `src/latent_working_memory/baselines/<method>/scripts/eval_<task>.sh`，其中 `<method>` 取 `vanilla`、`bm25_rag` 或 `dense_rag`。默认使用 `--model-path` 指定的基座，可用 `--lora-path` 在加载时合并本地 LoRA。结果写入 `artifacts/baselines/<method>/eval/<基座名>[+<LoRA名>]/<output-id>/`。
+
+两种 RAG 基线按篇建立索引，按题检索并按原文顺序拼接入选块。默认取前 8 块（`--top-k 8`），也可用 `--budget-ratio` 按原文 token 数的比例限制包含模板和问题的完整输入。首块放不下时记录 `budget_infeasible`。默认结果目录名以预算标记开头，例如 `k8_locomo`、`r20_m8_qasper_test`。
 
 ### 问答适配器与覆盖率
 
@@ -249,7 +255,7 @@ RULER 与 LoCoMo 的评估用法见各方法文档：
 - 正常作答时回调 `complete(question, {"prediction": text, ...})`，可先截断、压缩或检索。空字符串也算作答。
 - 跳过时回调 `complete(question, skipped_answer(reason, **extra))`。其中 `reason` 为非空字符串，结果包含 `prediction=null`、`status="skipped"` 和 `skip_reason`。整篇无法处理时，`prepare_contexts` 可返回 `state=None`，保留原题序，由 `answer_batch` 对每题回调一次。续评将跳过记录视为已完成。
 - `details.jsonl` 保留与评分字段不冲突的附加信息，例如 `stop_reason`、`prompt_tokens`、`generated_tokens`、`input_truncated` 和 `retained_tokens`。非空 `PreparedConversation.statistics` 写入每题的 `context`。输出达到生成预算和输入被截断分别由方法记录。
-- 每个 `run_evaluation` 均可传入 `summarize_method(rows, contexts)`。回调接收按题序排列的全部记录和按正文去重的统计字典，同一正文的统计须一致。LoCoMo 使用对话 ID，QASPER 使用论文 ID，MuSiQue 使用题号，LongBench-QA 使用含子集名的正文 ID，其他任务使用正文文本的稳定标识。回调返回的非空字典保存到 `summary.json` 的 `method_metrics`。
+- 每个 `run_evaluation` 均可传入 `summarize_method(rows, contexts)`。回调接收按题序排列的全部记录和按正文去重的统计字典，同一正文的统计须一致。续评重建索引时允许 `index_seconds` 不同，按文档汇总采用原题序中的首份实测值，逐题记录保留各自的实测值。LoCoMo 使用对话 ID，QASPER 使用论文 ID，MuSiQue 使用题号，LongBench-QA 使用含子集名的正文 ID，其他任务使用正文文本的稳定标识。回调返回的非空字典保存到 `summary.json` 的 `method_metrics`。
 
 `metrics.samples` 为总题数，`answered_samples`、`skipped_samples` 分别为已答和跳过的题数，`coverage` 为已答比例。含 `missing_predictions` 的任务将其记为跳过题数。跳过题的预测和得分为 `null`，不请求裁判。各项分数只统计已答题，整组跳过时分数为 `null`。比较方法时需同时查看覆盖率和得分。
 
@@ -261,29 +267,29 @@ LongMemEval 和 LongBench Pro 分开生成与评分。提交独立评分时请�
 
 ### 公共 LongMemEval 评估
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、LaCT、E²-TTT 和 In-Place TTT 均提供 `scripts/eval_longmemeval.sh`。[使用说明](longmemeval/README.md) · [裁判配置](longmemeval/README.md#问答评分)
+Vanilla、BM25-RAG、Dense-RAG、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM、PISCO、LaCT、E²-TTT 和 In-Place TTT 均提供 `scripts/eval_longmemeval.sh`。[使用说明](longmemeval/README.md) · [裁判配置](longmemeval/README.md#问答评分)
 
 ### 公共 QASPER 评估
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_qasper.sh` 评估 test。[公共协议与续评参数](qasper/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
+Vanilla、BM25-RAG、Dense-RAG、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_qasper.sh` 评估 test。[公共协议与续评参数](qasper/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
 
 ### 公共 MuSiQue 评估
 
 已有扩长段落池时，在项目根目录运行 `uv run --frozen -m benchmarks.musique.extend` 生成 `data/benchmarks/musique/musique_dev_ext.jsonl`。也可用 `--qa` 和 `--wikipedia` 从官方 dev 与 Wikipedia 一步构建。两种方式共用[段落集 QA 扩长逻辑](qa_extension/README.md)。[命令与证据读取](musique/README.md#生成扩长版)
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。默认输入为 `official`，可指定 `--input-variant ext` 读取固定扩长正文。默认生成预算为 32 个 token。[公共协议与续评参数](musique/README.md) · [Full-context](../src/latent_working_memory/full_context/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
+Vanilla、BM25-RAG、Dense-RAG、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均通过 `scripts/eval_musique.sh` 评估 MuSiQue-Ans dev。默认输入为 `official`，可指定 `--input-variant ext` 读取固定扩长正文。默认生成预算为 32 个 token。[公共协议与续评参数](musique/README.md) · [ICAE](../reproductions/icae/README.md) · [AutoCompressors](../reproductions/autocompressors/README.md) · [SDCC](../reproductions/sdcc/README.md) · [LCLM](../reproductions/lclm/README.md) · [LatentPress](../reproductions/latentpress/README.md#公共评估) · [GMSA](../reproductions/gmsa/README.md#公共评估) · [COCOM](../reproductions/cocom/README.md#公共评估) · [PISCO](../reproductions/pisco/README.md#公共评估)
 
 ### 公共 LongBench-QA 评估
 
-Full-context、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均提供 `scripts/eval_longbench_qa.sh`。默认评估六个英文问答子集，也可通过 `--subsets` 选择部分子集。用 `benchmarks/longbench_qa/scripts/dashboard.sh` 比较同一组子集的运行。[生成预算、评分与看板](longbench_qa/README.md)
+Vanilla、BM25-RAG、Dense-RAG、ICAE v2、AutoCompressors、SDCC、LCLM、LatentPress、GMSA、COCOM 和 PISCO 均提供 `scripts/eval_longbench_qa.sh`。默认评估六个英文问答子集，也可通过 `--subsets` 选择部分子集。用 `benchmarks/longbench_qa/scripts/dashboard.sh` 比较同一组子集的运行。[生成预算、评分与看板](longbench_qa/README.md)
 
 ### 公共 BABILong 评估
 
-[BABILong 公共接口](babilong/README.md) 通过 `--tasks` 和 `--lengths` 选择组合。相同正文共享预填状态，随后追加零样本任务指令、输出要求和问题。各卡逐题计算准确率，汇总按任务和长度分组。不同方法的逐题结果只在同任务、同长度内配对。
+[BABILong 公共接口](babilong/README.md) 通过 `--tasks` 和 `--lengths` 选择组合。相同正文共享预填状态或检索索引，各题追加零样本任务指令、输出要求和问题。各卡逐题计算准确率，汇总按任务和长度分组。不同方法的逐题结果只在同任务、同长度内配对。
 
 ### 公共 LongBench Pro 评估
 
-[LongBench Pro 公共接口](longbench_pro/README.md) 按语言、长度、上下文需求和一级任务筛选。每题使用 `question_nonthinking` 贪心生成一次，全部生成进程退出后启动评分。用 `--skip-scoring` 可先保存预测，稍后在另一台机器[独立评分](longbench_pro/README.md#独立评分)。有已作答的摘要题时，评分进程会加载嵌入模型。
+[LongBench Pro 公共接口](longbench_pro/README.md) 按语言、长度、上下文需求和一级任务筛选。每题使用 `question_nonthinking` 贪心生成一次，全部生成进程退出后启动评分。用 `--skip-scoring` 可先保存预测，稍后在另一台机器[独立评分](longbench_pro/README.md#独立评分)。有已作答的摘要题时，评分进程会加载嵌入模型。Dense-RAG 用 `--scoring-embedding-model-path` 和 `--scoring-embedding-batch-size` 单独指定评分模型与批量。
 
 ### Judge Accuracy
 

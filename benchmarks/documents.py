@@ -72,7 +72,11 @@ def add_method_metrics(summary, rows, context_ids, summarize_method):
     contexts = {}
     for row, cid in zip(rows, context_ids, strict=True):
         stats = row.get("context", {})
-        if contexts.setdefault(cid, stats) != stats:
+        previous = contexts.setdefault(cid, stats)
+        # 续评可能为剩余题目重建同一索引。按文档保留首份耗时，逐题保留实测值。
+        if "index_seconds" in previous and "index_seconds" in stats:
+            stats = {**stats, "index_seconds": previous["index_seconds"]}
+        if previous != stats:
             raise ValueError(f"inconsistent conversation statistics: {cid}")
     if summarize_method is not None:
         metrics = summarize_method(rows, contexts)

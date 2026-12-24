@@ -2,7 +2,7 @@
 
 创建时间：20261127 15:58:00 Asia/Shanghai
 
-最后修订时间：20261222 20:58:26 Asia/Shanghai
+最后修订时间：20261224 17:50:51 Asia/Shanghai
 
 MuSiQue 是需要关联多篇文档完成 2–4 跳推理的问答数据集。本目录维护 MuSiQue-Ans v1.0 的读取、答案生成调度、本地 Answer F1／EM 评分及结果展示。[原论文](https://aclanthology.org/2022.tacl-1.31/) · [官方仓库](https://github.com/StonyBrookNLP/musique)
 
@@ -81,7 +81,7 @@ uv run --frozen -m benchmarks.musique.extend \
 
 ## 产物与指标
 
-普通布局为 `<output-root>/eval/<output-id>/musique/dev/`，扩长版在其下追加 `ext/`。默认 ID 为 `<output_name>_<YYYYMMDD-HHMM>`，续评时指定原 ID。checkpoint 布局为 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 分别为 `<output_name>_musique_dev` 与 `<output_name>_musique_dev_ext`。[Full Context](../../src/latent_working_memory/full_context/README.md#4-musique-ans) 使用 `musique_dev` 与 `musique-dev-ext`。显式指定的 ID 用作完整目录名。[目录规则](../output.py)
+普通布局为 `<output-root>/eval/<output-id>/musique/dev/`，扩长版在其下追加 `ext/`。默认 ID 为 `<output_name>_<YYYYMMDD-HHMM>`，续评时指定原 ID。checkpoint 布局为 `<output-root>/eval/<checkpoint_name>/<output-id>/`，默认 ID 分别为 `<output_name>_musique_dev` 与 `<output_name>_musique_dev_ext`。[Vanilla](../../src/latent_working_memory/baselines/vanilla/README.md#4-musique-ans) 使用 `musique_dev` 与 `musique-dev-ext`。[BM25-RAG](../../src/latent_working_memory/baselines/bm25_rag/README.md) 和 [Dense-RAG](../../src/latent_working_memory/baselines/dense_rag/README.md) 在这两个 ID 前加预算标记，默认为 `k8_musique_dev` 与 `k8_musique-dev-ext`。显式指定的 ID 用作完整目录名。[目录规则](../output.py)
 
 | 文件 | 内容 |
 |---|---|

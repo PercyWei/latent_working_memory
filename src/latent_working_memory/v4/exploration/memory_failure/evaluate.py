@@ -24,6 +24,7 @@ from benchmarks.protocol import (
     encode_prompt,
     protocol,
 )
+from benchmarks.results import _benchmark_view
 from benchmarks.scoring import score_sample, summarize_scores
 from latent_working_memory.runtime import initialize_device
 from latent_working_memory.v4.checkpoint import read_checkpoint
@@ -135,13 +136,15 @@ def prepare_plan(args, checkpoint, config, tokenizer, backbone_config, samples):
 def import_records(directory, condition, plan, samples, encoded, tokenizer):
     """只接收公共评估器的完整 canonical 结果；导入后重算所选子集。"""
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    if condition == "full-context":
+        if summary["method"] != "vanilla":
+            raise ValueError(f"{directory} is not a Vanilla result")
+        summary = _benchmark_view(summary, "locomo")
+        summary["model_window"] = summary["settings"]["model_window"]
     expected = {**plan, "benchmark": "locomo"}
     if comparison_config(summary) != comparison_config(expected):
         raise ValueError(f"baseline/model/data/generation protocol differs: {directory}")
-    if condition == "full-context":
-        if summary["method"] != "full-context":
-            raise ValueError(f"{directory} is not a full-context result")
-    else:
+    if condition == "ttt":
         if summary["model"] != plan["model"] or summary["seed"] != plan["seed"]:
             raise ValueError(f"TTT model or seed differs: {directory}")
         if summary["checkpoint"] != {

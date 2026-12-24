@@ -9,10 +9,17 @@ import streamlit as st
 from benchmarks import ruler_dashboard as ruler
 from benchmarks.comparison_dashboard import show_judge_accuracy_chart, show_score_chart, show_score_panels
 from benchmarks.comparison_runs import assign_compact_labels, config_entries, prepare_runs
-from benchmarks.dashboard_data import file_signature
+from benchmarks.dashboard_data import (
+    file_signature, load_details, load_judge_results, sample_counts, show_judge_answer,
+    show_judge_statistics, show_skipped,
+)
 from benchmarks.dashboard_ui import (
     VIEWS,
+    percent_columns,
+    render_answer_cards,
     render_run_configs,
+    run_columns,
+    select_question,
     sidebar_checkbox_card,
     sidebar_grouped_selector,
     sidebar_overview_card,
@@ -32,7 +39,10 @@ TASK_LABELS = {
     **qasper.TASK_LABELS,
     **musique.TASK_LABELS,
     **longbench_qa.TASK_LABELS,
+    "babilong": "BABILong",
+    "longbench_pro": "LongBench Pro",
 }
+DOCUMENT_METRICS = {"babilong": "accuracy", "longbench_pro": "official_score"}
 
 
 @st.cache_data(show_spinner=False, max_entries=4)
@@ -59,6 +69,95 @@ def _discover_configs(method, task_labels, summaries):
     return configs
 
 
+def _load_document_runs(task, items):
+    """校验 BABILong 与 LongBench Pro 的 test 子集、评分器和逐题对齐关系。"""
+    fields = (("question", "target", "task", "length") if task == "babilong" else
+              ("question", "answers", "primary_task", "secondary_task", "token_length",
+               "contextual_requirement"))
+    runs = []
+    for label, directory in items:
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        metrics, data = summary["metrics"], summary["data"]
+        if (summary["benchmark"] != task or summary["split"] != "test"
+                or metrics["metric"] != DOCUMENT_METRICS[task]):
+            raise ValueError(f"{label} 需要 {TASK_LABELS[task]} test 的评分结果。")
+        identity = data["source_release"], data["fingerprint"], summary["scoring"]["source_commit"]
+        path = directory / "details.jsonl"
+        stat = path.stat()
+        rows = load_details(path, (stat.st_size, stat.st_mtime_ns))
+        records = {row["question_id"]: row for row in rows}
+        if not records or any(not qid for qid in records) or not (
+            len(records) == len(rows) == metrics["samples"] == data["samples"]
+        ):
+            raise ValueError(f"{label} 的逐题记录不完整或题号重复。")
+        if not runs:
+            expected, reference = identity, records
+        elif identity != expected or records.keys() != reference.keys() or any(
+            row[field] != reference[qid][field] for qid, row in records.items() for field in fields
+        ):
+            raise ValueError(f"{label} 的评估数据、参考答案或评分器与其他运行不一致。")
+        judge = load_judge_results(directory, task, records.keys()) if task == "babilong" else None
+        runs.append({"label": label, "directory": directory, "summary": summary,
+                     "records": records, "judge": judge})
+    return runs
+
+
+def _document_groups(metrics):
+    yield "总体", metrics
+    for group in metrics["groups"]:
+        label = (f"{group['task']} · {group['length']}" if metrics["metric"] == "accuracy"
+                 else group["contextual_requirement"])
+        yield label, group
+
+
+def _document_scores(metrics):
+    return {label: group["score"] for label, group in _document_groups(metrics)}
+
+
+def _show_document_statistics(task, runs):
+    rows = []
+    for run in runs:
+        for label, group in _document_groups(run["summary"]["metrics"]):
+            row = {**run_columns(run), "范围": label, **sample_counts(group), "得分": group["score"]}
+            if task == "longbench_pro":
+                row["pass@1"] = group["pass_at_1"]
+            rows.append(row)
+    st.dataframe(rows, hide_index=True, width="stretch",
+                 column_config=percent_columns(["覆盖率", "得分", "pass@1"]))
+    show_judge_statistics(runs)
+
+
+def _show_document_answers(task, runs):
+    records = runs[0]["records"]
+    with dashboard_section():
+        keyword = st.text_input("关键词筛选", placeholder="题号或问题关键词").strip().casefold()
+        ids = [qid for qid, row in records.items()
+               if keyword in qid.casefold() or keyword in row["question"].casefold()]
+        qid = select_question(records, ids, label="题号")
+    if qid is None:
+        return
+    row = records[qid]
+    if task == "babilong":
+        group = f"{row['task']} · {row['length']}"
+        reference, prediction = row["target"], "predicted_answer"
+    else:
+        group = f"{row['primary_task']} · {row['secondary_task']} · {row['token_length']}"
+        reference, prediction = "\n".join(row["answers"]), "prediction"
+    st.text(row["question"])
+    st.caption(f"{group} · 参考答案")
+    st.code(reference, language=None, wrap_lines=True)
+
+    def render_body(run):
+        answer = run["records"][qid]
+        if show_skipped(answer):
+            return
+        st.caption(f"得分 {answer['score']:.2%}")
+        st.code(answer[prediction], language=None, wrap_lines=True)
+        show_judge_answer(run["judge"], qid)
+
+    render_answer_cards(runs, render_body)
+
+
 @st.cache_data(show_spinner="正在加载评估结果…", max_entries=16)
 def _load_task(task, items, signature):
     """只读取并校验当前任务参与比较的运行，允许独立选择不同数据范围。"""
@@ -70,6 +169,8 @@ def _load_task(task, items, signature):
         return musique.load_runs(items)
     if task == "longbench_qa":
         return longbench_qa.load_runs(items)
+    if task in DOCUMENT_METRICS:
+        return _load_document_runs(task, items)
     if task == "ruler":
         return ruler.load_runs(items)
     return longmemeval.load_runs(items)
@@ -87,6 +188,8 @@ def show_comparison_chart(runs, colors):
         scores, metric = qasper.comparison_scores, "Answer F1"
     elif task == "longbench_qa":
         scores, metric = longbench_qa.comparison_scores, "Answer F1"
+    elif task in DOCUMENT_METRICS:
+        scores, metric = _document_scores, "准确率" if task == "babilong" else "官方得分"
     elif task == "ruler":
         scores, metric = ruler.comparison_scores, "准确率"
     else:
@@ -108,6 +211,8 @@ def _show_overview(task, runs, render_memory):
             musique.show_scores(runs)
         elif task == "longbench_qa":
             longbench_qa.show_scores(runs, show_chart=False)
+        elif task in DOCUMENT_METRICS:
+            _show_document_statistics(task, runs)
         elif task == "ruler":
             ruler.show_scores(runs)
         else:
@@ -126,6 +231,8 @@ def _show_answers(task, runs):
         musique.show_answers(runs)
     elif task == "longbench_qa":
         longbench_qa.show_answers(runs)
+    elif task in DOCUMENT_METRICS:
+        _show_document_answers(task, runs)
     elif task == "ruler":
         ruler.show_answers(runs)
     else:
@@ -134,9 +241,8 @@ def _show_answers(task, runs):
 
 def run_dashboard(method, title, render_memory=None, argv=None):
     """按任务选择运行，联动展示核心指标、统计表和逐题回答。"""
-    full_context = method == "full-context"
-    group_label = "模型" if full_context else "checkpoint"
-    task_labels = {**TASK_LABELS, "ruler": "RULER"} if full_context else TASK_LABELS
+    group_label = "模型" if method in ("vanilla", "bm25-rag", "dense-rag") else "checkpoint"
+    task_labels = {**TASK_LABELS, "ruler": "RULER"} if method == "vanilla" else TASK_LABELS
     parser = argparse.ArgumentParser(description=f"比较 {title} {group_label} 下的全部评估运行。")
     parser.add_argument("--output-dir", type=Path, nargs="+", action="extend", required=True,
                         metavar="DIRECTORY", help=f"一个或多个包含已评分结果的 {group_label} 目录")

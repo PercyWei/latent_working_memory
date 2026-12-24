@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261223 19:48:27 Asia/Shanghai
+最后修订时间：20261224 17:51:34 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -340,7 +340,7 @@ LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用�
 
 本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
-扫描默认根目录时，看板同时读取 `artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Full Context 基线](../../full_context/README.md)。MuSiQue 原版（`official`）与扩长版（`ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
+扫描默认根目录时，看板同时读取 `artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Vanilla 基线](../../baselines/vanilla/README.md)。MuSiQue 原版（`official`）与扩长版（`ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
 
 LoCoMo 和 QASPER 的全量范围展示零展开、自主展开和全文质量。切换到“有效证据”后，全部模式在同一批题上比较，并加入真值展开。请同步各运行的 `details.jsonl`，以及评分后的 `judge_summary.json` 和 `judge_details.jsonl`。看板按题号、题面和参考答案核对选中的运行，并用基线逐题分数重新汇总。样例区可查看每题可用的全部模式。
 
@@ -771,7 +771,7 @@ uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
 
 #### 生成计划
 
-`plan` 在 CPU 上读取配对两组和同预算 Full Context 的正式评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(待匹配组 / C - 1)` 计算。差距已在 0.5% 内时沿用原阈值。其他情况按每个可达停机点的实际 token 长度计算 ECR，扫描停机概率断点，取平均 ECR 最接近 C 的阈值。同一概率同时生效。无法满足容差时直接报错。
+`plan` 在 CPU 上读取配对两组和同预算 Vanilla 基线的正式评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(待匹配组 / C - 1)` 计算。差距已在 0.5% 内时沿用原阈值。其他情况按每个可达停机点的实际 token 长度计算 ECR，扫描停机概率断点，取平均 ECR 最接近 C 的阈值。同一概率同时生效。无法满足容差时直接报错。
 
 - 待匹配组 ECR 偏低时，降低阈值让模型提前停机。按原始行号和种子在 CPU 上重建分块，利用保存的展开前缀完成匹配。
 - 待匹配组 ECR 偏高时，提高阈值让模型继续展开。`plan` 将 `threshold`、`matched_ecr`、`changes` 留空。`replay` 先在 GPU 上复原原停机前缀，用同一 checkpoint 继续运行 M8 和 M9，不生成答案。到达下一轮要求阈值严格大于此前所有停机概率的最大值，扫描这些断点后回写计划。
@@ -784,7 +784,7 @@ root=artifacts/v3-3-1
 b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
 c=$root/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_40k-batched_20261220/eval/global_step_1000
 old=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_20261218/eval/global_step_1600
-fc=artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507
+fc=artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507
 out=$root/compare/continuous-gain_equal-ecr_b1600-c1000
 for ds in musique_dev musique-dev-ext locomo qasper_test; do
   reuse=("$old/$ds")
@@ -873,7 +873,7 @@ root=artifacts/v3-3-1
 b=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219/eval/global_step_1600
 c=$root/mean-pool_cr8-r64-bs64-s1000_stage-c-dense-hard_continuous-gain_40k-batched_20261220/eval/global_step_1000
 old=$root/mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_20261218/eval/global_step_1600
-fc=artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507
+fc=artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507
 matched=$root/compare/continuous-gain_equal-ecr_b1600-c1000
 out=$root/compare/continuous-gain_answer-ablation_b1600-c1000
 for ds in musique_dev musique-dev-ext locomo qasper_test; do

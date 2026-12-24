@@ -1,5 +1,5 @@
-artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/longmemeval_oracle
-artifacts/baselines/full_context/eval/Qwen3-4B-Instruct-2507/longmemeval_s_cleaned
+artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507/longmemeval_oracle
+artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507/longmemeval_s_cleaned
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr4_longmemeval_oracle
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr8_longmemeval_oracle
 artifacts/reproductions/icae/eval/mistral_7b_pretrained_icae/mem128_cr16_longmemeval_oracle

@@ -17,7 +17,7 @@ COLORS = {
 }
 
 DESCRIPTIONS = {
-    "full-context": "原生完整 KV；关闭新增记忆分支；与公共 full-context 基线相同的 greedy 解码",
+    "full-context": "使用原生完整 KV，关闭新增记忆分支，沿用公共 Vanilla 基线的贪心解码",
     "no-read": "从正文到生成全程关闭 Q/O 读取修正；保留正常局部更新及 KV 裁剪",
     "fixed-initial": "全程固定 checkpoint 学到的初始 slots；按原时序裁剪，首次边界后启用读取",
     "ttt": "checkpoint 原始配置；逐块局部 TTT、KV 裁剪与 Q/O 读取修正",

@@ -18,7 +18,7 @@ from benchmarks.data import BenchmarkSample, locomo_history, locomo_question_pro
 from benchmarks.protocol import encode_prompt
 from benchmarks.locomo.engine import evaluate_conversations, shard_conversations
 from benchmarks.locomo.records import read_progress
-from latent_working_memory.full_context.locomo import FullContextLoCoMo
+from latent_working_memory.baselines.vanilla.locomo import VanillaLoCoMo
 from latent_working_memory.prompts import qa_input_format, qa_messages
 from latent_working_memory.v3_1_1.config import ComputeConfig, ModelConfig, ModelStructureConfig, ModelLoraConfig
 from latent_working_memory.v3_1_1.evaluation.locomo_adapter import MemoryAdapter
@@ -64,10 +64,10 @@ def collect(adapter, samples, batch_size):
     return result
 
 
-def test_full_context_matches_independent_generation(setup):
+def test_vanilla_matches_independent_generation(setup):
     _, model, tokenizer, samples, device = setup
     generation = GenerationConfig(do_sample=False, eos_token_id=1, pad_token_id=0, use_cache=True)
-    adapter = FullContextLoCoMo(tokenizer, model, generation, 2048, device)
+    adapter = VanillaLoCoMo(tokenizer, model, generation, 2048, device)
     # 最后一题来自另一篇正文，预算和前缀长度也不同；第二批必须混合两篇正文。
     samples = [*samples, BenchmarkSample("c2/0", "t25 t26 " + samples[1].prompt, ("t3",), 3,
                                          {**samples[1].metadata, "conversation_id": "c2"})]
@@ -91,11 +91,11 @@ def test_full_context_matches_independent_generation(setup):
     assert all(torch.equal(old, layer.keys) for old, layer in zip(original, prepared.state[0].layers))
 
 
-def test_full_context_skips_before_prefill_and_handles_mixed_batches(setup):
+def test_vanilla_skips_before_prefill_and_handles_mixed_batches(setup):
     _, model, tokenizer, samples, device = setup
     short, _, long = samples
     window = len(encode_prompt(short, tokenizer, 2048, "locomo", True)) + short.max_new_tokens
-    adapter = FullContextLoCoMo(tokenizer, model, GenerationConfig(eos_token_id=1), window, device)
+    adapter = VanillaLoCoMo(tokenizer, model, GenerationConfig(eos_token_id=1), window, device)
     calls = []
     handle = model.base_model.register_forward_pre_hook(lambda *_: calls.append(1))
     results = {}

@@ -82,9 +82,9 @@ class ScoredRun:
             raise ValueError(f"{directory}: Judge predictions changed")
         details = [json.loads(line) for line in content.splitlines()]
         path = directory / "judge_details.jsonl"
-        if summary.get("method") == "full-context":
+        if summary.get("method") == "vanilla":
             if summary["data"]["fingerprint"] != judge["data_fingerprint"]:
-                raise ValueError(f"{directory}: Full Context data changed")
+                raise ValueError(f"{directory}: Vanilla data changed")
             source = benchmark
             if benchmark == "musique":
                 variant = summary["settings"]["input_variant"]
@@ -92,7 +92,7 @@ class ScoredRun:
             labels = list(read_qa_rows(path))
             by_id = {r["question_id"]: r for r in labels}
             if len(by_id) != len(labels) or len(labels) != len(details):
-                raise ValueError(f"{directory}: incomplete or duplicate Full Context judgments")
+                raise ValueError(f"{directory}: incomplete or duplicate Vanilla judgments")
             judgments = {}
             for i, row in enumerate(details):
                 if benchmark == "locomo":
@@ -122,14 +122,14 @@ class ScoredRun:
                 continue
             label = self.judgments[i]
             key = _question_key(row)
-            if self.summary.get("method") == "full-context":
+            if self.summary.get("method") == "vanilla":
                 yield key, row["prediction"], label["correct"], label["reason"]
             else:
                 for view in _question_views(self.judge, row):
                     yield key, row[f"{view}_prediction"], label[f"{view}_judge_correct"], label[f"{view}_judge_reason"]
 
     def metrics(self):
-        if self.summary.get("method") == "full-context":
+        if self.summary.get("method") == "vanilla":
             scores = self.summary["metrics"]
             return {
                 "judge_acc": self.judge["metrics"]["score"], "f1": scores["score"], "ecr": 1.0,

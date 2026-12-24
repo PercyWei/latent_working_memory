@@ -9,7 +9,7 @@ from transformers import AutoConfig, AutoTokenizer
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import read_prefixes
 from benchmarks.locomo.records import file_identity
-from latent_working_memory.full_context.locomo import generation_metrics
+from latent_working_memory.baselines.reader import generation_metrics
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.icae.formatting import icae_input_format
 from .model import (

@@ -4,7 +4,7 @@ import torch
 
 from benchmarks.causal import CachedCausalReader
 from benchmarks.documents import PreparedConversation, PreparedQuestion
-from latent_working_memory.full_context.generation import left_pad
+from latent_working_memory.baselines.reader import left_pad
 
 
 class CausalLoCoMo(CachedCausalReader):

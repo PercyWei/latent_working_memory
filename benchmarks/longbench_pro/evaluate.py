@@ -28,7 +28,8 @@ from .embedding import require_embedding_model_path, resolve_default_embedding_m
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
+def add_evaluation_arguments(parser, output_root, checkpoint_layout=False,
+                             scoring_embedding_prefix="embedding"):
     parser.allow_abbrev = False
     parser.add_argument("--languages", nargs="+", choices=LANGUAGES,
                         default=list(DEFAULT_LANGUAGES))
@@ -43,9 +44,10 @@ def add_evaluation_arguments(parser, output_root, checkpoint_layout=False):
     add_output_arguments(parser, output_root, checkpoint_layout)
     parser.add_argument("--batch-size-per-gpu", type=int, default=1, help="每卡并行回答题数")
     parser.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
-    parser.add_argument("--embedding-model-path", type=Path,
+    parser.add_argument(f"--{scoring_embedding_prefix}-model-path", dest="embedding_model_path", type=Path,
                         default=resolve_default_embedding_model_path())
-    parser.add_argument("--embedding-batch-size", type=int, default=8)
+    parser.add_argument(f"--{scoring_embedding_prefix}-batch-size", dest="embedding_batch_size",
+                        type=int, default=8)
     parser.add_argument("--skip-scoring", action="store_true", help="只生成回答，稍后独立评分")
     parser.add_argument("--resume", action="store_true", help="沿用原配置，补齐生成或评分")
 

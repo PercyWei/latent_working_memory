@@ -55,7 +55,9 @@ def test_executable_dashboard_scripts(directory, entry):
     "benchmarks/dashboard_data", "benchmarks/comparison_runs", "benchmarks/dashboard_ui",
     "benchmarks/comparison_dashboard", "benchmarks/checkpoint_dashboard",
     "benchmarks/locomo/dashboard", "benchmarks/ruler_dashboard",
-    "src/latent_working_memory/dashboard_sidebar", "src/latent_working_memory/full_context/dashboard",
+    "src/latent_working_memory/dashboard_sidebar",
+    *(f"src/latent_working_memory/baselines/{method}/dashboard"
+      for method in ("vanilla", "bm25_rag", "dense_rag")),
 ])
 def test_no_bare_expressions_for_streamlit_magic(module):
     tree = ast.parse((ROOT / f"{module}.py").read_text(encoding="utf-8"))
@@ -129,7 +131,7 @@ def _comparison(name, *paths):
 
 
 def _baseline(monkeypatch, name, *paths):
-    script = (ROOT / "src/latent_working_memory/full_context/dashboard.py" if name == "full-context"
+    script = (ROOT / "src/latent_working_memory/baselines/vanilla/dashboard.py" if name == "vanilla"
               else ROOT / f"reproductions/{name}/evaluation/dashboard.py")
     monkeypatch.setattr(sys, "argv", [str(script), "--output-dir", *map(str, paths)])
     return AppTest.from_file(str(script)).run()
@@ -203,7 +205,7 @@ def _chart(chart, delta=False):
 
 def test_locomo_judge_and_answer_comparison(tmp_path):
     sdcc = _locomo(tmp_path / "a", "sdcc", SDCC, judge=(True, False, False, True))
-    full = _locomo(tmp_path / "b", "full-context", FULL, scores=(1, 0.25, 0, 1),
+    full = _locomo(tmp_path / "b", "vanilla", FULL, scores=(1, 0.25, 0, 1),
                    judge=(False, False, True, True))
     app = _comparison("locomo", sdcc, full)
     _overview(app, 3)
@@ -212,7 +214,7 @@ def test_locomo_judge_and_answer_comparison(tmp_path):
     ]
     f1, judge = app.get("vega_lite_chart")
     palette, scores = _chart(f1)
-    assert palette["domain"] == ["sdcc · scale1", "full-context · Qwen"]
+    assert palette["domain"] == ["sdcc · scale1", "vanilla · Qwen"]
     assert len(set(palette["range"])) == 2
     assert any(row["得分"] == 0 for row in scores)
     judge_palette, verdicts = _chart(judge)
@@ -239,8 +241,8 @@ def test_locomo_judge_and_answer_comparison(tmp_path):
     assert app.text[0].value == "Which city 2?" and app.code[0].value == "city 2"
     cards = [box for box in _boxes(app.main) if len(box.code) == 2]
     assert [card.markdown[0].value for card in cards] == [f"**{label}**" for label in palette["domain"]]
-    assert [card.code[0].value for card in cards] == ["sdcc answer 2", "full-context answer 2"]
-    for card, verdict, method in zip(cards, (":red[错误]", ":green[正确]"), ("sdcc", "full-context"), strict=True):
+    assert [card.code[0].value for card in cards] == ["sdcc answer 2", "vanilla answer 2"]
+    for card, verdict, method in zip(cards, (":red[错误]", ":green[正确]"), ("sdcc", "vanilla"), strict=True):
         assert verdict in card.markdown[1].value and "tiny-judge" in card.markdown[1].value
         assert card.code[1].value == f"{method} verdict Q2"
 
@@ -248,7 +250,7 @@ def test_locomo_judge_and_answer_comparison(tmp_path):
     (sdcc / "judge_summary.json").unlink()
     partial = _comparison("locomo", sdcc, full)
     assert _chart(partial.get("vega_lite_chart")[1])[0] == {
-        "domain": ["full-context · Qwen"], "range": palette["range"][1:],
+        "domain": ["vanilla · Qwen"], "range": palette["range"][1:],
     }
     _answers(partial)
     _widget(partial.selectbox, "筛选").select("存在差异").run()
@@ -669,11 +671,11 @@ def test_multicheckpoint_shades_and_memory(tmp_path, monkeypatch, method):
     assert len(app.code) == 3
 
 
-def test_full_context_locomo_and_ruler(tmp_path, monkeypatch):
+def test_vanilla_locomo_and_ruler(tmp_path, monkeypatch):
     paths = [tmp_path / "model10", tmp_path / "model2"]
     for i, path in enumerate(paths):
         model = {"model_name_or_path": f"/models/{path.name}"}
-        _locomo(path / "locomo", "full-context", {"model": model})
+        _locomo(path / "locomo", "vanilla", {"model": model})
         rows = [
             {"id": f"{length}-{task}", "metadata": {"length": length, "task": task, "index": 0},
              "references": [f"target {task}"], "prediction": f"{path.name} {task}",
@@ -681,12 +683,12 @@ def test_full_context_locomo_and_ruler(tmp_path, monkeypatch):
             for length in (4096, 8192) for task in RULER_TASKS
         ]
         _write(path / "ruler", {
-            "benchmark": "ruler", "method": "full-context", "model": model,
+            "benchmark": "ruler", "method": "vanilla", "model": model,
             "data": {"samples": len(rows), "source_commit": "test"}, "samples": len(rows),
             "comparison_data": {"lengths": [4096, 8192]}, "metrics": summarize_scores("ruler", rows),
             "protocol": {"decoding": "greedy"}, "resources": {},
         }, rows)
-    app = _baseline(monkeypatch, "full-context", *paths)
+    app = _baseline(monkeypatch, "vanilla", *paths)
     _overview(app, 4)
     assert [box.label for box in app.sidebar.checkbox] == ["LoCoMo", "RULER", "model2", "model10"]
     assert [section.subheader[0].value for section in _boxes(app.main)] == ["LoCoMo", "RULER"]

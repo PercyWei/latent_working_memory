@@ -2,7 +2,7 @@
 
 创建时间：20261020 16:26:40 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261020 17:27:21 Asia/Shanghai（UTC+08:00）
+最后修订时间：20261224 17:50:05 Asia/Shanghai
 
 当前路径实现第一组实验：在同一 checkpoint、同一批问题和生成协议下，分辨上下文删除、记忆读取及局部 TTT 更新各自的影响。
 
@@ -58,7 +58,7 @@ CUDA_VISIBLE_DEVICES=0 uv run --frozen python \
 
 ### 复用已有完整评估
 
-已有完整 LoCoMo 结果时，用 `--full-context-results`、`--ttt-results` 分别指向包含 `summary.json` 与 `details.jsonl` 的结果目录。下面是此次诊断产物在服务器上的路径：
+已有完整 LoCoMo 结果时，导入目录须包含 `summary.json` 与 `details.jsonl`。本诊断不使用 system 消息，[Vanilla](../../../baselines/vanilla/README.md) 的 LoCoMo 结果使用 QA system 消息，协议不一致，不能通过 `--full-context-results` 导入。以下命令直接计算 `full-context`，仅复用同协议的 TTT 结果。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run --frozen python \
@@ -66,19 +66,18 @@ CUDA_VISIBLE_DEVICES=0 uv run --frozen python \
   --checkpoint artifacts/v4/am-query_20261019/train/conditioned-query-m32/checkpoints/global_step_444 \
   --benchmark-data data/benchmarks/locomo \
   --output-dir artifacts/v4/exploration/locomo-memory-failure_20261020/global_step_444 \
-  --full-context-results artifacts/baselines/full-context/qwen3-4b-inst-2507_20261019/eval/locomo \
   --ttt-results artifacts/v4/am-query_20261019/eval/conditioned-query-m32/am-query_20261019-eval/locomo/global_step_444
 ```
 
-导入要求公共评估器的完整结果，并核对基座配置、数据身份、prompt 长度、参考答案、生成预算、token 解码与评分；TTT 还核对完整模型配置、checkpoint 路径／step 及训练 run。导入后只提取固定名单，并重算子集统计，不复制全量 F1。导入的两个条件无需加载基座权重；另外两个条件仍须实际推理。
+导入要求公共评估器的完整结果，并核对基座配置、数据身份、prompt 长度、参考答案、生成预算、token 解码与评分；TTT 还核对完整模型配置、checkpoint 路径／step 及训练 run。导入后只提取固定名单，并重算子集统计，不复制全量 F1。导入已有结果的条件无需加载基座权重。
 
-上述两份原始结果已通过默认固定 200 题的导入校验，重算 F1 分别为完整上下文 42.9671%、正常 TTT 6.1394%。这是已有输出的子集统计，`no-read` 与 `fixed-initial` 尚待计算。
+20261020 的两份原始结果使用相同的无 system 消息协议，默认固定 200 题的子集 F1 分别为完整上下文 42.9671%、正常 TTT 6.1394%。
 
 复用来源与条件绑定到各自的 `eval.json`，恢复时保留原参数。已经以重新计算方式启动的条件不能改成导入；需要改变来源时使用新输出目录。
 
 ### 双卡分开补算
 
-先用上面的导入命令加 `--conditions full-context ttt` 完成两组已有结果导入，再在两个终端分别执行：
+先用上面的导入命令加 `--conditions full-context ttt` 完成这两组评估，再在两个终端分别执行：
 
 ```bash
 # 终端一：物理 GPU 0

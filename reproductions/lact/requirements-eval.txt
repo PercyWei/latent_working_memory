@@ -12,6 +12,7 @@ flash-attn==2.7.4.post1
 # remain required even when the checkpoint disables LaCT's fused TTT kernel.
 flash-linear-attention==0.4.1
 transformers==4.57.3
+peft==0.18.0
 einops==0.8.1
 numpy==1.26.4
 

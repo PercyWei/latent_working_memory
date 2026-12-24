@@ -34,7 +34,7 @@ def parse_args():
         nargs="*",
         default=[],
         metavar="LABEL_OR_PATH",
-        help="按“标签 full-context/<run-id>/eval/”成对传入，仅本次展示使用",
+        help="按“标签 结果目录”成对传入，可指定模型目录或直接含 summary.json 的任务目录",
     )
     args = parser.parse_args()
     args.run_dir = args.run_dir.expanduser().resolve()

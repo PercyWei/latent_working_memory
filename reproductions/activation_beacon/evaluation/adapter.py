@@ -7,7 +7,8 @@ import time
 import torch
 
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
-from latent_working_memory.full_context.locomo import _encode_document, generation_metrics
+from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT
 
 
