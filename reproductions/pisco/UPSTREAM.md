@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:41:36 Asia/Shanghai
 
-最后修订时间：20261221 16:41:36 Asia/Shanghai
+最后修订时间：20261224 16:14:49 Asia/Shanghai
 
 复现基于 [naver/pisco 的固定提交](https://github.com/naver/pisco/tree/e1250cc5512c6b5bea498eb496b9c26599888cc2)（`master`，`e1250cc5512c6b5bea498eb496b9c26599888cc2`）。[提交号](source/revision)与[原始源码](source/pisco/)保存在本目录。下文的 PISCO 均指该实现的单一 `<MEM>` 标记和两层连接器方案，始终采用 `query_dependent=False`。
 
@@ -23,6 +23,8 @@
 
 [上游微调设置](source/pisco/pisco/configs/finetune.yaml)沿用 collator 默认的前五篇文档。本地通过 `--topk-docs 5` 复现这一选择，省略时使用全部文档。逐篇按 `--compressor-max-length` 截断。训练直接使用指定 JSONL 中的样本，按需限制条数，无自动验证集切分。
 
+CUDA 训练用 HF 的 FlashAttention 2 varlen 接口分别打包压缩器和解码器输入，去掉右侧补齐，每行位置归零，以累积长度隔离注意力。稀疏 `lm_head` 通过 PEFT 的 `modules_to_save` 只投影下一位有监督目标的隐向量，屏蔽跨样本预测。两端主干的 MLP 和 RMSNorm 通过 `nn.Module.compile(dynamic=True)` 原地启用 `torch.compile`，保留权重键名。`--gradient-checkpointing` 在两端启用非重入式重计算。
+
 ## 本地 checkpoint
 
 | 路径 | 内容与约束 |
@@ -33,5 +35,7 @@
 | `decoder_adapter.safetensors` | 解码器所有可训练参数的原名和独立张量，包含 LoRA 和可训练的嵌入及输出头 |
 
 加载时从 `--model-path` 重建同一解码器、扩展词表和 PEFT 结构。检查两端隐藏维度及词表大小，逐项核对连接器和解码器可训练部分的键集、形状和 dtype。解码器基座单独保管。该格式用于阶段间初始化和评估，优化器与调度器从新阶段起点开始。上游 `.pt` 文件不属于这个格式。
+
+预训练按种子、rank、轮次和轮内批号确定每批随机采样，异步 DataLoader 的进程数不影响抽样。仅中间断点 `checkpoint-<step>/` 额外包含原子写入的 `trainer_state.pt`，记录训练配置、步数、批次进度、累计耗时、优化器、调度器和各 rank 的 Python、PyTorch CPU 与 CUDA 随机状态。`--resume` 或 `--resume-from` 校验同阶段配置后恢复这些状态，按批次索引跳过已用数据。`--save-total-limit` 只清理旧的中间断点。
 
 [离线模型测试](../../tests/test_pisco_reproduction.py)用不同维度、不同 tokenizer 的微型 Qwen3 对照上游 `PISCO.compress`，检查逐 token 损失、梯度、两阶段训练和权重读写。[诊断测试](../../tests/v3_3/test_pisco_exploration.py)覆盖会话边界、文本对照、干扰槽相位和六组实验。运行命令见[使用说明](README.md)。

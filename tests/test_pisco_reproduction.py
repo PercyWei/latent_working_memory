@@ -5,6 +5,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 
@@ -27,7 +28,7 @@ from benchmarks.data import LOCOMO_COMMIT
 from benchmarks.documents import QuestionInput
 from benchmarks.locomo.records import summarize
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
-from reproductions.pisco import training
+from reproductions.pisco import modeling, training
 from reproductions.pisco.evaluation import dashboard, model
 from reproductions.pisco.evaluation.locomo_adapter import summarize_metrics
 from reproductions.pisco.modeling import (
@@ -35,6 +36,7 @@ from reproductions.pisco.modeling import (
     save_pisco_checkpoint,
 )
 from test_latentpress_reproduction import tiny_decoder
+from test_reproduction_tracking import assert_training_run, mock_swanlab
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.remove(str(ROOT / "reproductions/pisco/source/pisco"))
@@ -232,6 +234,169 @@ def test_finetuning_keeps_all_slots_and_eos_with_limited_answer_budget(pisco):
         training.FineTuningCollator(pisco, 8, len(ids) + 1)([row])
 
 
+PRETRAIN_ROWS = [
+    {"text": "Ed lives in Oslo."}, {"text": "Bo likes tea."}, {"text": "Ann reads a red book."},
+]
+FINETUNE_ROWS = [
+    {"docs": ["Ed lives in", "Oslo."], "query": "Where?", "answer": "Oslo"},
+    {"docs": "Bo likes tea.", "query": "Who likes tea?", "answer": "Bo"},
+    {"docs": ["Ann reads", "a red book."], "query": "What color?", "answer": "red"},
+]
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "finetune"])
+def test_sparse_lm_head_matches_full_loss_and_gradients(pisco, stage):
+    if stage == "pretrain":
+        batch = training.PretrainingCollator(pisco, 8)(PRETRAIN_ROWS)
+    else:
+        batch = training.FineTuningCollator(pisco, 8)(FINETUNE_ROWS)
+    full = pisco(**batch, return_logits=True)
+    assert full.logits.shape == (*batch["labels"].shape, len(pisco.decoder_tokenizer))
+    full.loss.backward()
+    params = {k: p for k, p in pisco.named_parameters() if p.requires_grad}
+    expected = {k: p.grad.clone() for k, p in params.items()}
+    pisco.zero_grad(set_to_none=True)
+
+    shapes = []
+    head = pisco.decoder.get_output_embeddings()
+    with head.register_forward_pre_hook(lambda _, args: shapes.append(args[0].shape)):
+        sparse = pisco(**batch, return_logits=False)
+    supervised = (batch["labels"][:, 1:] != -100).sum().item()
+    assert shapes == [(supervised, pisco.decoder.config.hidden_size)]
+    assert sparse.logits is None
+    torch.testing.assert_close(sparse.loss, full.loss)
+    sparse.loss.backward()
+    torch.testing.assert_close({k: p.grad for k, p in params.items()}, expected)
+    for name in ("compressor.", "connector.", "lora_B", "embed_tokens.modules_to_save.default",
+                 "lm_head.modules_to_save.default"):
+        assert any(name in k and p.grad.any() for k, p in params.items())
+
+
+def test_varlen_positions_and_loss_ignore_cross_sample_labels():
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
+    keep, positions, cu, longest = modeling._pack_varlen(mask)
+    torch.testing.assert_close(keep, mask.bool())
+    torch.testing.assert_close(positions, torch.tensor([[0, 1, 0, 1, 2]]))
+    torch.testing.assert_close(cu, torch.tensor([0, 2, 5], dtype=torch.int32))
+    assert longest == 3
+    with pytest.raises(ValueError, match="packed sequence contains an empty row"):
+        modeling._pack_varlen(torch.tensor([[1], [0]]))
+
+    hidden = torch.randn(5, 4, requires_grad=True)
+    head = torch.nn.Linear(4, 8)
+    labels = torch.tensor([2, 3, 4, -100, 5])
+    loss = modeling._sparse_causal_lm_loss(hidden, labels, head, cu)
+    torch.testing.assert_close(loss, F.cross_entropy(head(hidden[[0, 3]]), labels[[1, 4]]))
+    loss.backward()
+    assert not hidden.grad[1].any()
+    assert labels[2] == 4
+
+
+@torch.no_grad()
+def test_packed_compressor_and_decoder_inputs(pisco, monkeypatch):
+    batch = training.FineTuningCollator(pisco, 8)(FINETUNE_ROWS)
+    monkeypatch.setattr(modeling, "_use_fa2_packing", lambda config, device: True)
+    compressor, decoder = pisco.compressor.model, pisco.decoder.get_base_model().model
+    calls = []
+
+    def check_inputs(module, args, kwargs):
+        calls.append(module)
+        side = "compressor" if module is compressor else "decoder"
+        mask = batch[f"{side}_attention_mask"].bool()
+        lengths = mask.sum(1).tolist()
+        assert not mask.all() and kwargs["attention_mask"] is None
+        assert kwargs["use_cache"] is False and kwargs["return_dict"] is True
+        offsets = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+        for suffix in ("q", "k"):
+            torch.testing.assert_close(kwargs[f"cu_seq_lens_{suffix}"], offsets)
+            assert kwargs[f"max_length_{suffix}"] == max(lengths)
+        positions = torch.cat([torch.arange(n) for n in lengths])[None]
+        torch.testing.assert_close(kwargs["position_ids"], positions)
+        if module is compressor:
+            torch.testing.assert_close(kwargs["input_ids"], batch["compressor_input_ids"][mask][None])
+        else:
+            assert kwargs["inputs_embeds"].shape == (1, sum(lengths), decoder.config.hidden_size)
+
+    with (
+        compressor.register_forward_pre_hook(check_inputs, with_kwargs=True),
+        decoder.register_forward_pre_hook(check_inputs, with_kwargs=True),
+    ):
+        output = pisco(**batch, return_logits=False)
+    assert calls == [compressor, decoder]
+    assert output.logits is None and torch.isfinite(output.loss)
+
+
+def test_compile_submodules_preserves_checkpoint_keys(pisco):
+    keys = list(pisco.state_dict())
+    pisco.compile_submodules()
+    assert list(pisco.state_dict()) == keys
+    assert all("_orig_mod" not in name for name in keys)
+    for backbone in (pisco.compressor.model, pisco.decoder.get_base_model().model):
+        assert backbone.norm._compiled_call_impl is not None
+        for layer in backbone.layers:
+            for module in (layer.mlp, layer.input_layernorm, layer.post_attention_layernorm):
+                assert module._compiled_call_impl is not None
+
+
+def test_gradient_checkpointing_keeps_nonzero_gradients(pisco):
+    pisco.enable_gradient_checkpointing()
+    pisco.train()
+    assert pisco.compressor.is_gradient_checkpointing and pisco.decoder.is_gradient_checkpointing
+    batch = training.PretrainingCollator(pisco, 8)(PRETRAIN_ROWS)
+    pisco(**batch, return_logits=False).loss.backward()
+    assert pisco.compressor.get_input_embeddings().weight.grad[pisco.compressor_mem_token_id].any()
+    assert pisco.connector[0].weight.grad.any()
+    assert any(p.grad.any() for k, p in pisco.named_parameters() if "lora_B" in k)
+
+
+def test_pisco_swanlab_defaults_and_missing_key(tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    text = tmp_path / "train.jsonl"
+    text.touch()
+    argv = [
+        "--stage", "pretrain", "--compressor-path", str(tmp_path), "--model-path", str(tmp_path),
+        "--train-file", str(text), "--output-dir", str(tmp_path / "pretrain"),
+    ]
+    args = training.parse_args(argv)
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "pisco-reproduction"
+    with pytest.raises(ValueError, match="SWANLAB_API_KEY"):
+        training.main(argv)
+    init.assert_not_called()
+
+
+def test_pisco_swanlab_training_preserves_rng(paths, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    text = tmp_path / "train.jsonl"
+    text.write_text('{"text":"Ed lives in Oslo."}\n{"text":"Bo likes tea."}\n')
+    args = [
+        "--stage", "pretrain", "--compressor-path", str(paths[0]), "--model-path", str(paths[1]),
+        "--train-file", str(text), "--steps", "2", "--grad-accum", "1", "--batch-size", "1",
+        "--compr-rate", "4", "--compressor-max-length", "8", "--mlp-hidden-dim", "12",
+        "--lora-r", "2", "--save-steps", "1",
+    ]
+    reference, output = tmp_path / "reference", tmp_path / "trial" / "pretrain"
+    training.main([*args, "--output-dir", str(reference), "--swanlab-mode", "disabled"])
+    init.assert_not_called()
+    python_state, torch_state = random.getstate(), torch.get_rng_state()
+    training.main([*args, "--output-dir", str(output)])
+    assert random.getstate() == python_state
+    assert torch.equal(torch.get_rng_state(), torch_state)
+    for file in ("compressor/model.safetensors", "connector.safetensors", "decoder_adapter.safetensors"):
+        torch.testing.assert_close(load_file(reference / file), load_file(output / file), rtol=0, atol=0)
+    assert_training_run(init, output, "pisco", "pretrain")
+    assert init.call_args.kwargs["name"] == "trial_pretrain"
+    config = init.call_args.kwargs["config"]
+    summary = json.loads((output / "training_summary.json").read_text())
+    assert summary.pop("elapsed_seconds") > 0
+    assert summary == config
+    for directory in (output, output / "checkpoint-1"):
+        checkpoint = read_checkpoint_config(directory)
+        assert not any(key.startswith("swanlab_") for key in checkpoint)
+        assert checkpoint["training"] == config
+
+
 def test_two_stage_training_and_checkpoint_roundtrip(paths, tmp_path):
     compressor, decoder = paths
     tied, _ = tiny_decoder()
@@ -253,6 +418,7 @@ def test_two_stage_training_and_checkpoint_roundtrip(paths, tmp_path):
     ]:
         out = tmp_path / stage
         training.main([
+            "--swanlab-mode", "disabled",
             "--model-path", str(decoder), "--stage", stage, "--output-dir", str(out),
             "--train-file", str(tmp_path / f"{stage}.jsonl"), "--steps", "2", "--batch-size", "2",
             "--grad-accum", "1", "--lr", "0.002", "--warmup-ratio", "0", "--save-steps", "1",
@@ -297,6 +463,7 @@ def test_epoch_training_flushes_partial_accumulation(paths, tmp_path):
     for epochs in (1, 2):
         out = tmp_path / str(epochs)
         training.main([
+            "--swanlab-mode", "disabled",
             "--stage", "pretrain", "--compressor-path", str(paths[0]), "--model-path", str(paths[1]),
             "--train-file", str(source), "--output-dir", str(out), "--epochs", str(epochs),
             "--batch-size", "2", "--grad-accum", "3", "--save-steps", "1", "--warmup-ratio", "0",
@@ -309,6 +476,113 @@ def test_epoch_training_flushes_partial_accumulation(paths, tmp_path):
         one = load_file(tmp_path / "1" / file)
         first = load_file(tmp_path / "2/checkpoint-1" / file)
         torch.testing.assert_close(one, first, rtol=0, atol=0)
+
+
+def _training_args(paths, tmp_path, stage):
+    train = tmp_path / f"{stage}.jsonl"
+    if stage == "pretrain":
+        rows = PRETRAIN_ROWS
+        options = [
+            "--compressor-path", str(paths[0]), "--compr-rate", "4", "--mlp-hidden-dim", "12",
+            "--lora-r", "2", "--ae-ratio", "0.5",
+        ]
+    else:
+        rows = FINETUNE_ROWS
+        options = ["--init-checkpoint", str(tmp_path / "pretrain"), "--topk-docs", "2"]
+    train.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return [
+        "--stage", stage, "--model-path", str(paths[1]), "--train-file", str(train),
+        "--compressor-max-length", "8", "--batch-size", "1", "--lr", "0.002",
+        "--save-steps", "1", "--swanlab-mode", "disabled", *options,
+    ]
+
+
+def _assert_same_training(reference, actual, steps, resumed_at=0):
+    for file in ("compressor/model.safetensors", "connector.safetensors", "decoder_adapter.safetensors"):
+        torch.testing.assert_close(load_file(actual / file), load_file(reference / file), rtol=0, atol=0)
+    expected, records = [
+        [json.loads(line) for line in (root / "metrics.jsonl").read_text().splitlines()]
+        for root in (reference, actual)
+    ]
+    assert [r["step"] for r in records] == list(range(1, steps + 1))
+    assert records[:resumed_at] == expected[:resumed_at]
+    for record, target in zip(records, expected, strict=True):
+        for key in ("step", "loss", "grad_norm", "lr"):
+            assert record[key] == target[key]
+        assert record["grad_norm"] > 0
+    assert not (reference / "trainer_state.pt").exists()
+    assert not (actual / "trainer_state.pt").exists()
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "finetune"])
+def test_pisco_exact_resume_and_checkpoint_rotation(paths, tmp_path, pisco, stage):
+    if stage == "finetune":
+        save_pisco_checkpoint(pisco, tmp_path / "pretrain", "pretrain")
+    # 每轮 3 批。第 2 步预训练已读下一轮的第 1 批，微调刚完成首轮的尾批。
+    duration = ["--steps", "4"] if stage == "pretrain" else ["--epochs", "2"]
+    args = [*_training_args(paths, tmp_path, stage), "--grad-accum", "2", *duration]
+    full, resumed = tmp_path / "full", tmp_path / "resumed"
+    training.main([*args, "--output-dir", str(full)])
+    python_rng, torch_rng = random.getstate(), torch.get_rng_state()
+    checkpoint = full / "checkpoint-2"
+    assert read_checkpoint_config(checkpoint)["stage"] == stage
+    state = torch.load(checkpoint / "trainer_state.pt", map_location="cpu", weights_only=True)
+    assert state["format_version"] == 1 and state["step"] == 2
+    cursor = (state["epoch"], state["batches_in_epoch"], state["consumed_batches"])
+    assert cursor == ((1, 1, 4) if stage == "pretrain" else (1, 0, 3))
+    assert len(state["rng"]) == 1 and state["optimizer"]["state"]
+    assert state["scheduler"]["last_epoch"] == 2
+
+    shutil.copytree(checkpoint, resumed / checkpoint.name)
+    (resumed / "checkpoint-3").mkdir()
+    metrics = resumed / "metrics.jsonl"
+    shutil.copyfile(full / metrics.name, metrics)
+    with metrics.open("a") as stream:
+        stream.write('{"step": 3, "loss": -1}\n{"step": true}\n{"step": 1, "loss": NaN}\n{"step":')
+    training.main([*args, "--output-dir", str(resumed), "--resume", "--save-total-limit", "1"])
+    _assert_same_training(full, resumed, 4, resumed_at=2)
+    assert random.getstate() == python_rng
+    assert torch.equal(torch.get_rng_state(), torch_rng)
+    assert list(resumed.glob("checkpoint-*")) == [resumed / "checkpoint-3"]
+    assert (resumed / "checkpoint-3/trainer_state.pt").is_file()
+    summary = json.loads((resumed / "training_summary.json").read_text())
+    first_new = json.loads(metrics.read_text().splitlines()[2])
+    assert state["elapsed_seconds"] <= first_new["elapsed_seconds"] <= summary["elapsed_seconds"]
+    assert summary["compile"] is False and summary["num_workers"] == 0
+
+
+def test_pisco_pretraining_workers_and_explicit_resume(paths, tmp_path):
+    args = [*_training_args(paths, tmp_path, "pretrain"), "--steps", "3", "--grad-accum", "1",
+            "--gradient-checkpointing"]
+    full, workers = tmp_path / "full", tmp_path / "workers"
+    training.main([*args, "--output-dir", str(full), "--num-workers", "0"])
+    training.main([*args, "--output-dir", str(workers), "--num-workers", "2"])
+    _assert_same_training(full, workers, 3)
+    summary = json.loads((workers / "training_summary.json").read_text())
+    assert summary["gradient_checkpointing"] is True and summary["num_workers"] == 2
+    training.main([*args, "--output-dir", str(workers), "--num-workers", "0",
+                   "--resume-from", str(workers / "checkpoint-1")])
+    _assert_same_training(full, workers, 3)
+    training.main([*args, "--output-dir", str(workers), "--resume", "--save-total-limit", "1"])
+    assert list(workers.glob("checkpoint-*")) == [workers / "checkpoint-2"]
+    _assert_same_training(full, workers, 3)
+
+
+def test_pisco_invalid_resume_preserves_metrics(paths, tmp_path):
+    out = tmp_path / "out"
+    args = [*_training_args(paths, tmp_path, "pretrain"), "--steps", "2", "--grad-accum", "1",
+            "--output-dir", str(out)]
+    training.main(args)
+    metrics = out / "metrics.jsonl"
+    original = metrics.read_bytes()
+    incomplete = out / "checkpoint-9"
+    incomplete.mkdir()
+    with pytest.raises(FileNotFoundError):
+        training.main([*args, "--resume-from", str(incomplete)])
+    for option, value in (("--seed", "77"), ("--batch-size", "2"), ("--lr", "0.01")):
+        with pytest.raises(ValueError, match="run_meta"):
+            training.main([*args, "--resume", option, value])
+    assert metrics.read_bytes() == original
 
 
 def test_checkpoint_config_requires_typed_fields(pisco, tmp_path):

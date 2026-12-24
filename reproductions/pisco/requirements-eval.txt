@@ -12,3 +12,5 @@ nltk==3.9.2
 datasets==3.6.0
 pyarrow==24.0.0
 numpy==1.26.4
+swanlab==0.10.7
+python-dotenv==1.2.3

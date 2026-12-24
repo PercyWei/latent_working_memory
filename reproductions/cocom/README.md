@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:27:12 Asia/Shanghai
 
-最后修订时间：20261223 16:42:19 Asia/Shanghai
+最后修订时间：20261224 16:15:07 Asia/Shanghai
 
 COCOM 用同一套 Qwen3 解码器和 LoRA 先压缩正文，再从连续记忆槽生成答案。可直接评估 janbakker 的 Qwen3 权重，也可用本地 JSONL 预训练并微调。[上游版本与因果顺序](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -84,7 +84,27 @@ CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 -m reproductio
 
 - 自备数据也可用单篇 `input` 或 `context`，问题可用 `query`、`question` 或 `prompt`。默认 `--answer-field auto` 依次查找 `labels`、`label`、`answer`，只有显式指定 `--answer-field mistral_label` 才会读取该字段。训练时仅在指定长度上限时检查，超限即报错。
 - 训练按批读取 JSONL。默认 `--max-encode-batch-size 0` 一次编码当前批次的所有窗口，正数限制单次编码的窗口数。每轮结束时用剩余批次完成最后一次更新。小规模验证可将 `--epochs` 及其值替换为 `--steps 2 --max-samples 8 --logging-steps 1`。
-- 仅 rank 0 写入最终 `config.json`、`model.safetensors`、逐步记录损失与实际学习率的 `metrics.jsonl` 和 `training_summary.json`。`--save-steps` 默认 0，设为正数时按间隔另存 `checkpoint-<step>/`。各 checkpoint 均含完整模型，初始化下一阶段时优化器和步数从头开始。
+- 仅 rank 0 写入最终 `config.json`、`model.safetensors`、逐步记录损失与实际学习率的 `metrics.jsonl` 和 `training_summary.json`。各 checkpoint 均含完整模型，初始化下一阶段时优化器和步数从头开始。
+
+### 训练加速与断点续训
+
+训练只对用于预测监督目标的位置计算 `lm_head`。CUDA 下编码和解码均用 FlashAttention 2（FA2）原生 varlen 接口去掉补齐位置并打包，优化器使用融合版 AdamW。显存分配器默认设置 `expandable_segments:True`，Ampere 及更新架构启用 TF32。
+
+CUDA 默认用 `torch.compile` 局部编译 MLP 和 RMSNorm，DataLoader 每卡用 4 个进程异步预取。CPU 默认关闭编译与预取。可用 `--compile`、`--no-compile` 和 `--num-workers` 调整。显存不足时可加 `--gradient-checkpointing`，用反向传播时的重计算节省显存。
+
+- 开始训练时加 `--save-steps 500 --save-total-limit 2`，每 500 次更新保存一次中间断点，仅保留最近两个。两个参数默认均为 0，分别表示不保存中间断点、保留数量不限。最后一步只在输出根目录保存最终模型和摘要。
+- 在原命令上追加 `--resume`，自动选择输出目录中最新的完整断点，跳过缺少 `trainer_state.pt` 的目录。也可改用 `--resume-from "$root/train/finetune/checkpoint-500"` 指定断点。两者互斥。
+- 续训沿用原始数据、阶段、卡数和训练计划。可调整预取进程数、编译、梯度检查点、日志和保存间隔。校验通过后，`metrics.jsonl` 原子截断到断点步，从下一步追加，耗时累计。启用 SwanLab 时保留原输出目录的 `swanlab.json`，以沿用原 run。
+
+### SwanLab 训练记录
+
+训练默认使用 `--swanlab-mode online`，写入 `cocom-reproduction` 项目，按阶段分到 `cocom_pretrain` 或 `cocom_finetune`。在项目根目录的 `.env` 中配置 `SWANLAB_API_KEY`，仅当该文件不存在时读取同名环境变量。双卡训练仅由 rank 0 上报。
+
+使用 `--swanlab-mode offline` 仅在本地记录，使用 `--swanlab-mode disabled` 关闭 SwanLab。两种模式均保留 `metrics.jsonl` 和 `training_summary.json`。以下命令可补传预训练曲线。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking --output-dir "$root/train/pretrain" --method cocom --stage pretrain
+```
 
 ## 公共评估
 

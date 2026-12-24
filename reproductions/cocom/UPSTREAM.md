@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:26:19 Asia/Shanghai
 
-最后修订时间：20261223 16:36:01 Asia/Shanghai
+最后修订时间：20261224 16:14:49 Asia/Shanghai
 
 | 来源 | 固定提交与用途 |
 |---|---|
@@ -27,7 +27,9 @@
 
 `has_bos` 只看添加标记**之前**的基座 `bos_token_id` 是否为 `None`。Qwen3-4B-Instruct-2507 没有原生 BOS，即使为匹配权重补注册了 `<BOS>`，编码时也直接将正文接在 `<ENC>` 后面。每窗从位置 0 开始，取主干末层最后 `k` 个隐向量作为记忆槽。这样每个槽都能看到整窗正文和 EOS，正文内同名标记不会改变取槽数量。
 
-训练时各窗口在批内右补齐，按显式掩码取槽。评估与诊断将正文统一分词后从左向右切成不重叠的窗口。满窗按等长批次编码，末尾不足一窗的部分单独处理。`sep=true` 时只在相邻记忆块之间加入一个解码器 `<SEP>` 嵌入。诊断将会话映射到它触及的所有窗口，纯分隔位置归前一场，首尾空隙分别归首末场。与证据共窗的干扰内容共享证据槽。干扰槽相位按相对于记忆起点的物理位置计算，周期为 `enc_window // compr_rate + int(sep)`。
+训练按显式掩码取槽。CUDA 下用 HF 的 FlashAttention 2 varlen 接口分别打包各批编码窗口和解码样本，去掉右侧补齐，每行从位置 0 开始，以累积长度隔离注意力。稀疏 `lm_head` 只投影下一位有监督目标的隐向量，屏蔽跨样本预测。共享主干的 MLP 和 RMSNorm 通过 `nn.Module.compile(dynamic=True)` 原地启用 `torch.compile`，保留权重键名。`--gradient-checkpointing` 在两次主干调用中启用非重入式重计算。
+
+评估与诊断将正文统一分词后从左向右切成不重叠的窗口。满窗按等长批次编码，末尾不足一窗的部分单独处理。`sep=true` 时只在相邻记忆块之间加入一个解码器 `<SEP>` 嵌入。诊断将会话映射到它触及的所有窗口，纯分隔位置归前一场，首尾空隙分别归首末场。与证据共窗的干扰内容共享证据槽。干扰槽相位按相对于记忆起点的物理位置计算，周期为 `enc_window // compr_rate + int(sep)`。
 
 ## 词表与权重
 
@@ -37,5 +39,7 @@ Qwen3 基座 tokenizer 长度为 151,669。janbakker 的 4× 和 16× 权重中�
 2. 从 `config.json` 读取正整数 `compr_rate` 和 `lora_r`，要求 `model_type="COCOM"`、`compr_model_name=null`、`lora=true`、`training_form="both"` 和布尔型 `sep`。可选的 `epl` 必须是布尔值。是否需要第五行由权重形状决定。
 3. 按 `model.safetensors.index.json` 读取分片，或直接读取 `model.safetensors`。Qwen3 的 36 层绑定权重结构含 902 个键。去掉 `decoder.` 前缀后与 PEFT 模型对齐。若基座绑定输入与输出且文件省略 `base_model.model.lm_head.weight`，用 `base_model.model.model.embed_tokens.weight` 补入共享引用。核对完整键集后用 `strict=True` 加载，再调用 `tie_weights()`。
 4. [公共评估](evaluation/locomo_adapter.py)使用基座聊天模板和项目的 QA 系统提示。贪心解码仅在添加标记前的词表内取最大值。统一诊断的生成、文本对照和词表基线沿用相同范围。
+
+预训练按种子、rank、轮次和轮内批号确定每批随机采样，异步 DataLoader 的进程数不影响抽样。仅中间断点 `checkpoint-<step>/` 额外包含原子写入的 `trainer_state.pt`，记录训练配置、步数、批次进度、累计耗时、优化器、调度器和各 rank 的 Python、PyTorch CPU 与 CUDA 随机状态。`--resume` 或 `--resume-from` 校验同阶段配置后恢复这些状态，按批次索引跳过已用数据。`--save-total-limit` 只清理旧的中间断点。
 
 [离线复现测试](../../tests/test_cocom_reproduction.py)使用微型 Qwen3 构造 902 键分片，验证因果依赖、训练目标、严格重载与共享前缀解码。[探索测试](../../tests/v3_3/test_cocom_exploration.py)覆盖两种分隔设置和六个实验。训练数据、单卡与双卡命令见[使用说明](README.md)。

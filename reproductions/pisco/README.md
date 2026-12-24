@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:42:37 Asia/Shanghai
 
-最后修订时间：20261222 16:17:32 Asia/Shanghai
+最后修订时间：20261224 16:15:07 Asia/Shanghai
 
 PISCO 先用 Qwen3-0.6B 把正文压缩为记忆槽，再由两层 MLP 投影到 Qwen3-4B-Instruct-2507 的嵌入空间。同一段正文的多个问题共用记忆，问题只进入解码器。[上游来源与训练差异](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -62,7 +62,27 @@ train=(--model-path "$decoder" --compressor-max-length 128 --decoder-max-length 
 - 预训练按 `--ae-ratio` 混合自编码与续写。微调沿用预训练权重、倍率、连接器宽度和 LoRA 秩，使用公共 QA 聊天模板，只监督答案与 EOS。两阶段都更新压缩器、连接器、解码器 LoRA、输入嵌入和输出头。
 - `--batch-size` 是每卡批量，`--grad-accum` 是每次更新累积的批次数。`--epochs` 默认 1，每轮结束时处理剩余批次。小规模运行可将 `--epochs 1` 换成 `--steps 2 --max-samples 8`，同时把 `--batch-size`、`--grad-accum` 和 `--logging-steps` 各设为 1。`--steps` 按优化器更新次数计，数据用完后重新打乱取样。
 - 训练默认单卡。双卡可将对应脚本名替换成 `CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 -m reproductions.pisco.training --stage pretrain` 或同命令的 `--stage finetune`，其余参数保持一致。全局批量随卡数成比例增加。
-- 每阶段在 `--output-dir` 下保存最终 [checkpoint](UPSTREAM.md#本地-checkpoint)、逐步 `metrics.jsonl` 和 `training_summary.json`。`--save-steps` 默认 0，设为正数后按间隔另存 `checkpoint-<step>/`。评估只需解码器基座和所选 checkpoint。
+- 每阶段在 `--output-dir` 下保存最终 [checkpoint](UPSTREAM.md#本地-checkpoint)、逐步 `metrics.jsonl` 和 `training_summary.json`。评估只需解码器基座和所选 checkpoint。
+
+### 训练加速与断点续训
+
+训练只对用于预测监督目标的位置计算 `lm_head`。CUDA 下压缩器和解码器均用 FlashAttention 2（FA2）原生 varlen 接口去掉补齐位置并打包，优化器使用融合版 AdamW。显存分配器默认设置 `expandable_segments:True`，Ampere 及更新架构启用 TF32。
+
+CUDA 默认用 `torch.compile` 局部编译 MLP 和 RMSNorm，DataLoader 每卡用 4 个进程异步预取。CPU 默认关闭编译与预取。可用 `--compile`、`--no-compile` 和 `--num-workers` 调整。显存不足时可加 `--gradient-checkpointing`，用反向传播时的重计算节省显存。
+
+- 示例微调命令用 `--save-steps 1000` 每 1000 次更新保存一次中间断点。追加 `--save-total-limit 2`，仅保留最近两个。两个参数默认均为 0，分别表示不保存中间断点、保留数量不限。最后一步只在输出根目录保存最终模型和摘要。
+- 在原命令上追加 `--resume`，自动选择输出目录中最新的完整断点，跳过缺少 `trainer_state.pt` 的目录。也可改用 `--resume-from "$checkpoint/checkpoint-1000"` 指定断点。两者互斥。
+- 续训沿用原始数据、阶段、卡数和训练计划。微调时保留原命令的 `--init-checkpoint`，实际从微调断点恢复。可调整预取进程数、编译、梯度检查点、日志和保存间隔。校验通过后，`metrics.jsonl` 原子截断到断点步，从下一步追加，耗时累计。启用 SwanLab 时保留原输出目录的 `swanlab.json`，以沿用原 run。
+
+### SwanLab 训练记录
+
+训练默认使用 `--swanlab-mode online`，写入 `pisco-reproduction` 项目，按阶段分到 `pisco_pretrain` 或 `pisco_finetune`。在项目根目录的 `.env` 中配置 `SWANLAB_API_KEY`，仅当该文件不存在时读取同名环境变量。双卡训练仅由 rank 0 上报。
+
+使用 `--swanlab-mode offline` 仅在本地记录，使用 `--swanlab-mode disabled` 关闭 SwanLab。两种模式均保留 `metrics.jsonl` 和 `training_summary.json`。以下命令可补传预训练曲线。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking --output-dir "$pretrain" --method pisco --stage pretrain
+```
 
 ## 公共评估
 

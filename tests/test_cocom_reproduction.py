@@ -4,6 +4,7 @@ import json
 from math import ceil, isfinite
 from pathlib import Path
 import random
+import shutil
 import sys
 
 from peft import LoraConfig, get_peft_model
@@ -21,7 +22,7 @@ from benchmarks.data import LOCOMO_COMMIT
 from benchmarks.documents import QuestionInput
 from benchmarks.locomo.records import summarize
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
-from reproductions.cocom import prepare_data, training
+from reproductions.cocom import modeling, prepare_data, training
 from reproductions.cocom.evaluation import dashboard, model
 from reproductions.cocom.evaluation.locomo_adapter import summarize_metrics
 from reproductions.cocom.modeling import (
@@ -29,6 +30,7 @@ from reproductions.cocom.modeling import (
     read_checkpoint_config,
 )
 from test_latentpress_reproduction import tiny_decoder
+from test_reproduction_tracking import assert_training_run, mock_swanlab
 
 
 CPU = torch.device("cpu")
@@ -467,6 +469,124 @@ def test_batched_independent_documents_loss_and_gradients(base, sep):
         torch.testing.assert_close(split.loss, output.loss)
 
 
+@pytest.mark.parametrize("stage", ["pretrain", "finetune"])
+def test_sparse_lm_head_matches_full_loss_and_gradients(base, stage):
+    cocom = COCOMModel(base[0], CPU, lora_r=2, lora_dropout=0, sep=True).train()
+    trainable = {name: p for name, p in cocom.named_parameters() if p.requires_grad}
+    with torch.no_grad():
+        for name, param in trainable.items():
+            if "lora_B" in name:
+                param.normal_(std=0.01)  # 让 lora_A 也参与反传。
+    if stage == "pretrain":
+        batch = training.PretrainingCollator(cocom, 8, rng=random.Random(42))([
+            {"text": "Ed lives in Oslo."}, {"text": "Tea"},
+        ])
+    else:
+        batch = training.FineTuningCollator(cocom, 8)([
+            {"docs": ["Ed", "in Oslo."], "query": "Where?", "answer": "Oslo"},
+            {"docs": ["Bo", "likes tea."], "query": "Who?", "answer": "Bo"},
+        ])
+    dense = cocom(**batch, return_logits=True)
+    assert dense.logits.shape == (*batch["labels"].shape, len(cocom.tokenizer))
+    dense.loss.backward()
+    grads = {name: p.grad.clone() for name, p in trainable.items()}
+    cocom.zero_grad(set_to_none=True)
+    head = cocom.decoder.get_output_embeddings()
+    shapes = []
+    with head.register_forward_pre_hook(lambda module, args: shapes.append(args[0].shape)):
+        sparse = cocom(**batch, return_logits=False)
+    assert shapes == [((batch["labels"][:, 1:] != -100).sum().item(), head.in_features)]
+    assert sparse.logits is None
+    torch.testing.assert_close(sparse.loss, dense.loss)
+    sparse.loss.backward()
+    torch.testing.assert_close({name: p.grad for name, p in trainable.items()}, grads)
+
+
+def test_pack_varlen_resets_positions_and_blocks_cross_sequence_targets():
+    attention = torch.tensor([[1, 1, 1], [1, 1, 0]])
+    mask, positions, cu, max_len = modeling._pack_varlen(attention)
+    assert mask.dtype == torch.bool and torch.equal(mask, attention.bool())
+    assert positions.dtype == torch.long and positions.tolist() == [[0, 1, 2, 0, 1]]
+    assert cu.dtype == torch.int32 and cu.tolist() == [0, 3, 5] and max_len == 3
+    with pytest.raises(ValueError, match="packed sequence contains an empty row"):
+        modeling._pack_varlen(torch.tensor([[1, 0], [0, 0]]))
+
+    hidden = torch.randn(5, 4, requires_grad=True)
+    head = torch.nn.Linear(4, 6)
+    labels = torch.tensor([5, 1, 0, 4, 2])
+    loss = modeling._sparse_causal_lm_loss(hidden, labels, head, cu)
+    expected = F.cross_entropy(head(hidden[[0, 1, 3]]), torch.tensor([1, 0, 2]))
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert not hidden.grad[[2, 4]].count_nonzero()
+    assert labels.tolist() == [5, 1, 0, 4, 2]
+    for states, bounds in ((hidden, cu), (hidden[None], None)):
+        ignored = torch.full(states.shape[:-1], -100)
+        zero = modeling._sparse_causal_lm_loss(states, ignored, head, bounds)
+        assert zero.requires_grad and zero.item() == 0
+
+
+@torch.no_grad()
+def test_packed_encoder_slices_and_decoder_parameters(base, monkeypatch):
+    cocom = COCOMModel(base[0], CPU, lora_r=2, sep=True).eval()
+    batch = training.FineTuningCollator(cocom, 8)([
+        {"docs": ["Ed", "in Oslo."], "query": "Where?", "answer": "Oslo"},
+        {"docs": ["Bo likes tea."], "query": "Who?", "answer": "Bo"},
+    ])
+    monkeypatch.setattr(modeling, "_use_fa2_packing", lambda config, device: True)
+    backbone = cocom.decoder.get_base_model().model
+    calls = []
+
+    def record(module, args, kwargs, output):
+        calls.append((kwargs, output.last_hidden_state[0]))
+
+    with backbone.register_forward_hook(record, with_kwargs=True):
+        result = cocom(**batch, max_encode_batch_size=2, return_logits=False)
+    assert result.logits is None and result.loss.isfinite()
+    masks = [*batch["encoder_attention_mask"].split(2), batch["decoder_attention_mask"]]
+    assert len(calls) == len(masks) == 3
+    slots = []
+    for i, ((kwargs, hidden), mask) in enumerate(zip(calls, masks, strict=True)):
+        lengths = mask.sum(1).tolist()
+        offsets = [0, *mask.sum(1).cumsum(0).tolist()]
+        assert kwargs["attention_mask"] is None and not mask.all()
+        assert kwargs["use_cache"] is False and kwargs["return_dict"] is True
+        assert kwargs["cu_seq_lens_q"].tolist() == kwargs["cu_seq_lens_k"].tolist() == offsets
+        assert kwargs["max_length_q"] == kwargs["max_length_k"] == max(lengths)
+        assert kwargs["position_ids"].tolist() == [[p for n in lengths for p in range(n)]]
+        if i < 2:
+            rows = slice(i * 2, i * 2 + 2)
+            ids = batch["encoder_input_ids"][rows][mask.bool()]
+            assert torch.equal(kwargs["input_ids"], ids[None])
+            slots.append(hidden[batch["encoder_mem_mask"][rows][mask.bool()]])
+        else:
+            inputs = kwargs["inputs_embeds"]
+            assert inputs.shape[:2] == (1, sum(lengths))
+            memory = batch["decoder_mem_mask"][mask.bool()]
+            assert torch.equal(inputs[0, memory], torch.cat(slots))
+
+
+def test_gradient_checkpointing_keeps_nonzero_gradients(base):
+    cocom = COCOMModel(base[0], CPU, lora_r=2).train()
+    cocom.enable_gradient_checkpointing()
+    assert cocom.decoder.is_gradient_checkpointing
+    batch = training.PretrainingCollator(cocom, ae_ratio=1)([{"text": "Ed lives in Oslo."}])
+    cocom(**batch, return_logits=False).loss.backward()
+    assert any(p.grad.count_nonzero() for name, p in cocom.named_parameters() if "lora_B" in name)
+
+
+def test_compile_submodules_preserves_checkpoint_keys(base):
+    cocom = COCOMModel(base[0], CPU, lora_r=2)
+    keys = list(cocom.state_dict())
+    cocom.compile_submodules()
+    assert list(cocom.state_dict()) == keys and not any("_orig_mod" in k for k in keys)
+    backbone = cocom.decoder.get_base_model().model
+    assert backbone.norm._compiled_call_impl is not None
+    for layer in backbone.layers:
+        for module in (layer.mlp, layer.input_layernorm, layer.post_attention_layernorm):
+            assert module._compiled_call_impl is not None
+
+
 def test_batched_forward_checks_capacity_and_slot_counts(base):
     cocom = COCOMModel(base[0], CPU, lora_r=2)
     batch = training.FineTuningCollator(cocom)([{"input": "abc", "prompt": "Q", "answer": "A"}])
@@ -504,10 +624,58 @@ def test_training_defaults_and_duration(base, tmp_path):
         training.parse_args([*common, "--stage", "finetune"])
 
 
+def test_cocom_swanlab_defaults_and_missing_key(tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    text = tmp_path / "train.jsonl"
+    text.touch()
+    argv = [
+        "--stage", "pretrain", "--model-path", str(tmp_path), "--train-file", str(text),
+        "--output-dir", str(tmp_path / "pretrain"),
+    ]
+    args = training.parse_args(argv)
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "cocom-reproduction"
+    with pytest.raises(ValueError, match="SWANLAB_API_KEY"):
+        training.main(argv)
+    init.assert_not_called()
+
+
+def test_cocom_swanlab_training_preserves_rng(base, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    text = tmp_path / "train.jsonl"
+    text.write_text('{"text":"Ed lives in Oslo."}\n{"text":"Bo likes tea."}\n')
+    args = [
+        "--stage", "pretrain", "--model-path", str(base[0]), "--train-file", str(text),
+        "--steps", "2", "--grad-accum", "1", "--batch-size", "1", "--lora-r", "2",
+        "--enc-window", "8",
+    ]
+    reference, output = tmp_path / "reference", tmp_path / "trial" / "pretrain"
+    initial_state = random.getstate()
+    training.main([*args, "--output-dir", str(reference), "--swanlab-mode", "disabled"])
+    init.assert_not_called()
+    python_state, torch_state = random.getstate(), torch.get_rng_state()
+    random.setstate(initial_state)
+    training.main([*args, "--output-dir", str(output)])
+    assert random.getstate() == python_state
+    assert torch.equal(torch.get_rng_state(), torch_state)
+    torch.testing.assert_close(load_file(reference / "model.safetensors"),
+                               load_file(output / "model.safetensors"), rtol=0, atol=0)
+    assert_training_run(init, output, "cocom", "pretrain")
+    assert init.call_args.kwargs["name"] == "trial_pretrain"
+    config = init.call_args.kwargs["config"]
+    assert config["global_batch_size"] == 1
+    summary = json.loads((output / "training_summary.json").read_text())
+    assert summary.pop("elapsed_seconds") > 0
+    assert summary == config
+    assert not any(key.startswith("swanlab_") for key in read_checkpoint_config(output))
+
+
 def test_epoch_flush_and_applied_lr_warmup_then_linear_decay(base, tmp_path):
     text = tmp_path / "train.jsonl"
     text.write_text('{"text":"one"}\n{"text":"two"}\n{"input":"three"}\n')
     common = [
+        "--swanlab-mode", "disabled",
         "--model-path", str(base[0]), "--stage", "pretrain", "--train-file", str(text),
         "--batch-size", "2", "--ae-ratio", "1", "--lora-r", "2", "--warmup-ratio", "0.4",
     ]
@@ -532,6 +700,7 @@ def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
                   '{"input":"Bo likes tea.","prompt":"Who?","answer":"Bo"}\n')
     pretrain, finetune = tmp_path / "pretrain", tmp_path / "finetune"
     common = [
+        "--swanlab-mode", "disabled",
         "--model-path", str(path), "--enc-window", "8", "--steps", "2", "--batch-size", "2",
         "--grad-accum", "2", "--max-encode-batch-size", "1",
         "--lr", "0.002", "--logging-steps", "1", "--save-steps", "1", "--max-samples", "2",
@@ -577,6 +746,129 @@ def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
     changed = [k for k, p in tuned.named_parameters() if not torch.equal(p, trained.get_parameter(k))]
     assert changed and all("lora_" in k for k in changed)
     assert all(p.requires_grad == ("lora_" in k) for k, p in tuned.named_parameters())
+
+
+def _assert_matching_training(reference, actual):
+    expected = [json.loads(s) for s in (reference / "metrics.jsonl").read_text().splitlines()]
+    rows = [json.loads(s) for s in (actual / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows] == list(range(1, len(expected) + 1))
+    for row, target in zip(rows, expected, strict=True):
+        for key in ("step", "loss", "grad_norm", "lr"):
+            assert row[key] == target[key]
+    torch.testing.assert_close(load_file(actual / "model.safetensors"),
+                               load_file(reference / "model.safetensors"), rtol=0, atol=0)
+    for output in (reference, actual):
+        assert not (output / "trainer_state.pt").exists()
+    return rows
+
+
+@pytest.mark.parametrize("stage", ["pretrain", "finetune"])
+def test_cocom_exact_resume(base, tmp_path, stage):
+    path = base[0]
+    data = tmp_path / "train.jsonl"
+    args = [
+        "--swanlab-mode", "disabled", "--stage", stage, "--train-file", str(data),
+        "--model-path", str(path), "--enc-window", "8", "--batch-size", "1", "--grad-accum", "2",
+        "--lora-dropout", "0.2", "--lr", "0.002", "--save-steps", "1",
+    ]
+    if stage == "pretrain":
+        examples = [{"text": word * 7} for word in ("Oslo", "Paris", "Rome")]
+        args += ["--steps", "4", "--ae-ratio", "0.5", "--lora-r", "2"]
+    else:
+        examples = [{"docs": ["Ed lives", "in " + city], "query": "Where?", "answer": city}
+                    for city in ("Oslo", "Paris", "Rome")]
+        init = tmp_path / "init"
+        COCOMModel(path, CPU, lora_r=2, sep=True).save_checkpoint(init)
+        args += ["--epochs", "2", "--init-checkpoint", str(init)]
+    data.write_text("".join(json.dumps(row) + "\n" for row in examples))
+    full = tmp_path / "full"
+    training.main([*args, "--output-dir", str(full)])
+    python_rng, torch_rng = random.getstate(), torch.get_rng_state()
+    checkpoint = full / "checkpoint-2"
+    state = torch.load(checkpoint / "trainer_state.pt", map_location="cpu", weights_only=True)
+    assert state["format_version"] == 1 and state["step"] == 2
+    # 按步数预训练可跨轮累积，按轮微调则在第三批单独更新。
+    cursor = (state["epoch"], state["batches_in_epoch"], state["consumed_batches"])
+    assert cursor == ((1, 1, 4) if stage == "pretrain" else (1, 0, 3))
+    assert state["run_meta"]["stage"] == stage and len(state["rng"]) == 1
+    assert state["optimizer"]["state"] and state["scheduler"]["last_epoch"] == 2
+    for option in ("--resume", "--resume-from"):
+        output = tmp_path / option
+        output.mkdir()
+        if option == "--resume":
+            shutil.copytree(checkpoint, output / checkpoint.name)
+            (output / "checkpoint-3").mkdir()  # 未完成的保存。
+            resume = [option]
+        else:
+            resume = [option, str(checkpoint)]
+        metrics = output / "metrics.jsonl"
+        original = (full / metrics.name).read_text()
+        metrics.write_text(original + '{"step": 5}\n{"step": true}\n{"step": "1"}\n'
+                           '{"step": 1, "loss": NaN}\n[]\n{"step":')
+        training.main([*args, "--output-dir", str(output), *resume, "--save-total-limit", "1",
+                       "--logging-steps", "1", "--no-compile"])
+        rows = _assert_matching_training(full, output)
+        assert random.getstate() == python_rng
+        assert torch.equal(torch.get_rng_state(), torch_rng)
+        assert len(rows) == 4 and rows[:2] == [json.loads(s) for s in original.splitlines()[:2]]
+        summary = json.loads((output / "training_summary.json").read_text())
+        assert state["elapsed_seconds"] <= rows[2]["elapsed_seconds"] <= summary["elapsed_seconds"]
+        assert not summary["compile"] and summary["num_workers"] == 0
+        assert list(output.glob("checkpoint-*")) == [output / "checkpoint-3"]
+        assert (output / "checkpoint-3/trainer_state.pt").is_file()
+
+
+def test_cocom_workers_and_checkpointed_training(base, tmp_path):
+    data = tmp_path / "text.jsonl"
+    data.write_text("".join(json.dumps({"text": word * 6}) + "\n"
+                            for word in ("one", "two", "three", "four", "five")))
+    args = [
+        "--swanlab-mode", "disabled", "--stage", "pretrain", "--model-path", str(base[0]),
+        "--train-file", str(data), "--batch-size", "2", "--grad-accum", "1", "--steps", "3",
+        "--ae-ratio", "0.5", "--lora-r", "2", "--enc-window", "8", "--gradient-checkpointing",
+        "--save-steps", "1",
+    ]
+    reference, parallel = tmp_path / "serial", tmp_path / "parallel"
+    training.main([*args, "--output-dir", str(reference), "--num-workers", "0"])
+    training.main([*args, "--output-dir", str(parallel), "--num-workers", "2"])
+    rows = _assert_matching_training(reference, parallel)
+    assert len(rows) == 3 and all(row["grad_norm"] > 0 for row in rows)
+    summary = json.loads((parallel / "training_summary.json").read_text())
+    assert summary["num_workers"] == 2 and summary["gradient_checkpointing"]
+    training.main([*args, "--output-dir", str(parallel), "--num-workers", "0",
+                   "--resume-from", str(parallel / "checkpoint-1")])
+    _assert_matching_training(reference, parallel)
+    training.main([*args, "--output-dir", str(parallel), "--resume", "--save-total-limit", "1"])
+    assert list(parallel.glob("checkpoint-*")) == [parallel / "checkpoint-2"]
+    _assert_matching_training(reference, parallel)
+
+
+def test_cocom_invalid_resume_preserves_metrics(base, tmp_path):
+    data, output = tmp_path / "text.jsonl", tmp_path / "training"
+    data.write_text('{"text":"Ed lives in Oslo."}\n{"text":"Bo likes tea."}\n')
+    args = [
+        "--swanlab-mode", "disabled", "--stage", "pretrain", "--model-path", str(base[0]),
+        "--train-file", str(data), "--output-dir", str(output), "--batch-size", "1",
+        "--grad-accum", "1", "--steps", "3", "--lora-r", "2", "--save-steps", "1",
+        "--save-total-limit", "1",
+    ]
+    for invalid in (["--num-workers", "-1"], ["--save-total-limit", "-1"],
+                    ["--resume", "--resume-from", str(output)]):
+        with pytest.raises(SystemExit):
+            training.parse_args([*args, *invalid])
+    training.main(args)
+    checkpoint = output / "checkpoint-2"
+    assert list(output.glob("checkpoint-*")) == [checkpoint]
+    metrics = output / "metrics.jsonl"
+    original = metrics.read_bytes()
+    for flag, value in (("--seed", "9"), ("--batch-size", "2"), ("--lr", "0.001")):
+        with pytest.raises(ValueError, match="run_meta"):
+            training.main([*args, "--resume", flag, value])
+    (checkpoint / "trainer_state.pt").unlink()
+    for resume in (["--resume"], ["--resume-from", str(checkpoint)]):
+        with pytest.raises(FileNotFoundError):
+            training.main([*args, *resume])
+    assert metrics.read_bytes() == original
 
 
 @torch.inference_mode()

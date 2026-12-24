@@ -7,9 +7,51 @@ from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 import torch
 from torch import nn
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from benchmarks.io import write_json
+
+
+def _use_fa2_packing(config, device):
+    return device.type == "cuda" and getattr(config, "_attn_implementation", None) == "flash_attention_2"
+
+
+def _pack_varlen(attention_mask):
+    mask = attention_mask.bool()
+    lengths = mask.sum(dim=1, dtype=torch.int32)
+    if (lengths <= 0).any():
+        raise ValueError("packed sequence contains an empty row")
+    cu_seq_lens = lengths.new_empty(len(lengths) + 1)
+    cu_seq_lens[0] = 0
+    torch.cumsum(lengths, dim=0, dtype=torch.int32, out=cu_seq_lens[1:])
+    max_length = int(lengths.max().item())
+    total = int(cu_seq_lens[-1].item())
+    seq_offsets = torch.repeat_interleave(cu_seq_lens[:-1], lengths.long())
+    position_ids = (
+        torch.arange(total, device=attention_mask.device, dtype=torch.long) - seq_offsets.long()
+    ).unsqueeze(0)
+    return mask, position_ids, cu_seq_lens, max_length
+
+
+def _sparse_causal_lm_loss(hidden_states, labels, lm_head, cu_seq_lens=None):
+    if cu_seq_lens is None:
+        shift_labels = labels[:, 1:]
+        predictors = hidden_states[:, :-1]
+    else:
+        if labels.numel() <= 1:
+            return hidden_states.sum() * 0.0
+        shift_labels = labels[1:].clone()
+        if cu_seq_lens.numel() > 2:
+            # 屏蔽序列首位，避免前一条序列的末位跨样本预测。
+            shift_labels[cu_seq_lens[1:-1].long() - 1] = -100
+        predictors = hidden_states[:-1]
+    valid = shift_labels != -100
+    if not valid.any():
+        return hidden_states.sum() * 0.0
+    logits = lm_head(predictors[valid])
+    return F.cross_entropy(logits.float(), shift_labels[valid])
 
 
 def _positive_int(name, value):
@@ -144,15 +186,25 @@ class PISCOModel(nn.Module):
     def _compress(self, ids, mask, slot_count=None):
         if ids.size(1) > self.compressor.config.max_position_embeddings:
             raise ValueError("PISCO window with <MEM> exceeds compressor max_position_embeddings")
-        positions = torch.arange(ids.size(1), device=ids.device).expand_as(ids)
-        hidden = self.compressor.model(
-            input_ids=ids, attention_mask=mask, position_ids=positions,
-            use_cache=False, return_dict=True,
-        ).last_hidden_state
-        if slot_count is None:  # 训练批次右补齐，各行槽数不同。
-            slots = hidden[ids == self.compressor_mem_token_id]
+        if slot_count is None and _use_fa2_packing(self.compressor.config, ids.device):
+            pack_mask, position_ids, cu, max_len = _pack_varlen(mask)
+            packed_ids = ids[pack_mask].unsqueeze(0)
+            hidden = self.compressor.model(
+                input_ids=packed_ids, attention_mask=None, position_ids=position_ids,
+                cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=max_len, max_length_k=max_len,
+                use_cache=False, return_dict=True,
+            ).last_hidden_state
+            slots = hidden[0, packed_ids[0] == self.compressor_mem_token_id]
         else:
-            slots = hidden[:, -slot_count:].flatten(0, 1)
+            positions = torch.arange(ids.size(1), device=ids.device).expand_as(ids)
+            hidden = self.compressor.model(
+                input_ids=ids, attention_mask=mask, position_ids=positions,
+                use_cache=False, return_dict=True,
+            ).last_hidden_state
+            if slot_count is None:  # 训练批次右补齐，各行槽数不同。
+                slots = hidden[ids == self.compressor_mem_token_id]
+            else:
+                slots = hidden[:, -slot_count:].flatten(0, 1)
         return self.connector(slots).to(self.decoder.dtype)
 
     @torch.autocast("cuda", enabled=False)
@@ -184,14 +236,56 @@ class PISCOModel(nn.Module):
 
     @torch.autocast("cuda", enabled=False)
     def forward(self, compressor_input_ids, compressor_attention_mask, decoder_input_ids,
-                decoder_attention_mask, labels):
-        slots = self._compress(compressor_input_ids, compressor_attention_mask)
-        inputs = self.decoder.get_input_embeddings()(decoder_input_ids)
-        inputs[decoder_input_ids == self.decoder_mem_token_id] = slots
-        if inputs.size(1) > self.decoder.config.max_position_embeddings:
+                decoder_attention_mask, labels, return_logits=True):
+        if decoder_input_ids.size(1) > self.decoder.config.max_position_embeddings:
             raise ValueError("PISCO training sequence exceeds decoder max_position_embeddings")
-        return self.decoder(inputs_embeds=inputs, attention_mask=decoder_attention_mask,
-                            labels=labels, use_cache=False)
+        slots = self._compress(compressor_input_ids, compressor_attention_mask)
+        decoder_mem_mask = decoder_input_ids == self.decoder_mem_token_id
+        placeholders = int(decoder_mem_mask.sum().item())
+        if placeholders != slots.size(0):
+            raise ValueError(
+                f"PISCO memory mismatch: {placeholders} placeholders for {slots.size(0)} slots"
+            )
+        backbone = self.decoder.get_base_model().model
+        embed = self.decoder.get_input_embeddings()
+        if not return_logits and _use_fa2_packing(backbone.config, decoder_input_ids.device):
+            mask, position_ids, cu, max_len = _pack_varlen(decoder_attention_mask)
+            d_ids = decoder_input_ids[mask].unsqueeze(0)
+            d_labels = labels[mask]
+            inputs = embed(d_ids).clone()
+            inputs[0, d_ids[0] == self.decoder_mem_token_id] = slots.to(inputs.dtype)
+            hidden = backbone(
+                inputs_embeds=inputs, attention_mask=None, position_ids=position_ids,
+                cu_seq_lens_q=cu, cu_seq_lens_k=cu, max_length_q=max_len, max_length_k=max_len,
+                use_cache=False, return_dict=True,
+            ).last_hidden_state[0]
+        else:
+            inputs = embed(decoder_input_ids).clone()
+            inputs[decoder_mem_mask] = slots.to(inputs.dtype)
+            if return_logits:
+                return self.decoder(inputs_embeds=inputs, attention_mask=decoder_attention_mask,
+                                    labels=labels, use_cache=False)
+            hidden = backbone(
+                inputs_embeds=inputs, attention_mask=decoder_attention_mask,
+                use_cache=False, return_dict=True,
+            ).last_hidden_state
+            d_labels, cu = labels, None
+        lm_head = self.decoder.get_output_embeddings()
+        loss = _sparse_causal_lm_loss(hidden, d_labels, lm_head, cu_seq_lens=cu)
+        return CausalLMOutputWithPast(loss=loss, logits=None)
+
+    def enable_gradient_checkpointing(self):
+        self.compressor.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.decoder.enable_input_require_grads()
+        self.decoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    def compile_submodules(self):
+        for backbone in (self.compressor.model, self.decoder.get_base_model().model):
+            for layer in backbone.layers:
+                layer.mlp.compile(dynamic=True)
+                layer.input_layernorm.compile(dynamic=True)
+                layer.post_attention_layernorm.compile(dynamic=True)
+            backbone.norm.compile(dynamic=True)
 
 
 def _decoder_parameters(model):
