@@ -307,11 +307,12 @@ def _collate(examples, indices, pad):
     width = max(len(ids) for ids, _ in rows)
     inputs = torch.full((len(rows), width), pad, dtype=torch.long)
     labels = torch.full_like(inputs, -100)
-    mask = torch.zeros_like(inputs)
+    mask = None if min(len(ids) for ids, _ in rows) == width else torch.zeros_like(inputs)
     for i, (ids, targets) in enumerate(rows):
         inputs[i, :len(ids)] = torch.tensor(ids)
         labels[i, :len(ids)] = torch.tensor(targets)
-        mask[i, :len(ids)] = 1
+        if mask is not None:
+            mask[i, :len(ids)] = 1
     return {"input_ids": inputs, "attention_mask": mask, "labels": labels}
 
 
@@ -417,7 +418,9 @@ def _train(args, device, rank, world_size):
     params = [p for p in model.parameters() if p.requires_grad]
     # CUDA 上仅为可训练参数维护 FP32 主权重，CPU 上直接优化原有参数。
     master = [p.detach().float() for p in params] if device.type == "cuda" else params
-    optimizer = torch.optim.AdamW(master, lr=args.lr, weight_decay=0.0)
+    optimizer = torch.optim.AdamW(
+        master, lr=args.lr, weight_decay=0.0, fused=(device.type == "cuda"),
+    )
     trainable = sum(p.numel() for p in params)
     if rank == 0:
         args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -444,7 +447,10 @@ def _train(args, device, rank, world_size):
                 model.memory.reset()
                 sync = world_size == 1 or i == count - 1
                 with nullcontext() if sync else train.no_sync():
-                    loss = train(**{k: v.to(device) for k, v in batch.items()}).loss
+                    loss = train(**{
+                        k: v.to(device, non_blocking=True)
+                        for k, v in batch.items() if v is not None
+                    }).loss
                     scaled = loss * (counts[i] / tokens.clamp_min(1))
                     (scaled * world_size).backward()
                 total += scaled.detach()

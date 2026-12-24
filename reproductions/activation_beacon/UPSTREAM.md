@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261224 10:05:00 Asia/Shanghai
+最后修订时间：20261224 10:54:34 Asia/Shanghai
 
 [Activation Beacon 论文](https://arxiv.org/abs/2401.03462) · [固定提交的上游目录](https://github.com/FlagOpen/FlagEmbedding/tree/897baa67c0ffddbfccf4e6776ff55310d67809d4/research/Long_LLM/activation_beacon) · [评估命令](README.md)
 
@@ -22,15 +22,19 @@
 
 ## 本地 Qwen3 与训练
 
-[modeling_qwen3.py](modeling_qwen3.py) 继承 Transformers 4.57.3 的 `Qwen3Config`、`Qwen3Attention` 和 `Qwen3RotaryEmbedding`，复用上游 `Memory`。Qwen3-4B-Instruct-2507 的 32 个查询头各宽 128，注意力输出按 4096 维拼接，经 O 投影回 2560 维。Q、K 先逐头归一化，缓存旋转前的 K 和原始 V。每窗按保留 KV 和新输入的位置计算一次 FP32 旋转角，各层共用，Q 取末段。eager、SDPA 和 FlashAttention 2 使用 Transformers 的 Qwen3 注意力接口。
+[modeling_qwen3.py](modeling_qwen3.py) 继承 Transformers 4.57.3 的 `Qwen3Config`、`Qwen3Attention` 和 `Qwen3RotaryEmbedding`。Qwen3-4B-Instruct-2507 的 32 个查询头各宽 128，注意力输出按 4096 维拼接，经 O 投影回 2560 维。Q、K 先逐头归一化，缓存旋转前的 K 和原始 V。每窗按保留 KV 和新输入的位置计算一次 FP32 旋转角，各层共用，Q 取末段。eager、SDPA 和 FlashAttention 2 使用 Transformers 的 Qwen3 注意力接口。
 
-加载普通 Qwen3 时，缺失的 Beacon 投影按层复制对应普通投影，独立嵌入从 EOS 或指定的 BOS 初始化。训练中，非重入梯度检查点显式接收历史 K/V，末窗的监督可回传到前窗。`Memory` 在分窗前左移标签，插入的 Beacon 标签为 `-100`。词表投影仅计算有效目标位置，跨窗按有效 token 总数归一化，全掩码时损失为零。
+仅 Qwen3 使用上游 `Memory` 的子类 `Qwen3Memory`。`prepare()` 在输入设备上保留序列、掩码和左移后的标签。交错插入时按压缩倍率和前一分块的余数直接计算普通 token 与 Beacon 的位置，Beacon 标签为 `-100`。评估仍按层缓存单个 K 和 V 张量。
+
+加载普通 Qwen3 时，缺失的 Beacon 投影按层复制对应普通投影，独立嵌入从 EOS 或指定的 BOS 初始化。训练按层保留各窗独立、可求导的 Beacon KV 切片，在非重入梯度检查点内拼接历史 KV，末窗监督可回传到前窗。完整窗口仅需保留当前 Beacon 时，注意力层内直接提取对应 KV。带标签训练默认跳过末窗缓存。启用梯度检查点时，每次最多对 1024 个有效目标做词表投影并计算交叉熵，各块独立重算。损失跨窗按有效 token 总数归一化，全掩码时为零。
 
 [选择性提取脚本](scripts/extract_long_llm.sh) 只写出[上游两阶段配方](source/activation_beacon/examples/training.md)用到的六份训练文件。[训练入口](training.py) 按文件偏移建立内存索引，沿用[上游数据处理](source/activation_beacon/src/data.py)的长度规则。分词后长度低于下限的样本一律跳过。`text` 达到上限时按前缀截断，仅在有剩余空间且末尾缺少 EOS 时补 EOS。`conversations` 使用 Qwen3 聊天模板定位助手回复，超长时整条跳过。
 
 仅 rank 0 建立索引，`--num-workers` 默认为 `min(32, os.cpu_count() or 1)`。进程数大于 1 且文件至少为 1 MiB 时，rank 0 使用 `spawn` 进程池并行分词，通过 `imap` 按输入顺序收集结果，保证固定 seed 下的 `[N]` 抽样与单进程一致。DDP 通过 `broadcast_object_list` 将索引广播给其余 rank。进程组超时设为 30 分钟，CUDA 下显式绑定当前设备。
 
 与上游 [StrideGroupedSampler](source/activation_beacon/src/trainer.py) 一致，按每卡微批大小乘以 DDP 进程数确定全局微批大小，先按窗口数分组再分配到各 rank。使用两张 80 GB GPU 时，可设 `--batch-size 4 --grad-accum 1` 或 `--batch-size 2 --grad-accum 2`，保持全局 batch 为 8 并提高吞吐量。
+
+等长微批使用 `attention_mask=None`，省去 CPU 端的掩码构造和传输。不等长微批在 FlashAttention 2 训练时一次性统计各窗是否含填充。CUDA 训练使用 BF16 权重，关闭全局 autocast，以 fused AdamW 更新 FP32 主权重。
 
 各 DDP 进程依次加载权重，以降低主机内存峰值。仅主进程保存 Hugging Face 权重和 tokenizer，下一阶段从该目录重新建立优化器。命令见 [README](README.md#qwen3-两阶段训练)。
 

@@ -997,7 +997,7 @@ def _prefill_forward(module, query, key, value, attention_mask, scaling, dropout
         )
 
         q_gather_blk = q_pos_blk[:, None, :, None].expand(B, 1, qb, k_len)
-        attention_mask_bool_blk = (attention_mask > -1e-4).bool().gather(2, q_gather_blk)
+        attention_mask_bool_blk = attention_mask.gather(2, q_gather_blk) > -1e-4
         attention_mask_suffix_blk = torch.where(
             valid_q_blk[:, None, :, None],
             attention_mask_bool_blk,

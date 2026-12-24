@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:42:17 Asia/Shanghai
 
-最后修订时间：20261223 21:33:00 Asia/Shanghai
+最后修订时间：20261224 11:09:32 Asia/Shanghai
 
 [论文](https://arxiv.org/abs/2604.20920) · [上游仓库](https://github.com/yuzhenmao/simplified-sparse-attention/tree/c47ca56ef550847c821d127078e14bb9dc32355f) · [MIT 许可证](source/ssa/LICENSE) · [官方模型](https://huggingface.co/collections/gist-sparse-attention/ssa)
 
@@ -21,7 +21,7 @@
 | [gist_utils.py](source/ssa/gist_utils.py) | `Global_data` 增加评估期的 attention、预填、解码选择和 top-k 设置。`selection_k` 保留自适应算法，显式 K 以该级实际 gist 数为上限。 |
 | [gist_qwen2.py](source/ssa/gist_qwen2.py) | 用 Transformers 4.57.3 的 `@check_model_inputs()`。根据已有 KV 拼接 `tmp_ids`，支持多 token 后缀。参考解码补充组内求和选择。将参考路径预测行的实际可见集合交给统计器。 |
 | [attn_candidate.py](source/ssa/attn_candidate.py) | 接入评估设置及缓存清理。FlexAttention 构造块掩码时保护末块补齐索引，按列直接累加可见数，省去整张 FP32 掩码。后缀预填只计算选择分支。传出预填末行掩码和 CUDA 内核实际使用的第 0 级组选择集合。 |
-| 两个预填实现 | 将首个后缀下标换算为当前查询序列内的 `max(0, last_gist + 1 - (k_len - q_len))`。共享前缀本身没有后缀，算完基础掩码注意力即返回。 |
+| 两个预填实现 | 首个后缀下标为当前查询序列内的 `max(0, last_gist + 1 - (k_len - q_len))`。纯前缀算完基础注意力即返回。后缀先按查询块取出加性掩码行，再比较阈值。 |
 
 [稀疏解码 CUDA 内核](source/ssa/kernels/sparse_decode_attn.cu) 和 [gist 插入及掩码函数](source/ssa/src/data/gist.py) 保持原样。内核使用 BF16、单样本、单查询、128 维头。Qwen2 的 28 个查询头每 7 个共享一个 KV 头，Qwen3-4B 的 32 个查询头每 4 个共享一个 KV 头。加载器在 CUDA 可用且环境没有指定 `TORCH_CUDA_ARCH_LIST` 时，按当前设备的 major、minor 设置 JIT 架构。该内核仅用于稀疏单步推理。`nvcc 13.0` 与 PyTorch cu128 混用时可按 [README](README.md#运行七项评估) 选择参考路径。
 
@@ -31,9 +31,13 @@
 
 [prepare_data.py](prepare_data.py) 和训练入口都以追加方式注册 `<gist>`、`<Gist>`、`<MGist>`，按字符串解析 ID，保留聊天模板标记。Qwen3-4B-Instruct-2507 使用词表预留行 151669–151671，权重仍为 151936 行。分词器长度超过嵌入行数时才扩容。只初始化新增行，取排除三行后的均值。共享权重仅写入一次，独立输出头另算均值。FT 复用 PT 学到的行。
 
-[training.py](training.py) 按长度分组读取 JSONL，在目标设备调用上游单级或分层 collator。PT 用基础掩码，FT 由 `attn_dispatcher` 进入可微参考实现。非重入梯度检查点按层和 KV 组重算。仅将移位后标签有效的隐藏状态分块投影到词表，每块至多 1,024 个位置，按本次更新跨批、跨进程的有效标签总数归一化。
+[training.py](training.py) 按长度分组读取 JSONL。单级训练在 CPU 左填充，传入二维有效位置掩码并启用 `compact_gist_mask`。两级训练在目标设备用上游分层 collator 构造四维掩码。非重入梯度检查点按层和 KV 组重算。仅将移位后标签有效的隐藏状态分块投影到词表，每块至多 1,024 个位置，按本次更新跨批、跨进程的有效标签总数归一化。
 
-两阶段的后缀监督和超参数参考[论文 §3.4 与表 2](https://arxiv.org/html/2604.20920v1#S3.SS4)及[上游训练入口](source/ssa/gist_trainer_long.py)。AdamW 与可选的 Adafactor 共用学习率调度及权重衰减分组。偏置、归一化参数及其他低于二维的参数免衰减。FSDP 暴露的一维分片按所属投影层或嵌入层识别原始矩阵，Adafactor 在完整行组成的本地矩阵上分解二阶矩。
+[compact_attention.py](compact_attention.py) 每批按实际 gist 位置计算块号，保留词边界偏移。PT 全序列、FT 第 0 层及其余层的前缀共用逐位置元数据和 128 × 128 的块索引。RoPE 后将 sink 和 gist 对应的 KV 列稳定排到最前，FlexAttention 在原始位置上判断因果性和局部可见性。左填充查询只读自身。CUDA 用 `torch.compile(dynamic=True)` 延迟编译，CPU 用 eager。静态路径沿用 Qwen3 的 `attention_dropout=0` 设置。
+
+FT 后缀每块至多 512 个查询，从未复制的 K 取 gist 键，以未缩放的 FP64 内积逐头做 top-k 或 top-p 选择。四维掩码参考路径的 `SSARefMeta` 在 Qwen3 无缓存预填时一次计算各级 gist 位置、父子关系和后缀回填下标。每个头独立完成各级选择后，紧凑路径和参考路径都先在 KV 组内合并选择，再展开为原文及 gist 位置。单组重算时 SDPA 广播一份掩码。
+
+两阶段的后缀监督和超参数参考[论文 §3.4 与表 2](https://arxiv.org/html/2604.20920v1#S3.SS4)及[上游训练入口](source/ssa/gist_trainer_long.py)。未启用 CPU 卸载且全部参数在 CUDA 上时使用 fused AdamW，其余情况 AdamW 设 `foreach=False`。FSDP 的 `--cpu-offload` 仅支持 `--grad-accum 1`。AdamW 与可选的 Adafactor 共用学习率调度及权重衰减分组。偏置、归一化参数及其他低于二维的参数免衰减。FSDP 暴露的一维分片按所属投影层或嵌入层识别原始矩阵，Adafactor 在完整行组成的本地矩阵上分解二阶矩。
 
 CUDA 下的 `torchrun` 使用 PyTorch FSDP，双卡采用 `FULL_SHARD`。rank 0 在 CPU 加载 FP32 权重，其他进程在 meta 设备创建同精度模型。注册 gist 后按层分配和同步，保留输入嵌入与输出头的共享关系。优化器更新 FP32 主权重，计算参数和普通缓冲区使用 BF16，梯度以 FP32 归约，RoPE 频率在本卡保持 FP32。可选 `--cpu-offload` 通过 `CPUOffload(offload_params=True)` 将分片参数、梯度与 AdamW 状态卸载至 CPU 内存以缓解显存压力。单进程直接运行时以 FP32 训练。CUDA 训练由 rank 0 在 CPU 将权重转为 BF16 并写入 Hugging Face checkpoint，CPU 训练保留 FP32。启动示例见 [Qwen3 两阶段训练](README.md#qwen3-两阶段训练)。
 

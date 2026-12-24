@@ -31,9 +31,7 @@ from .modeling_qwen3 import (
     GIST_TOKENS, GistQwen3DecoderLayer, GistQwen3ForCausalLM, ensure_gist_tokens,
 )
 from .source.ssa.gist_utils import Global_data
-from .source.ssa.src.data.gist_input_preprocessor import (
-    custom_collate_chunkaug, meta_custom_collate_chunkaug,
-)
+from .source.ssa.src.data.gist_input_preprocessor import meta_custom_collate_chunkaug
 
 
 def parse_args(argv=None):
@@ -71,6 +69,8 @@ def parse_args(argv=None):
         parser.error("pt requires --model-path")
     if args.stage == "ft" and args.checkpoint is None:
         parser.error("ft requires --checkpoint")
+    if args.cpu_offload and args.grad_accum is not None and args.grad_accum > 1:
+        parser.error("--cpu-offload is unsupported with --grad-accum > 1 under FSDP")
     if len(args.chunk_size) != args.meta_gist + 1 or min(args.chunk_size) < 1:
         parser.error("--chunk-size requires one positive size per gist level")
     if args.lr is None:
@@ -146,12 +146,21 @@ def _batches(lengths, batch_size, seed, rank, world_size):
 
 
 def _collate(rows, device, meta_gist):
-    collate = meta_custom_collate_chunkaug if meta_gist else custom_collate_chunkaug
+    if meta_gist == 0:
+        length = max(row["length"] for row in rows)
+        starts = [length - row["length"] for row in rows]
+        positions = torch.arange(length) - torch.tensor(starts)[:, None]
+        batch = {"attention_mask": (positions >= 0).to(device), "compact_gist_mask": True}
+        for field, pad in (("input_ids", Global_data.pad_token_id), ("labels", -100)):
+            padded = [[pad] * start + row[field] for start, row in zip(starts, rows, strict=True)]
+            batch[field] = torch.tensor(padded, dtype=torch.long).to(device)
+        return batch
+
     for row in rows:
         row["attention_mask"] = [1] * row["length"]
     # 上游会构造多张 L×L 临时张量。直接在本卡构造，避免两进程耗尽宿主内存。
     with torch.device(device):
-        batch = collate(rows)
+        batch = meta_custom_collate_chunkaug(rows)
         # 上游 attention_mask 以 pad ID 左填充。Qwen3 的 pad ID 非零。
         if len(rows) > 1:
             length = batch["input_ids"].size(1)
@@ -247,6 +256,9 @@ def _optimizer(model, args):
     groups = [{"params": decay, "weight_decay": args.weight_decay},
               {"params": no_decay, "weight_decay": 0.0}]
     if args.optimizer == "adamw":
+        all_cuda = bool(decay or no_decay) and all(p.is_cuda for p in (*decay, *no_decay))
+        if all_cuda and not getattr(args, "cpu_offload", False):
+            return torch.optim.AdamW(groups, lr=args.lr, fused=True), matrices
         return torch.optim.AdamW(groups, lr=args.lr, foreach=False), matrices
     optimizer = Adafactor(groups, lr=args.lr, relative_step=False, scale_parameter=False,
                           warmup_init=False)
@@ -334,6 +346,11 @@ def _train(args, device, rank, world_size):
     torch.manual_seed(args.seed)
     if args.grad_accum is None:
         args.grad_accum = max(1, 8 // (args.batch_size * world_size))
+    if args.cpu_offload and args.grad_accum > 1:
+        raise ValueError(
+            "--cpu-offload is unsupported with grad_accum > 1 under FSDP; "
+            "use --grad-accum 1 or disable --cpu-offload"
+        )
     lengths, offsets = _index(args.train_file)
     steps_per_epoch = math.ceil(len(lengths) / (world_size * args.batch_size * args.grad_accum))
     steps = args.steps or steps_per_epoch * args.epochs

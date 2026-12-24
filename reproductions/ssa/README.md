@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261223 21:33:00 Asia/Shanghai
+最后修订时间：20261224 11:09:32 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
@@ -45,7 +45,8 @@ export CUDA_VISIBLE_DEVICES=0,1
 - 数据准备支持 JSON 数组和 JSONL。用 `--train-file path1 'path2[500]'` 指定来源，`[N]` 取该文件通过筛选的前 N 条，`--max-samples` 限制总数。对话使用 Qwen3 聊天模板，`conversations` 接受 `from/value` 或 `role/content`。压缩前缀到首轮用户正文末尾，后续对话保留原样。原始内容不能含三个 gist 标记。
 - 默认按插入 gist 前的分词长度筛选 7,000–20,000 token。可设 `--min-length`、`--max-length`、`--prefix-ratio-min`、`--prefix-ratio-max` 和 `--seed`。每个目录生成 `train.jsonl`（`input_ids`、`labels`、`length`）和 `preparation.json`，其中 `max_augmented_length` 是插入后的实际最大长度。两级分块可用 `chunks=(--chunk-size 4 4 --meta-gist 1)`，准备、两阶段训练和评估保持一致。
 - 脚本用 `torchrun` 启动。双卡默认每卡 `--batch-size 1 --grad-accum 4`，全局 batch 为 8。CUDA 下由 FSDP 管理精度，双卡全分片，主权重、梯度归约和 RoPE 频率使用 FP32，前向和反向计算使用 BF16。默认启用非重入梯度检查点，关闭全局 autocast。直接用 Python 单进程运行时以 FP32 训练。CUDA 训练保存 BF16 权重，CPU 训练保存 FP32 权重。
-- 默认 `--optimizer adamw`（对齐原实现）。若 20K 全参数训练显存吃紧，可加 `--cpu-offload` 将 FSDP 分片参数、梯度及优化器状态卸载至 CPU 内存以保留 AdamW（`--optimizer adafactor` 仍保留作备选）。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。掩码仍随增强长度平方增长。
+- 单级训练在 CPU 左填充，每批按实际 gist 位置生成紧凑元数据。PT、FT 第 0 层和 FT 其余层的前缀使用 FlexAttention，CUDA 首次调用时编译。FT 后缀每次处理至多 512 个查询，逐头选择后在共享 KV 头的组内取并集，再展开为 token 掩码。单级训练无需构造整张 `L × L` 掩码。两级训练保留四维掩码，FT 参考路径跨层复用位置索引，只读取当前查询块的掩码行。
+- 默认 `--optimizer adamw`，全部参数在 CUDA 上时使用 fused AdamW。显存吃紧时可用 `--cpu-offload --grad-accum 1` 将 FSDP 分片参数、梯度及优化器状态卸载至 CPU。卸载模式不支持梯度累积，显式指定或自动推算的 `grad_accum > 1` 都会报错。CPU 或卸载模式使用 `foreach=False`。可选 `--optimizer adafactor`。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。
 - 默认 `--sink-size 3 --num-previous-chunks 1`，FT 可用 `--top-k K` 或 `--top-p P`。学习率预热 5% 后按余弦衰减。可用 `--steps N` 指定更新次数。`--output-dir` 下记录 `metrics.jsonl`、`training_summary.json`，最后一步及每隔 `--save-steps N` 步保存模型和分词器到 `checkpoint-<step>/`。`--save-total-limit` 默认为 1。
 
 ## 官方 Qwen2 权重
@@ -97,7 +98,7 @@ bash "$scripts/eval_qasper.sh" --checkpoint "$root/$name-chunk4-chunk4" \
 
 LongMemEval 默认使用 `longmemeval_s_cleaned`。MuSiQue-Ans v1.0 按项目约定评估完整 dev 的 2,417 题。其余基准遵循公共入口的 test 或独立评估集设置。
 
-脚本沿用 `CUDA_VISIBLE_DEVICES`，未设置时用卡 0。每个 worker 独立加载 BF16 权重，全局 autocast 关闭。GPU 上默认启用 `--attn-impl sparse --prefill-kernel flex --decode-select head`。CPU 离线检查使用 `ref` 和 `dense`。SSA 需要四维 gist mask，掩码层在 CUDA 上使用 PyTorch SDPA，在 CPU 上使用 eager。
+脚本沿用 `CUDA_VISIBLE_DEVICES`，未设置时用卡 0。每个 worker 独立加载 BF16 权重，全局 autocast 关闭。GPU 上默认启用 `--attn-impl sparse --prefill-kernel flex --decode-select head`。CPU 离线检查使用 `ref` 和 `dense`。评估使用四维 gist mask，基础掩码层在 CUDA 上使用 PyTorch SDPA，在 CPU 上使用 eager。
 
 - `--selective` 默认开启。第 0 层服从基础 gist mask，后续层根据 gist 得分展开原文。`--no-selective` 让所有层都只用基础 mask。
 - `--decode-select head` 在每个查询头做 top-k，再对共享同一 KV 头的查询头取并集。`group` 在组内求和后做一次 top-k。该选项控制单步解码，问题后缀预填沿用上游逐头选择。`--top-k K` 可指定每级的选择上限，默认按当前 KV 长度自适应。

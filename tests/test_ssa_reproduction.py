@@ -26,6 +26,7 @@ from benchmarks.documents import (
 from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONG_BENCH_PRO_SYSTEM
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.ssa import prepare_data, training
+from reproductions.ssa.compact_attention import build_compact_plan, run_static_flex_attention
 from reproductions.ssa.evaluation import model
 from reproductions.ssa.evaluation.adapter import KVAccess, summarize_metrics
 from reproductions.ssa.modeling_qwen3 import GistQwen3ForCausalLM, ensure_gist_tokens
@@ -798,3 +799,218 @@ def test_qwen3_prepare_train_and_load(qwen3_base, tmp_path, chunks):
     assert reader.model.lm_head.weight is reader.model.model.embed_tokens.weight
     assert torch.equal(reader.model.lm_head.weight, weights["model.embed_tokens.weight"].bfloat16())
     assert reader.gist_ids == reserved[:len(chunks)]
+
+
+def test_ssa_cpu_offload_rejects_gradient_accumulation(capsys):
+    base = [
+        "--stage", "ft", "--checkpoint", "c", "--train-file", "t.jsonl",
+        "--output-dir", "o", "--cpu-offload",
+    ]
+    with pytest.raises(SystemExit) as error:
+        training.parse_args([*base, "--grad-accum", "2"])
+    assert error.value.code == 2
+    assert "--cpu-offload is unsupported with --grad-accum > 1 under FSDP" in capsys.readouterr().err
+    assert training.parse_args([*base, "--grad-accum", "1"]).grad_accum == 1
+
+    args = training.parse_args(base)
+    with pytest.raises(ValueError, match="--cpu-offload is unsupported with grad_accum > 1"):
+        training._train(args, torch.device("cpu"), rank=0, world_size=2)
+    assert args.grad_accum == 4
+
+
+@pytest.mark.parametrize(("cuda", "cpu_offload"), [(True, False), (True, True), (False, False)])
+def test_ssa_adamw_backend(cuda, cpu_offload, monkeypatch):
+    network = torch.nn.Linear(4, 3)
+    if cuda:
+        # CPU 离线运行时仅模拟设备属性，实际构造 AdamW 并检查各参数组。
+        monkeypatch.setattr(torch.nn.Parameter, "is_cuda", True)
+    args = SimpleNamespace(optimizer="adamw", lr=0.01, weight_decay=0.1, cpu_offload=cpu_offload)
+    optimizer, _ = training._optimizer(network, args)
+    assert isinstance(optimizer, torch.optim.AdamW)
+    for group in optimizer.param_groups:
+        if cuda and not cpu_offload:
+            assert group["fused"] is True
+        else:
+            assert group["foreach"] is False and not group["fused"]
+
+
+def _legacy_ssa_mask(ids, valid, gist_ids, chunk_size, pad, sink=3, previous=1):
+    make_mask = gist.make_gist_mask if len(gist_ids) == 1 else gist.make_hierarchical_gist_mask_greedy
+    mask = make_mask(ids, gist_ids, chunk_size, attention_sink_size=sink,
+                     num_previous_chunks=previous, pad_token=pad)
+    if ids.size(0) > 1:
+        mask |= (valid & (valid.cumsum(1) <= sink))[:, None, None, :]
+    return mask
+
+
+@pytest.mark.parametrize("chunks", [[4], [4, 2]])
+@pytest.mark.parametrize("top_p", [0.0, 0.8])
+def test_ssa_hoisted_ref_matches_per_head_expansion(qwen3_checkpoint, chunks, top_p):
+    reader = load_reader(qwen3_checkpoint, chunk_size=chunks, meta_gist=len(chunks) - 1, top_k=1)
+    network = reader.model.float().requires_grad_(True)
+    pad = reader.tokenizer.pad_token_id
+    rows = [reader._insert_gists(reader.tokenizer.encode("New York and London. " * n)) + suffix
+            for n, suffix in [(2, list(range(7, 14))), (1, [11, 13, 17, 19])]]
+    ids = torch.tensor([rows[0], [pad] * (len(rows[0]) - len(rows[1])) + rows[1]])
+    valid = ids != pad
+    mask = _legacy_ssa_mask(ids, valid, reader.gist_ids, chunks[0], pad)
+
+    def forward_backward():
+        with reader._runtime():
+            logits = network(input_ids=ids, attention_mask=valid, attention_mask_gist=mask,
+                             use_cache=False, chunk_q=3).logits
+            loss = torch.nn.functional.cross_entropy(logits[:, -4:-1].transpose(1, 2), ids[:, -3:])
+            gradients = torch.autograd.grad(loss, network.parameters())
+        return logits.detach(), gradients
+
+    # 候选实现的 dense prefill 仍逐头展开到 token，再在每个 KV 组内取并集。
+    reader.runtime.update(attn_impl="sparse", top_p=top_p)
+    expected, expected_grads = forward_backward()
+    reader.runtime["attn_impl"] = "ref"
+    network.train().gradient_checkpointing_enable({"use_reentrant": False})
+    seen = []
+
+    def observe(module, args, kwargs):
+        seen.append(kwargs["ssa_ref_meta"])
+
+    with (
+        network.model.layers[1].register_forward_pre_hook(observe, with_kwargs=True),
+        network.model.layers[2].register_forward_pre_hook(observe, with_kwargs=True),
+        AttentionRows() as grouped,
+    ):
+        actual, actual_grads = forward_backward()
+    assert len(seen) >= 2 and all(meta is seen[0] for meta in seen)
+    assert seen[0].qs_max == 7 and len(seen[0].scatter_indices) == 3
+    assert grouped.rows and all(row.size(0) == 1 for row in grouped.rows)
+    torch.testing.assert_close(actual, expected)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+
+def _word_aware_batch(batch, length, sink, previous):
+    tokenizer = tiny_bpe()
+    raw = tokenizer.encode("x" * sink + "longerword another   word " * (length // 26 + 1)).ids
+    augmented = gist.insert_gist_tokens_word_aware(raw, [101], 8, tokenizer, sink)
+    assert augmented.index(101) == sink + 10  # 在第 8 个字符之后向词尾移动了两位。
+    ids = torch.zeros(batch, length, dtype=torch.long)
+    for b, start in enumerate((0, length // 2, length // 5)[:batch]):
+        tokens = raw if b == 2 else augmented
+        ids[b, start:] = torch.tensor(tokens[:length - start])
+    valid = ids != 0
+    plan = build_compact_plan(ids, valid, 101, sink, previous, selective=True)
+    mask = _legacy_ssa_mask(ids, valid, [101], 8, 0, sink, previous)[:, 0]
+    return plan, (mask & valid[:, None, :]).tril()
+
+
+def _materialize_flex_mask(plan):
+    mask = plan.block_mask
+    b = torch.arange(plan.perm.size(0))[:, None, None]
+    q = torch.arange(plan.q_len)[None, :, None]
+    k = torch.arange(plan.kv_len)[None, None, :]
+
+    def tiles(count, index):
+        present = torch.arange(index.size(-1)) < count[..., None]
+        grid = torch.zeros_like(present).scatter(3, index.long(), present)
+        return grid[b, 0, q // mask.BLOCK_SIZE[0], k // mask.BLOCK_SIZE[1]]
+
+    # 重建真实块布局。full tile 无条件放行，只有 partial tile 调用逐位置谓词。
+    partial = tiles(mask.kv_num_blocks, mask.kv_indices)
+    full = tiles(mask.full_kv_num_blocks, mask.full_kv_indices)
+    assert not (partial & full).any()
+    predicate = mask.mask_mod(b, 0, q, k)
+    visible = full | (partial & predicate)
+    assert torch.equal(visible, predicate)
+    return torch.zeros_like(visible).scatter(2, plan.perm[:, None].expand_as(visible), visible)
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3])
+@pytest.mark.parametrize("length", [40, 200, 310])
+@pytest.mark.parametrize("sink", [0, 3])
+@pytest.mark.parametrize("previous", [0, 1, 2])
+def test_ssa_static_flex_mask(batch, length, sink, previous):
+    plan, expected = _word_aware_batch(batch, length, sink, previous)
+    assert plan.chunk_ids.dtype == torch.int32
+    assert plan.full_flex.block_mask.shape == (batch, 1, length, length)
+    # 参考掩码的无效查询行全为 False。紧凑路径只在这些行开放自身。
+    expected |= ~plan.valid_k[:, :, None] & torch.eye(length, dtype=torch.bool)
+    for flex in (plan.full_flex, plan.prefix_flex):
+        n = flex.q_len
+        assert torch.equal(_materialize_flex_mask(flex), expected[:, :n, :n])
+
+
+@pytest.mark.parametrize("chunk_size", [4, 8])
+def test_ssa_static_flex_block_sparsity(chunk_size):
+    ids = torch.arange(1024)[None] % (chunk_size + 1)
+    plan = build_compact_plan(ids, None, chunk_size, 3, 1)
+    mask = plan.full_flex.block_mask
+    occupied = mask.kv_num_blocks + mask.full_kv_num_blocks
+    expected = _legacy_ssa_mask(ids, plan.valid_k, [chunk_size], chunk_size, None)[:, 0].tril()
+    tiles = expected[:, :, plan.full_flex.perm[0]].reshape(8, 128, 8, 128)
+    assert occupied.sum() == tiles.any((1, 3)).sum()
+    assert mask.full_kv_num_blocks.sum() == tiles.all((1, 3)).sum()
+    if chunk_size == 8:
+        assert occupied.sum() < 0.4 * mask.kv_indices.numel()
+    else:
+        assert mask.full_kv_num_blocks.sum() > 0
+    assert torch.equal(_materialize_flex_mask(plan.full_flex), expected)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_ssa_static_flex_forward_backward(batch):
+    plan, dense = _word_aware_batch(batch, 310, 3, 1)
+    rng = torch.Generator().manual_seed(19)
+    q, k, v = [torch.randn(batch, h, 310, 16, generator=rng, requires_grad=True)
+               for h in (4, 2, 2)]
+    actual = run_static_flex_attention(q, k, v, plan.full_flex, 0.25)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q, k.repeat_interleave(2, 1), v.repeat_interleave(2, 1), attn_mask=dense[:, None],
+        scale=0.25,
+    )
+    visible = plan.valid_k[:, None, :, None]
+    assert actual.isfinite().all()
+    torch.testing.assert_close(actual * visible, expected * visible)
+    upstream = torch.randn(actual.shape, generator=rng) * visible
+    actual_grads = torch.autograd.grad(actual, (q, k, v), upstream)
+    expected_grads = torch.autograd.grad(expected, (q, k, v), upstream)
+    for grad, reference in zip(actual_grads, expected_grads, strict=True):
+        assert grad.isfinite().all()
+        torch.testing.assert_close(grad, reference)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize(("selective", "top_p"), [(False, 0.0), (True, 0.0), (True, 0.8)])
+def test_ssa_compact_checkpointed_loss_and_gradients(qwen3_checkpoint, batch, selective, top_p):
+    reader = load_reader(qwen3_checkpoint, chunk_size=[8], selective=selective)
+    reader.runtime["top_p"] = top_p
+    network = reader.model.float().requires_grad_(True).train()
+    network.gradient_checkpointing_enable({"use_reentrant": False})
+    rows = []
+    for n, suffix in [(5, [7, 8, 9] * 173), (2, [11, 12, 13, 14, 15])][:batch]:
+        prefix = reader._insert_gists(reader.tokenizer.encode("A longerword here. " * n))
+        rows.append({"input_ids": prefix + suffix, "labels": [-100] * len(prefix) + suffix,
+                     "length": len(prefix) + len(suffix)})
+
+    def forward_backward(inputs):
+        loss = network(**inputs, use_cache=False).loss
+        return loss.detach(), torch.autograd.grad(loss, network.parameters())
+
+    with reader._runtime():
+        compact = training._collate(rows, torch.device("cpu"), meta_gist=0)
+        assert set(compact) == {"input_ids", "labels", "attention_mask", "compact_gist_mask"}
+        assert compact["compact_gist_mask"] is True
+        ids, valid = compact["input_ids"], compact["attention_mask"]
+        assert valid.dtype == torch.bool and torch.equal(valid, ids != reader.tokenizer.pad_token_id)
+        assert (compact["labels"][~valid] == -100).all()
+        legacy = dict(compact)
+        del legacy["compact_gist_mask"]
+        legacy["attention_mask_gist"] = _legacy_ssa_mask(
+            ids, valid, reader.gist_ids, 8, reader.tokenizer.pad_token_id,
+        )
+        expected, expected_grads = forward_backward(legacy)
+        last_pos = Global_data.last_pos
+        actual, actual_grads = forward_backward(compact)
+        assert torch.equal(Global_data.last_pos, last_pos)
+    torch.testing.assert_close(actual, expected)
+    for grad, reference in zip(actual_grads, expected_grads, strict=True):
+        assert grad.isfinite().all()
+        torch.testing.assert_close(grad, reference)

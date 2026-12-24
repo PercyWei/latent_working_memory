@@ -21,14 +21,21 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 from benchmarks.comparison_runs import run_identity
 from benchmarks.documents import QuestionInput, evaluate_documents, skipped_answer
 from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONG_BENCH_PRO_SYSTEM
+from latent_working_memory.prompts import qa_input_format
 from reproductions.activation_beacon import training
 from reproductions.activation_beacon.evaluation import model
-from reproductions.activation_beacon.evaluation.adapter import summarize_metrics
+from reproductions.activation_beacon.evaluation.adapter import (
+    ActivationBeaconAdapter,
+    _fork_memory,
+    summarize_metrics,
+)
 from reproductions.activation_beacon.modeling_qwen3 import (
     BeaconQwen3Config,
     BeaconQwen3ForCausalLM,
     Qwen3BeaconRotaryEmbedding,
+    Qwen3Memory,
 )
+from reproductions.activation_beacon.source.activation_beacon.src.modeling_beacon import Memory
 from reproductions.activation_beacon.source.activation_beacon.src.qwen2.modeling_qwen2 import (
     BeaconQwen2ForCausalLM,
     Qwen2Config,
@@ -470,6 +477,172 @@ def test_qwen3_checkpointed_beacon_gradients_and_sparse_loss(qwen3_base, first_t
     assert ignored.loss.item() == 0 and torch.equal(ignored.batch_loss, torch.zeros(3))
     ignored.loss.backward()
     assert all(p.grad is None or not p.grad.count_nonzero() for p in network.parameters())
+
+
+def test_qwen3_compact_kv_and_final_window_gradients(qwen3_base):
+    config = BeaconQwen3Config.from_pretrained(
+        qwen3_base, beacon_window=8, beacon_stride=8, beacon_ratio=[4],
+    )
+    network = BeaconQwen3ForCausalLM.from_pretrained(
+        qwen3_base, config=config, attn_implementation="eager",
+    ).train()
+    for name, param in network.named_parameters():
+        param.requires_grad_("beacon_" in name)
+    network.gradient_checkpointing_enable()
+    ids = list(range(3, 33))
+    # 左移标签后仅末窗有监督，前三窗必须通过缓存获得梯度。
+    batch = training._collate([(ids, [-100] * 25 + ids[25:])], [0], pad=0)
+    assert batch["attention_mask"] is None
+    history = []
+
+    def capture(module, args, output):
+        history.append(args[3][0][0])
+        if not network.memory.finish:
+            assert output.past_key_values[0][0].shape[2] == 2
+
+    with network.model.register_forward_hook(capture):
+        result = network(**batch)
+    memory = network.memory
+    assert memory.get_memory_size() == (0, 6, 0)
+    assert all(k is None and v is None for k, v, _, _ in result.past_key_values)
+    assert len(history) == 4 and history[0] is None
+    for i, past in enumerate(history[1:], 1):
+        assert isinstance(past, tuple) and len(past) == i
+        assert all(key is memory._beacon_key_chunks[0][j] for j, key in enumerate(past))
+
+    chunks = []
+    for layer in memory._beacon_key_chunks + memory._beacon_value_chunks:
+        assert len(layer) == 3
+        for tensor in layer:
+            assert tensor.shape[2] == 2
+            assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+            tensor.retain_grad()
+            chunks.append(tensor)
+    result.loss.backward()
+    for tensor in chunks:
+        assert tensor.grad is not None and tensor.grad.count_nonzero() > 0
+    for layer in network.model.layers:
+        for proj in (layer.self_attn.beacon_k_proj, layer.self_attn.beacon_v_proj):
+            assert proj.weight.grad.count_nonzero() > 0
+
+
+def test_qwen3_chunked_loss_and_gradients_match_upstream_memory():
+    config = BeaconQwen3Config(
+        vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, pad_token_id=0,
+        beacon_window=520, beacon_stride=520, beacon_ratio=[8], attn_implementation="eager",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        reference = BeaconQwen3ForCausalLM(config).train()
+    network = deepcopy(reference)
+    network.gradient_checkpointing_enable()
+    rows = [[i % 31 + 1 for i in range(length)] for length in (529, 525)]
+    batch = training._collate([(row, row) for row in rows], [0, 1], pad=0)
+    assert batch["attention_mask"].sum(1).tolist() == [529, 525]
+
+    # 用上游 Memory 缓存完整窗口返回的 KV，拼回普通 token 后一次计算交叉熵。
+    memory = Memory(config)
+    memory.prepare(**batch)
+    hidden = []
+    while not memory.finish:
+        ids, mask, positions, past, _ = memory.step()
+        output = reference.model(ids, mask, positions, past)
+        memory.update_memory(output.past_key_values)
+        hidden.append(output.last_hidden_state[:, memory._beacon_indices == 0])
+    logits = reference.lm_head(torch.cat(hidden, dim=1)[:, :-1])
+    targets = batch["labels"][:, 1:]
+    losses = F.cross_entropy(logits.transpose(1, 2), targets, reduction="none")
+    counts = (targets != -100).sum(1)
+    loss = losses.sum() / counts.sum()
+    loss.backward()
+
+    projected = []
+    with network.lm_head.register_forward_pre_hook(
+        lambda module, args: projected.append(args[0].shape[0])
+    ):
+        result = network(**batch)
+    assert projected == [1024, 16, 12]
+    torch.testing.assert_close(result.loss, loss)
+    torch.testing.assert_close(result.batch_loss, losses.sum(1) / counts)
+    result.loss.backward()
+    expected = dict(reference.named_parameters())
+    for name, param in network.named_parameters():
+        assert param.grad is not None, name
+        torch.testing.assert_close(param.grad, expected[name].grad, msg=name)
+
+
+@pytest.mark.parametrize("ratio", [2, 4, 8])
+def test_qwen3_interleave_indices_match_upstream(ratio):
+    config = BeaconQwen3Config(
+        vocab_size=32, num_hidden_layers=1, beacon_window=16, beacon_stride=16,
+        beacon_ratio=[ratio], attn_implementation="flash_attention_2",
+    )
+    reference = Memory(config).eval()
+    memory = Qwen3Memory(config).eval()
+    ids = torch.arange(32).reshape(2, 16)
+    for remainder in range(ratio):
+        for length in range(1, 17 - remainder):
+            chunk = ids[:, remainder:remainder + length]
+            mask = torch.ones_like(chunk)
+            mask[1, -1] = 0
+            for state in (reference, memory):
+                state.reset()
+                if remainder:
+                    prefix = ids[:, :remainder]
+                    state.prepare(prefix, None, prefix)
+                    state.step()
+                state.prepare(chunk, mask, chunk)
+            expected = reference.step()
+            torch.testing.assert_close(memory.step(), expected)
+            assert memory._interleave_remainder == reference._interleave_remainder
+            positions = (expected[0][0] == config.vocab_size).nonzero().flatten()
+            if positions.numel():
+                torch.testing.assert_close(memory._step_beacon_positions, positions)
+            else:
+                assert memory._step_beacon_positions is None
+
+
+@torch.inference_mode()
+def test_qwen3_streaming_memory_fork(qwen3_base, qwen3_tokenizer):
+    config = BeaconQwen3Config.from_pretrained(
+        qwen3_base, beacon_window=8, beacon_stride=8, beacon_ratio=[4],
+    )
+    network = BeaconQwen3ForCausalLM.from_pretrained(
+        qwen3_base, config=config, attn_implementation="eager",
+    ).eval()
+    adapter = ActivationBeaconAdapter(
+        network, qwen3_tokenizer, qa_input_format(qwen3_tokenizer), prefill_chunk_size=3,
+    )
+    ids = torch.arange(3, 19)[None]
+    prefix = adapter._prefill(ids[0, :13].tolist())
+    branch = _fork_memory(prefix)
+    for name in ("_beacon_key_chunks", "_beacon_value_chunks"):
+        original, copied = getattr(prefix, name), getattr(branch, name)
+        assert copied is not original
+        assert all(a is not b for a, b in zip(original, copied, strict=True))
+    assert branch._window_beacon_positions is not prefix._window_beacon_positions
+    network(input_ids=ids)
+    expected = network.memory.beacon_activations
+    network.memory = branch
+    network(input_ids=ids[:, 13:])
+    assert prefix.get_memory_size() == (0, 2, 6)
+    assert prefix._window_raw_len == 6
+    assert torch.cat(prefix._window_beacon_positions).tolist() == [4]
+    assert torch.cat(branch._window_beacon_positions).tolist() == [4, 9]
+    torch.testing.assert_close(branch.beacon_activations, expected)
+
+    # 只运行 Memory，CPU 也可检查 FA2 的分窗 padding 标记及其副本。
+    config._attn_implementation = "flash_attention_2"
+    memory = Qwen3Memory(config).eval()
+    mask = torch.ones_like(ids)
+    mask[:, -1] = 0
+    memory.prepare(ids, mask, None)
+    copied = _fork_memory(memory)
+    assert copied._window_has_pad == memory._window_has_pad == [False, True]
+    assert copied._window_has_pad is not memory._window_has_pad
+    assert memory.step()[1] is None
+    assert memory.step()[1][0, -2] == 0
 
 
 @pytest.mark.parametrize(("text", "expected"), [("xyz123", "xyz1"), ("xy<eos>", "xy<eos>")])

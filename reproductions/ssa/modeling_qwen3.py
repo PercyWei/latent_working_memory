@@ -17,6 +17,10 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 from transformers.utils.generic import can_return_tuple, check_model_inputs
 
+from .compact_attention import (
+    build_compact_plan, build_ref_meta, compact_selective_suffix_attention,
+    run_static_flex_attention,
+)
 from .source.ssa.attn_candidate import attn_dispatcher
 from .source.ssa.generation_utils import GistGenerationMixin
 from .source.ssa.gist_utils import Global_data
@@ -56,18 +60,69 @@ def ensure_gist_tokens(model, tokenizer):
 
 
 class GistQwen3Attention(Qwen3Attention):
+    def _project(self, hidden_states, position_embeddings):
+        shape = (*hidden_states.shape[:-1], -1, self.head_dim)
+        query = self.q_norm(self.q_proj(hidden_states).view(shape)).transpose(1, 2)
+        key = self.k_norm(self.k_proj(hidden_states).view(shape)).transpose(1, 2)
+        value = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+        query, key = apply_rotary_pos_emb(query, key, *position_embeddings)
+        return query, key, value
+
+    def static_flex_forward(self, hidden_states, position_embeddings, flex_plan):
+        input_shape = hidden_states.shape[:-1]
+        query, key, value = self._project(hidden_states, position_embeddings)
+        output = run_static_flex_attention(query, key, value, flex_plan, self.scaling)
+        return self.o_proj(output.transpose(1, 2).reshape(*input_shape, -1).contiguous()), None
+
+    def select_compact_forward(
+        self, hidden_states, position_embeddings, plan, checkpoint_groups=False,
+    ):
+        input_shape = hidden_states.shape[:-1]
+        query, key, value = self._project(hidden_states, position_embeddings)
+        n = plan.prefix_len
+        if n:
+            prefix = run_static_flex_attention(
+                query[:, :, :n], key[:, :, :n], value[:, :, :n], plan.prefix_flex, self.scaling,
+            ).transpose(1, 2)
+            if plan.qs_max == 0:
+                return self.o_proj(prefix.reshape(*input_shape, -1).contiguous()), None
+        else:
+            prefix = query[:, :, :0].transpose(1, 2)
+
+        def attend(q, k, v):
+            return compact_selective_suffix_attention(
+                self, q, k, v, plan, self.scaling, dropout=self.attention_dropout,
+            )
+
+        if checkpoint_groups:
+            groups = zip(
+                query.split(self.num_key_value_groups, dim=1), key.split(1, dim=1),
+                value.split(1, dim=1), strict=True,
+            )
+            outputs = [checkpoint(attend, q, k, v, use_reentrant=False) for q, k, v in groups]
+            suffix = torch.cat(outputs, dim=2)
+        else:
+            suffix = attend(query, key, value)
+
+        if plan.all_valid_q and n + plan.qs_max == input_shape[1]:
+            output = torch.cat((prefix, suffix), dim=1)
+        else:
+            if n < input_shape[1]:
+                prefix = F.pad(prefix, (0, 0, 0, 0, 0, input_shape[1] - n))
+            output = torch.where(plan.prefix_mask[:, :, None, None], prefix, 0)
+            # 用预先计算的有效后缀下标，避免每层按布尔掩码索引时同步。
+            b, q = plan.suffix_scatter
+            output = output.index_put(plan.suffix_scatter, suffix[b, q - plan.q_start[b]])
+        return self.o_proj(output.reshape(*input_shape, -1).contiguous()), None
+
     def select_forward(
         self, hidden_states, position_embeddings, attention_mask, past_key_values=None,
         cache_position=None, decode=False, checkpoint_groups=False, **kwargs,
     ):
         input_shape = hidden_states.shape[:-1]
-        shape = (*input_shape, -1, self.head_dim)
-        query = self.q_norm(self.q_proj(hidden_states).view(shape)).transpose(1, 2)
-        key = self.k_norm(self.k_proj(hidden_states).view(shape)).transpose(1, 2)
-        value = self.v_proj(hidden_states).view(shape).transpose(1, 2)
-        cos, sin = position_embeddings
-        query, key = apply_rotary_pos_emb(query, key, cos, sin)
+        query, key, value = self._project(hidden_states, position_embeddings)
         if past_key_values is not None:
+            cos, sin = position_embeddings
             cache_kwargs = {"cos": cos, "sin": sin, "cache_position": cache_position}
             key, value = past_key_values.update(key, value, self.layer_idx, cache_kwargs)
 
@@ -100,11 +155,21 @@ class GistQwen3DecoderLayer(GradientCheckpointingLayer):
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states, selective=0, **kwargs):
+    def forward(self, hidden_states, selective=0, ssa_plan=None, **kwargs):
         if self.layer_idx == 0:
             selective = 0
         normalized = self.input_layernorm(hidden_states)
-        if selective:
+        if ssa_plan is not None:
+            if selective:
+                output, _ = self.self_attn.select_compact_forward(
+                    normalized, kwargs["position_embeddings"], plan=ssa_plan,
+                    checkpoint_groups=self.training and self.gradient_checkpointing,
+                )
+            else:
+                output, _ = self.self_attn.static_flex_forward(
+                    normalized, kwargs["position_embeddings"], flex_plan=ssa_plan.full_flex,
+                )
+        elif selective:
             output, _ = self.self_attn.select_forward(
                 normalized, decode=selective == 2,
                 checkpoint_groups=self.training and self.gradient_checkpointing, **kwargs,
@@ -133,10 +198,18 @@ class GistQwen3Model(Qwen3PreTrainedModel):
     def forward(
         self, input_ids=None, attention_mask=None, attention_mask_gist=None, position_ids=None,
         past_key_values=None, inputs_embeds=None, use_cache=None, cache_position=None,
-        selective=0, **kwargs,
+        selective=0, compact_gist_mask=False, **kwargs,
     ):
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+        if compact_gist_mask:
+            if attention_mask_gist is not None or past_key_values is not None or input_ids is None:
+                raise ValueError(
+                    "compact_gist_mask requires input_ids without attention_mask_gist or past_key_values"
+                )
+            if len(Global_data.gist_token_id or ()) != 1 or Global_data.add_raw:
+                raise ValueError("compact_gist_mask requires one gist level and add_raw=False")
+            use_cache = False
         hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         batch, length, _ = hidden.shape
         if use_cache and past_key_values is None:
@@ -158,27 +231,36 @@ class GistQwen3Model(Qwen3PreTrainedModel):
             Global_data.last_pos = rope_pos[:, -1:]
         positions = self.rotary_emb(hidden, rope_pos)
 
-        # 上游选择分支分别使用因果掩码和叠加 gist 约束的四维加性掩码。
-        minimum = torch.finfo(hidden.dtype).min
-        keys = torch.arange(past + length, device=hidden.device)
-        causal = hidden.new_zeros((batch, 1, length, past + length))
-        causal.masked_fill_(keys > cache_position[:, None], minimum)
-        if attention_mask is not None:
-            causal.masked_fill_(~attention_mask[:, None, None, :].bool(), minimum)
-        if selective:
-            kwargs["causal_mask"] = causal
-        if attention_mask_gist is not None:
-            if attention_mask_gist.ndim != 4:
-                raise ValueError("attention_mask_gist must be four-dimensional")
-            if selective:
-                causal = causal.clone()
-            causal.masked_fill_(~attention_mask_gist.bool(), minimum)
-        for layer in self.layers:
-            hidden = layer(
-                hidden, attention_mask=causal, position_embeddings=positions,
-                past_key_values=past_key_values, cache_position=cache_position,
-                selective=selective, **kwargs,
+        if compact_gist_mask:
+            kwargs["ssa_plan"] = build_compact_plan(
+                input_ids, attention_mask, Global_data.gist_token_id[0], Global_data.sink_size,
+                Global_data.num_previous_chunks, selective=selective == 1,
             )
+        else:
+            # 上游选择分支分别使用因果掩码和叠加 gist 约束的四维加性掩码。
+            minimum = torch.finfo(hidden.dtype).min
+            keys = torch.arange(past + length, device=hidden.device)
+            causal = hidden.new_zeros((batch, 1, length, past + length))
+            causal.masked_fill_(keys > cache_position[:, None], minimum)
+            if attention_mask is not None:
+                causal.masked_fill_(~attention_mask[:, None, None, :].bool(), minimum)
+            if selective:
+                kwargs["causal_mask"] = causal
+            if attention_mask_gist is not None:
+                if attention_mask_gist.ndim != 4:
+                    raise ValueError("attention_mask_gist must be four-dimensional")
+                if selective:
+                    causal = causal.clone()
+                causal.masked_fill_(~attention_mask_gist.bool(), minimum)
+            if selective == 1 and past == 0:
+                kwargs["ssa_ref_meta"] = build_ref_meta(
+                    kwargs.get("tmp_ids", input_ids), Global_data.gist_token_id, Global_data.pad_token_id,
+                    Global_data.sink_size, length, length, hidden.device, kwargs.get("chunk_q", 512),
+                )
+            kwargs.update(attention_mask=causal, past_key_values=past_key_values,
+                          cache_position=cache_position)
+        for layer in self.layers:
+            hidden = layer(hidden, position_embeddings=positions, selective=selective, **kwargs)
         return BaseModelOutputWithPast(
             last_hidden_state=self.norm(hidden),
             past_key_values=past_key_values if use_cache else None,
@@ -216,20 +298,22 @@ class GistQwen3ForCausalLM(Qwen3PreTrainedModel, GistGenerationMixin):
     def forward(
         self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
         inputs_embeds=None, labels=None, use_cache=None, cache_position=None, logits_to_keep=0,
-        attention_mask_gist=None, selective_inference=True, **kwargs,
+        attention_mask_gist=None, selective_inference=True, compact_gist_mask=False, **kwargs,
     ):
-        if past_key_values is not None and past_key_values.get_seq_length():
+        if not compact_gist_mask and past_key_values is not None and past_key_values.get_seq_length():
             self.tmp_ids = torch.cat((self.tmp_ids, input_ids), dim=1)
         else:
             self.tmp_ids = input_ids
         selective = 0
         if self.selective and (self.training or selective_inference):
-            selective = 2 if not self.training and input_ids.size(1) == 1 else 1
+            decode = not compact_gist_mask and not self.training and input_ids.size(1) == 1
+            selective = 2 if decode else 1
         outputs = self.model(
             input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
             attention_mask_gist=attention_mask_gist, past_key_values=past_key_values,
             inputs_embeds=inputs_embeds, use_cache=use_cache, cache_position=cache_position,
-            tmp_ids=self.tmp_ids, selective=selective, return_dict=True, **kwargs,
+            tmp_ids=self.tmp_ids, selective=selective, compact_gist_mask=compact_gist_mask,
+            return_dict=True, **kwargs,
         )
         hidden = outputs.last_hidden_state
         logits = loss = None

@@ -2,6 +2,7 @@
 
 
 import math
+from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union, Callable
 import copy
 import torch
@@ -73,8 +74,7 @@ def top_p_from_logits(logits, p=0.90):
     # find first True per row
     first = cutoff.int().argmax(dim=-1)
     never = ~cutoff.any(dim=-1)
-    if never.any():
-        first = torch.where(never, logits.new_full(first.shape, logits.size(-1) - 1, dtype=first.dtype), first)
+    first = torch.where(never, logits.size(-1) - 1, first)
 
     # build mask: positions <= first
     arange = torch.arange(logits.size(-1), device=logits.device)
@@ -658,6 +658,93 @@ def eager_attention_forward_prefill(
     return out.contiguous(), None
 
 
+@dataclass(frozen=True)
+class _RefLevel:
+    gist_pos: torch.Tensor
+    gist_valid: torch.Tensor
+    chunk_ids: torch.Tensor
+    parent_chunk_ids_from_upper: torch.Tensor | None
+    gmax: int
+
+
+@dataclass(frozen=True)
+class SSARefMeta:
+    """Layer-independent prefill metadata, also used by standalone Qwen2."""
+
+    is_gist_per_level: tuple[torch.Tensor, ...]
+    is_gist_full: torch.Tensor
+    last_gist: torch.Tensor
+    q_start: torch.Tensor
+    q_starts: tuple[int, ...]
+    qs_max: int
+    q_pos_clamped: torch.Tensor
+    valid_q: torch.Tensor
+    all_valid_q: bool
+    start_idx: torch.Tensor
+    sink_keep: torch.Tensor | None
+    after_last_key: torch.Tensor
+    compressed: torch.Tensor
+    level_meta: tuple[_RefLevel, ...]
+    scatter_indices: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...]
+
+
+def gist_positions(is_gist, chunk_ids):
+    """Each gist closes its chunk. Zero-filled slots are excluded by gist_valid."""
+    counts = is_gist.sum(dim=1)
+    gmax = int(counts.max().item())
+    gist_valid = torch.arange(gmax, device=is_gist.device)[None, :] < counts[:, None]
+    gist_pos = chunk_ids.new_zeros((is_gist.size(0), gmax), dtype=torch.long)
+    batch, pos = is_gist.nonzero(as_tuple=True)
+    gist_pos[batch, chunk_ids[batch, pos].long()] = pos
+    return gist_pos, gist_valid[:, None, None, :]
+
+
+@torch.no_grad()
+def build_ref_meta(input_ids, gist_ids, pad_token_id, sink_size, q_len, k_len, device, chunk_q=512):
+    k_idx = torch.arange(k_len, device=device)
+    is_gist_per_level = tuple(input_ids == token for token in gist_ids)
+    is_gist_full = torch.stack(is_gist_per_level).any(dim=0)
+    last_gist = torch.where(is_gist_per_level[-1], k_idx, -1).amax(dim=1)
+    q_start = (last_gist + 1 - (k_len - q_len)).clamp_min(0)
+    q_starts = tuple(q_start.tolist())
+    qs_max = q_len - min(q_starts)
+    q_pos = q_start[:, None] + torch.arange(qs_max, device=device)
+    valid_q = q_pos < q_len
+    q_pos_clamped = q_pos.clamp_max(q_len - 1)
+    start_idx = (input_ids != pad_token_id).int().argmax(dim=1)
+    sink_keep = None
+    if sink_size > 0:
+        sink_keep = (k_idx >= start_idx[:, None]) & (k_idx < start_idx[:, None] + sink_size)
+    after_last_key = k_idx > last_gist[:, None]
+    compressed = ~after_last_key & (k_idx >= start_idx[:, None])
+
+    # Walk down the tree to obtain the parent of each lower-level gist.
+    levels = []
+    for i in reversed(range(len(gist_ids))):
+        is_gist = is_gist_per_level[i]
+        chunk_ids = (is_gist.cumsum(1) - is_gist.long()).clamp_min(0)
+        gist_pos, gist_valid = gist_positions(is_gist, chunk_ids)
+        gmax = gist_pos.size(1)
+        assert gmax > 0, f"No gist tokens found for level {i} with gist id {gist_ids[i]}"
+        parent_ids = levels[-1].chunk_ids.gather(1, gist_pos) if levels else None
+        levels.append(_RefLevel(gist_pos, gist_valid, chunk_ids, parent_ids, gmax))
+
+    scatter_indices = []
+    for s in range(0, qs_max, chunk_q):
+        b_flat, t_flat = valid_q[:, s:s + chunk_q].nonzero(as_tuple=True)
+        q_flat = q_pos_clamped[b_flat, s + t_flat]
+        scatter_indices.append((b_flat, t_flat, q_flat))
+
+    return SSARefMeta(
+        is_gist_per_level=is_gist_per_level, is_gist_full=is_gist_full,
+        last_gist=last_gist, q_start=q_start, q_starts=q_starts, qs_max=qs_max,
+        q_pos_clamped=q_pos_clamped, valid_q=valid_q, all_valid_q=min(q_starts) == max(q_starts),
+        start_idx=start_idx, sink_keep=sink_keep, after_last_key=after_last_key,
+        compressed=compressed, level_meta=tuple(reversed(levels)),
+        scatter_indices=tuple(scatter_indices),
+    )
+
+
 def eager_attention_forward_prefill_chunk(
     module: nn.Module,
     query: torch.Tensor,
@@ -669,85 +756,24 @@ def eager_attention_forward_prefill_chunk(
     chunk_q: int = 512,
     **kwargs: Unpack[TransformersKwargs],
 ):
-    # 1. Standard projection and QK^T
-    # -------------------------------------------------------------------------
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
     B, H, q_len, d = query.shape
-    _, _, k_len, _ = key_states.shape
-
-    device = query.device
-    k_idx = torch.arange(k_len, device=device)
-
-    input_ids = kwargs.get("tmp_ids", None)
-    gist_ids = Global_data.gist_token_id
-    PAD_ID = Global_data.pad_token_id
-    sink_size = Global_data.sink_size
-    causal_mask = kwargs.get("causal_mask", None)
-    top_k = copy.deepcopy(Global_data.top_k)
-    if Global_data.comp_factor > 0:
-        comp_factor = Global_data.comp_factor
-    else:  # The same comp_factor as the compressed context
-        comp_factor = Global_data.chunk_size[0] if len(gist_ids) == 1 else Global_data.chunk_size[0] * Global_data.chunk_size[1]
-    top_k[0] = k_len // comp_factor // module.num_key_value_groups // Global_data.chunk_size[0] + 1
-    top_k[1] = top_k[0]
-    top_p = Global_data.top_p
-
-    out = torch.empty(B, q_len, H, d, device=query.device, dtype=query.dtype)
-
-    # Identify gist tokens at all levels (from lowest to highest)
-    num_levels = len(gist_ids)
-    is_gist_per_level = []  # [B, k_len] for each level
-    for level_idx in range(num_levels):
-        gist_m = (input_ids == gist_ids[level_idx])
-        assert gist_m.any(), f"No gist tokens found for level {level_idx} with gist id {gist_ids[level_idx]}"
-        is_gist_per_level.append(gist_m)
-
-    # Find the last gist token at any level to determine suffix start
-    last_gist = torch.where(is_gist_per_level[-1], k_idx, torch.full_like(k_idx, -1)).amax(dim=1)  # [B]
-
-    # suffix starts at last_gist+1
-    q_start = (last_gist + 1 - (k_len - q_len)).clamp_min(0)  # local query indices
-    qs_len  = (q_len - q_start)            # [B]
-    qs_max = int(qs_len.max().item())
-
-    # -----------------------
-    # Build padded suffix query positions [B,qs_max]
-    # -----------------------
-    ar = torch.arange(qs_max, device=device)                   # [qs_max]
-    q_pos = q_start[:, None] + ar[None, :]                     # [B,qs_max]
-    valid_q = q_pos < q_len                                    # [B,qs_max]
-    q_pos_clamped = q_pos.clamp(max=q_len - 1)                 # [B,qs_max]
-
-    # Gather suffix queries and dense outputs: [B,H,qs_max,d]
-    q_gather = q_pos_clamped[:, None, :, None].expand(B, H, qs_max, d)
-    q_gather_ = q_pos_clamped[:, None, :, None].expand(B, 1, qs_max, k_len)
-    q_suffix = query.gather(2, q_gather)
-    # zero padded suffix queries
-    q_suffix = torch.where(valid_q[:, None, :, None], q_suffix, torch.zeros_like(q_suffix))
-
+    _, num_kv_heads, k_len, _ = key.shape
+    groups = module.num_key_value_groups
+    causal_mask = kwargs.get("causal_mask")
     assert causal_mask is not None, "Causal mask is required for prefill."
-    assert causal_mask.shape[1] == 1
-    cm_suffix = (causal_mask.gather(2, q_gather_) > -1e-4)
-    assert causal_mask.shape[1] == 1
-    assert causal_mask.dim() == 4
+    assert causal_mask.dim() == 4 and causal_mask.shape[1] == 1
 
-    # Sink mask on keys (optional)
-    start_idx = (input_ids != PAD_ID).int().argmax(dim=1)  # [B]
-    sink_keep = None
-    if sink_size > 0:
-        sink_keep = (k_idx[None, :] >= start_idx[:, None]) & (k_idx[None, :] < (start_idx + sink_size)[:, None])  # [B,k]
+    meta = kwargs.get("ssa_ref_meta")
+    if meta is None:
+        meta = build_ref_meta(
+            kwargs["tmp_ids"], Global_data.gist_token_id, Global_data.pad_token_id,
+            Global_data.sink_size, q_len, k_len, query.device, chunk_q,
+        )
 
-    # Keys after last gist always visible in your original logic
-    after_last_key = (k_idx[None, :] > last_gist[:, None])    # [B,k]
-    compressed = (~after_last_key & (k_idx[None, :] >= start_idx[:, None]))
-
-    # -------------------------------------------------------------------------
-    # PATH A: Flash Attention (Standard)
-    # -------------------------------------------------------------------------
-    for b in range(B):
-        qs = q_start[b].item()
+    key_states = repeat_kv(key, groups)
+    value_states = repeat_kv(value, groups)
+    out = query.new_empty((B, q_len, H, d))
+    for b, qs in enumerate(meta.q_starts):
         if qs > 0:
             out_b = F.scaled_dot_product_attention(
                 query[b:b+1, :, :qs, :],
@@ -755,262 +781,115 @@ def eager_attention_forward_prefill_chunk(
                 value_states[b:b+1],
                 attn_mask=attention_mask[b:b+1, :, :qs, :] if attention_mask is not None else None,
                 dropout_p=dropout if module.training else 0.0,
-                scale=scaling
+                scale=scaling,
             )
             out[b:b+1, :qs] = out_b.transpose(1, 2)
 
-    if qs_max == 0:
+    if meta.qs_max == 0:
         return out.contiguous(), None  # document-only prefill
 
-    # -------------------------------------------------------------------------
-    # Hierarchical Tree Search: Top-k selection from highest to lowest level
-    # -------------------------------------------------------------------------
-    # Strategy: Start from highest gist level, select top-k, then for each selected
-    # gist, only consider its children at the next lower level, and so on.
-    gist_token_tensor = torch.tensor(Global_data.gist_token_id, device=device)
-    is_gist = torch.isin(input_ids, gist_token_tensor)
+    num_levels = len(meta.level_meta)
+    comp_factor = Global_data.comp_factor
+    if comp_factor <= 0:
+        comp_factor = Global_data.chunk_size[0]
+        if num_levels > 1:
+            comp_factor *= Global_data.chunk_size[1]
+    top_k = list(Global_data.top_k)
+    top_k[0] = top_k[1] = k_len // comp_factor // groups // Global_data.chunk_size[0] + 1
+    top_p = Global_data.top_p
+    group_union = Global_data.use_nsa_gqa and groups > 1
+    mask_heads = num_kv_heads if group_union else H
 
-    level_meta = []
-    for level_idx in range(num_levels):
-        is_gist_current = is_gist_per_level[level_idx]  # [B, k_len]
-        counts = is_gist_current.sum(dim=1)  # [B]
-        Gmax = int(counts.max().item())
-        if Gmax == 0:
-            level_meta.append(None)
-            continue
+    # Only the keys depend on the current layer and KV group.
+    with torch.no_grad():
+        gist_keys = tuple(
+            key.gather(2, level.gist_pos[:, None, :, None].expand(B, num_kv_heads, level.gmax, d))
+            for level in meta.level_meta
+        )
 
-        gist_cumsum = is_gist_current.cumsum(dim=1)  # [B, k_len]
-
-        gist_pos = torch.full((B, Gmax), 0, device=device, dtype=torch.long)
-        gist_valid = torch.arange(Gmax, device=device)[None, :] < counts[:, None]
-        gist_valid = gist_valid[:, None, None, :]
-
-        # Fill positions without O(B*k*G) broadcast
-        nz = is_gist_current.nonzero(as_tuple=False)  # [N, 2] -> (b, pos)
-        rank = torch.cumsum(is_gist_current, dim=1)[nz[:, 0], nz[:, 1]] - 1
-        gist_pos[nz[:, 0], rank] = nz[:, 1]
-
-        gist_gather = gist_pos[:, None, :, None].expand(B, H, Gmax, d)
-        K_gist = key_states.gather(dim=2, index=gist_gather)           # [B,H,Gmax,d]
-
-        chunk_ids = torch.where(is_gist_current, gist_cumsum - 1, gist_cumsum).clamp_min(0)
-
-        level_meta.append({
-            "is_gist": is_gist_current,         # [B,k]
-            "gist_pos": gist_pos,               # [B,Gmax]
-            "gist_valid": gist_valid,           # [B,Gmax]
-            "K_gist": K_gist,                   # [B,H,Gmax,d]
-            "chunk_ids": chunk_ids,             # [B,k]
-            "Gmax": Gmax,
-            "gist_cumsum": gist_cumsum,         # [B,1,1,k]
-        })
-
-    for level_idx in range(num_levels - 2, -1, -1):
-        lower = level_meta[level_idx]
-        upper = level_meta[level_idx + 1]
-        if lower is None or upper is None:
-            continue
-
-        lower_gist_pos = lower["gist_pos"]  # [B, G_lower]
-        parent_chunk_ids = upper["chunk_ids"].gather(dim=1, index=lower_gist_pos)  # [B, G_lower]
-
-        lower["parent_chunk_ids_from_upper"] = parent_chunk_ids  # [B, G_lower], values in [0, G_upper]
-
-
-    # 3) suffix selective in chunks
-    for s in range(0, qs_max, chunk_q):
-        e = min(s + chunk_q, qs_max)
+    for s, scatter in zip(range(0, meta.qs_max, chunk_q), meta.scatter_indices, strict=True):
+        e = min(s + chunk_q, meta.qs_max)
         qb = e - s
-
-        q_pos_blk = q_pos_clamped[:, s:e]              # [B, qb]
-        valid_q_blk = valid_q[:, s:e]                  # [B, qb]
-
-        q_gather = q_pos_blk[:, None, :, None].expand(B, H, qb, d)
-        q_suffix_blk = query.gather(2, q_gather)
-        q_suffix_blk = torch.where(
-            valid_q_blk[:, None, :, None],
-            q_suffix_blk,
-            torch.zeros_like(q_suffix_blk),
-        )
-
-        q_gather_blk = q_pos_blk[:, None, :, None].expand(B, 1, qb, k_len)
-        attention_mask_bool_blk = (attention_mask > -1e-4).bool().gather(2, q_gather_blk)
-        attention_mask_suffix_blk = torch.where(
-            valid_q_blk[:, None, :, None],
-            attention_mask_bool_blk,
-            torch.zeros_like(attention_mask_bool_blk),
-        )
-
-        # direct causal mask
-        cm_blk = cm_suffix[:, :, s:e] # [B, 1, qb, k_len]
-        cm_blk = torch.where(
-            valid_q_blk[:, None, :, None],
-            cm_blk,
-            torch.zeros_like(cm_blk),
-        )
-
-        # Track which positions to keep at each level (start with all positions valid)
-        keep_mask = torch.ones(B, H, qb, k_len, dtype=torch.bool, device=device) & compressed[:, None, None, :]
-        all_selected_gist_pos = torch.zeros_like(keep_mask, dtype=torch.bool)
-
-        selected_parent_chunks = None
-        selected_gist_records = []
-        selected_level0_chunks = None
-
-        # Start from highest level (last index) and work down to level 0
-        for level_idx in range(num_levels - 1, -1, -1):
-            cur_level_meta = level_meta[level_idx]
-            if cur_level_meta is None:
-                continue
-            is_gist_current = cur_level_meta['is_gist'][:, None, None, :]  # [B, 1, 1, k_len]
-            Gmax_level = cur_level_meta['Gmax']
-            gist_pos_safe = cur_level_meta['gist_pos'].clamp(0, k_len - 1)
-            K_gist_level = cur_level_meta['K_gist']
-            gist_valid_level = cur_level_meta['gist_valid']
-
-            # Compute attention scores for this level's gist tokens
-            gist_scores_level = torch.matmul(q_suffix_blk.double(), K_gist_level.transpose(2, 3).double())  # [B, H, qs_max, Gmax_level]
-            
-            if selected_parent_chunks is not None:
-                parent_chunk_ids = cur_level_meta["parent_chunk_ids_from_upper"]   # [B,G]
-                parent_chunk_ids_exp = parent_chunk_ids[:, None, None, :].expand(B, H, qb, Gmax_level)
-                child_valid = selected_parent_chunks.gather(dim=3, index=parent_chunk_ids_exp)
-                gist_scores_level = gist_scores_level.masked_fill(~child_valid, float("-inf"))
-               
-            gist_scores_level = gist_scores_level.masked_fill(~gist_valid_level, float("-inf"))
-            gist_scores_level = gist_scores_level.masked_fill(~valid_q_blk[:, None, :, None], float("-inf"))
-
-            # Select top-k at this level
-            if top_p <= 0:
-                kk_level = Global_data.selection_k(top_k[level_idx], Gmax_level)
-                top_in_gist_level, top_k_mask = top_k_from_logits(gist_scores_level, k=kk_level)  # [B, H, qb, kk_level]
-            else:
-                top_in_gist_level, top_p_mask = top_p_from_logits(gist_scores_level, p=top_p)
-
-            top_idx_safe = top_in_gist_level.clamp(min=0)
-            selected_gists = torch.zeros((B, H, qb, Gmax_level), dtype=torch.bool, device=device)
-            selected_gists.scatter_(dim=3, index=top_idx_safe, value=True)
-            selected_gists &= gist_valid_level
-            selected_gists &= torch.isfinite(gist_scores_level)
-
-            selected_gist_records.append((gist_pos_safe, selected_gists))
-            
-            selected_parent_chunks = torch.zeros((B, H, qb, Gmax_level + 1), dtype=torch.bool, device=device)
-            selected_parent_chunks[..., :Gmax_level] = selected_gists
-
-            if level_idx == 0:
-                selected_level0_chunks = selected_parent_chunks
-
-        # Materialize descendants only once
-        if selected_level0_chunks is not None:
-            chunk_ids_level0 = level_meta[0]["chunk_ids"]  # [B,k_len]
-            idx = chunk_ids_level0[:, None, None, :].expand(B, H, qb, k_len)
-            compressed_descendants = selected_level0_chunks.gather(dim=3, index=idx)
-            compressed_descendants &= compressed[:, None, None, :]
-            compressed_descendants &= ~(is_gist[:, None, None, :])
+        q_pos_blk = meta.q_pos_clamped[:, s:e]
+        valid_q_blk = meta.valid_q[:, s:e]
+        if meta.all_valid_q:
+            start = meta.q_starts[0]
+            q_suffix_blk = query[:, :, start+s:start+e]
         else:
-            compressed_descendants = torch.zeros((B, H, qb, k_len), dtype=torch.bool, device=device)
+            q_gather = q_pos_blk[:, None, :, None].expand(B, H, qb, d)
+            q_suffix_blk = torch.where(
+                valid_q_blk[:, None, :, None], query.gather(2, q_gather), 0,
+            )
 
-        # Materialize selected gist positions only once
-        all_selected_gist_pos = torch.zeros((B, H, qb, k_len), dtype=torch.bool, device=device)
-        for gist_pos, selected_gists in selected_gist_records:
-            G = gist_pos.shape[1]
-            idx = gist_pos[:, None, None, :].expand(B, H, qb, G)
-            tmp = torch.zeros_like(all_selected_gist_pos)
-            tmp.scatter_(dim=3, index=idx, src=selected_gists)
-            all_selected_gist_pos |= tmp
+        with torch.no_grad():
+            # Each head follows its own parents throughout the tree search.
+            grouped_query = q_suffix_blk.reshape(B, num_kv_heads, groups, qb, d).double()
+            selected_parent_chunks = None
+            selected_gist_records = []
+            for i in reversed(range(num_levels)):
+                level = meta.level_meta[i]
+                scores = torch.matmul(
+                    grouped_query, gist_keys[i][:, :, None].transpose(-2, -1).double(),
+                ).reshape(B, H, qb, level.gmax)
+                if selected_parent_chunks is not None:
+                    parent_ids = level.parent_chunk_ids_from_upper[:, None, None, :]
+                    child_valid = selected_parent_chunks.gather(3, parent_ids.expand_as(scores))
+                    scores.masked_fill_(~child_valid, float("-inf"))
+                scores.masked_fill_(~level.gist_valid, float("-inf"))
+                scores.masked_fill_(~valid_q_blk[:, None, :, None], float("-inf"))
 
-        keep_mask = compressed_descendants | all_selected_gist_pos
+                if top_p <= 0:
+                    kk = Global_data.selection_k(top_k[i], level.gmax)
+                    indices, _ = top_k_from_logits(scores, k=kk)
+                else:
+                    indices, _ = top_p_from_logits(scores, p=top_p)
+                selected_gists = torch.zeros_like(scores, dtype=torch.bool)
+                selected_gists.scatter_(3, indices.clamp_min(0), True)
+                selected_gists &= level.gist_valid & torch.isfinite(scores)
+                if i > 0:
+                    selected_parent_chunks = F.pad(selected_gists, (0, 1))
 
-        # -------------------------------------------------------------------------
-        # Group-union: union and deduplicate selected gist positions across all levels within each GQA group
-        # -------------------------------------------------------------------------
-        use_nsa_gqa = getattr(Global_data, 'use_nsa_gqa', False)
+                # Store only the union per KV head for expansion to token positions.
+                if group_union:
+                    selected_gists = selected_gists.view(B, num_kv_heads, groups, qb, -1).any(2)
+                selected_gist_records.append((level.gist_pos, selected_gists))
 
-        if use_nsa_gqa and hasattr(module, 'num_key_value_groups') and module.num_key_value_groups > 1:
-            heads_per_group = module.num_key_value_groups
-            num_kv_heads = H // heads_per_group
-            keep_mask_grouped = keep_mask.view(B, num_kv_heads, heads_per_group, qb, k_len)
+            selected_level0_chunks = F.pad(selected_gist_records[-1][1], (0, 1))
+            chunk_ids = meta.level_meta[0].chunk_ids[:, None, None, :]
+            keep_mask = selected_level0_chunks.gather(3, chunk_ids.expand(B, mask_heads, qb, k_len))
+            keep_mask &= meta.compressed[:, None, None, :]
+            keep_mask &= ~meta.is_gist_full[:, None, None, :]
+            for gist_pos, selected in selected_gist_records:
+                idx = gist_pos[:, None, None, :].expand_as(selected)
+                keep_mask |= torch.zeros_like(keep_mask).scatter_(3, idx, selected)
 
-            # For each KV group, take the union of selected positions across all query heads
-            # that share the same KV projection
-            keep_mask_union = keep_mask_grouped.any(dim=2, keepdim=True)  # [B, num_kv_heads, 1, qs_max, k_len]
+            # Gather only this query block before comparing either additive mask.
+            q_gather_blk = q_pos_blk[:, None, :, None].expand(B, 1, qb, k_len)
+            attention_mask_bool_blk = attention_mask.gather(2, q_gather_blk) > -1e-4
+            cm_blk = causal_mask.gather(2, q_gather_blk) > -1e-4
+            keep_mask |= attention_mask_bool_blk & ~meta.is_gist_full[:, None, None, :]
+            if meta.sink_keep is not None:
+                keep_mask |= meta.sink_keep[:, None, None, :]
+            keep_mask |= meta.after_last_key[:, None, None, :]
+            keep_mask &= valid_q_blk[:, None, :, None]
+            keep_mask &= cm_blk
+            attn_mask = keep_mask
+            if group_union and num_kv_heads > 1:
+                attn_mask = keep_mask[:, :, None].expand(
+                    B, num_kv_heads, groups, qb, k_len,
+                ).reshape(B, H, qb, k_len)
+            if e == meta.qs_max and kwargs.get("kv_access") is not None:
+                kwargs["kv_access"].record_mask(attn_mask)
 
-            # Broadcast back to all heads in the group
-            keep_mask_union = keep_mask_union.expand(B, num_kv_heads, heads_per_group, qb, k_len)
-
-            # Reshape back to original shape
-            keep_mask = keep_mask_union.reshape(B, H, qb, k_len)
-
-        # -------------------------------------------------------------------------
-        # Finalize the keep mask with additional constraints
-        # -------------------------------------------------------------------------
-        attention_mask_suffix_blk &= ~(is_gist[:, None, None, :])
-        keep_mask = keep_mask | attention_mask_suffix_blk  # [B, H, qs_max, k_len]
-        # keep_mask = keep_mask & ~(is_gist[:, None, None, :])
-
-        # Add sink tokens
-        if sink_keep is not None:
-            keep_mask = keep_mask | sink_keep.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, k_len]
-
-        # Add tokens after last gist (always visible)
-        keep_mask = keep_mask | after_last_key.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, k_len]
-
-        # Only apply this keep-mask to valid suffix query slots
-        keep_mask = keep_mask & valid_q_blk.unsqueeze(1).unsqueeze(-1)  # [B, 1, qs_max, 1]
-
-        ######################################################
-        # # Visualization / Logging
-        # if Global_data.link_token_id is not None:
-        #     num_link = (input_ids==Global_data.link_token_id[0]).sum().item()
-        #     start_p = len(Global_data.link_token_id)*num_link
-        # else:
-        #     start_p = 0
-        # mean_select_num = (keep_mask & ~after_last_key[:, None, None, :])[:, :, start_p:].sum(-1).float().mean().int()
-        # max_select_num = (keep_mask & ~after_last_key[:, None, None, :])[:, :, start_p:].sum(-1).max()
-        # compressed_length = q_start.item()
-        # max_ratio = (max_select_num / q_start.float()).item()
-        # mean_ratio = (mean_select_num / q_start.float()).item()
-
-        # max_gain = (q_start // 4 + 30 - max_select_num).item()
-        # mean_gain = (q_start // 4 + 30 - mean_select_num).item()
-
-        # print(
-        #     f"max_select_ratio: {max_ratio:.4f}, "
-        #     f"mean_select_ratio: {mean_ratio:.4f}, "
-        #     f"compressed_length: {compressed_length}, "
-        #     f"{'max_gain:'} {max_gain:<4}, "
-        #     f"{'mean_gain:'} {mean_gain:<4}"
-        # )
-        ######################################################
-
-        # Convert to float attention mask
-        attn_mask = cm_blk & keep_mask
-        if e == qs_max and kwargs.get("kv_access") is not None:
-            kwargs["kv_access"].record_mask(attn_mask)
-
-        # print("Allocated:", torch.cuda.memory_allocated() / 1024**2, "MB")
-        # print("Reserved :", torch.cuda.memory_reserved() / 1024**2, "MB")
-
-        # -------------------------------------------------------------------------
-        # Selective SDPA on suffix queries only
-        # -------------------------------------------------------------------------
         sel_suffix = F.scaled_dot_product_attention(
             q_suffix_blk, key_states, value_states,
             attn_mask=attn_mask,
             dropout_p=dropout if module.training else 0.0,
             is_causal=False,
             scale=scaling,
-        )  # [B, H, qs_max, d]
-
-        # -----------------------
-        # Scatter blended suffix back into dense output (prefix stays dense exactly)
-        # -----------------------
-        src = sel_suffix.transpose(1, 2).contiguous()             # [B,qs,H,d]
-
-        b_flat, t_flat = valid_q_blk.nonzero(as_tuple=True)   # both shape [N]
-        q_flat = q_pos_blk[b_flat, t_flat]                   # [N]
-        out[b_flat, q_flat] = src[b_flat, t_flat]
+        )
+        b_flat, t_flat, q_flat = scatter
+        out[b_flat, q_flat] = sel_suffix.transpose(1, 2)[b_flat, t_flat]
 
     return out.contiguous(), None
 
