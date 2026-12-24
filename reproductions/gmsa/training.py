@@ -11,6 +11,10 @@ import torch
 from transformers import AutoTokenizer
 
 from benchmarks.io import write_json
+from reproductions.tracking import (
+    add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
+    swanlab_run, validate_swanlab_credentials,
+)
 from .modeling import DEFAULT_LORA_ALPHA, STAGES, GMSAModel, load_gmsa_checkpoint, validate_window
 from .source.gmsa.training_utils import AutoEncodingTokenizeFunction, InstructFTTokenizeFunction
 
@@ -40,6 +44,7 @@ def parse_args(argv=None):
     parser.add_argument("--save-steps", type=int, default=0)
     parser.add_argument("--logging-steps", type=int, default=100)
     parser.add_argument("--max-samples", type=int)
+    add_swanlab_args(parser, "gmsa")
     args = parser.parse_args(argv)
     for key in ("encoder_layers", "fusion_layers", "lora_r", "lora_alpha", "max_len", "steps",
                 "grad_accum", "lr", "max_grad_norm", "logging_steps", "max_samples"):
@@ -106,6 +111,7 @@ def load_examples(path, tokenizer, stage, max_len, max_samples=None):
 @torch.autocast("cuda", enabled=False)
 def main(argv=None):
     args = parse_args(argv)
+    validate_swanlab_credentials(args.swanlab_mode)
     started = perf_counter()
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
@@ -125,12 +131,33 @@ def main(argv=None):
     model.set_stage(args.stage)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+    settings = {
+        "model_path": str(args.model_path), "train_file": str(args.train_file),
+        "init_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else None,
+        "stage": args.stage, "steps": args.steps, "grad_accum": args.grad_accum,
+        "lr": args.lr, "weight_decay": args.weight_decay, "max_grad_norm": args.max_grad_norm,
+        "seed": args.seed, "max_len": args.max_len, "num_samples": len(examples),
+        "enc_window": args.enc_window, "merge_sizes": args.merge_sizes,
+        "trainable_parameters": sum(p.numel() for p in trainable),
+    }
     print(f"samples={len(examples)} | steps={args.steps} | grad_accum={args.grad_accum} "
-          f"| trainable={sum(p.numel() for p in trainable)}")
+          f"| trainable={settings['trainable_parameters']}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     remaining = []
-    with (args.output_dir / "metrics.jsonl").open("w", encoding="utf-8") as metrics:
+    with (
+        swanlab_run(
+            args.output_dir, mode=args.swanlab_mode, project=args.swanlab_project,
+            run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
+            group=args.swanlab_group or f"gmsa_{args.stage}",
+            tags=("scope:reproduction", "method:gmsa", f"stage:{args.stage}", *args.swanlab_tags),
+            config=settings.copy(), device=device, resume=False,
+        ) as log_swanlab,
+        (args.output_dir / "metrics.jsonl").open("w", encoding="utf-8") as metrics,
+    ):
         for step in range(1, args.steps + 1):
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            step_started = perf_counter()
             optimizer.zero_grad(set_to_none=True)
             loss_sum = 0.0
             for _ in range(args.grad_accum):
@@ -145,10 +172,17 @@ def main(argv=None):
                 trainable, args.max_grad_norm, error_if_nonfinite=True,
             ).item()
             optimizer.step()
-            record = {"step": step, "loss": loss_sum, "grad_norm": norm,
-                      "elapsed_seconds": perf_counter() - started}
+            peak_memory_gib = step_peak_memory_gib(device, 1)
+            now = perf_counter()
+            record = {
+                "step": step, "loss": loss_sum, "grad_norm": norm, "lr": args.lr,
+                "elapsed_seconds": now - started, "step_seconds": now - step_started,
+            }
+            if peak_memory_gib is not None:
+                record["peak_memory_gib"] = peak_memory_gib
             metrics.write(json.dumps(record, allow_nan=False) + "\n")
             metrics.flush()
+            log_swanlab(step, format_train_metrics(record))
             if step == 1 or step % args.logging_steps == 0 or step == args.steps:
                 print(f"step={step}/{args.steps} | loss={loss_sum:.4f} | grad_norm={norm:.4f} "
                       f"| elapsed={record['elapsed_seconds']:.1f}s")
@@ -157,14 +191,7 @@ def main(argv=None):
 
     model.save_checkpoint(args.output_dir, args.stage, args.merge_sizes)
     elapsed = perf_counter() - started
-    write_json(args.output_dir / "training_summary.json", {
-        "model_path": str(args.model_path), "train_file": str(args.train_file),
-        "init_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else None,
-        "stage": args.stage, "steps": args.steps, "grad_accum": args.grad_accum,
-        "lr": args.lr, "weight_decay": args.weight_decay, "max_grad_norm": args.max_grad_norm,
-        "seed": args.seed, "max_len": args.max_len, "num_samples": len(examples),
-        "enc_window": args.enc_window, "merge_sizes": args.merge_sizes, "elapsed_seconds": elapsed,
-    })
+    write_json(args.output_dir / "training_summary.json", {**settings, "elapsed_seconds": elapsed})
     print(f"saved={args.output_dir} | elapsed={elapsed:.1f}s")
 
 

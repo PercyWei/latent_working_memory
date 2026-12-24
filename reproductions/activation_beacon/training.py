@@ -24,6 +24,10 @@ from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoTokenizer
 
 from benchmarks.io import write_json
+from reproductions.tracking import (
+    add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
+    swanlab_run, training_config, validate_swanlab_credentials,
+)
 from .modeling_qwen3 import BeaconQwen3Config, BeaconQwen3ForCausalLM
 
 
@@ -63,6 +67,7 @@ def parse_args(argv=None):
         sub.add_argument("--seed", type=int, default=42)
         sub.add_argument("--save-steps", type=int, default=0)
         sub.add_argument("--save-total-limit", type=int, default=1)
+        add_swanlab_args(sub, "activation-beacon")
 
     args = parser.parse_args(argv)
     if args.epochs is None and args.steps is None:
@@ -458,6 +463,8 @@ def _save_checkpoint(model, tokenizer, args, rank, step, saved, device, run_meta
 
 
 def _train(args, device, rank, world_size):
+    if rank == 0:
+        validate_swanlab_credentials(args.swanlab_mode)
     started = perf_counter()
     path = args.model_path if args.stage == "pretrain" else args.checkpoint
     path = path.expanduser().resolve(strict=True)
@@ -586,14 +593,33 @@ def _train(args, device, rank, world_size):
         if rank == 0:
             saved = [path for path in _list_checkpoints(args.output_dir)
                      if int(path.name.removeprefix("checkpoint-")) <= start_step]
-            _truncate_metrics(metrics, start_step)
             print(f"resume={resume_dir} | step={start_step}", flush=True)
     if rank == 0:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         print(f"trainable={trainable} | dtype={model.dtype} | device={device}", flush=True)
-    mode = "a" if resume_dir is not None else "w"
-    with metrics.open(mode, encoding="utf-8") if rank == 0 else nullcontext() as log:
+        train_config = training_config(args, world_size)
+        train_config.update(run_meta, dtype=str(model.dtype))
+        tracking = swanlab_run(
+            args.output_dir, mode=args.swanlab_mode, project=args.swanlab_project,
+            run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
+            group=args.swanlab_group or f"activation-beacon_{args.stage}",
+            tags=("scope:reproduction", "method:activation-beacon", f"stage:{args.stage}",
+                  *args.swanlab_tags),
+            config=train_config, device=device, extra_rng=model.memory.rng,
+            resume=resume_dir is not None,
+        )
+    else:
+        tracking = nullcontext(lambda step, values: None)
+    with tracking as log_swanlab, ExitStack() as stack:
+        if rank == 0:
+            if resume_dir is not None:
+                _truncate_metrics(metrics, start_step)
+            mode = "a" if resume_dir is not None else "w"
+            log = stack.enter_context(metrics.open(mode, encoding="utf-8"))
         for step in range(start_step + 1, steps + 1):
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            step_started = perf_counter()
             count = args.grad_accum
             if args.epochs and step % steps_per_epoch == 0:
                 count = batches_per_epoch - (steps_per_epoch - 1) * args.grad_accum
@@ -635,11 +661,17 @@ def _train(args, device, rank, world_size):
             if world_size > 1:
                 dist.all_reduce(total)
             consumed_batches += count
-            elapsed_seconds = elapsed_offset + (perf_counter() - started)
+            peak_memory_gib = step_peak_memory_gib(device, world_size)
+            step_finished = perf_counter()
+            elapsed_seconds = elapsed_offset + (step_finished - started)
             if rank == 0:
                 record = {"step": step, "loss": total.item(), "grad_norm": norm.item(),
-                          "lr": lr, "elapsed_seconds": elapsed_seconds}
+                          "lr": lr, "elapsed_seconds": elapsed_seconds,
+                          "step_seconds": step_finished - step_started}
+                if peak_memory_gib is not None:
+                    record["peak_memory_gib"] = peak_memory_gib
                 print(json.dumps(record, allow_nan=False), file=log, flush=True)
+                log_swanlab(step, format_train_metrics(record))
                 if step == 1 or step % 50 == 0 or step == steps:
                     print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
                           f"| elapsed={record['elapsed_seconds']:.1f}s", flush=True)
@@ -648,10 +680,7 @@ def _train(args, device, rank, world_size):
                                  consumed_batches, elapsed_seconds, param_names, master, optimizer)
 
     if rank == 0:
-        summary = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-        summary.update(steps=steps, world_size=world_size, samples=samples,
-                       trainable_params=trainable,
-                       elapsed_seconds=elapsed_offset + (perf_counter() - started))
+        summary = {**train_config, "elapsed_seconds": elapsed_offset + (perf_counter() - started)}
         write_json(args.output_dir / "training_summary.json", summary)
         print(f"saved={args.output_dir} | elapsed={summary['elapsed_seconds']:.1f}s")
 

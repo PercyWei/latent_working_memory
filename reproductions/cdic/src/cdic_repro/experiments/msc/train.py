@@ -32,6 +32,7 @@ from cdic_repro.experiments.tracking import (
     CDIC_SWANLAB_PROJECT,
     SWANLAB_MODES,
     swanlab_run,
+    validate_swanlab_credentials,
 )
 from cdic_repro.icae.adapter import (
     IcaeV1AdapterConfig,
@@ -332,22 +333,26 @@ def load_training_config(path: Path) -> MscTrainingConfig:
     )
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train C-DIC on the official MSC episodes")
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--swanlab-mode", choices=SWANLAB_MODES, default="disabled")
+    parser.add_argument("--swanlab-mode", choices=SWANLAB_MODES, default="online")
     parser.add_argument("--swanlab-project", default=CDIC_SWANLAB_PROJECT)
-    parser.add_argument("--swanlab-group")
+    parser.add_argument("--swanlab-group", default="cdic_msc")
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument(
         "--validate-data-only",
         action="store_true",
         help="Validate and summarize MSC data without loading the model.",
     )
-    arguments = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    arguments = build_parser().parse_args()
 
     config = _apply_cli_overrides(
         load_training_config(arguments.config),
@@ -389,6 +394,7 @@ def run_training(
 ) -> None:
     if swanlab_mode != "disabled" and not swanlab_group:
         raise ValueError("enabled SwanLab runs require a group")
+    validate_swanlab_credentials(swanlab_mode)
     distributed = initialize_distributed(
         primary_device=config.model.device,
         devices=config.model.devices,

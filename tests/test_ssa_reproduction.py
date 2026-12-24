@@ -40,6 +40,7 @@ from reproductions.ssa.source.ssa.src.data import gist
 from reproductions.ssa.source.ssa.gist_qwen2 import (
     GistQwen2ForCausalLM, eager_attention_forward_decoding,
 )
+from test_reproduction_tracking import mock_swanlab
 
 ROOT = Path(__file__).resolve().parents[1]
 METHOD = ROOT / "reproductions/ssa"
@@ -694,6 +695,8 @@ def test_ssa_parse_args_defaults():
     base = ["--stage", "ft", "--checkpoint", "c", "--train-file", "t.jsonl", "--output-dir", "o"]
     default_args = training.parse_args(base)
     assert default_args.optimizer == "adamw" and default_args.cpu_offload is False
+    assert default_args.swanlab_project == "ssa-reproduction"
+    assert default_args.swanlab_mode == "online"
     offload_args = training.parse_args([*base, "--cpu-offload"])
     assert offload_args.cpu_offload is True
 
@@ -780,7 +783,7 @@ def test_qwen3_prepare_train_and_load(qwen3_base, tmp_path, chunks):
             "--stage", path.name, *source, "--train-file", str(prepared),
             "--output-dir", str(output), "--steps", "2", "--save-steps", "1",
             "--grad-accum", "1", "--batch-size", "2", "--lr", "0.001",
-            "--optimizer", optimizer, *options,
+            "--optimizer", optimizer, "--swanlab-mode", "disabled", *options,
         ])
         assert Global_data.gist_token_id is Global_data.last_pos is None
         metrics = [json.loads(row) for row in (output / "metrics.jsonl").read_text().splitlines()]
@@ -834,7 +837,8 @@ def _ssa_resume_args(tmp_path, stage, source, chunks):
 @pytest.mark.parametrize("chunks", [[4], [2, 2]])
 def test_ssa_exact_resume(qwen3_base, qwen3_checkpoint, tmp_path, stage, optimizer, chunks):
     source = qwen3_base if stage == "pt" else qwen3_checkpoint
-    args = _ssa_resume_args(tmp_path, stage, source, chunks) + ["--optimizer", optimizer]
+    args = _ssa_resume_args(tmp_path, stage, source, chunks)
+    args += ["--optimizer", optimizer, "--swanlab-mode", "disabled"]
     full, resumed = tmp_path / "full", tmp_path / "resumed"
     training.main([*args, "--output-dir", str(full)])
     intermediate = full / "checkpoint-2"
@@ -864,6 +868,68 @@ def test_ssa_exact_resume(qwen3_base, qwen3_checkpoint, tmp_path, stage, optimiz
         assert not list(final.glob("training_state*.pt*"))
     torch.testing.assert_close(
         load_file(resumed / "checkpoint-4/model.safetensors"),
+        load_file(full / "checkpoint-4/model.safetensors"), atol=0, rtol=0,
+    )
+
+
+def test_ssa_swanlab_resume(qwen3_checkpoint, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    args = _ssa_resume_args(tmp_path, "ft", qwen3_checkpoint, [4])
+    args += ["--optimizer", "adafactor"]
+    full, tracked = tmp_path / "full", tmp_path / "trial" / "ft"
+    training.main([*args, "--output-dir", str(full), "--swanlab-mode", "disabled"])
+    init.assert_not_called()
+
+    # 第 3 步发布失败后，保留第 2 步的完整断点供续训。
+    log = init.return_value.log
+    original = log.side_effect
+
+    def interrupt(values, *, step):
+        original(values, step=step)
+        if step == 3:
+            raise ConnectionError("interrupted")
+
+    log.side_effect = interrupt
+    args += ["--output-dir", str(tracked), "--swanlab-tags", "study:resume"]
+    with pytest.raises(ConnectionError, match="interrupted"):
+        training.main(args)
+    log.side_effect = original
+    first = init.call_args.kwargs
+    assert first["project"] == "ssa-reproduction" and first["name"] == "trial_ft"
+    assert first["group"] == "ssa_ft" and first["job_type"] == "train"
+    assert first["tags"] == [
+        "method:ssa", "optimizer:adafactor", "scope:reproduction", "stage:ft", "study:resume",
+    ]
+    config = first["config"]
+    assert config["checkpoint"] == str(qwen3_checkpoint) and config["selective"]
+    assert config["effective_batch_size"] == 2 and config["num_samples"] == 5
+    assert config["steps_per_epoch"] == 3 and config["steps"] == 4
+    assert config["world_size"] == 1 and not config["sharded"]
+    assert len(config["gist_token_ids"]) == len(GIST_TOKENS)
+    meta = json.loads((tracked / "checkpoint-2/trainer_state.json").read_text())["run_meta"]
+    assert not any(key.startswith("swanlab_") for key in meta)
+
+    with pytest.raises(ValueError, match="run_meta mismatch: seed"):
+        training.main([*args, "--resume", "--seed", "9"])
+    init.assert_called_once()
+    training.main([*args, "--resume"])
+    assert init.call_count == 2
+    resumed = init.call_args.kwargs
+    assert resumed["id"] == init.return_value.id and resumed["resume"] == "must"
+    assert resumed["config"] is None and resumed["name"] is None
+    rows = [json.loads(line) for line in (tracked / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows] == [1, 2, 3, 4]
+    calls = log.call_args_list
+    assert [call.kwargs["step"] for call in calls] == [1, 2, 3, 3, 4]
+    for call, row in zip(calls[:2] + calls[3:], rows, strict=True):
+        assert "peak_memory_gib" not in row and row["step_seconds"] > 0
+        assert call.args[0] == {
+            "train/loss": row["loss"], "train/grad_norm": row["grad_norm"], "train/lr": row["lr"],
+            "resources/elapsed_seconds": row["elapsed_seconds"],
+            "resources/step_seconds": row["step_seconds"],
+        }
+    torch.testing.assert_close(
+        load_file(tracked / "checkpoint-4/model.safetensors"),
         load_file(full / "checkpoint-4/model.safetensors"), atol=0, rtol=0,
     )
 
@@ -963,7 +1029,7 @@ def test_ssa_sharded_resume(qwen3_checkpoint, tmp_path, monkeypatch):
 
 
 def test_ssa_resume_from_and_validation(qwen3_base, tmp_path):
-    args = _ssa_resume_args(tmp_path, "pt", qwen3_base, [4])
+    args = _ssa_resume_args(tmp_path, "pt", qwen3_base, [4]) + ["--swanlab-mode", "disabled"]
     full, resumed = tmp_path / "full", tmp_path / "resumed"
     checkpoint = full / "checkpoint-2"
     target = [*args, "--output-dir", str(resumed)]
@@ -1010,7 +1076,7 @@ def test_ssa_cpu_offload_rejects_gradient_accumulation(capsys):
     assert "--cpu-offload is unsupported with --grad-accum > 1 under FSDP" in capsys.readouterr().err
     assert training.parse_args([*base, "--grad-accum", "1"]).grad_accum == 1
 
-    args = training.parse_args(base)
+    args = training.parse_args([*base, "--swanlab-mode", "disabled"])
     with pytest.raises(ValueError, match="--cpu-offload is unsupported with grad_accum > 1"):
         training._train(args, torch.device("cpu"), rank=0, world_size=2)
     assert args.grad_accum == 4

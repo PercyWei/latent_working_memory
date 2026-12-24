@@ -19,6 +19,10 @@ from torch.utils.data import BatchSampler, DistributedSampler
 
 from benchmarks.io import write_json
 from latent_working_memory.prompts import QAInputBuilder
+from reproductions.tracking import (
+    add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
+    swanlab_run, training_config, validate_swanlab_credentials,
+)
 from .modeling import add_decoder_lora, build_model, load_model, make_config
 from .source.sedem.sedem.selector import (
     LateInteractionSelector, selection_infonce_loss, selection_margin_loss,
@@ -62,6 +66,7 @@ def parse_args(argv=None):
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-steps", type=int, default=0)
+    add_swanlab_args(parser, "sedem")
     args = parser.parse_args(argv)
     if args.stage == "stage1" and args.checkpoint:
         parser.error("stage1 does not take --checkpoint")
@@ -291,6 +296,8 @@ def _learning_rate(step, steps, warmup_steps, peak_lr):
 
 
 def _train(args, device, stream, rank, world_size):
+    if rank == 0:
+        validate_swanlab_credentials(args.swanlab_mode)
     started = perf_counter()
     torch.manual_seed(args.seed)
     random.seed(args.seed + rank)
@@ -333,9 +340,9 @@ def _train(args, device, stream, rank, world_size):
     if device.type == "cuda":
         weights = {k: p.detach().float() for k, p in trainable.items()}
     optimizer = torch.optim.AdamW(weights.values(), lr=args.lr, weight_decay=args.weight_decay)
-    settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    settings = training_config(args, world_size)
     settings.update(
-        objective.settings, steps=steps, world_size=world_size, num_samples=len(offsets),
+        objective.settings, steps=steps, num_samples=len(offsets),
         warmup_steps=warmup_steps,
         trainable_parameters=sum(p.numel() for p in trainable.values()),
     )
@@ -344,8 +351,21 @@ def _train(args, device, stream, rank, world_size):
               f"| batch={args.batch_size} | grad_accum={args.grad_accum} "
               f"| trainable={settings['trainable_parameters']}")
     metrics = args.output_dir / "metrics.jsonl"
-    with metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log:
+    tracking = swanlab_run(
+        args.output_dir, mode=args.swanlab_mode, project=args.swanlab_project,
+        run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
+        group=args.swanlab_group or f"sedem_{args.stage}",
+        tags=("scope:reproduction", "method:sedem", f"stage:{args.stage}", *args.swanlab_tags),
+        config=settings.copy(), device=device, resume=False,
+    ) if rank == 0 else nullcontext(lambda step, values: None)
+    with (
+        tracking as log_swanlab,
+        metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log,
+    ):
         for step in range(1, steps + 1):
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            step_started = perf_counter()
             count = args.grad_accum
             if args.epochs and step % steps_per_epoch == 0:
                 count = len(sampler) - (steps_per_epoch - 1) * args.grad_accum
@@ -377,13 +397,19 @@ def _train(args, device, stream, rank, world_size):
             total = torch.stack(batch_losses).sum(0)
             if world_size > 1:
                 dist.all_reduce(total)
+            peak_memory_gib = step_peak_memory_gib(device, world_size)
             if rank == 0:
                 means = (total / (size * world_size)).tolist()
                 losses = dict(zip(("loss", *components), means, strict=True))
+                now = perf_counter()
                 record = {"step": step, **losses, "grad_norm": norm.item(),
-                          "lr": lr, "elapsed_seconds": perf_counter() - started}
+                          "lr": lr, "elapsed_seconds": now - started,
+                          "step_seconds": now - step_started}
+                if peak_memory_gib is not None:
+                    record["peak_memory_gib"] = peak_memory_gib
                 log.write(json.dumps(record, allow_nan=False) + "\n")
                 log.flush()
+                log_swanlab(step, format_train_metrics(record))
                 if step == 1 or step % 50 == 0 or step == steps:
                     print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
                           f"| elapsed={record['elapsed_seconds']:.1f}s")

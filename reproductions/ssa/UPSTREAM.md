@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:42:17 Asia/Shanghai
 
-最后修订时间：20261224 11:40:23 Asia/Shanghai
+最后修订时间：20261224 15:51:36 Asia/Shanghai
 
 [论文](https://arxiv.org/abs/2604.20920) · [上游仓库](https://github.com/yuzhenmao/simplified-sparse-attention/tree/c47ca56ef550847c821d127078e14bb9dc32355f) · [MIT 许可证](source/ssa/LICENSE) · [官方模型](https://huggingface.co/collections/gist-sparse-attention/ssa)
 
@@ -44,6 +44,8 @@ CUDA 下的 `torchrun` 使用 PyTorch FSDP，双卡采用 `FULL_SHARD`。rank 0 
 同阶段的 `--resume` 和 `--resume-from` 只读取已提交的中间断点。非分片训练由 rank 0 汇集各进程的 PyTorch 和 CUDA 随机数状态，与 FP32 参数和优化器状态一起写入 `training_state.pt`。FSDP 每个 rank 独立保存本地参数、优化器和随机数状态到 `training_state_rank<rank>.pt`。各文件先写临时文件再原子重命名，所有分片就绪后 rank 0 才原子提交 `trainer_state.json`（`format_version: 1`），记录训练配置、步数、下一批的 epoch 和偏移及累计耗时。
 
 恢复时校验配置和分片布局，原位复制 FP32 参数，重新绑定 Adafactor 的矩阵视图，再加载优化器与本进程随机数状态。为限制磁盘占用，FSDP 每次保存前先清除旧断点的续训文件，只保留一套分片。最后一步也执行清理，仅导出 Hugging Face 模型和分词器。
+
+[训练追踪](../tracking.py) 默认使用 `--swanlab-mode online` 和 `ssa-reproduction`，在线模式要求显式提供 `SWANLAB_API_KEY`。校验断点与分片布局后，rank 0 按 `swanlab.json` 续接原 run。记录时保护 Python、PyTorch 和 CUDA 随机数状态，并以 `optimizer:<名称>` 标记优化器。`python -m reproductions.tracking` 补传与训练共用指标映射和原始优化器步数，见[运行示例](README.md#swanlab-训练记录)。
 
 ## 评估路径
 

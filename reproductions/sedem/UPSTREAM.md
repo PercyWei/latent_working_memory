@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:06:36 Asia/Shanghai
 
-最后修订时间：20261223 19:37:00 Asia/Shanghai
+最后修订时间：20261224 15:51:36 Asia/Shanghai
 
 [上游仓库 maryamhgf/SeDeM](https://github.com/maryamhgf/SeDeM/tree/3aa56af18143ed2ee58338c0b60d6ef46bd2e4a2) 固定于 [`3aa56af18143ed2ee58338c0b60d6ef46bd2e4a2`](source/revision)。作者为 Maryam Haghifam、Jason Cong 和 Yizhou Sun，使用 [MIT 许可](source/sedem/LICENSE)。
 
@@ -24,6 +24,8 @@
 [连续分窗](windowing.py) 将全文按 `memory_slots × compression_factor` 切成互不重叠的等长块。每块对应一个选择单元。尾块右侧补齐，编码后将无效隐状态清零，保留固定槽数。解压和重构损失只覆盖真实位置。段落边界用于映射证据，长段落可跨多个块，短段落可共享一个块。
 
 [训练入口](training.py) 采用本地 JSONL、AdamW、梯度累积与 torchrun 分布式数据并行。训练脚本默认使用 GPU 0、1，`--grad-accum` 自动按全局 batch 8 对齐，每批逐样本处理无填充的读端序列。CUDA 前反向权重使用 BF16，关闭全局 autocast，优化器在 FP32 主权重上累积更新。默认学习率、正文截断长度及 Stage 1、2 损失权重沿用上游 OOD 迁移配置（`slimpajama_stage1_3b`、`ood_transfer_qasper_3b`），提取与注入层（Qwen3-4B 为 `18`/`12`）及 LoRA 规模（`r=64, alpha=128`）沿用[上游 Qwen3 示例](source/sedem/README.md#L83-L90)。
+
+[训练追踪](../tracking.py) 默认使用 `--swanlab-mode online` 和 `sedem-reproduction`，在线模式要求显式提供 `SWANLAB_API_KEY`。rank 0 为每个阶段创建独立 run，将身份写入 `swanlab.json`。记录时保护 Python、PyTorch 和 CUDA 随机数状态，保留各阶段的 `loss_*` 分项。`python -m reproductions.tracking` 补传与训练共用指标映射和原始优化器步数，见[运行示例](README.md#swanlab-训练记录)。
 
 | 阶段 | 项目监督与参数范围 |
 |---|---|

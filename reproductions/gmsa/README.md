@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:12:36 Asia/Shanghai
 
-最后修订时间：20261222 16:17:32 Asia/Shanghai
+最后修订时间：20261224 16:11:05 Asia/Shanghai
 
 GMSA（Group Merging and Layer Semantic Alignment）先用因果编码器处理正文，再对连续 token 分组取均值。浅层 Transformer 将全部组向量映射到解码器的输入空间。训练、评估和探索实验共用[模型实现](modeling.py)。[上游来源、权重映射与实现差异](UPSTREAM.md)
 
@@ -55,6 +55,16 @@ train=(--model-path "$model" --merge-sizes 8,16 --enc-window 0 --max-len 2048
 - 指令微调将编码器和对齐层设为 `eval()` 并冻结，更新整个解码器。省略 `--init-checkpoint` 时从基座初始化。初始化新模型时，`--lora-targets` 也可指定 `q_proj,v_proj` 等投影名。
 - `--max-len` 优先为指令留出空间，再截断正文。自编码目标也按该上限单独截断，微调保留完整答案。截断后须保留正文。默认 `--merge-sizes 16`。非零窗长须能被所有候选组长整除。
 - 小规模验证可用 `--max-samples 8 --steps 2 --logging-steps 1`。输出根目录保存最终 checkpoint、逐步 `metrics.jsonl` 和 `training_summary.json`。默认 `--save-steps 0`，正数表示按间隔把中间权重写入 `checkpoint-<step>/`。各 checkpoint 都含完整解码器。
+
+### SwanLab 训练记录
+
+训练默认使用 `--swanlab-mode online`，记录到 `gmsa-reproduction`，按阶段分组为 `gmsa_autoencoding` 或 `gmsa_finetune`。从项目根目录的 `.env` 读取 `SWANLAB_API_KEY`，仅当文件不存在时读取同名环境变量。`--swanlab-mode offline` 只记录到本地，`disabled` 关闭 SwanLab。两种模式都保留训练日志。
+
+以下命令使用已有的 `metrics.jsonl` 和 `training_summary.json` 补传自编码阶段的训练曲线。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking --output-dir "$root/train/ae" --method gmsa --stage autoencoding
+```
 
 ## 公共评估
 

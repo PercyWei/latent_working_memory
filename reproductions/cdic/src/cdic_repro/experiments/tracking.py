@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -11,10 +12,28 @@ from typing import Any
 
 import swanlab
 import torch
+from dotenv import dotenv_values
 
 
 SWANLAB_MODES = ("disabled", "offline", "online")
 CDIC_SWANLAB_PROJECT = "latent-working-memory-cdic-repro"
+
+
+def swanlab_api_key() -> str:
+    path = Path(".env")
+    if path.exists():
+        key = dotenv_values(path, interpolate=False).get("SWANLAB_API_KEY")
+        source = "project .env"
+    else:
+        key = os.environ.get("SWANLAB_API_KEY")
+        source = "terminal environment"
+    if key is None or not key.strip():
+        raise ValueError(f"online tracking requires a nonempty SWANLAB_API_KEY in {source}")
+    return key.strip()
+
+
+def validate_swanlab_credentials(mode: str) -> str | None:
+    return swanlab_api_key() if mode == "online" else None
 
 
 @contextmanager
@@ -40,6 +59,7 @@ def swanlab_run(
     if not tags:
         raise ValueError("enabled SwanLab runs require tags")
     tags = tuple(sorted(set(tags)))
+    api_key = validate_swanlab_credentials(mode)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     identity_path = output_dir / "swanlab.json"
@@ -77,6 +97,7 @@ def swanlab_run(
                 interactive=False,
                 terminal={"proxy_type": "none"},
                 probe={"git": False, "monitor": False},
+                **({"api_key": api_key} if api_key is not None else {}),
             ),
         )
     finally:

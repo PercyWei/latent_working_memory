@@ -1,7 +1,7 @@
 """从本地 Qwen3 预训练 SSA，再从 PT checkpoint 做选择式微调。"""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import partial
 import json
 import math
@@ -28,6 +28,10 @@ from transformers import Adafactor, AutoConfig, AutoTokenizer
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
 from benchmarks.io import write_json
+from reproductions.tracking import (
+    add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
+    swanlab_run, training_config, validate_swanlab_credentials,
+)
 from .modeling_qwen3 import (
     GIST_TOKENS, GistQwen3DecoderLayer, GistQwen3ForCausalLM, ensure_gist_tokens,
 )
@@ -68,6 +72,7 @@ def parse_args(argv=None):
     parser.add_argument("--save-steps", type=int, default=0, help="默认只保存最后一步")
     parser.add_argument("--save-total-limit", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
+    add_swanlab_args(parser, "ssa")
     args = parser.parse_args(argv)
     if args.stage == "pt" and args.model_path is None:
         parser.error("pt requires --model-path")
@@ -522,6 +527,8 @@ def _update(model, optimizer, matrices, stream, groups, offsets, args, device, w
 
 
 def _train(args, device, rank, world_size):
+    if rank == 0:
+        validate_swanlab_credentials(args.swanlab_mode)
     start = perf_counter()
     torch.manual_seed(args.seed)
     if args.grad_accum is None:
@@ -572,20 +579,35 @@ def _train(args, device, rank, world_size):
         if rank == 0:
             saved = [p for p in _list_checkpoints(args.output_dir)
                      if int(p.name.removeprefix("checkpoint-")) <= step]
-            _truncate_metrics(metrics, step)
-            print(f"resumed={resume_dir} | step={step}/{steps}", flush=True)
-    if rank == 0:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-    mode = "a" if resume_dir is not None else "w"
     with (
         _runtime(args, tokenizer, ids),
         args.train_file.open("rb") as stream,
-        metrics.open(mode, encoding="utf-8") if rank == 0 else nullcontext() as log,
+        ExitStack() as stack,
     ):
+        if rank == 0:
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            config = training_config(args, world_size)
+            config.update(run_meta, selective=args.stage == "ft", gist_token_ids=ids)
+            log_swanlab = stack.enter_context(swanlab_run(
+                args.output_dir, mode=args.swanlab_mode, project=args.swanlab_project,
+                run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
+                group=args.swanlab_group or f"ssa_{args.stage}",
+                tags=("scope:reproduction", "method:ssa", f"stage:{args.stage}",
+                      f"optimizer:{args.optimizer}", *args.swanlab_tags),
+                config=config, device=device, resume=resume_dir is not None,
+            ))
+            if resume_dir is not None:
+                _truncate_metrics(metrics, step)
+                print(f"resumed={resume_dir} | step={step}/{steps}", flush=True)
+            mode = "a" if resume_dir is not None else "w"
+            log = stack.enter_context(metrics.open(mode, encoding="utf-8"))
         for epoch in range(start_epoch, math.ceil(steps / steps_per_epoch)):
             batches = _batches(lengths, args.batch_size, args.seed + epoch, rank, world_size)
             first_i = start_offset if epoch == start_epoch else 0
             for i in range(first_i, len(batches), args.grad_accum):
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                step_started = perf_counter()
                 if step < warmup:
                     scale = (step + 1) / warmup
                 else:
@@ -599,11 +621,16 @@ def _train(args, device, rank, world_size):
                     offsets, args, device, world_size,
                 )
                 step += 1
-                elapsed = elapsed_offset + (perf_counter() - start)
+                peak_memory_gib = step_peak_memory_gib(device, world_size)
+                now = perf_counter()
+                elapsed = elapsed_offset + (now - start)
                 if rank == 0:
                     row = {"step": step, "loss": loss, "grad_norm": norm, "lr": lr,
-                           "elapsed_seconds": elapsed}
+                           "elapsed_seconds": elapsed, "step_seconds": now - step_started}
+                    if peak_memory_gib is not None:
+                        row["peak_memory_gib"] = peak_memory_gib
                     print(json.dumps(row, allow_nan=False), file=log, flush=True)
+                    log_swanlab(step, format_train_metrics(row))
                     print(f"step={step}/{steps} | loss={loss:.5f} | grad_norm={norm:.4f} "
                           f"| lr={lr:.3g}", flush=True)
                 if step == steps or (args.save_steps and step % args.save_steps == 0):
@@ -622,12 +649,8 @@ def _train(args, device, rank, world_size):
                     break
 
     if rank == 0:
-        summary = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-        summary.update(
-            steps=step, world_size=world_size, selective=args.stage == "ft", gist_token_ids=ids,
-            num_samples=len(lengths), final_checkpoint=str(saved[-1]),
-            elapsed_seconds=elapsed_offset + (perf_counter() - start),
-        )
+        summary = {**config, "final_checkpoint": str(saved[-1]),
+                   "elapsed_seconds": elapsed_offset + (perf_counter() - start)}
         write_json(args.output_dir / "training_summary.json", summary)
         print(f"elapsed={summary['elapsed_seconds']:.1f}s", flush=True)
 

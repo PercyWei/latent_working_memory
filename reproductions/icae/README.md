@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261222 21:22:56 Asia/Shanghai
+最后修订时间：20261224 16:11:06 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -144,7 +144,9 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 
 **SwanLab 与本地曲线**
 
-`--swanlab-mode` 默认为 `disabled`，主进程仍将标量写入 `<output-dir>/metrics.jsonl`。选择 `offline` 或 `online` 时须同时指定已确认的 `--swanlab-project` 与实验系列 `--swanlab-group`，可重复传 `--swanlab-tag`，并可用 `--swanlab-run-id` 指定身份。在线模式通过项目凭据函数读取根目录 `.env` 或环境变量 `SWANLAB_API_KEY`。离线模式在 `<output-dir>/swanlab/` 保存记录。
+训练默认使用 `--swanlab-mode online`、`--swanlab-project icae-reproduction` 和 `--swanlab-group icae_<stage>`。预训练和指令微调分别归入 `icae_pretrained` 和 `icae_finetuned`。在线模式从仓库根目录的 `.env` 读取 `SWANLAB_API_KEY`，仅在该文件不存在时使用同名环境变量。可重复传入 `--swanlab-tag`，也可用 `--swanlab-run-id` 指定身份。
+
+`--swanlab-mode offline` 将记录保存到 `<output-dir>/swanlab/`，`--swanlab-mode disabled` 关闭 SwanLab。主进程在所有模式下都将标量写入 `<output-dir>/metrics.jsonl`。
 
 启用 SwanLab 需要仓库根目录的 `.venv/bin/python` 及已声明的 `swanlab`、`python-dotenv`。主进程通过独立的本地进程写曲线，训练 RNG 与 SDK 隔离。支持 `define_metric` 的仓库版 SDK 在 Linux/Python 3.11 依赖 protobuf 6，ICAE 环境保留 `protobuf==4.25.8`。[SwanLab 0.10.0 发布说明](https://github.com/SwanHubX/SwanLab/releases/tag/v0.10.0) · [SDK 依赖](https://pypi.org/pypi/swanlab/0.10.0/json)
 

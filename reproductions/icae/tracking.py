@@ -111,7 +111,9 @@ class TrainingMetrics(TrainerCallback):
                 identity = self._request(
                     {
                         "metadata": metadata,
-                        "config": self.config,
+                        "config": {
+                            k: v for k, v in self.config.items() if not k.startswith("swanlab_")
+                        },
                         "mode": mode,
                         "id": run_id,
                         "resume": policy,

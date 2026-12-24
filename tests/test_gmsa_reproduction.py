@@ -4,6 +4,7 @@ from functools import partial
 import json
 from math import ceil, isfinite
 from pathlib import Path
+import random
 import sys
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from reproductions.gmsa.modeling import (
 )
 from reproductions.gmsa.source.gmsa.modeling_gmsa import GMSA, ModelArguments
 from test_latentpress_reproduction import tiny_decoder
+from test_reproduction_tracking import assert_training_run, mock_swanlab
 
 
 CPU = torch.device("cpu")
@@ -223,6 +225,52 @@ def test_greedy_shared_prefix_excludes_added_row(base, tmp_path, restricted):
     assert cache.get_seq_length() == prefix_length
 
 
+def test_gmsa_swanlab_defaults_and_missing_key(tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    train_file = tmp_path / "ae.jsonl"
+    train_file.touch()
+    argv = [
+        "--stage", "autoencoding", "--model-path", str(tmp_path),
+        "--train-file", str(train_file), "--output-dir", str(tmp_path / "ae"),
+    ]
+    args = training.parse_args(argv)
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "gmsa-reproduction"
+    with pytest.raises(ValueError, match="SWANLAB_API_KEY"):
+        training.main(argv)
+    init.assert_not_called()
+
+
+def test_gmsa_swanlab_training(base, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    train_file = tmp_path / "ae.jsonl"
+    train_file.write_text('{"input": "Ed lives in Oslo."}\n')
+    argv = [
+        "--stage", "autoencoding", "--model-path", str(base[0]), "--train-file", str(train_file),
+        "--steps", "2", "--encoder-layers", "2", "--lora-r", "2", "--merge-sizes", "4",
+    ]
+    baseline, output = tmp_path / "baseline", tmp_path / "trial" / "ae"
+    initial_state = random.getstate()
+    training.main([*argv, "--output-dir", str(baseline), "--swanlab-mode", "disabled"])
+    init.assert_not_called()
+    python_state, torch_state = random.getstate(), torch.get_rng_state()
+    random.setstate(initial_state)
+    training.main([*argv, "--output-dir", str(output)])
+    assert random.getstate() == python_state
+    assert torch.equal(torch.get_rng_state(), torch_state)
+    torch.testing.assert_close(
+        load_file(output / "model.safetensors"), load_file(baseline / "model.safetensors"),
+        rtol=0, atol=0,
+    )
+    assert_training_run(init, output, "gmsa", "autoencoding")
+    assert init.call_args.kwargs["name"] == "trial_ae"
+    config = init.call_args.kwargs["config"]
+    summary = json.loads((output / "training_summary.json").read_text())
+    assert summary.pop("elapsed_seconds") > 0 and summary == config
+    assert not any(key.startswith("swanlab_") for key in read_checkpoint_config(output))
+
+
 def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
     path, tokenizer = base
     decoder, _ = tiny_decoder()
@@ -240,6 +288,7 @@ def test_two_stage_training_and_strict_roundtrip(base, tmp_path):
         "--model-path", str(path), "--train-file", str(source), "--max-len", "64",
         "--steps", "2", "--grad-accum", "2", "--lr", "0.002", "--enc-window", "8",
         "--merge-sizes", "4,8", "--save-steps", "1", "--logging-steps", "1",
+        "--swanlab-mode", "disabled",
     ]
     before = GMSAModel(path, CPU, encoder_layers=2, lora_r=2, lora_alpha=8)
     before.set_stage("autoencoding")

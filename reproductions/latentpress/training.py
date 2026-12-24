@@ -12,6 +12,10 @@ from torch.nn import functional as F
 from transformers import AutoTokenizer
 
 from benchmarks.io import write_json
+from reproductions.tracking import (
+    add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
+    swanlab_run, validate_swanlab_credentials,
+)
 from .modeling import LatentPressCompressor, load_decoder
 from .source.latentpress.softtoken.prompting import SOFT_CONTEXT_MARKER, split_chat_prompt
 
@@ -43,6 +47,7 @@ def parse_args(argv=None):
     parser.add_argument("--logging-steps", type=int, default=10)
     parser.add_argument("--save-steps", type=int, default=0, help="中间 checkpoint 间隔，0 表示只保存最终权重")
     parser.add_argument("--max-samples", type=int, help="取展平后的前 N 条问答或分块前的前 N 条对话")
+    add_swanlab_args(parser, "latentpress")
     args = parser.parse_args(argv)
     for key in ("factor", "enc_layers", "max_len", "steps", "qa_accum", "logging_steps",
                 "n_chunks", "batch_size", "grad_accum", "max_samples", "lr", "max_grad_norm"):
@@ -178,6 +183,7 @@ def uniform_fkl_loss(compressor, batch, mask, fkl_weight):
 @torch.autocast("cuda", enabled=False)
 def main(argv=None):
     args = parse_args(argv)
+    validate_swanlab_credentials(args.swanlab_mode)
     started = perf_counter()
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
@@ -208,8 +214,6 @@ def main(argv=None):
     compressor = LatentPressCompressor(decoder, args.factor, args.enc_layers)
     trainable = [param for param in compressor.parameters() if param.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr)
-    print(f"factor={args.factor} | enc_layers={args.enc_layers} | steps={args.steps} "
-          f"| trainable={sum(p.numel() for p in trainable)}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     settings = {
         "objective": args.objective,
@@ -222,10 +226,29 @@ def main(argv=None):
         "max_grad_norm": args.max_grad_norm,
         "seed": args.seed,
     }
+    swanlab_config = {
+        **settings, "factor": args.factor, "enc_layers": args.enc_layers, "steps": args.steps,
+        "trainable_parameters": sum(p.numel() for p in trainable),
+    }
+    print(f"factor={args.factor} | enc_layers={args.enc_layers} | steps={args.steps} "
+          f"| trainable={swanlab_config['trainable_parameters']}")
     ema = None
     skipped_steps = 0
-    with (args.output_dir / "metrics.jsonl").open("w", encoding="utf-8") as metrics:
+    max_peak_mb = 0.0
+    with (
+        swanlab_run(
+            args.output_dir, mode=args.swanlab_mode, project=args.swanlab_project,
+            run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
+            group=args.swanlab_group or f"latentpress_{args.objective}",
+            tags=("scope:reproduction", "method:latentpress", f"stage:{args.objective}", *args.swanlab_tags),
+            config=swanlab_config, device=device, resume=False,
+        ) as log_swanlab,
+        (args.output_dir / "metrics.jsonl").open("w", encoding="utf-8") as metrics,
+    ):
         for step in range(1, args.steps + 1):
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            step_started = perf_counter()
             optimizer.zero_grad(set_to_none=True)
             loss_sum = 0.0
             recon_sum = fkl_sum = 0.0
@@ -260,17 +283,23 @@ def main(argv=None):
                 optimizer.step()
                 ema = loss_sum if ema is None else 0.9 * ema + 0.1 * loss_sum
 
-            peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0
+            peak_memory_gib = step_peak_memory_gib(device, 1)
+            peak = peak_memory_gib * 1024 if peak_memory_gib is not None else 0
+            max_peak_mb = max(max_peak_mb, peak)
+            now = perf_counter()
             record = {
                 "step": step, "loss": loss_sum if math.isfinite(loss_sum) else None, "ema": ema,
                 "grad_norm": grad_norm, "skipped": skipped, "peak_memory_mb": peak,
-                "elapsed_seconds": perf_counter() - started,
+                "lr": args.lr, "elapsed_seconds": now - started, "step_seconds": now - step_started,
             }
+            if peak_memory_gib is not None:
+                record["peak_memory_gib"] = peak_memory_gib
             if not sourceqa:
                 record["recon_loss"] = recon_sum if math.isfinite(recon_sum) else None
                 record["fkl_loss"] = fkl_sum if math.isfinite(fkl_sum) else None
             metrics.write(json.dumps(record, allow_nan=False) + "\n")
             metrics.flush()
+            log_swanlab(step, format_train_metrics(record))
             if not skipped and (step == 1 or step % args.logging_steps == 0 or step == args.steps):
                 print(f"step={step}/{args.steps} | loss={loss_sum:.4f} | ema={ema:.4f} "
                       f"| grad_norm={grad_norm:.4f} | peak={peak:.0f} MiB")
@@ -282,7 +311,7 @@ def main(argv=None):
     write_json(args.output_dir / "training_summary.json", {
         **settings, "factor": args.factor, "enc_layers": args.enc_layers, "steps": args.steps,
         "optimizer_steps": args.steps - skipped_steps, "skipped_steps": skipped_steps,
-        "ema": ema, "peak_memory_mb": peak, "elapsed_seconds": elapsed,
+        "ema": ema, "peak_memory_mb": max_peak_mb, "elapsed_seconds": elapsed,
     })
     print(f"saved={args.output_dir} | skipped_steps={skipped_steps} | elapsed={elapsed:.1f}s")
 

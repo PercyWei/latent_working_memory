@@ -5,6 +5,7 @@ import ast
 import json
 from math import ceil, isfinite
 from pathlib import Path
+import random
 from string import printable
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from reproductions.latentpress.modeling import LatentPressCompressor
 from reproductions.latentpress.source.latentpress.softtoken.compressor import (
     SoftTokenCompressor, _make_causal_mask,
 )
+from test_reproduction_tracking import assert_training_run, mock_swanlab
 
 
 @pytest.fixture
@@ -253,6 +255,57 @@ def upstream_answer_ce(decoder, tokenizer, passage, qas):
     return sum(losses) / len(losses)
 
 
+def test_latentpress_swanlab_defaults_and_missing_key(tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    train_file = tmp_path / "qa.json"
+    train_file.touch()
+    argv = [
+        "--model-path", str(tmp_path), "--train-file", str(train_file),
+        "--output-dir", str(tmp_path / "trained"),
+    ]
+    args = training.parse_args(argv)
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "latentpress-reproduction"
+    with pytest.raises(ValueError, match="SWANLAB_API_KEY"):
+        training.main(argv)
+    init.assert_not_called()
+
+
+def test_latentpress_swanlab_training(tmp_path, local_model, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    train_file = tmp_path / "ultrachat.json"
+    train_file.write_text(json.dumps([{"turns": [{"content": "Ed lives in Oslo."}]}]))
+    argv = [
+        "--model-path", str(local_model[0]), "--train-file", str(train_file),
+        "--objective", "uniform_fkl", "--steps", "2", "--factor", "4", "--max-len", "16",
+    ]
+    baseline, output = tmp_path / "baseline", tmp_path / "trial"
+    initial_state = random.getstate()
+    training.main([*argv, "--output-dir", str(baseline), "--swanlab-mode", "disabled"])
+    init.assert_not_called()
+    python_state, torch_state = random.getstate(), torch.get_rng_state()
+    random.setstate(initial_state)
+    training.main([*argv, "--output-dir", str(output)])
+    assert random.getstate() == python_state
+    assert torch.equal(torch.get_rng_state(), torch_state)
+    weights = load_file(output / "adapter.safetensors")
+    torch.testing.assert_close(weights, load_file(baseline / "adapter.safetensors"), rtol=0, atol=0)
+    assert_training_run(
+        init, output, "latentpress", "uniform_fkl",
+        train_keys=("loss", "ema", "recon_loss", "fkl_loss", "grad_norm", "lr"),
+    )
+    assert init.call_args.kwargs["name"] == "trial"
+    config = init.call_args.kwargs["config"]
+    assert config["trainable_parameters"] == sum(p.numel() for p in weights.values())
+    assert (config["factor"], config["enc_layers"], config["steps"]) == (4, 2, 2)
+    checkpoint = json.loads((output / "config.json").read_text())
+    assert not any(key.startswith("swanlab_") for key in checkpoint)
+    assert "trainable_parameters" not in checkpoint
+    summary = json.loads((output / "training_summary.json").read_text())
+    assert summary["peak_memory_mb"] == 0
+
+
 def test_two_steps_sourceqa_and_checkpoint_roundtrip(tmp_path, local_model):
     path, decoder, tokenizer = local_model
     passage = "Ed lives in Oslo."
@@ -264,6 +317,7 @@ def test_two_steps_sourceqa_and_checkpoint_roundtrip(tmp_path, local_model):
     training.main([
         "--model-path", str(path), "--train-file", str(data), "--output-dir", str(output),
         "--steps", "2", "--qa-accum", "2", "--seed", "4", "--save-steps", "1",
+        "--swanlab-mode", "disabled",
     ])
     rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in rows] == [1, 2]
@@ -351,6 +405,7 @@ def test_two_steps_uniform_fkl_and_checkpoint_roundtrip(tmp_path, local_model, m
         "--steps", "2", "--save-steps", "1", "--seed", "4", "--factor", "4",
         "--max-len", "16", "--max-samples", "2", "--n-chunks", "4",
         "--batch-size", "2", "--grad-accum", "2", "--fkl-weight", "0.5",
+        "--swanlab-mode", "disabled",
     ])
     rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in rows] == [1, 2]

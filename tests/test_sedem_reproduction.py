@@ -33,6 +33,7 @@ from reproductions.sedem.source.sedem.sedem.selector import (
 )
 from reproductions.sedem.windowing import window_document
 from test_latentpress_reproduction import tiny_decoder
+from test_reproduction_tracking import mock_swanlab
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -209,7 +210,7 @@ def paths(tmp_path_factory):
         training.main([
             stage, "--train-file", str(source), "--model-path", str(base), "--output-dir",
             str(root / stage), "--steps", "2", "--save-steps", "1", "--grad-accum", "1",
-            "--lr", "0.001", *options,
+            "--lr", "0.001", "--swanlab-mode", "disabled", *options,
         ])
     return base, root / "stage2", root / "selector"
 
@@ -310,6 +311,44 @@ def test_training_loss_metrics(paths):
                 assert record["loss_tok"] == 0.0
             expected = sum(weight * record[k] for k, weight in terms.items())
             assert record["loss"] == pytest.approx(expected)
+
+
+def test_sedem_swanlab_training(paths, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    base, _, _ = paths
+    output = tmp_path / "experiment" / "stage1"
+    training.main([
+        "stage1", "--model-path", str(base), "--train-file", str(base.parent / "stage1.jsonl"),
+        "--output-dir", str(output), "--memory-slots", "4", "--steps", "2", "--grad-accum", "2",
+        "--swanlab-tags", "study:reconstruction",
+    ])
+    init.assert_called_once()
+    options = init.call_args.kwargs
+    assert options["project"] == "sedem-reproduction"
+    assert options["name"] == "experiment_stage1"
+    assert options["group"] == "sedem_stage1"
+    assert options["job_type"] == "train"
+    assert options["tags"] == [
+        "method:sedem", "scope:reproduction", "stage:stage1", "study:reconstruction",
+    ]
+    assert options["resume"] == "never"
+    assert options["config"]["effective_batch_size"] == 2
+    assert options["config"]["model_path"] == str(base)
+    rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+    calls = init.return_value.log.call_args_list
+    assert [row["step"] for row in rows] == [1, 2]
+    for row, logged in zip(rows, calls, strict=True):
+        assert row["step_seconds"] > 0
+        assert "peak_memory_gib" not in row
+        assert logged.kwargs == {"step": row["step"]}
+        assert logged.args[0] == {
+            **{f"train/{key}": row[key] for key in (
+                "loss", "loss_next_token", "loss_rec", "loss_tok", "loss_distill",
+                "grad_norm", "lr",
+            )},
+            "resources/elapsed_seconds": row["elapsed_seconds"],
+            "resources/step_seconds": row["step_seconds"],
+        }
 
 
 def test_training_injection_matches_full_logits_and_gradients(paths):
@@ -668,7 +707,8 @@ def test_qwen3_wider_attention_training_and_generation(tmp_path):
         source.write_text(json.dumps(row) + "\n")
         training.main([
             stage, "--model-path", str(base), "--train-file", str(source), "--steps", "1",
-            "--grad-accum", "1", "--output-dir", str(tmp_path / stage), *options,
+            "--grad-accum", "1", "--output-dir", str(tmp_path / stage),
+            "--swanlab-mode", "disabled", *options,
         ])
         metric = json.loads((tmp_path / stage / "metrics.jsonl").read_text())
         assert math.isfinite(metric["loss"]) and metric["grad_norm"] > 0 and metric["lr"] > 0
@@ -710,6 +750,8 @@ def test_parse_args_stage_defaults(paths, tmp_path, monkeypatch):
             assert args.ctx_token_loss_weight == tok_w
             assert args.distill_loss_weight == distill_w
             assert args.grad_accum == grad_accum
+            assert args.swanlab_project == "sedem-reproduction"
+            assert args.swanlab_mode == "online"
 
     with pytest.raises(SystemExit):
         training.parse_args([

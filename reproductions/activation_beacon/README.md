@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261224 11:40:23 Asia/Shanghai
+最后修订时间：20261224 15:51:36 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -60,6 +60,19 @@ out=artifacts/reproductions/activation_beacon/train
 CUDA 使用 BF16、FlashAttention 2，CPU 训练用 FP32、eager。关闭全局 autocast，默认仅更新 `beacon_*` 参数并开启非重入梯度检查点。AdamW 使用 FP32 主权重，学习率线性衰减，默认 `--warmup-ratio 0 --grad-clip 1`。
 
 默认训练一轮，可改用 `--steps` 指定优化器更新次数。`--output-dir` 直接保存最终模型、tokenizer、`metrics.jsonl` 和 `training_summary.json`。`--save-steps N` 每 N 步另存 `checkpoint-<step>/`，`--save-total-limit` 默认 1，最终权重也计入保留上限。
+
+### SwanLab 训练记录
+
+默认 `--swanlab-mode online`，项目为 `activation-beacon-reproduction`。项目根目录有 `.env` 时只从中读取 `SWANLAB_API_KEY`，否则从环境变量读取，不使用已保存的登录凭据。`--swanlab-mode offline` 仅在本地记录，`--swanlab-mode disabled` 关闭追踪，两者均无需密钥。
+
+rank 0 按优化器步数追加 `train/*` 和 `resources/*`，记录单步与累计耗时，CUDA 另记各卡峰值显存的最大值。启用追踪时，`--resume` 和 `--resume-from` 都需要原输出目录的 `swanlab.json`，在线续训沿用原工作区和 run ID。
+
+已完成的训练可从 `metrics.jsonl` 补传，配置取自已有的 `training_summary.json`。补传会新建 run 并更新 `swanlab.json`。微调时改用 `$out/qwen3-finetune` 和 `--stage finetune`。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking --output-dir "$out/qwen3-pretrain" \
+  --method activation-beacon --stage pretrain
+```
 
 ### 断点续训
 

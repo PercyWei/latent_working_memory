@@ -41,6 +41,7 @@ from reproductions.activation_beacon.source.activation_beacon.src.qwen2.modeling
     BeaconQwen2ForCausalLM,
     Qwen2Config,
 )
+from test_reproduction_tracking import mock_swanlab
 
 ROOT = Path(__file__).resolve().parents[1]
 METHOD = ROOT / "reproductions/activation_beacon"
@@ -712,6 +713,7 @@ def test_qwen3_pretrain_finetune_and_forked_generation(tmp_path, qwen3_base):
     ]}]))
     first, second = tmp_path / "pretrain", tmp_path / "finetune"
     common = [
+        "--swanlab-mode", "disabled",
         "--steps", "2", "--save-steps", "1", "--grad-accum", "1",
         "--min-length", "9", "--max-length", "80",
         "--beacon-window", "8", "--beacon-ratio", "4", "--lr", "0.001",
@@ -767,19 +769,64 @@ def beacon_training_run(tmp_path_factory, qwen3_base):
     data = root / "train.json"
     data.write_text(json.dumps([{"text": s * (17 + i)} for i, s in enumerate("vwxyz")]))
 
-    def run(output, *extra):
+    def run(output, *extra, swanlab_mode="disabled"):
         args = training.parse_args([
             "pretrain", "--model-path", str(qwen3_base), "--train-file", str(data),
             "--output-dir", str(output), "--steps", "4", "--grad-accum", "2",
             "--min-length", "9", "--max-length", "32", "--beacon-window", "8",
             "--beacon-ratio", "2", "4", "--save-steps", "2", "--save-total-limit", "3",
-            *extra,
+            "--swanlab-mode", swanlab_mode, *extra,
         ])
         training._train(args, torch.device("cpu"), rank=0, world_size=1)
 
     reference = root / "reference"
     run(reference)
     return reference, run
+
+
+def test_qwen3_swanlab_resume(tmp_path, monkeypatch, beacon_training_run):
+    reference, run = beacon_training_run
+    init = mock_swanlab(monkeypatch, tmp_path)
+    output = tmp_path / "pretrain"
+    run(output, swanlab_mode="online")
+    init.assert_called_once()
+    options = init.call_args.kwargs
+    assert options["project"] == "activation-beacon-reproduction"
+    assert options["name"] == f"{tmp_path.name}_pretrain"
+    assert options["group"] == "activation-beacon_pretrain"
+    assert options["job_type"] == "train"
+    assert options["tags"] == ["method:activation-beacon", "scope:reproduction", "stage:pretrain"]
+    config = options["config"]
+    assert config["effective_batch_size"] == 2 and config["samples"] == 5
+    assert config["steps"] == 4 and config["dtype"] == "torch.float32"
+    assert config["output_dir"] == str(output.resolve())
+    assert not any(key.startswith("swanlab_") for key in config)
+    rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+    log = init.return_value.log
+    assert [call.kwargs["step"] for call in log.call_args_list] == [1, 2, 3, 4]
+    for call, row in zip(log.call_args_list, rows, strict=True):
+        assert row["step_seconds"] > 0 and "peak_memory_gib" not in row
+        assert call.args[0] == {
+            "train/loss": row["loss"], "train/grad_norm": row["grad_norm"], "train/lr": row["lr"],
+            "resources/elapsed_seconds": row["elapsed_seconds"],
+            "resources/step_seconds": row["step_seconds"],
+        }
+
+    with pytest.raises(ValueError, match="run_meta mismatch: lr"):
+        run(output, "--resume", "--lr", "0.001", swanlab_mode="online")
+    init.assert_called_once()
+    identity = json.loads((output / "swanlab.json").read_text())
+    log.reset_mock()
+    run(output, "--resume", swanlab_mode="online")
+    assert init.call_count == 2
+    resumed = init.call_args.kwargs
+    assert resumed["id"] == identity["id"] == init.return_value.id
+    assert resumed["resume"] == "must"
+    assert [call.kwargs["step"] for call in log.call_args_list] == [3, 4]
+    torch.testing.assert_close(
+        load_file(output / "model.safetensors"), load_file(reference / "model.safetensors"),
+        atol=0, rtol=0,
+    )
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -871,6 +918,9 @@ def test_qwen3_fp32_master_resume_with_bf16_params(tmp_path, qwen3_base, qwen3_t
 ])
 def test_parse_args_resume(stage, source):
     args = [stage, source, "model", "--train-file", "train.jsonl", "--output-dir", "out"]
+    defaults = training.parse_args(args)
+    assert defaults.swanlab_mode == "online"
+    assert defaults.swanlab_project == "activation-beacon-reproduction"
     assert training.parse_args([*args, "--resume"]).resume
     explicit = ["--resume-from", "checkpoint-2"]
     assert training.parse_args([*args, *explicit]).resume_from == Path("checkpoint-2")

@@ -2,7 +2,7 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261222 16:22:21 Asia/Shanghai
+最后修订时间：20261224 16:12:53 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目用 `simple` 均匀压缩，支持 §4.2 的问答监督（`sourceqa`）和 UltraChat 重构与蒸馏（`uniform_fkl`）。评估时压缩用户与助手的全部历史，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -37,7 +37,7 @@ bash "$scripts/download_data.sh" --dataset all
 
 ## 单卡训练
 
-[训练入口](training.py) 也可用 `python -u -m reproductions.latentpress.training` 加相同参数启动。两种目标都使用 AdamW，仅更新投影和门控。默认倍率为 8×，下面两组命令各自依次训练 4×、8×、16×，分别保存 checkpoint。
+[训练入口](training.py) 也可用 `PYTHONPATH=src python -u -m reproductions.latentpress.training` 加相同参数启动。两种目标都使用 AdamW，仅更新投影和门控。默认倍率为 8×，下面两组命令各自依次训练 4×、8×、16×，分别保存 checkpoint。
 
 ### SourceQA 问答监督
 
@@ -77,9 +77,20 @@ done
 | 输出 | 用途 |
 |---|---|
 | `config.json`、`adapter.safetensors` | 评估和诊断所需的 checkpoint。三个 FP32 张量为 `adapter.weight`、`gate.weight`、`gate.bias` |
-| `metrics.jsonl` | 每步的平均损失、指数移动平均（EMA）、裁剪前梯度范数、显存峰值、耗时和跳步标志。`uniform_fkl` 另记 `recon_loss` 和未加权的 `fkl_loss`。终端默认每 10 步输出一次，间隔由 `--logging-steps` 指定 |
-| `training_summary.json` | 数据规模、超参数、实际更新步数、非有限值跳步数和总耗时 |
+| `metrics.jsonl` | 每步的平均损失、指数移动平均（EMA）、裁剪前梯度范数、学习率、显存峰值、单步耗时、累计耗时和跳步标志。`uniform_fkl` 另记 `recon_loss` 和未加权的 `fkl_loss`。终端默认每 10 步输出一次，间隔由 `--logging-steps` 指定 |
+| `training_summary.json` | 数据规模、超参数、实际更新步数、非有限值跳步数、所有训练步中的最大显存峰值和总耗时 |
 | `checkpoint-<step>/` | `--save-steps` 为正时按间隔保存的中间权重，默认 0，仅在根目录保存最终权重 |
+
+### SwanLab 训练记录
+
+训练默认使用 `--swanlab-mode online`，记录到 `latentpress-reproduction`，按目标分组为 `latentpress_sourceqa` 或 `latentpress_uniform_fkl`。从项目根目录的 `.env` 读取 `SWANLAB_API_KEY`，仅当文件不存在时读取同名环境变量。`--swanlab-mode offline` 只记录到本地，`disabled` 关闭 SwanLab。两种模式都保留训练日志。
+
+以下命令使用已有的 `metrics.jsonl` 和 `training_summary.json` 补传 UltraChat 8× 的训练曲线。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking \
+  --output-dir "$root/train/qwen3-4b-instruct-2507_uniform-fkl-2048_cr8" --method latentpress --stage uniform_fkl
+```
 
 ## 公共评估
 

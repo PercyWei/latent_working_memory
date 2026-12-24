@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261224 11:40:23 Asia/Shanghai
+最后修订时间：20261224 15:51:36 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
@@ -48,6 +48,19 @@ export CUDA_VISIBLE_DEVICES=0,1
 - 单级训练在 CPU 左填充，每批按实际 gist 位置生成紧凑元数据。PT、FT 第 0 层和 FT 其余层的前缀使用 FlexAttention，CUDA 首次调用时编译。FT 后缀每次处理至多 512 个查询，逐头选择后在共享 KV 头的组内取并集，再展开为 token 掩码。单级训练无需构造整张 `L × L` 掩码。两级训练保留四维掩码，FT 参考路径跨层复用位置索引，只读取当前查询块的掩码行。
 - 默认 `--optimizer adamw`，全部参数在 CUDA 上时使用 fused AdamW。显存吃紧时可用 `--cpu-offload --grad-accum 1` 将 FSDP 分片参数、梯度及优化器状态卸载至 CPU。卸载模式不支持梯度累积，显式指定或自动推算的 `grad_accum > 1` 都会报错。CPU 或卸载模式使用 `foreach=False`。可选 `--optimizer adafactor`。两者默认 `--weight-decay 0.1`，偏置、归一化层参数及其他低于二维的参数免衰减。
 - 默认 `--sink-size 3 --num-previous-chunks 1`，FT 可用 `--top-k K` 或 `--top-p P`。学习率预热 5% 后按余弦衰减。可用 `--steps N` 指定更新次数。`--output-dir` 下记录 `metrics.jsonl`、`training_summary.json`，最后一步及每隔 `--save-steps N` 步保存模型和分词器到 `checkpoint-<step>/`。`--save-total-limit` 默认为 1。
+
+### SwanLab 训练记录
+
+默认 `--swanlab-mode online`，项目为 `ssa-reproduction`。项目根目录有 `.env` 时只从中读取 `SWANLAB_API_KEY`，否则从环境变量读取，不使用已保存的登录凭据。`--swanlab-mode offline` 仅在本地记录，`--swanlab-mode disabled` 关闭追踪，两者均无需密钥。
+
+rank 0 按优化器步数追加 `train/*` 和 `resources/*`，记录单步与累计耗时，CUDA 另记各卡峰值显存的最大值。启用追踪时，`--resume` 和 `--resume-from` 都需要原输出目录的 `swanlab.json`，在线续训沿用原工作区和 run ID。
+
+已完成的训练可从 `metrics.jsonl` 补传，配置取自已有的 `training_summary.json`。补传会新建 run 并更新 `swanlab.json`。FT 时改用 `$out/ft` 和 `--stage ft`，`--tags` 按实际优化器填写。
+
+```bash
+PYTHONPATH=src python -m reproductions.tracking --output-dir "$out/pt" \
+  --method ssa --stage pt --tags optimizer:adamw
+```
 
 ### 断点续训
 

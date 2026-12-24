@@ -1,16 +1,46 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import swanlab
 
 from cdic_repro.experiments.msc.train import (
     _aggregate_training_metrics,
     _apply_cli_overrides,
     _episode_order,
-    load_training_config,
     _next_progress,
     _prune_step_checkpoints,
     _truncate_jsonl_after_step,
+    build_parser,
+    load_training_config,
+    run_training,
 )
+
+
+def test_training_cli_defaults_and_missing_credentials(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SWANLAB_API_KEY", raising=False)
+    init = Mock()
+    monkeypatch.setattr(swanlab, "init", init)
+    initialize = Mock(side_effect=AssertionError("distributed initialization before credentials"))
+    monkeypatch.setattr("cdic_repro.experiments.msc.train.initialize_distributed", initialize)
+    config_path = Path(__file__).resolve().parents[1] / "configs/msc_pilot_a800.json"
+    args = build_parser().parse_args(["--config", str(config_path)])
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "latent-working-memory-cdic-repro"
+    assert args.swanlab_group == "cdic_msc"
+    with pytest.raises(ValueError, match="SWANLAB_API_KEY"):
+        run_training(
+            load_training_config(args.config),
+            episodes=(),
+            data_summary={},
+            swanlab_mode=args.swanlab_mode,
+            swanlab_group=args.swanlab_group,
+        )
+    initialize.assert_not_called()
+    init.assert_not_called()
 
 
 def test_episode_order_is_deterministic_per_epoch() -> None:

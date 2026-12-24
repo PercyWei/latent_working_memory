@@ -57,10 +57,10 @@ def parse_args(stage, argv):
         "--eval-steps", type=int, default=0, help="周期验证间隔，0 表示仅在结束时验证"
     )
     parser.add_argument(
-        "--swanlab-mode", choices=["disabled", "offline", "online"], default="disabled"
+        "--swanlab-mode", choices=["disabled", "offline", "online"], default="online"
     )
-    parser.add_argument("--swanlab-project")
-    parser.add_argument("--swanlab-group")
+    parser.add_argument("--swanlab-project", default="icae-reproduction")
+    parser.add_argument("--swanlab-group", default=f"icae_{stage}")
     parser.add_argument("--swanlab-tag", action="append", default=[])
     parser.add_argument("--swanlab-run-id")
     parser.add_argument("--seed", type=int, default=42)
@@ -109,7 +109,7 @@ def parse_args(stage, argv):
     if args.swanlab_mode != "disabled" and not (
         (args.swanlab_project or "").strip() and (args.swanlab_group or "").strip()
     ):
-        parser.error("启用 SwanLab 须显式指定 --swanlab-project 和 --swanlab-group")
+        parser.error("启用 SwanLab 时 --swanlab-project 和 --swanlab-group 均不能为空")
     if stage == "pretrained" and not 0 <= args.lm_ratio <= 1:
         parser.error("--lm-ratio 须在 [0, 1] 范围内")
     return args

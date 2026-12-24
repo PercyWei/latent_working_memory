@@ -6,7 +6,11 @@ import shutil
 import subprocess
 import sys
 import warnings
+from importlib import import_module
+from importlib.machinery import ModuleSpec
+from io import StringIO
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import zstandard
@@ -14,11 +18,56 @@ import zstandard
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from reproductions.icae import prepare_data
+from reproductions.icae.tracking import TrainingMetrics
+from test_reproduction_tracking import mock_swanlab
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ICAE_ROOT = ROOT / "reproductions" / "icae"
 DOWNLOAD_DATA = ICAE_ROOT / "scripts/download_data.sh"
+
+
+@pytest.mark.parametrize("stage", ["pretrained", "finetuned"])
+def test_icae_swanlab_defaults(stage, tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    kernel = "cut_cross_entropy"
+    monkeypatch.setitem(sys.modules, kernel, Mock(__spec__=ModuleSpec(kernel, None)))
+    training = import_module("reproductions.icae.training")
+    argv = ["--model-path", "base", "--train-file", "train.jsonl", "--output-dir", "run"]
+    if stage == "finetuned":
+        argv += ["--checkpoint", "pretrained.safetensors"]
+    args = training.parse_args(stage, argv)
+    assert args.swanlab_mode == "online"
+    assert args.swanlab_project == "icae-reproduction"
+    assert args.swanlab_group == f"icae_{stage}"
+    for option, blank in (("--swanlab-project", ""), ("--swanlab-group", "  ")):
+        with pytest.raises(SystemExit) as error:
+            training.parse_args(stage, [*argv, option, blank])
+        assert error.value.code == 2
+    init.assert_not_called()
+
+
+def test_icae_swanlab_worker_config(tmp_path, monkeypatch):
+    init = mock_swanlab(monkeypatch, tmp_path)
+    popen = MagicMock()
+    worker = popen.return_value.__enter__.return_value
+    worker.returncode = 0
+    worker.stdin = StringIO()
+    worker.stdout = StringIO('{"id":"stub","mode":"online","url":null}\nnull\n')
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    config = {"output_dir": str(tmp_path), "stage": "pretrained", "seed": 42}
+    metrics = TrainingMetrics({
+        **config, "swanlab_mode": "online", "swanlab_project": "icae-reproduction",
+        "swanlab_group": "icae_pretrained", "swanlab_tag": [], "swanlab_run_id": None,
+    })
+    with metrics.session(is_world_process_zero=True, resume=False):
+        request = json.loads(worker.stdin.getvalue())
+        assert request["config"] == config
+        assert request["mode"] == "online"
+        assert request["metadata"]["project"] == "icae-reproduction"
+        assert request["metadata"]["group"] == "icae_pretrained"
+    popen.assert_called_once()
+    init.assert_not_called()
 
 
 def test_required_icae_sources_are_present() -> None:
