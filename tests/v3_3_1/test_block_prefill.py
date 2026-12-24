@@ -101,23 +101,32 @@ def test_block_prefill_preserves_stage_b_qa(tmp_path, local_model, monkeypatch):
     assert not calls
 
 
-def _dense_reference(model, memory, blocks, mode):
+def _dense_reference(model, memory, blocks, mode, system_ids):
     """在原序列上直接给 Qwen3 一个稠密因果掩码，对照分段计算的每一层 KV。"""
-    units, positions, keep = [], [], []
-    # 跨块允许的边以 (当前块, 在前的块) 表示。系统提示单独预填。
+    # 跨块允许的边以 (当前块, 在前的块) 表示。P1S–P3S 的粗块仍独立预填。
     links = {
         "P0": set(), "P1": {"FF"}, "P2": {"FC"}, "P3": {"FF", "FC"},
         "P4": {"FF", "FC", "CF", "CC"}, "P5": set(), "P6": {"FF"},
-    }[mode]
-    ranges = []
-    position = sum(unit[0][0].size(2) for unit in memory.system_kv)
+    }[mode.removesuffix("S")]
+    if mode.endswith("S"):
+        links.add("FS")
+        if mode == "P4S":
+            links.add("CS")
+    system = model._embed(system_ids)
+    if model.m4.wrap_memory:
+        system = torch.cat((system, model.m4.mem_start))
+    units = [system]
+    position = len(system)
+    positions = list(range(position))
+    keep = positions.copy()
+    ranges = [("S", slice(0, position), slice(0, position))]
     for i, coarse in enumerate(memory.coarse):
         if i in blocks:
-            kind, drop, inputs = "F", 0, blocks[i]
+            kind, drop, inputs = "F", model.m4.fine_drop_prefix, blocks[i]
         elif mode in ("P5", "P6"):
             continue
         else:
-            kind, drop, inputs = "C", 1, model.m4.coarse(coarse)
+            kind, drop, inputs = "C", model.m4.coarse_drop_prefix, model.m4.coarse(coarse)
         start = len(positions)
         units.append(inputs)
         positions.extend(range(position - drop, position + len(inputs) - drop))
@@ -162,15 +171,14 @@ def test_prefill_matches_dense_causal_mask(local_model, backend):
         {i: model.m4.fine(model._embed(memory.token_ids[i])) for i in sorted(indices)}
         for memory, indices in zip(memories, gold, strict=True)
     ]
-    for mode in ("P0", "P1", "P2", "P3", "P4", "P5", "P6"):
+    for mode in ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P1S", "P2S", "P3S", "P4S"):
         if mode == "P0":
             views = model._prefill_views(memories, gold)
         elif mode in ("P5", "P6"):
             views = _evidence_views(model, memories, fine, mode)
         else:
             views = _mixed_views(model, memories, fine, mode)
-        for view, memory, blocks in zip(views, memories, fine, strict=True):
+        for view, memory, blocks, sample in zip(views, memories, fine, samples, strict=True):
             kv = prepare_context_kv(model.decoder, view.units)
-            prefix = memory.system_kv[0][0][0].size(2)
-            expected = _dense_reference(model, memory, blocks, mode)
-            torch.testing.assert_close(tuple((k[:, :, prefix:], v[:, :, prefix:]) for k, v in kv), expected)
+            expected = _dense_reference(model, memory, blocks, mode, sample["system_ids"])
+            torch.testing.assert_close(kv, expected)

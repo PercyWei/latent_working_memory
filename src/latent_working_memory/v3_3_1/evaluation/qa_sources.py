@@ -9,12 +9,18 @@ from pathlib import Path
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
 from benchmarks.qa_extension import read_qa_rows
 
-from ..scoring import ANSWER_VIEWS, PREFILL_VIEWS
+from ..scoring import ANSWER_VIEWS, AUTO_P1_VIEWS, PREFILL_VIEWS, ROUTER_CAP_VIEWS, SINK_PREFILL_VIEWS
 from .dat_scoring import STRATEGIES
 from .halting_grid import round_views
 
 
-FIXED_VIEWS = {ANSWER_VIEWS: ("A", "D"), PREFILL_VIEWS: ("P0",)}
+FIXED_VIEWS = {
+    ANSWER_VIEWS: ("A", "D"),
+    PREFILL_VIEWS: ("P0",),
+    SINK_PREFILL_VIEWS: ("P0",),
+    AUTO_P1_VIEWS: ("A0",),
+    ROUTER_CAP_VIEWS: ("cap3",),
+}
 
 
 def dat_views(conditions):
@@ -108,7 +114,10 @@ class ScoredRun:
                     raise ValueError(f"{directory}: invalid judgment for {row['id']}")
                 judgments[i] = label
         else:
-            tasks = ("qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation", "qa_block_prefill", "qa_dat")
+            tasks = (
+                "qa", "qa_halting_grid", "qa_equal_ecr", "qa_answer_ablation", "qa_block_prefill", "qa_dat",
+                "qa_sink_prefill", "qa_auto_p1", "qa_router_cap",
+            )
             if summary["task"] not in tasks or judge["task"] != summary["task"]:
                 raise ValueError(f"{directory}: expected scored QA predictions")
             judgments = _load_judgments(path, details, judge)

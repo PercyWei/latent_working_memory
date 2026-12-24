@@ -15,7 +15,9 @@ from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
 
 from ..scoring import (
-    ANSWER_VIEWS, PREFILL_VIEWS, summarize_answer_ablation, summarize_block_prefill, summarize_qa_groups,
+    ANSWER_VIEWS, AUTO_P1_VIEWS, PREFILL_VIEWS, ROUTER_CAP_VIEWS, SINK_PREFILL_VIEWS,
+    summarize_answer_ablation, summarize_auto_p1, summarize_block_prefill, summarize_qa_groups,
+    summarize_router_cap, summarize_sink_prefill,
 )
 from .dat_scoring import summarize_dat
 from .halting_grid import print_grid, round_views, summarize_grid
@@ -26,6 +28,13 @@ from .qa_sources import (
 
 
 VIEW_ORDER = ("zero_expand", "gold_expand", "adaptive_expand")
+_ABLATIONS = {
+    "qa_block_prefill": (PREFILL_VIEWS, summarize_block_prefill, "block-prefill", "by_evidence_blocks"),
+    "qa_sink_prefill": (SINK_PREFILL_VIEWS, summarize_sink_prefill, "sink-prefill", "by_evidence_blocks"),
+    "qa_auto_p1": (AUTO_P1_VIEWS, summarize_auto_p1, "auto-p1", "by_extra_bucket"),
+    "qa_router_cap": (ROUTER_CAP_VIEWS, summarize_router_cap, "router-cap", None),
+    "qa_answer_ablation": (ANSWER_VIEWS, summarize_answer_ablation, "answer-ablation", "by_expansion"),
+}
 
 
 def _cached_judgments(directories, config):
@@ -138,8 +147,7 @@ def score_qa_run(
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
         task = summary.get("task")
         dat = task == "qa_dat"
-        prefill = task == "qa_block_prefill"
-        ablation = prefill or task == "qa_answer_ablation"
+        ablation = _ABLATIONS.get(task)
         if not (ablation or dat) and task not in ("qa", "qa_halting", "qa_halting_grid", "qa_equal_ecr"):
             raise ValueError(f"{directory}: expected a QA evaluation summary")
         matched = task == "qa_equal_ecr"
@@ -163,7 +171,7 @@ def score_qa_run(
             if views != summary["views"]:
                 raise ValueError(f"{directory}: DAT conditions and views differ")
         elif ablation:
-            views = PREFILL_VIEWS if prefill else ANSWER_VIEWS
+            views, summarize, tag, group_key = ablation
         elif matched:
             views = ("adaptive_expand",)
         elif grid:
@@ -303,12 +311,10 @@ def score_qa_run(
         score_pending(total, rows, details_path, f"v3_3_1:{directory.name}", concurrency, judge_row)
         if ablation:
             graded = [{**detail, **rows[i]} for i, detail in enumerate(details)]
-            summarize = summarize_block_prefill if prefill else summarize_answer_ablation
             result = {**config, **summarize(graded, judged=True)}
             result["judge_cache"] = judge_cache
             result["judge_requests"] = sum(row["judge_requests"] for row in rows.values())
-            tag = "block-prefill" if prefill else "answer-ablation"
-            groups = result["by_evidence_blocks" if prefill else "by_expansion"]
+            groups = result[group_key] if group_key else {}
             for label, stats in (("overall", result["overall"]), *groups.items()):
                 print(f"[{tag}] {label} n={stats['samples']} Judge "
                       + " ".join(f"{v}={stats['scores'][v]['judge_acc']:.2%}" for v in views), flush=True)

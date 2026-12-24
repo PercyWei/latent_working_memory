@@ -63,14 +63,15 @@ def replay_batches(summary, details, indices, batch_size, device):
     model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, (checkpoint["stage"],), compute)
     if step != checkpoint["step"]:
         raise ValueError("QA checkpoint step changed")
-    prefill = summary["task"] == "qa_block_prefill"
+    prefill = summary["task"] in ("qa_block_prefill", "qa_sink_prefill")
+    strict_runtime = prefill or dat or summary["task"] in ("qa_auto_p1", "qa_router_cap")
     if prefill and (not config.training.continuous_gain or step != config.training.loop.total_steps):
         raise ValueError("expected the final continuous-gain Stage B checkpoint")
-    if prefill or dat:
+    if strict_runtime:
         if (config.compute.dtype != summary["config"]["dtype"]
                 or model.decoder.config._attn_implementation != summary["config"]["attention_implementation"]):
             raise ValueError("replay precision or attention backend differs from the QA run")
-    # 正式 gold_expand 先按完整题集分卡、分批，再在批内排除无标注题。P4 还需复用原始粗向量。
+    # 正式 gold_expand 先按完整题集分卡、分批，再在批内排除无标注题。P4 和 P4S 还需复用原始粗向量。
     subset = None if prefill or dat else indices
     path = Path(args.data)
     if args.benchmark in DOCUMENT_FILES:

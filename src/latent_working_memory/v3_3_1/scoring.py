@@ -54,9 +54,16 @@ def summarize_qa_groups(rows, summarize):
 
 ANSWER_VIEWS = ("A", "B", "C", "D")
 PREFILL_VIEWS = ("P0", "P1", "P2", "P3", "P4", "P5", "P6")
+SINK_PREFILL_VIEWS = ("P0", "P1S", "P2S", "P3S", "P4S")
+AUTO_P1_VIEWS = ("A0", "A1")
+ROUTER_CAP_VIEWS = ("cap3", "cap2", "cap1")
 _PREFILL_PAIRS = (
     ("P1", "P0"), ("P2", "P0"), ("P3", "P0"), ("P4", "P0"),
     ("P3", "P1"), ("P3", "P2"), ("P4", "P3"), ("P5", "P0"), ("P6", "P5"),
+)
+_SINK_PREFILL_PAIRS = (
+    ("P1S", "P0"), ("P2S", "P0"), ("P3S", "P0"), ("P4S", "P0"),
+    ("P3S", "P1S"), ("P4S", "P1S"), ("P4S", "P3S"),
 )
 
 
@@ -99,17 +106,16 @@ def summarize_answer_ablation(rows, judged=False):
     return result
 
 
-def summarize_block_prefill(rows, judged=False):
-    """按同题差值比较预填方式。证据块数与原自主轨迹的覆盖情况均取自原评估。"""
+def _summarize_paired(rows, judged, views, pairs, **groupings):
     def summarize(group):
         metrics = {"f1": "f1"}
-        if "P0_em" in group[0]:
+        if f"{views[0]}_em" in group[0]:
             metrics["em"] = "em"
         if judged:
             metrics["judge_acc"] = "judge_correct"
         averages = {**metrics, "ecr": "ecr", "confidence": "confidence", "margin": "margin"}
         scores = {}
-        for view in PREFILL_VIEWS:
+        for view in views:
             scores[view] = {
                 name: sum(row[f"{view}_{suffix}"] for row in group) / len(group)
                 for name, suffix in averages.items()
@@ -119,12 +125,21 @@ def summarize_block_prefill(rows, judged=False):
                     {"score": row[f"{view}_f1"], "answer_type": row[f"{view}_answer_type"]}
                     for row in group
                 ])
+            if views == ROUTER_CAP_VIEWS and f"{view}_expansions" in group[0]:
+                traces = [row[f"{view}_expansions"] for row in group]
+                scores[view]["avg_rounds"] = sum(map(len, traces)) / len(group)
+                scores[view]["avg_expanded_chunks"] = sum(
+                    len(step) for trace in traces for step in trace
+                ) / len(group)
+                for name in ("evidence_recall", "evidence_precision", "all_evidence_recall"):
+                    values = [v for row in group if (v := row[f"{view}_{name}"]) is not None]
+                    scores[view][name] = sum(values) / len(values) if values else None
         effects = {
-            name: {f"{new}-{old}": scores[new][name] - scores[old][name] for new, old in _PREFILL_PAIRS}
+            name: {f"{new}-{old}": scores[new][name] - scores[old][name] for new, old in pairs}
             for name in metrics
         }
         paired = {}
-        for new, old in _PREFILL_PAIRS:
+        for new, old in pairs:
             pair = f"{new}-{old}"
             paired[pair] = {
                 "prediction_changes": sum(r[f"{new}_prediction"] != r[f"{old}_prediction"] for r in group),
@@ -135,11 +150,47 @@ def summarize_block_prefill(rows, judged=False):
         return {"samples": len(group), "scores": scores, "effects": effects, "paired": paired}
 
     result = summarize_qa_groups(rows, summarize)
-    by_blocks = defaultdict(list)
-    by_coverage = defaultdict(list)
-    for row in rows:
-        by_blocks["single" if len(row["evidence_chunks"]) == 1 else "multiple"].append(row)
-        by_coverage["covered" if row["covered"] else "uncovered"].append(row)
-    result["by_evidence_blocks"] = {k: summarize(group) for k, group in sorted(by_blocks.items())}
-    result["by_coverage"] = {k: summarize(group) for k, group in sorted(by_coverage.items())}
+    for name, key in groupings.items():
+        groups = defaultdict(list)
+        for row in rows:
+            groups[key(row)].append(row)
+        result[name] = {label: summarize(group) for label, group in sorted(groups.items())}
     return result
+
+
+def _evidence_blocks(row):
+    return "single" if len(row["evidence_chunks"]) == 1 else "multiple"
+
+
+def _coverage(row):
+    if row["covered"] is None:
+        return "unannotated"
+    return "covered" if row["covered"] else "uncovered"
+
+
+def summarize_block_prefill(rows, judged=False):
+    """按同题差值比较预填方式。证据块数与原自主轨迹的覆盖情况均取自原评估。"""
+    return _summarize_paired(
+        rows, judged, PREFILL_VIEWS, _PREFILL_PAIRS,
+        by_evidence_blocks=_evidence_blocks, by_coverage=_coverage,
+    )
+
+
+def summarize_sink_prefill(rows, judged=False):
+    return _summarize_paired(
+        rows, judged, SINK_PREFILL_VIEWS, _SINK_PREFILL_PAIRS,
+        by_evidence_blocks=_evidence_blocks, by_coverage=_coverage,
+    )
+
+
+def summarize_auto_p1(rows, judged=False):
+    return _summarize_paired(
+        rows, judged, AUTO_P1_VIEWS, (("A1", "A0"),),
+        by_coverage=_coverage, by_extra_bucket=lambda row: row["extra_bucket"],
+    )
+
+
+def summarize_router_cap(rows, judged=False):
+    return _summarize_paired(
+        rows, judged, ROUTER_CAP_VIEWS, (("cap2", "cap3"), ("cap1", "cap3"), ("cap1", "cap2")),
+    )

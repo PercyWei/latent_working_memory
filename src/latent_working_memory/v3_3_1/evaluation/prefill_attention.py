@@ -63,37 +63,53 @@ def _attend(layer, q, k, v, batches):
 
 
 def _mixed_views(model, memories, fine, mode):
-    """P1–P3 复用独立粗 KV。P4 从相同粗向量重新预填，先前的块始终按文档顺序可见。"""
-    read_fine = mode in ("P1", "P3", "P4")
-    read_coarse = mode in ("P2", "P3", "P4")
-    fixed = []
-    if mode in ("P2", "P3"):
-        fixed = [
-            kv for memory, blocks in zip(memories, fine, strict=True)
+    """P1–P3 复用独立粗 KV，P4 从粗向量重新预填。S 后缀让重算块可读系统提示。"""
+    include_system = mode.endswith("S")
+    base_mode = mode[:-1] if include_system else mode
+    if base_mode not in ("P1", "P2", "P3", "P4"):
+        raise ValueError(f"unknown mixed prefill mode: {mode}")
+    read_fine = base_mode in ("P1", "P3", "P4")
+    read_coarse = base_mode in ("P2", "P3", "P4")
+
+    # 新预填的 token 位于整批固定 KV 之后。先计算偏移，再按样本同步登记 KV、位置和列号。
+    fixed_width = 0
+    if include_system:
+        fixed_width += sum(kv[0][0].size(2) for memory in memories for kv in memory.system_kv)
+    if base_mode in ("P2", "P3"):
+        fixed_width += sum(
+            kv[0][0].size(2) for memory, blocks in zip(memories, fine, strict=True)
             for j, kv in enumerate(memory.coarse_kv) if j not in blocks
-        ]
-    # 每层 K/V 的前段为无需重算的粗 KV，后段为本次预填的 token。
-    fixed_width = sum(kv[0][0].size(2) for kv in fixed)
-    fixed_pos, positions, inputs = [], [], []
+        )
+    fixed, fixed_pos = [], []
+
+    def append_fixed(kv, position):
+        start = len(fixed_pos)
+        fixed.append(kv)
+        fixed_pos.extend(range(position, position + kv[0][0].size(2)))
+        return torch.arange(start, len(fixed_pos))
+
+    positions, inputs = [], []
     q_lengths, key_rows = [], []
     results = []
     writes = []
     for memory, blocks in zip(memories, fine, strict=True):
         units = list(memory.system_kv)
-        # 系统提示独立。内部 RoPE 的原点取首个参与跨块计算的记忆单元，
+        # 内部 RoPE 的原点取首个参与跨块计算的单元，
         # 保留单元之间的真实间隔，避免孤立原文块因绝对位置偏移引入 BF16 误差。
         position = 0
         history = []
+        if include_system:
+            for kv in memory.system_kv:
+                history.append(append_fixed(kv, position))
+                position += kv[0][0].size(2)
         for j, kv in enumerate(memory.coarse_kv):
             is_fine = j in blocks
-            if not is_fine and mode != "P4":
-                width = kv[0][0].size(2)
+            if not is_fine and base_mode != "P4":
                 if read_coarse:
-                    history.append(torch.arange(len(fixed_pos), len(fixed_pos) + width))
-                    fixed_pos.extend(range(position, position + width))
+                    history.append(append_fixed(kv, position))
                 units.append(kv)
-                if read_coarse or history:
-                    position += width
+                if history:
+                    position += kv[0][0].size(2)
                 continue
 
             if is_fine:
@@ -153,15 +169,18 @@ def _evidence_views(model, memories, fine, mode):
 
 
 @torch.inference_mode()
-def prefill_answers(model, memories, samples, modes, max_new_tokens):
+def prefill_answers(model, memories, samples, modes, max_new_tokens, *, expanded_sets=None, prompts=None):
     """同题各条件共享粗表示、原文和问题，每次只保留一组的预填结果。"""
     model._activate("decoder")
     fine = []
-    for memory, sample in zip(memories, samples, strict=True):
-        gold = sorted(sample["evidence"])
-        units = model._fine_units([memory.token_ids[j] for j in gold])
-        fine.append(dict(zip(gold, units, strict=True)))
-    prompts = [model._question(sample["question_ids"]) for sample in samples]
+    if expanded_sets is None:
+        expanded_sets = [sample["evidence"] for sample in samples]
+    for memory, expanded in zip(memories, expanded_sets, strict=True):
+        indices = sorted(set(expanded))
+        units = model._fine_units([memory.token_ids[j] for j in indices])
+        fine.append(dict(zip(indices, units, strict=True)))
+    if prompts is None:
+        prompts = [model._question(sample["question_ids"]) for sample in samples]
     for mode in modes:
         if mode in ("P5", "P6"):
             views = _evidence_views(model, memories, fine, mode)
