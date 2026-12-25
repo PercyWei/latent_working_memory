@@ -1,6 +1,6 @@
 # 论文复现
 
-最后修订时间：20261225 14:35:56 Asia/Shanghai
+最后修订时间：20261225 15:03:42 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
@@ -42,7 +42,9 @@
 
 安装器读取已存在的 `${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml` 或 `UV_CONFIG_FILE` 指定的配置。PyTorch 和 FlashAttention 的 wheel 优先从 `~/wheels/` 复用，缺失时按公共清单中的官方地址下载。`--wheel-dir` 可指定已有的共享目录。其余包使用 uv 配置的索引或镜像，并从该 wheel 目录查找本地包。若设置 `UV_FIND_LINKS`，其余包按该变量查找。[ICAE](icae/README.md#一环境准备) 另需预先放入 CCE wheel。
 
-方法参数为上表的入口目录名。默认环境为 `~/envs/<方法>`，ICAE 使用 `~/envs/icae-v2`。`--env-root` 可将环境放在 `<环境根目录>/envs/`。C-DIC 的 `reproductions/cdic/.venv` 软链接指向同一环境根目录下的 `envs/cdic`，供 `uv run --project` 使用。安装器复用现有的 Python 3.12 环境，并在安装后运行 `uv pip check`。已有环境使用其他 Python 版本时，选择新的环境根目录即可保留原环境。
+方法参数为上表的入口目录名。默认环境为 `~/envs/<方法>`，ICAE 使用 `~/envs/icae-v2`。`--env-root` 可将环境放在 `<环境根目录>/envs/`。C-DIC 的 `reproductions/cdic/.venv` 软链接指向同一环境根目录下的 `envs/cdic`，供 `uv run --project` 使用。
+
+安装器复用已有的 Python 3.12 环境。若 Python 版本不符，先停止使用该环境的任务，再输入 `y` 或 `yes` 确认原地重建。直接回车、拒绝或没有输入都会保留原环境并退出。重建时先暂存旧目录，安装及 `uv pip check` 成功后删除旧目录，失败则恢复。若要同时保留两套环境，请用 `--env-root` 指定新目录。
 
 ```bash
 # 默认路径
