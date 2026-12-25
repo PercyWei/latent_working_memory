@@ -6,7 +6,7 @@ import torch
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 
-from ..losses import answer_nll, collaborative_qa_loss, halting_loss, routing_kl
+from ..losses import answer_nll, collaborative_qa_loss, halting_loss, routing_loss
 
 
 def _candidate_pool(scores, available, remaining, label_free, limit):
@@ -71,8 +71,8 @@ def coverage_qa_loss(
         )
         if remaining and not label_free_gate and not halt_only:
             routes.append(
-                routing_kl(
-                    scores, remaining, sample.get("loo_scores"), objective.loo_temperature
+                routing_loss(
+                    scores, remaining, objective.router_loss, sample.get("loo_scores"), objective.loo_temperature,
                 )
             )
         if single:
@@ -92,7 +92,7 @@ def coverage_qa_loss(
         if self_expand or (p_self and random.random() < p_self):
             added = model._select(decision, expanded, scores)
         else:
-            added = model._teacher_step(decision, expanded, remaining)
+            added = model._teacher_step(decision, expanded, remaining, scores=scores)
         if not added:
             break
         if use_pool and (

@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from html import escape
 from itertools import chain, islice
@@ -317,6 +317,11 @@ def _summarize_qa(rows, config, views, ignore_rounds=None):
     return summary
 
 
+def with_router_rel_threshold(config, threshold):
+    expansion = replace(config.model.expansion, router_rel_threshold=threshold)
+    return replace(config, model=replace(config.model, expansion=expansion))
+
+
 def _evaluate(args, checkpoint, data_path, output, output_id, device):
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -336,6 +341,11 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         shard = islice(enumerate(chain((first_row,), rows)), rank, None, world)
     stages = _ADAPTIVE_STAGES if args.compare_halting or args.halting_grid else ("stage0", "stage_a", *_ADAPTIVE_STAGES)
     model, tokenizer, config, step = load_eval_model(checkpoint, device, allowed_stages=stages)
+    if args.router_rel_threshold is not None:
+        if not model._has_latent_controller:
+            raise ValueError("--router-rel-threshold requires a latent controller")
+        config = with_router_rel_threshold(config, args.router_rel_threshold)
+        model.config = config
     halt_policies = None
     if args.halting_grid:
         task = "qa_halting_grid"
@@ -400,6 +410,9 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "read_mode": read_mode,
     })
     summary["benchmark"] = args.benchmark
+    if args.router_rel_threshold is not None:
+        # 记录显式覆盖，重放时先应用同一参数再核对 checkpoint。
+        summary["inputs"]["router_rel_threshold"] = args.router_rel_threshold
     if args.compare_halting:
         summary["inputs"]["ignore_halt_rounds"] = halt_policies
     if config.stage in _ADAPTIVE_STAGES:
@@ -468,6 +481,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-tokens", type=int, default=MAX_CONTEXT_TOKENS)
     parser.add_argument("--max-new-tokens", type=int, help="MuSiQue / LoCoMo / QASPER 默认 32 / 50 / 128")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--router-rel-threshold", type=float, help="覆盖自主展开的相对峰值阈值，范围 (0, 1]")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--compare-halting", action="store_true",
@@ -484,6 +498,9 @@ def main(argv: Sequence[str] | None = None) -> Path:
         value = getattr(args, option)
         if value is not None and value < 1:
             parser.error(f"--{option.replace('_', '-')} must be positive")
+    threshold = args.router_rel_threshold
+    if threshold is not None and not (math.isfinite(threshold) and 0 < threshold <= 1):
+        parser.error("--router-rel-threshold must be in (0, 1]")
 
     if args.max_new_tokens is None:
         args.max_new_tokens = {"musique": 32, "locomo": 50, "qasper": 128}[args.benchmark]

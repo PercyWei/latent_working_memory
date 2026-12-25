@@ -344,6 +344,7 @@ class GenerationMixin:
             self.decoder, (), prompts, self.router_layers,
             torch.arange(prompts.size(1) - rows, prompts.size(1), device=self.device),
             columns, rotated_kv=padded_kv, attention_mask=mask,
+            router_logits=isinstance(self.m8, InnerAttentionRouter) and self.m8.aggregation == "logsumexp",
         )
         # 诊断时让作答直接接管同轮已旋转、填充的上下文。生成的答案不进入后续决策。
         decoded = None

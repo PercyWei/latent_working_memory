@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,11 +11,13 @@ from latent_working_memory.v3_3_1.config import (
     WrappingConfig,
     config_from_dict,
     config_to_dict,
+    load_config,
 )
 
 _LATENT_SETTINGS = {
     "num_latent_tokens": 2,
     "router_type": "inner_attention",
+    "router_aggregation": "linear_mass",
     "latent_readout": "last_token",
     "latent_update": "overwrite",
     "halt_threshold": 0.5,
@@ -39,6 +42,7 @@ def test_stage_model_defaults_and_json_round_trip(stage):
         assert model["expansion"] == {
             **dict.fromkeys(_LATENT_SETTINGS),
             "router_layers": None,
+            "router_rel_threshold": None,
             "max_expand_ratio_per_round": None,
             "max_rounds": 5,
             "max_total_expanded": None,
@@ -48,6 +52,34 @@ def test_stage_model_defaults_and_json_round_trip(stage):
         assert config.model.expansion == ExpansionConfig()
 
     assert config_from_dict(payload) == config
+
+
+@pytest.mark.parametrize("stage", ("stage_b", "stage_b_explicit", "stage_c"))
+def test_legacy_router_defaults(stage):
+    config = ExperimentConfig(stage=stage)
+    payload = config_to_dict(config)
+    expansion = payload["model"]["expansion"]
+    del expansion["router_aggregation"], expansion["router_rel_threshold"]
+    if stage != "stage_b_explicit":
+        objective = payload["training"]["objective"]
+        del objective["router_loss"], objective["router_teacher_order"]
+    loaded = config_from_dict(payload)
+    assert loaded == config
+    assert loaded.model.expansion.router_rel_threshold is None
+    if stage == "stage_b_explicit":
+        assert loaded.model.expansion.router_aggregation is None
+    else:
+        assert loaded.model.expansion.router_aggregation == "linear_mass"
+        assert loaded.training.objective.router_loss == "kl"
+        assert loaded.training.objective.router_teacher_order == "evidence"
+
+
+@pytest.mark.parametrize("path", sorted(Path("configs/v3_3_1").rglob("*.json")))
+def test_all_config_templates_round_trip(path):
+    config = load_config(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert config_from_dict(payload) == config
+    assert config_to_dict(config) == payload
 
 
 @pytest.mark.parametrize(
@@ -91,7 +123,10 @@ def test_expansion_stages_require_expansion(stage):
 
 @pytest.mark.parametrize(
     "field,value",
-    [*_LATENT_SETTINGS.items(), ("router_layers", [0]), ("max_expand_ratio_per_round", 0.2)],
+    [
+        *_LATENT_SETTINGS.items(), ("router_layers", [0]), ("router_rel_threshold", 0.5),
+        ("max_expand_ratio_per_round", 0.2),
+    ],
 )
 def test_explicit_expansion_requires_latent_settings_to_be_null(field, value):
     payload = config_to_dict(ExperimentConfig(stage="stage_b_explicit"))

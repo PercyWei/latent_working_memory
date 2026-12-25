@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from ..config import ExpansionConfig
 from .qa_sources import _question_key, matching_judgments
 
 
@@ -20,7 +21,10 @@ def validate_pair(candidate, c, fc, name):
     if name == "stage_c1" and cfg["attribution_control"] != "c1_frozen_comp":
         raise ValueError("expected Stage C-1 frozen compressor")
     for key in ("model_name_or_path", "encoding", "wrapping", "seed", "expansion", "dtype", "attention_implementation"):
-        if cfg[key] != c.summary["config"][key]:
+        left, right = cfg[key], c.summary["config"][key]
+        if key == "expansion":
+            left, right = ExpansionConfig(**left), ExpansionConfig(**right)
+        if left != right:
             raise ValueError(f"{name} and stage_c disagree on {key}")
     for key in ("data", "max_tokens", "max_new_tokens", "max_samples", "read_mode"):
         if candidate.summary["inputs"][key] != c.summary["inputs"][key]:

@@ -5,7 +5,7 @@ import random
 import torch
 from torch.nn import functional as F
 
-from ..losses import answer_nll, collaborative_qa_loss, expansion_gains, routing_kl
+from ..losses import answer_nll, collaborative_qa_loss, expansion_gains, routing_loss
 from .continuous_gain import can_expand_after_coverage, saturated_quality
 
 
@@ -58,7 +58,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
             if sample.get("self_expand") or (p_self and random.random() < p_self):
                 added = model._select(memory, expanded, scores)
             else:
-                added = model._teacher_step(memory, expanded, remaining)
+                added = model._teacher_step(memory, expanded, remaining, scores=scores)
 
         # 两版共享同一条硬轨迹。中间轮的质量不回传，R0 和终轮复用答案 NLL。
         supervised = t == 0 or not added
@@ -80,9 +80,14 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         if (
             t == 0 and continuous and model.training and torch.is_grad_enabled()
             and not p_self and not sample.get("self_expand")
+            and objective.router_teacher_order == "evidence"
         ):
             _prefill_teacher_evidence(model, memory, evidence, added[0])
-        routes.append(routing_kl(scores, remaining, sample.get("loo_scores"), objective.loo_temperature))
+        routes.append(
+            routing_loss(
+                scores, remaining, objective.router_loss, sample.get("loo_scores"), objective.loo_temperature,
+            )
+        )
         halts.append(model.m9(z)[0])
         expanded.update(added)
 

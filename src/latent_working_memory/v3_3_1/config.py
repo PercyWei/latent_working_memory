@@ -123,12 +123,24 @@ class ExpansionConfig:
     max_expand_ratio_per_round: float | None = 0.2
     max_total_expanded: int | None = None
     min_ecr: float = 0.0
+    router_aggregation: str | None = "linear_mass"
+    router_rel_threshold: float | None = None
 
     def __post_init__(self):
         if self.num_latent_tokens is not None:
             _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
         if self.router_type is not None:
             _choice("router_type", self.router_type, ("inner_attention", "similarity"))
+        if self.router_aggregation is not None:
+            if self.router_type is None:
+                raise ValueError("router_type=None requires router_aggregation=None")
+            _choice("router_aggregation", self.router_aggregation, ("linear_mass", "logsumexp"))
+            if self.router_type == "similarity" and self.router_aggregation == "logsumexp":
+                raise ValueError("similarity router does not support router_aggregation=logsumexp")
+        if self.router_rel_threshold is not None:
+            if self.router_type is None:
+                raise ValueError("router_type=None requires router_rel_threshold=None")
+            _number("router_rel_threshold", self.router_rel_threshold, maximum=1, positive=True)
         if self.latent_readout is not None:
             _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
         if self.latent_update is not None:
@@ -162,7 +174,7 @@ class ExpansionConfig:
 
     def structural_key(self):
         return (
-            self.num_latent_tokens, self.router_type, self.router_layers,
+            self.num_latent_tokens, self.router_type, self.router_layers, self.router_aggregation,
             self.latent_readout, self.latent_update,
         )
 
@@ -176,6 +188,8 @@ class ExpansionConfig:
                 num_latent_tokens=None,
                 router_type=None,
                 router_layers=None,
+                router_aggregation=None,
+                router_rel_threshold=None,
                 latent_readout=None,
                 latent_update=None,
                 halt_threshold=None,
@@ -219,7 +233,7 @@ class ModelLoraConfig:
 
 
 _REQUIRED_LATENT_FIELDS = (
-    "num_latent_tokens", "router_type", "latent_readout", "latent_update",
+    "num_latent_tokens", "router_type", "router_aggregation", "latent_readout", "latent_update",
     "halt_threshold", "cum_prob_threshold", "max_expand_per_round",
 )
 
@@ -258,7 +272,9 @@ class ModelConfig:
         if self.expansion is None:
             return
         if stage == "stage_b_explicit":
-            for name in (*_REQUIRED_LATENT_FIELDS, "router_layers", "max_expand_ratio_per_round"):
+            for name in (
+                *_REQUIRED_LATENT_FIELDS, "router_layers", "router_rel_threshold", "max_expand_ratio_per_round",
+            ):
                 if getattr(self.expansion, name) is not None:
                     raise ValueError(f"{stage} requires model.expansion.{name}=None")
         else:
@@ -466,6 +482,8 @@ def _validate_sampling(objective):
 
 
 def _validate_routing_loss(objective):
+    _choice("router_loss", objective.router_loss, ("kl", "or_nll"))
+    _choice("router_teacher_order", objective.router_teacher_order, ("evidence", "oracle_greedy"))
     for name in ("route_weight", "halt_weight"):
         _number(name, getattr(objective, name))
     for name in ("halt_pos_weight", "loo_temperature"):
@@ -521,6 +539,8 @@ class StageBObjectiveConfig:
     halt_weight: float = 0.5
     halt_pos_weight: float = 1.0
     loo_temperature: float = 1.0
+    router_loss: str = "kl"
+    router_teacher_order: str = "evidence"
 
     def __post_init__(self):
         _validate_mix(self)
@@ -564,6 +584,8 @@ class StageCObjectiveConfig:
     gate_temp_end: float = 0.4
     candidate_pool_size: int = 4
     num_hard_negatives: int = 4
+    router_loss: str = "kl"
+    router_teacher_order: str = "evidence"
 
     def __post_init__(self):
         _choice(
@@ -607,9 +629,13 @@ class OnlineGainObjective:
     halt_expand_cost: float = 0.05
     r0_answer_weight: float = 0.10
     loo_temperature: float = 1.0
+    router_loss: str = "kl"
+    router_teacher_order: str = "evidence"
 
     def __post_init__(self):
         _choice("halt_supervision", self.halt_supervision, ("online_gain", "continuous_gain"))
+        _choice("router_loss", self.router_loss, ("kl", "or_nll"))
+        _choice("router_teacher_order", self.router_teacher_order, ("evidence", "oracle_greedy"))
         _validate_mix(self)
         for name in ("route_weight", "halt_weight", "r0_answer_weight", "halt_expand_cost"):
             _number(name, getattr(self, name))
@@ -944,13 +970,22 @@ def config_from_dict(payload) -> ExperimentConfig:
         if name != "lora" and not (name == "expansion" and model[name] is None):
             section = _config_fields(model[name], cls, f"model.{name}")
             if name == "expansion":
+                if stage == "stage_b_explicit":
+                    section.setdefault("router_aggregation", None)
+                    section.setdefault("router_rel_threshold", None)
+                elif stage in ("stage_b", "stage_c") and "router_type" in section and section["router_type"] is None:
+                    raise ValueError(f"{stage} requires model.expansion.router_type")
                 layers = section.get("router_layers")
                 if layers is not None and not isinstance(layers, list):
                     raise ValueError("model.expansion.router_layers must be null or an array")
             elif name == "encoding" and "min_chunk_tokens" in section:
                 if section["min_chunk_tokens"] is None:
                     raise ValueError("model.encoding.min_chunk_tokens must be an integer")
-            model[name] = cls(**section)
+            value = cls(**section)
+            if name == "expansion" and not {"router_aggregation", "router_rel_threshold"} & model[name].keys():
+                # 保留旧模板的原始字段集，不影响配置比较和新构造的 expansion。
+                object.__setattr__(value, "_legacy_router_defaults", True)
+            model[name] = value
     top["model"] = ModelConfig(**model)
     top["compute"] = ComputeConfig(**_config_fields(top["compute"], ComputeConfig, "compute"))
 
@@ -998,6 +1033,11 @@ def config_to_dict(config: ExperimentConfig) -> dict:
     model["lora"]["target_modules"] = list(model["lora"]["target_modules"])
 
     training = payload["training"]
+    if getattr(config.model.expansion, "_legacy_router_defaults", False):
+        del expansion["router_aggregation"], expansion["router_rel_threshold"]
+        objective = training["objective"]
+        if objective.get("router_loss") == "kl" and objective["router_teacher_order"] == "evidence":
+            del objective["router_loss"], objective["router_teacher_order"]
     training["swanlab"]["tags"] = list(training["swanlab"]["tags"])
     if config.stage == "stage0":
         del training["dev"]

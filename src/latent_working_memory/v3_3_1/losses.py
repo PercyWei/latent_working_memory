@@ -64,6 +64,23 @@ def routing_kl(scores, remaining, loo_scores=None, temperature=1.0):
     return (log_q.exp() * (log_q - log_p)).sum()
 
 
+def routing_or_nll(scores, remaining):
+    """命中任一未覆盖证据块的负对数似然。"""
+    indices = torch.tensor(list(remaining), dtype=torch.long, device=scores.device)
+    if not indices.numel():
+        raise ValueError("routing OR-NLL requires an uncovered positive")
+    log_p = scores.float().log_softmax(dim=0)[indices]
+    return (-log_p.logsumexp(dim=0)).clamp_min(0.0)
+
+
+def routing_loss(scores, remaining, loss_type="kl", loo_scores=None, temperature=1.0):
+    if loss_type == "kl":
+        return routing_kl(scores, remaining, loo_scores, temperature)
+    if loss_type == "or_nll":
+        return routing_or_nll(scores, remaining)
+    raise ValueError(f"unknown router loss: {loss_type}")
+
+
 def halting_loss(halt_logits, halt_targets, pos_weight=1.0):
     logits = halt_logits.float()
     targets = torch.as_tensor(halt_targets, dtype=logits.dtype, device=logits.device)

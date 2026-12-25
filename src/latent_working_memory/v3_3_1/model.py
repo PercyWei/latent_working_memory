@@ -117,7 +117,8 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             self.m7 = InterRoundResidual(d)
             self.m8 = (
                 InnerAttentionRouter(
-                    self.router_layers, base.num_attention_heads, expansion.latent_readout
+                    self.router_layers, base.num_attention_heads, expansion.latent_readout,
+                    aggregation=expansion.router_aggregation,
                 )
                 if expansion.router_type == "inner_attention"
                 else SimilarityRouter(d, expansion.latent_readout)
@@ -479,6 +480,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             () if halt_only else self.router_layers,
             None if halt_only else torch.arange(end - rows, end, device=self.device),
             None if halt_only else self._ids(view.columns),
+            router_logits=isinstance(self.m8, InnerAttentionRouter) and self.m8.aggregation == "logsumexp",
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=partial(self._adapter_scope, "decoder"),
@@ -516,12 +518,18 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             and (not expansion.min_ecr or self._ecr(memory, expanded | {j}) >= expansion.min_ecr)
         )
 
-    def _teacher_step(self, memory, expanded, candidates):
-        """按原证据顺序选首个允许展开的块，返回与自主展开相同的索引元组。"""
-        for j in candidates:
-            if self._permitted(memory, expanded, j):
-                return (j,)
-        return ()
+    def _teacher_step(self, memory, expanded, candidates, scores=None):
+        """每轮只选一个合法证据块，Oracle-Greedy 同分时沿用证据顺序。"""
+        permitted = [j for j in candidates if self._permitted(memory, expanded, j)]
+        if not permitted:
+            return ()
+        if getattr(self.config.training.objective, "router_teacher_order", "evidence") == "oracle_greedy":
+            if scores is None:
+                raise ValueError("oracle_greedy requires router scores")
+            score_values = scores.detach().float()
+            best = max(permitted, key=lambda j: score_values[j].item())
+            return (best,)
+        return (permitted[0],)
 
     def _round_expand_cap(self, num_chunks: int) -> int:
         expansion = self.config.model.expansion
@@ -535,6 +543,21 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         expansion = self.config.model.expansion
         round_cap = self._round_expand_cap(len(memory.token_ids))
         probs, order = scores.detach().softmax(0).sort(descending=True, stable=True)
+        if expansion.router_rel_threshold is not None:
+            selected = set()
+            top1_prob = None
+            for j, prob in zip(order.tolist(), probs.tolist(), strict=True):
+                if not self._permitted(memory, expanded | selected, j):
+                    continue
+                if top1_prob is None:
+                    top1_prob = prob
+                elif prob < expansion.router_rel_threshold * top1_prob:
+                    break
+                selected.add(j)
+                if len(selected) >= round_cap:
+                    break
+            return tuple(sorted(selected))
+
         selected, mass = set(), 0.0
         # 分别批量取回索引和概率，保留原顺序和 Python 浮点累加精度。
         for j, prob in zip(order.tolist(), probs.tolist(), strict=True):

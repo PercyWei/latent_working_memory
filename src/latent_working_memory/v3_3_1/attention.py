@@ -180,8 +180,9 @@ def suffix_forward(
     step_context=_null_step_context,
     checkpoint_keep_layers: int = 0,
     attention_mask=None,
+    router_logits: bool = False,
 ):
-    """短后缀读取共享上下文。列偏置只作用于 context，路由概率保留完整分母。"""
+    """短后缀读取共享上下文。路由可提取未归一化 logits 或对所有可见列归一化的概率。"""
     hidden = suffix.to(decoder.embed_tokens.weight.dtype)
     batch, length = hidden.shape[:2]
     if rotated_kv is None:
@@ -242,13 +243,13 @@ def suffix_forward(
                 if bias is not None:
                     grouped_q = q.unflatten(1, groups)
                     scores = torch.einsum("bhgqd,bhkd->bhgqk", grouped_q.float(), k.float())
-                    probabilities = (
-                        (scores * attention.scaling + bias).masked_fill(future, -torch.inf).softmax(-1)
-                    )
+                    masked_logits = (scores * attention.scaling + bias).masked_fill(future, -torch.inf)
+                    probabilities = masked_logits.softmax(-1)
                     weights = F.dropout(probabilities.to(v.dtype), p=drop, training=attention.training)
                     attended = torch.einsum("bhgqk,bhkd->bqhgd", weights, v)
                     if route:
-                        router_slice = probabilities.flatten(1, 2)[
+                        router_values = masked_logits if router_logits else probabilities
+                        router_slice = router_values.flatten(1, 2)[
                             :, :, readout_rows[:, None], coarse_columns
                         ]
                 else:
@@ -263,14 +264,15 @@ def suffix_forward(
                         invalid = future[readout_rows]
                         if attention_mask is not None:
                             invalid = invalid | ~attention_mask[:, None, None, None, :]
-                        r_probs = r_scores.masked_fill(invalid, -torch.inf).softmax(-1).flatten(1, 2)
+                        r_masked = r_scores.masked_fill(invalid, -torch.inf).flatten(1, 2)
+                        router_values = r_masked if router_logits else r_masked.softmax(-1)
                         if coarse_columns.ndim == 1:
-                            router_slice = r_probs[..., coarse_columns]
+                            router_slice = router_values[..., coarse_columns]
                         else:
                             columns = coarse_columns[:, None, None, :].expand(
-                                -1, r_probs.size(1), r_probs.size(2), -1,
+                                -1, router_values.size(1), router_values.size(2), -1,
                             )
-                            router_slice = r_probs.gather(-1, columns)
+                            router_slice = router_values.gather(-1, columns)
                 next_hidden = _finish_layer(layer, h, attended)
                 return (next_hidden, router_slice) if route else next_hidden
 

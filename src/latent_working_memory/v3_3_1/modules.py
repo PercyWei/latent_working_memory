@@ -109,10 +109,15 @@ class InterRoundResidual(nn.Module):
 
 
 class InnerAttentionRouter(nn.Module):
-    """输入为对全体可见 key 归一化后，按未展开块顺序抽取的 m 个内容列。"""
+    """按未展开块顺序，聚合各块 m 个内容列的注意力概率或 logits。"""
 
-    def __init__(self, router_layers, num_heads, latent_readout, gamma=8.0):
+    def __init__(
+        self, router_layers, num_heads, latent_readout, gamma=8.0, aggregation: str = "linear_mass",
+    ):
         super().__init__()
+        if aggregation not in ("linear_mass", "logsumexp"):
+            raise ValueError(f"unknown router aggregation: {aggregation}")
+        self.aggregation = aggregation
         self.router_layers = tuple(router_layers)
         self.head_weight = nn.Parameter(torch.zeros(len(router_layers), num_heads))
         self.log_temperature = nn.Parameter(torch.zeros(()))
@@ -121,12 +126,18 @@ class InnerAttentionRouter(nn.Module):
         self.gamma = gamma
 
     def forward(self, slices, num_chunks):
-        # [layer, batch, head, readout, chunk, m]
-        masses = torch.stack([slices[layer] for layer in self.router_layers])
+        stacked = torch.stack([slices[layer] for layer in self.router_layers])
         if num_chunks == 0:
-            return masses.new_empty((masses.size(1), 0))
-        masses = masses.unflatten(-1, (num_chunks, -1)).sum(-1)
-        scores = torch.einsum("lbhqn,lh->bqn", masses.float(), F.softplus(self.head_weight))
+            return stacked.new_empty((stacked.size(1), 0))
+        # [layer, batch, head, readout, chunk, m]
+        unflattened = stacked.float().unflatten(-1, (num_chunks, -1))
+        if self.aggregation == "linear_mass":
+            chunk_vals = unflattened.sum(-1)
+        else:
+            chunk_vals = unflattened.logsumexp(-1)
+        scores = torch.einsum("lbhqn,lh->bqn", chunk_vals, F.softplus(self.head_weight))
+        if self.aggregation == "logsumexp":
+            scores = scores / (len(self.router_layers) * self.head_weight.size(1))
         if self.latent_readout == "last_token":
             scores = scores[:, -1]
         else:
