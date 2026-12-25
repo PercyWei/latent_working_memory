@@ -1,0 +1,51 @@
+{
+  "method": "activation_beacon",
+  "stage": "finetune",
+  "provenance": "从头自训",
+  "priority": "可选自训",
+  "status": "planned",
+  "env": "~/envs/activation_beacon",
+  "entrypoint": "reproductions/activation_beacon/scripts/train_finetune.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/activation_beacon/train/qwen3-4b-instruct-2507_finetune_w2048",
+  "depends_on": "configs/reproductions/train/activation_beacon/qwen3-4b-instruct-2507_pretrain_w2048.json",
+  "args": {
+    "checkpoint": "artifacts/reproductions/activation_beacon/train/qwen3-4b-instruct-2507_pretrain_w2048",
+    "train-file": [
+      "data/raw/long-llm/gpt/one_detail_book.train.16K.json",
+      "data/raw/long-llm/gpt/one_detail_paper.train.16K.json",
+      "data/raw/long-llm/longalpaca/train.json",
+      "data/raw/long-llm/booksum/train.16K.json",
+      "data/raw/long-llm/needle/train.16K.json",
+      "data/raw/long-llm/redpajama/train.json[5000]"
+    ],
+    "output-dir": "artifacts/reproductions/activation_beacon/train/qwen3-4b-instruct-2507_finetune_w2048",
+    "min-length": 7200,
+    "max-length": 20000,
+    "beacon-ratio": [
+      2,
+      4,
+      8,
+      16
+    ],
+    "only-train-beacon": true,
+    "gradient-checkpointing": true,
+    "epochs": 1,
+    "batch-size": 1,
+    "lr": 0.00001,
+    "warmup-ratio": 0.0,
+    "grad-clip": 1.0,
+    "seed": 42,
+    "save-steps": 100,
+    "save-total-limit": 1,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
+  "notes": "沿用预训练的 2048 token 窗口，混合 long-llm 的 5 份指令数据微调 1 轮。[5000] 表示从筛选后的 RedPajama 中随机抽取至多 5000 条。"
+}

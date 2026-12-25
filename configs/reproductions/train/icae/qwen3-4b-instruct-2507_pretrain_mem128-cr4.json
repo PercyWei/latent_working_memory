@@ -1,0 +1,38 @@
+{
+  "method": "icae",
+  "stage": "pretrained",
+  "provenance": "从头自训",
+  "priority": "基线",
+  "status": "completed",
+  "env": "~/envs/icae-v2",
+  "entrypoint": "reproductions/icae/scripts/pretrain.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4",
+  "depends_on": null,
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "train-file": "data/reproductions/icae/pretrain/train.jsonl",
+    "output-dir": "artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4",
+    "fixed-mem-size": 128,
+    "mean-compression-rate": 4,
+    "model-max-length": 5120,
+    "lm-ratio": 0.5,
+    "streaming": true,
+    "max-steps": 200000,
+    "learning-rate": 0.0001,
+    "warmup-steps": 300,
+    "max-grad-norm": 2.0,
+    "per-device-train-batch-size": 1,
+    "save-steps": 500,
+    "logging-steps": 10,
+    "seed": 42,
+    "swanlab-mode": "online",
+    "swanlab-project": "icae-reproduction",
+    "swanlab-group": "icae_pretrained"
+  },
+  "ddp_2gpu_override": null,
+  "resume": {
+    "mode": "rerun"
+  },
+  "notes": "流式读取 The Pile，预训练目标为 200,000 步。4× 实际训练参数未写入 training_summary.json，配置依据 reproductions/icae/README.md 和输出目录名中的 finetune-e2 重建。"
+}

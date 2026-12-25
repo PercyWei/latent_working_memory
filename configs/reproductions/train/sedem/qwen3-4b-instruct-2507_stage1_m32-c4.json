@@ -1,0 +1,29 @@
+{
+  "method": "sedem",
+  "stage": "stage1",
+  "provenance": "从头自训",
+  "priority": "v3.3.1基线",
+  "status": "planned",
+  "env": "~/envs/sedem",
+  "entrypoint": "reproductions/sedem/scripts/train_stage1.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4",
+  "depends_on": null,
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "train-file": "data/reproductions/sedem/stage1/train.jsonl",
+    "output-dir": "artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4",
+    "memory-slots": 32,
+    "compression-factor": 4,
+    "epochs": 1,
+    "batch-size": 1,
+    "max-length": 1536,
+    "lr": 0.0003,
+    "seed": 42,
+    "save-steps": 0,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": null,
+  "resume": null,
+  "notes": "使用 SlimPajama-6B 训练 1 轮，按 4 倍压缩率将每 128 个 token 编码为 32 个记忆槽。"
+}

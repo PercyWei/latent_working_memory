@@ -1,0 +1,28 @@
+{
+  "method": "sedem",
+  "stage": "selector",
+  "provenance": "从头自训",
+  "priority": "v3.3.1基线",
+  "status": "planned",
+  "env": "~/envs/sedem",
+  "entrypoint": "reproductions/sedem/scripts/train_selector.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4",
+  "depends_on": "configs/reproductions/train/sedem/qwen3-4b-instruct-2507_stage2_m32-c4.json",
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "checkpoint": "artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage2_m32-c4",
+    "train-file": "data/reproductions/sedem/selector/train.jsonl",
+    "output-dir": "artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4",
+    "epochs": 1,
+    "batch-size": 1,
+    "max-length": 4096,
+    "lr": 0.001,
+    "seed": 42,
+    "save-steps": 0,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": null,
+  "resume": null,
+  "notes": "冻结 Stage 2 模型，用 HotpotQA、2WikiMultiHopQA 和 MuSiQue 训练选择器 1 轮。仅做全量读出时可跳过。"
+}

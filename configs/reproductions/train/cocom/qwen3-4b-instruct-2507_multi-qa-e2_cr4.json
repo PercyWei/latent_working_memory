@@ -1,0 +1,57 @@
+{
+  "method": "cocom",
+  "stage": "finetune",
+  "provenance": "开源续训",
+  "priority": "P0",
+  "status": "running",
+  "env": "~/envs/cocom",
+  "entrypoint": "reproductions/cocom/scripts/train.sh",
+  "cuda_visible_devices": "0",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4",
+  "depends_on": "percyWeeei/reproduction-models:cocom/cocom-wikipedia-4-qwen3-4b",
+  "args": {
+    "stage": "finetune",
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "init-checkpoint": "~/models/reproductions/cocom/cocom-wikipedia-4-qwen3-4b",
+    "train-file": "data/reproductions/cocom/finetune_multi_qa.jsonl",
+    "output-dir": "artifacts/reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4",
+    "enc-window": 128,
+    "topk-docs": 5,
+    "answer-field": "labels",
+    "max-query-tokens": 128,
+    "max-label-tokens": 64,
+    "epochs": 2,
+    "batch-size": 8,
+    "grad-accum": 8,
+    "lr": 0.0001,
+    "warmup-ratio": 0.05,
+    "weight-decay": 0.1,
+    "max-grad-norm": 1.0,
+    "lora-dropout": 0.1,
+    "seed": 42,
+    "save-steps": 1000,
+    "save-total-limit": 2,
+    "logging-steps": 50,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": {
+    "cuda_visible_devices": "0,1",
+    "command_prefix": [
+      "torchrun",
+      "--standalone",
+      "--nproc-per-node=2",
+      "-m",
+      "reproductions.cocom.training"
+    ],
+    "args": {
+      "grad-accum": 4
+    }
+  },
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
+  "notes": "用 PISCO RAG 筛出的多文档问答训练 2 轮，自动沿用 4× 社区权重的 sep=false。zcy-memory 实测 9.16 s/step、65.08 GiB，ETA ~36.0h，当前正在运行。"
+}

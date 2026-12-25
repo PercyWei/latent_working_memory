@@ -1,0 +1,48 @@
+{
+  "method": "activation_beacon",
+  "stage": "pretrain",
+  "provenance": "从头自训",
+  "priority": "可选自训",
+  "status": "planned",
+  "env": "~/envs/activation_beacon",
+  "entrypoint": "reproductions/activation_beacon/scripts/train_pretrain.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/activation_beacon/train/qwen3-4b-instruct-2507_pretrain_w2048",
+  "depends_on": null,
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "train-file": [
+      "data/raw/long-llm/redpajama/train.json"
+    ],
+    "output-dir": "artifacts/reproductions/activation_beacon/train/qwen3-4b-instruct-2507_pretrain_w2048",
+    "min-length": 2400,
+    "max-length": 20000,
+    "beacon-window": 2048,
+    "beacon-ratio": [
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "only-train-beacon": true,
+    "gradient-checkpointing": true,
+    "epochs": 1,
+    "batch-size": 1,
+    "lr": 0.00005,
+    "warmup-ratio": 0.0,
+    "grad-clip": 1.0,
+    "seed": 42,
+    "save-steps": 100,
+    "save-total-limit": 1,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
+  "notes": "使用 long-llm 中的 RedPajama 文本预训练 1 轮，仅更新 Beacon 参数，每 100 步保存断点。"
+}

@@ -1,0 +1,44 @@
+{
+  "method": "ssa",
+  "stage": "pt",
+  "provenance": "从头自训",
+  "priority": "可选自训",
+  "status": "planned",
+  "env": "~/envs/ssa",
+  "entrypoint": "reproductions/ssa/scripts/train_pt.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/ssa/train/qwen3-4b-instruct-2507_pt_chunk8",
+  "depends_on": null,
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "train-file": "data/reproductions/ssa/qwen3-chunk8/pt/train.jsonl",
+    "output-dir": "artifacts/reproductions/ssa/train/qwen3-4b-instruct-2507_pt_chunk8",
+    "chunk-size": [
+      8
+    ],
+    "meta-gist": 0,
+    "sink-size": 3,
+    "num-previous-chunks": 1,
+    "batch-size": 1,
+    "gradient-checkpointing": true,
+    "cpu-offload": false,
+    "optimizer": "adamw",
+    "lr": 0.00001,
+    "warmup-ratio": 0.05,
+    "weight-decay": 0.1,
+    "grad-clip": 1.0,
+    "epochs": 1,
+    "save-steps": 100,
+    "save-total-limit": 1,
+    "seed": 42,
+    "swanlab-mode": "online"
+  },
+  "ddp_2gpu_override": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
+  "notes": "使用按 chunk-size 8 构造的 RedPajama 数据预训练 1 轮。模型仅写入 checkpoint-<step>/，微调时使用最后一步的目录。"
+}

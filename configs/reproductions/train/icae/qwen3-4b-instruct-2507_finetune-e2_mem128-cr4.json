@@ -1,0 +1,38 @@
+{
+  "method": "icae",
+  "stage": "finetuned",
+  "provenance": "从头自训",
+  "priority": "基线",
+  "status": "completed",
+  "env": "~/envs/icae-v2",
+  "entrypoint": "reproductions/icae/scripts/instruction_finetune.sh",
+  "cuda_visible_devices": "0,1",
+  "modelscope_artifact": "percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4",
+  "depends_on": "configs/reproductions/train/icae/qwen3-4b-instruct-2507_pretrain_mem128-cr4.json",
+  "args": {
+    "model-path": "~/models/Qwen3-4B-Instruct-2507",
+    "checkpoint": "artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4/qwen3-4b-instruct-2507_pretrain_mem128-cr4.safetensors",
+    "train-file": "data/reproductions/icae/finetune/train.jsonl",
+    "output-dir": "artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4",
+    "fixed-mem-size": 128,
+    "mean-compression-rate": 4,
+    "model-max-length": 5120,
+    "num-train-epochs": 2,
+    "max-steps": -1,
+    "learning-rate": 5e-05,
+    "warmup-steps": 300,
+    "max-grad-norm": 2.0,
+    "per-device-train-batch-size": 1,
+    "save-steps": 500,
+    "logging-steps": 10,
+    "seed": 42,
+    "swanlab-mode": "online",
+    "swanlab-project": "icae-reproduction",
+    "swanlab-group": "icae_finetuned"
+  },
+  "ddp_2gpu_override": null,
+  "resume": {
+    "mode": "rerun"
+  },
+  "notes": "使用 4× 预训练权重在 PwC 上微调 2 轮。4× 实际训练参数未写入 training_summary.json，配置依据 reproductions/icae/README.md 和输出目录名中的 finetune-e2 重建。"
+}
