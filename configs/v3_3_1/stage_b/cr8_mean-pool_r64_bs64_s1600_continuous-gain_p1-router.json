@@ -58,7 +58,7 @@
     "dtype": "bfloat16",
     "attention_implementation": "flash_attention_2",
     "gradient_checkpointing": true,
-    "encode_batch_size": 32,
+    "encode_batch_size": 80,
     "max_cached_expanded": 12,
     "use_liger_rmsnorm": false,
     "use_liger_swiglu": false
@@ -141,7 +141,7 @@
     "swanlab": {
       "tracking": true,
       "project": "latent-working-memory-v3.3",
-      "group": "mean-pool_cr8-r64-bs64_continuous-gain_p1-router",
+      "group": "stage-b",
       "tags": [
         "cr:8",
         "pooling:mean-pool",
@@ -153,7 +153,7 @@
         "router:inner-attn",
         "study:continuous-gain",
         "data:mixed-qa",
-        "study:p1-router",
+        "study:log-or-router",
         "router:logsumexp",
         "route-loss:or-nll",
         "teacher:oracle-greedy",
