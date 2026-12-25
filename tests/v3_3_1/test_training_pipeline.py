@@ -50,6 +50,7 @@ from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.run import _c1_config, _dat_config
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
+from latent_working_memory.v3_3_1.training.tracking import resolve_swanlab_group, resolve_swanlab_tags
 from latent_working_memory.v3_3_1.training.train import train
 
 
@@ -143,10 +144,16 @@ def test_dat_reuses_baseline_plans_and_pairs_checkpoints(tmp_path, strategy):
     expected_b["training"]["run"]["init_checkpoint"] = str(
         tmp_path / "train/checkpoints/global_step_1500/state.pt"
     )
+    expected_b["training"]["swanlab"]["tags"] = [f"dat:{strategy}"]
     for config, expected in ((dat_a, expected_a), (dat_b, expected_b)):
-        expected["training"]["swanlab"]["tags"].append(f"control:dat-{strategy}")
         assert config_to_dict(config) == expected
         assert config_from_dict(expected) == config
+    assert resolve_swanlab_group(dat_a) == "inplace-loop_stage-a"
+    assert resolve_swanlab_group(dat_b) == "inplace-loop_stage-b"
+    assert resolve_swanlab_tags(dat_a) == ["pooling:mean-pool", f"dat:{strategy}"]
+    assert resolve_swanlab_tags(dat_b) == [
+        "pooling:mean-pool", f"dat:{strategy}", "halt:cont-gain", "router:linear-kl",
+    ]
 
 
 def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
@@ -160,6 +167,7 @@ def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
         training=replace(
             training, loop=replace(training.loop, gradient_accumulation_steps=16),
             run=replace(training.run, run_id="dense", init_checkpoint="b/global_step_1600/state.pt"),
+            swanlab=replace(training.swanlab, tags=("comp-grad:dense", "study:c1")),
         ),
     )
     (tmp_path / "plan").mkdir()
@@ -172,10 +180,13 @@ def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
     expected = config_to_dict(source)
     expected["training"]["run"]["run_id"] = None
     expected["training"]["objective"]["attribution_control"] = "c1_frozen_comp"
-    tags = expected["training"]["swanlab"]["tags"]
-    tags[tags.index("control:dense-hard")] = "control:c1-frozen-comp"
+    expected["training"]["swanlab"]["tags"] = ["study:c1"]
     assert config_to_dict(c1) == expected
     assert config_from_dict(expected) == c1
+    assert resolve_swanlab_group(c1) == "inplace-loop_stage-c"
+    assert resolve_swanlab_tags(c1) == [
+        "halt:cont-gain", "router:linear-kl", "ans-view:hard", "comp-grad:frozen", "study:c1",
+    ]
     assert not c1.training.objective.use_grad_cache and not c1.training.objective.use_soft_gate
 
 

@@ -2,6 +2,8 @@
 
 import json
 import math
+import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
@@ -781,6 +783,26 @@ class DevConfig:
 
 
 _DEV_DEFAULTS = {"stage_b_explicit": {"max_new_tokens": 64}}
+_SWANLAB_TAG = re.compile(r"([a-z0-9][a-z0-9_-]*):([a-z0-9][a-z0-9_.-]*)")
+
+
+def parse_swanlab_tag(tag: str) -> tuple[str, str]:
+    match = _SWANLAB_TAG.fullmatch(tag) if isinstance(tag, str) else None
+    if match is None:
+        raise ValueError(
+            f"invalid SwanLab tag {tag!r}: expected <key>:<value> matching {_SWANLAB_TAG.pattern}"
+        )
+    return match[1], match[2]
+
+
+def merge_swanlab_tags(*tag_groups: Iterable[str]) -> tuple[str, ...]:
+    """按键首次出现的顺序排列，同键保留最后一个标签。"""
+    merged = {}
+    for group in tag_groups:
+        for tag in group:
+            key, _ = parse_swanlab_tag(tag)
+            merged[key] = tag
+    return tuple(merged.values())
 
 
 @dataclass(frozen=True)
@@ -795,7 +817,9 @@ class SwanLabConfig:
             raise ValueError("swanlab.tracking must be a boolean")
         _text("swanlab.project", self.project, optional=not self.tracking)
         _text("swanlab.group", self.group, optional=True)
-        object.__setattr__(self, "tags", _string_tuple("tags", self.tags))
+        if not isinstance(self.tags, (tuple, list)):
+            raise ValueError("swanlab.tags must be a sequence of strings")
+        object.__setattr__(self, "tags", merge_swanlab_tags(self.tags))
 
 
 _TRAINING_GROUPS = {

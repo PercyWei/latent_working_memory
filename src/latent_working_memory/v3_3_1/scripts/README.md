@@ -2,11 +2,13 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261225 11:15:05 Asia/Shanghai
+最后修订时间：20261225 16:16:01 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
-`train.sh` 依据配置顶层的 `stage` 启动，默认读取 `configs/v3_3_1/stage0.json`。运行前设置 `model_name_or_path` 与 `training.data` 中的样本路径。`--run-id` 和 `--init-checkpoint` 分别覆盖 `training.run.run_id` 与 `training.run.init_checkpoint`，`--swanlab-group` 和 `--swanlab-tag` 分别覆盖 `training.swanlab.group` 与追加 `training.swanlab.tags`，Stage 0 从基座开始训练。续训从已有运行计划读取配置。
+`train.sh` 依据配置顶层的 `stage` 启动，默认读取 `configs/v3_3_1/stage0.json`。运行前设置 `model_name_or_path` 与 `training.data` 中的样本路径。`--run-id` 和 `--init-checkpoint` 分别覆盖 `training.run.run_id` 与 `training.run.init_checkpoint`。Stage 0 从基座开始训练。
+
+SwanLab 默认按 `<arch>_<stage>` 分组。Stage 0 使用 `shared_stage-0`，Stage B-Explicit 使用 `explicit-loop_stage-b`，Stage A、B、C 分别使用 `inplace-loop_stage-a`、`inplace-loop_stage-b`、`inplace-loop_stage-c`。可用 `training.swanlab.group` 或优先级更高的 `--swanlab-group` 指定分组。标签按默认值、`training.swanlab.tags`、可重复的 `--swanlab-tag <key>:<value>` 依次合并，同键取最后一个值。续训读取已有运行计划，保留云端的名称、分组、任务类型、标签和配置。
 
 ---
 
@@ -394,7 +396,7 @@ for strategy in random mixed; do
 done
 ```
 
-两阶段自动记录 `control:dat-random` 或 `control:dat-mixed`。续训沿用原计划，只传 `--resume --checkpoint <state.pt>`。
+两阶段自动记录 `dat:random` 或 `dat:mixed`。上例用 `--swanlab-group "$series"` 将两阶段归入同一组。续训沿用原计划，只传 `--resume --checkpoint <state.pt>`。
 
 ### 4.3 Stage B / Stage B-Explicit：展开增益与循环路由训练
 
@@ -493,7 +495,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/train.sh 
 
 #### 连续收益 C-1 冻结压缩器
 
-`--c1-from` 指向连续收益 Dense Hard 的运行目录。入口读取 `plan/config.json`，从其中的 Stage B checkpoint 新建训练，按 `train/status.json` 中的实际启动命令核对卡数。C-1 将 `attribution_control` 设为 `c1_frozen_comp`，冻结 M1–M3，训练 M4–M9。新运行沿用原 SwanLab 分组，使用独立的运行名和 `control:c1-frozen-comp` 标签。
+`--c1-from` 指向连续收益 Dense Hard 的运行目录。入口读取 `plan/config.json`，从其中的 Stage B checkpoint 新建训练，按 `train/status.json` 中的实际启动命令核对卡数。C-1 将 `attribution_control` 设为 `c1_frozen_comp`，冻结 M1–M3，训练 M4–M9。新运行沿用源计划的 SwanLab 分组（默认 `inplace-loop_stage-c`），使用独立的运行名，自动记录 `comp-grad:frozen`。
 
 第三版正式 C 从 `mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219` 的第 1,600 步开始，编码批宽为 80，四卡各累积 16 个单样本微批，全局 batch 为 64，共训练 1,000 步。与这次运行配对时需要同样的四卡配置。以下命令中的 `C1_GPUS` 需预先设为明确分配的四张物理卡编号，以逗号分隔。
 

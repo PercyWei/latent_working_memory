@@ -105,13 +105,7 @@
       "tracking": true,
       "project": "latent-working-memory-v3.3",
       "group": null,
-      "tags": [
-        "cr:8",
-        "pooling:gist",
-        "lora:r64",
-        "steps:4000",
-        "stage:a"
-      ]
+      "tags": []
     }
   }
 }

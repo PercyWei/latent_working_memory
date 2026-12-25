@@ -14,7 +14,7 @@ from latent_working_memory.devices import visible_devices
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v3_1_1.training.run import _execute
 from latent_working_memory.v4_1.execution import run_lock
-from ..config import load_config, save_config
+from ..config import load_config, merge_swanlab_tags, parse_swanlab_tag, save_config
 from .checkpoint import checkpoint_file
 from .train import add_execution_args, execution_end_step
 
@@ -48,14 +48,15 @@ def _dat_config(strategy, stage_a_dir, world_size):
         config = load_config(configs / "stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain.json")
         compute = replace(config.compute, encode_batch_size=80)
         training = config.training
+        tags = merge_swanlab_tags(training.swanlab.tags, (f"dat:{strategy}",))
+        training = replace(training, swanlab=replace(training.swanlab, tags=tags))
 
     loop = training.loop
     batch = world_size * loop.micro_batch_size * loop.gradient_accumulation_steps
     if batch != 64:
         raise ValueError(f"DAT {config.stage} requires global batch 64, got {batch}")
     run = replace(training.run, init_checkpoint=str(checkpoint))
-    swanlab = replace(training.swanlab, tags=(*training.swanlab.tags, f"control:dat-{strategy}"))
-    return replace(config, compute=compute, training=replace(training, run=run, swanlab=swanlab)), strategy
+    return replace(config, compute=compute, training=replace(training, run=run)), strategy
 
 
 def _c1_config(source, world_size):
@@ -76,10 +77,7 @@ def _c1_config(source, world_size):
         raise ValueError(
             f"C-1 requires the same number of GPUs as Stage C ({source_size}), got {world_size}"
         )
-    tags = tuple(
-        "control:c1-frozen-comp" if tag == "control:dense-hard" else tag
-        for tag in training.swanlab.tags
-    )
+    tags = tuple(tag for tag in training.swanlab.tags if parse_swanlab_tag(tag)[0] != "comp-grad")
     training = replace(
         training,
         run=replace(training.run, run_id=None),
@@ -186,7 +184,7 @@ def main(argv=None):
             swanlab = replace(
                 swanlab,
                 group=args.swanlab_group if args.swanlab_group is not None else swanlab.group,
-                tags=tuple(dict.fromkeys((*swanlab.tags, *args.swanlab_tag))),
+                tags=merge_swanlab_tags(swanlab.tags, args.swanlab_tag),
             )
         config = replace(
             config, compute=compute, training=replace(config.training, run=run, swanlab=swanlab),

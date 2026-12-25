@@ -12,7 +12,67 @@ from latent_working_memory.runtime import capture_rng, restore_rng
 from latent_working_memory.tracking_credentials import swanlab_api_key
 from latent_working_memory.v3_1_1.io import write_json
 
-from ..config import config_to_dict
+from ..config import config_to_dict, merge_swanlab_tags
+
+
+def default_swanlab_group(config) -> str:
+    return {
+        "stage0": "shared_stage-0",
+        "stage_a": "inplace-loop_stage-a",
+        "stage_b": "inplace-loop_stage-b",
+        "stage_b_explicit": "explicit-loop_stage-b",
+        "stage_c": "inplace-loop_stage-c",
+    }[config.stage]
+
+
+def resolve_swanlab_group(config) -> str:
+    return config.training.swanlab.group or default_swanlab_group(config)
+
+
+def default_swanlab_tags(config) -> tuple[str, ...]:
+    stage = config.stage
+    objective = config.training.objective
+    tags = []
+    if stage != "stage_c":
+        pooling = config.model.encoding.pooling_type.replace("_", "-")
+        tags.append(f"pooling:{pooling}")
+    if stage == "stage_a":
+        strategy = objective.dat_strategy
+        tags.append("dat:none" if strategy == "baseline" else f"dat:{strategy}")
+    elif stage in ("stage_b", "stage_b_explicit"):
+        tags.append("dat:none")
+
+    if stage in ("stage_b", "stage_c"):
+        if config.training.online_gain:
+            halt = "cont-gain" if config.training.continuous_gain else "binary-gain"
+        else:
+            halt = "coverage"
+        expansion = config.model.expansion
+        if expansion.router_type == "similarity":
+            router = "sim"
+        else:
+            aggregation = "log" if expansion.router_aggregation == "logsumexp" else "linear"
+            loss = "or" if objective.router_loss == "or_nll" else "kl"
+            router = f"{aggregation}-{loss}"
+        tags.extend((f"halt:{halt}", f"router:{router}"))
+
+    if stage == "stage_c":
+        control = objective.attribution_control
+        comp_grad = {
+            "c1_frozen_comp": "frozen",
+            "full": "partial",
+            "dense": "dense",
+            "dense_hard": "dense",
+            "c2_no_route_grad": "no-decision",
+            "no_route_kl": "no-route-kl",
+        }.get(control, control.replace("_", "-"))
+        tags.append("ans-view:soft-gate" if objective.use_soft_gate else "ans-view:hard")
+        tags.append(f"comp-grad:{comp_grad}")
+    return tuple(tags)
+
+
+def resolve_swanlab_tags(config) -> list[str]:
+    return list(merge_swanlab_tags(default_swanlab_tags(config), config.training.swanlab.tags))
 
 
 def format_duration(seconds):
@@ -167,16 +227,9 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
                         project=settings.project,
                         workspace=workspace,
                         name=None if identity else output_dir.parent.name,
-                        group=settings.group,
-                        job_type="train",
-                        tags=sorted(
-                            {
-                                "scope:main",
-                                "method:memory-coupled-latent-loop",
-                                f"stage:{config.stage}",
-                                *settings.tags,
-                            }
-                        ),
+                        group=None if identity else resolve_swanlab_group(config),
+                        job_type=None if identity else "train",
+                        tags=None if identity else resolve_swanlab_tags(config),
                         config=None
                         if identity
                         else {

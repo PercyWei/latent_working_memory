@@ -90,10 +90,7 @@
       "tracking": true,
       "project": "latent-working-memory-v3.3",
       "group": null,
-      "tags": [
-        "cr:8",
-        "pooling:gist"
-      ]
+      "tags": []
     }
   }
 }

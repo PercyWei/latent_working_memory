@@ -141,24 +141,8 @@
     "swanlab": {
       "tracking": true,
       "project": "latent-working-memory-v3.3",
-      "group": "stage-b",
-      "tags": [
-        "cr:8",
-        "pooling:mean-pool",
-        "lora:r64",
-        "bs:64",
-        "steps:1600",
-        "data:102k",
-        "stage:b",
-        "router:inner-attn",
-        "study:continuous-gain",
-        "data:mixed-qa",
-        "study:log-or-router",
-        "router:logsumexp",
-        "route-loss:or-nll",
-        "teacher:oracle-greedy",
-        "select:rel-0.5"
-      ]
+      "group": null,
+      "tags": []
     }
   }
 }

@@ -133,17 +133,8 @@
     "swanlab": {
       "tracking": true,
       "project": "latent-working-memory-v3.3",
-      "group": "mean-pool_cr8-r64-bs64_online-gain",
-      "tags": [
-        "cr:8",
-        "pooling:mean-pool",
-        "lora:r64",
-        "bs:64",
-        "steps:1000",
-        "router:inner-attn",
-        "control:dense-hard",
-        "study:online-gain"
-      ]
+      "group": null,
+      "tags": []
     }
   }
 }
