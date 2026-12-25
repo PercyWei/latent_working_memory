@@ -1,12 +1,12 @@
 # 运行 v4 实验
 
-最后修订时间：20261224 17:50:18 Asia/Shanghai
+最后修订时间：20261225 11:15:05 Asia/Shanghai
 
 使用 [run.sh](run.sh) 完成训练、恢复、新 run 续训和独立评估。默认 Qwen3-4B-Instruct-2507、每层 32 个 memory slots。方法与训练细节见 [v4 说明](../README.md)，默认配置为 [frozen_query_gen.json](../../../../configs/v4/frozen_query_gen.json)。
 
 ## 1. 准备环境、模型与数据
 
-项目通过 uv 管理根 `.venv/`，与 v3 共用 Python 3.11、PyTorch 2.6.0 环境。先执行 `uv sync --frozen`，再参考 [.env.example](../../../../.env.example) 配置项目 `.env`。
+v4 与 v3 共用根目录的 Python 3.12 和 PyTorch 2.8.0 环境。按[主环境说明](../../../../README.md#主环境与开发)准备 wheel，执行 `uv sync --frozen`，再参考 [.env.example](../../../../.env.example) 配置项目 `.env`。
 
 | 内容 | 默认位置 | 覆盖参数 |
 |---|---|---|

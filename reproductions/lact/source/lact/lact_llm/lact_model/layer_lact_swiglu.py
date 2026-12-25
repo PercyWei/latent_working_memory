@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import warnings
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +12,8 @@ from transformers.utils import logging
 
 from fla.models.utils import Cache
 from fla.modules import RMSNorm, RotaryEmbedding
+from flash_attn import flash_attn_func, flash_attn_varlen_func
+from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
 import torch.nn.functional as F
 import torch.nn as nn
 from einops import rearrange, repeat
@@ -27,16 +28,6 @@ from .ttt_operation_fused_kernel import (
     postnorm_block_causal_lact_swiglu_fused_kernel_triton,
     prenorm_block_causal_lact_swiglu_fused_kernel_triton,
 )
-
-try:
-    from flash_attn import flash_attn_func, flash_attn_varlen_func
-    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
-except ImportError:
-    warnings.warn(
-        "Flash Attention is not installed. Please install it via `pip install flash-attn --no-build-isolation`",
-        category=ImportWarning,
-    )
-    flash_attn_func = None
 
 logger = logging.get_logger(__name__)
 
@@ -342,11 +333,6 @@ class LaCTSWIGLULayer(nn.Module):
                 k = rearrange(k, "... (h d) -> ... h d", d=self.head_dim)
                 v = rearrange(v, "... (h d) -> ... h d", d=self.head_dim)
 
-        if flash_attn_func is None:
-            raise ImportError(
-                "Please install Flash Attention via `pip install flash-attn --no-build-isolation` first"
-            )
-
         # Contains at least one padding token in the sequence
         if attention_mask is not None:
             q, k, v, indices_q, cu_seq_lens, max_seq_lens = self._upad_input(
@@ -606,7 +592,7 @@ class LaCTSWIGLULayer(nn.Module):
         else:
             # The -q_len: slice assumes left padding.
             attention_mask = attention_mask[:, -q_len:]
-            q, indices_q, cu_seqlens_q, max_seqlen_q = unpad_input(q, attention_mask)
+            q, indices_q, cu_seqlens_q, max_seqlen_q, _ = unpad_input(q, attention_mask)
 
         return (
             q,

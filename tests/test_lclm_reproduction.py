@@ -64,17 +64,21 @@ def test_upstream_inference_sources():
 def test_eval_environment_and_executable_scripts():
     setup = LCLM_ROOT.parent / "setup_eval_env.sh"
     assert "lclm" in subprocess.check_output(["bash", setup, "--help"], text=True)
-    assert any("lclm" in line and "python_minor=3.11" in line for line in setup.read_text().splitlines())
+    assert "python_minor=3.12" in setup.read_text().splitlines()
     requirements = (LCLM_ROOT / "requirements-eval.txt").read_text().splitlines()
     assert [line for line in requirements if line and not line.startswith("#")] == [
-        "-r ../requirements-dashboard.txt", "torch==2.8.0+cu128", "flash-attn==2.8.3",
+        "-r ../requirements-cuda.txt", "-r ../requirements-dashboard.txt",
         "transformers==4.57.3", "peft==0.18.0", "accelerate==1.10.1", "safetensors==0.8.0",
         "nltk==3.9.2",
     ]
-    wheels = [line.rsplit("/", 1)[1] for line in requirements if line.startswith("# Official prebuilt wheel: ")]
+    cuda = (LCLM_ROOT.parent / "requirements-cuda.txt").read_text().splitlines()
+    assert [line for line in cuda if line and not line.startswith("#")] == [
+        "torch==2.8.0+cu128", "triton==3.4.0", "flash-attn==2.8.3",
+    ]
+    wheels = [line.rsplit("/", 1)[1] for line in cuda if line.startswith("# Official prebuilt wheel: ")]
     assert wheels == [
-        "torch-2.8.0%2Bcu128-cp311-cp311-manylinux_2_28_x86_64.whl",
-        "flash_attn-2.8.3%2Bcu12torch2.8cxx11abiTRUE-cp311-cp311-linux_x86_64.whl",
+        "torch-2.8.0%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl",
+        "flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
     ]
     for name in ["dashboard", *(f"eval_{task}" for task in TASKS)]:
         path = LCLM_ROOT / "scripts" / f"{name}.sh"

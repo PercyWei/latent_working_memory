@@ -5,6 +5,7 @@ import json
 
 import pytest
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from latent_working_memory.v1.backbone import ReadTokens
 from latent_working_memory.v1.data import (
@@ -124,7 +125,11 @@ def test_full_evaluation_matches_original_schedule(
         backbone.train()
         writer.eval()
         rng = torch.get_rng_state().clone()
-        with torch.autocast("cpu", dtype=torch.bfloat16) if bf16 else nullcontext():
+        # 两种调度的 batch 形状不同。固定 CPU BF16 的参考算子，避免融合 SDPA 的舍入差异。
+        with (
+            sdpa_kernel(SDPBackend.MATH) if bf16 else nullcontext(),
+            torch.autocast("cpu", dtype=torch.bfloat16) if bf16 else nullcontext(),
+        ):
             results.append(
                 evaluate(
                     config,

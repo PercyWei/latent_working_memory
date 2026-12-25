@@ -2,7 +2,7 @@
 
 创建时间：20261108 17:05:19 Asia/Shanghai
 
-最后修订时间：20261126 00:12:28 Asia/Shanghai
+最后修订时间：20261225 11:16:20 Asia/Shanghai
 
 ## 来源与迁入范围
 
@@ -10,7 +10,7 @@
 - 官方仓库：[ByteDance-Seed/In-Place-TTT](https://github.com/ByteDance-Seed/In-Place-TTT)，固定 revision 为 `be2324829b0e91c8fd10a74d4b43714fde6676e1`。
 - `source/in_place_ttt/` 保留该 revision 的训练、推理、配置和导出源码，内容保持原样，省略 Git 元数据。
 - 许可证：[Apache-2.0](source/in_place_ttt/LICENSE)。第三方归属见 [CREDITS](source/in_place_ttt/CREDITS) 和 [third_party_licenses/](source/in_place_ttt/third_party_licenses/)。
-- 官方训练依赖 VeOmni revision `9b91e164bea9e17f17ed490aab5e076c2335ca25`；本地独立评估使用 PyTorch、Transformers 和 OpenCompass，版本见[评估环境](../20261109_environment_setup.md)。
+- 官方训练依赖 VeOmni revision `9b91e164bea9e17f17ed490aab5e076c2335ca25`。`source/in_place_ttt/pyproject.toml` 保留该训练方案的 Python 3.11 约束。项目的 [checkpoint 评估环境](requirements-eval.txt) 使用 Python 3.12 和[共用 CUDA 依赖](../requirements-cuda.txt)，直接导入推理模型，无需安装 VeOmni。
 
 ## 代码职责
 

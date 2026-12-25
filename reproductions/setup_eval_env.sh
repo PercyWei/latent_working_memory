@@ -2,13 +2,16 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$project_root/scripts/prepare_wheel.sh"
 usage() {
   cat <<'EOF'
-用法：bash reproductions/setup_eval_env.sh <方法> [--env-root <目录>]
+用法：bash reproductions/setup_eval_env.sh <方法> [--env-root <目录>] [--wheel-dir <目录>]
 
 方法：icae、autocompressors、sdcc、lclm、latentpress、gmsa、cocom、pisco、sedem、activation_beacon、ssa、lact、in_place_ttt、e2_ttt
 --env-root  环境根目录，默认 ~；环境保存在 <env-root>/envs/<环境名>
+--wheel-dir 预编译 wheel 目录，默认 ~/wheels
 
+服务器需已安装 Python 3.12。
 uv 配置默认读取 ${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml，可用 UV_CONFIG_FILE 指定。
 EOF
 }
@@ -23,25 +26,29 @@ fi
 method="$1"
 shift
 env_root="$HOME"
+wheel_dir="$HOME/wheels"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --env-root)
+    --env-root|--wheel-dir)
       if [[ $# -lt 2 || -z $2 || $2 == -* ]]; then
-        printf '%s\n' '--env-root 需要目录参数。' >&2
+        printf '%s 需要目录参数。\n' "$1" >&2
         exit 2
       fi
-      env_root="$2"
+      if [[ $1 == --env-root ]]; then
+        env_root="$2"
+      else
+        wheel_dir="$2"
+      fi
       shift 2
       ;;
     --help|-h) usage; exit 0 ;;
     *) printf '未知参数：%s\n' "$1" >&2; exit 2 ;;
   esac
 done
-environment_name="$method"
+python_minor=3.12
 case "$method" in
-  lact|in_place_ttt|autocompressors|sdcc|lclm|latentpress|gmsa|cocom|pisco|sedem|activation_beacon|ssa) python_minor=3.11 ;;
-  e2_ttt) python_minor=3.12 ;;
-  icae) python_minor=3.11; environment_name=icae-v2 ;;
+  lact|in_place_ttt|e2_ttt|autocompressors|sdcc|lclm|latentpress|gmsa|cocom|pisco|sedem|activation_beacon|ssa) environment_name="$method" ;;
+  icae) environment_name=icae-v2 ;;
   *) printf '未知方法：%s\n' "$method" >&2; exit 2 ;;
 esac
 
@@ -52,36 +59,24 @@ if [[ ! -f $uv_config_file ]]; then
 fi
 
 environment_dir="$env_root/envs/$environment_name"
-wheel_dir="$HOME/wheels"
 export UV_PYTHON_DOWNLOADS=never
 if [[ ! -e $environment_dir ]]; then
   uv --config-file "$uv_config_file" venv --python "$python_minor" --seed "$environment_dir"
+elif [[ "$("$environment_dir/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" != "$python_minor" ]]; then
+  printf '%s 需要 Python %s。请通过 --env-root 指定新目录以保留现有环境。\n' "$environment_dir" "$python_minor" >&2
+  exit 2
 fi
-"$environment_dir/bin/python" -c \
-  'import sys; assert f"{sys.version_info.major}.{sys.version_info.minor}" == sys.argv[1]' \
-  "$python_minor"
 
 requirements_file="$project_root/reproductions/$method/requirements-eval.txt"
 install_args=(-r "$requirements_file")
-if [[ -d "$HOME/wheels" && -z ${UV_FIND_LINKS:-} ]]; then
-  install_args+=(--find-links "$HOME/wheels")
-fi
 while IFS= read -r wheel_url; do
-  wheel_name="${wheel_url##*/}"
-  wheel_name="${wheel_name//%2B/+}"
-  wheel_file="$wheel_dir/$wheel_name"
-  if [[ ! -f $wheel_file ]]; then
-    mkdir -p "$wheel_dir"
-    printf '下载 wheel：%s\n' "$wheel_name"
-    partial_file="$(mktemp "$wheel_file.part.XXXXXX")"
-    trap 'rm -f -- "$partial_file"' EXIT
-    curl --fail --location --retry 3 --output "$partial_file" "$wheel_url"
-    mv -- "$partial_file" "$wheel_file"
-    trap - EXIT
-  fi
+  wheel_file="$(prepare_wheel "$wheel_dir" "$wheel_url")"
   printf '使用 wheel：%s\n' "$wheel_file"
   install_args+=("$wheel_file")
-done < <(sed -n 's/^# Official prebuilt wheel: //p' "$requirements_file")
+done < <(sed -n 's/^# Official prebuilt wheel: //p' "$project_root/reproductions/requirements-cuda.txt")
+if [[ -z ${UV_FIND_LINKS:-} ]]; then
+  install_args+=(--find-links "$wheel_dir")
+fi
 
 if [[ $method == e2_ttt ]]; then
   install_args+=(-e "$project_root/reproductions/e2_ttt/source/e2_ttt"

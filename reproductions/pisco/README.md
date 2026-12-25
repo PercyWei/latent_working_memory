@@ -2,13 +2,13 @@
 
 创建时间：20261221 16:42:37 Asia/Shanghai
 
-最后修订时间：20261224 16:15:07 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 PISCO 先用 Qwen3-0.6B 把正文压缩为记忆槽，再由两层 MLP 投影到 Qwen3-4B-Instruct-2507 的嵌入空间。同一段正文的多个问题共用记忆，问题只进入解码器。[上游来源与训练差异](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
 ## 环境与模型
 
-在项目根目录用 Bash 执行。Linux x86-64、Python 3.11 和 CUDA 12.8 使用[独立评估环境](../README.md#评估环境)。安装器按[固定依赖](requirements-eval.txt)从 `~/wheels/` 复用 PyTorch 2.8.0+cu128 和 FlashAttention 2.8.3。训练与读出均用 BF16 权重，关闭全局 autocast，CUDA 使用 FlashAttention 2，CPU 使用 eager。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。训练与读出均用 BF16 权重，关闭全局 autocast。CUDA 使用 FlashAttention 2，CPU 使用 eager。
 
 ```bash
 bash reproductions/setup_eval_env.sh pisco

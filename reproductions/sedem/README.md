@@ -2,13 +2,13 @@
 
 创建时间：20261222 22:05:55 Asia/Shanghai
 
-最后修订时间：20261224 15:51:36 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 SeDeM 将正文编码为可共享的隐状态记忆。每个问题可以读出全部记忆，也可以先选择相关块再解压。当前复现从本地基座开始训练，没有配套的公开 SeDeM checkpoint。[来源与实现差异](UPSTREAM.md) · [训练](training.py) · [评估](evaluation/adapter.py)
 
 ## 环境
 
-以下 Bash 命令在项目根目录执行。Linux x86-64、Python 3.11、CUDA 12.8 使用[公共安装器](../README.md#评估环境)，按[固定版本](requirements-eval.txt)从 `~/wheels/` 复用或下载 PyTorch 和 FlashAttention 2。训练脚本默认使用 GPU 0、1，评估脚本默认使用 GPU 0，均保留已有的 `CUDA_VISIBLE_DEVICES`。CUDA 使用 BF16 权重和 FlashAttention 2，CPU 离线验证使用 FP32 和 eager，均关闭全局 autocast。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。训练脚本默认使用 GPU 0、1，评估脚本默认使用 GPU 0，均保留已有的 `CUDA_VISIBLE_DEVICES`。CUDA 使用 BF16 权重和 FlashAttention 2，CPU 离线验证使用 FP32 和 eager，均关闭全局 autocast。
 
 ```bash
 bash reproductions/setup_eval_env.sh sedem

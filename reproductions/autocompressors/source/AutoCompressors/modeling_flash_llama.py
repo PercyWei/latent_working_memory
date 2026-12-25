@@ -36,11 +36,7 @@ from transformers.models.llama.configuration_llama import LlamaConfig
 
 from flash_attn import flash_attn_kvpacked_func, flash_attn_varlen_kvpacked_func
 from flash_attn.bert_padding import unpad_input, pad_input
-
-try:
-    from flash_attn.layers.rotary import apply_rotary_emb_func
-except ImportError:
-    raise ImportError('Please install RoPE kernels: `pip install git+https://github.com/HazyResearch/flash-attention.git#subdirectory=csrc/rotary`')
+from flash_attn.layers.rotary import apply_rotary_emb
 
 
 logger = logging.get_logger(__name__)
@@ -190,11 +186,11 @@ class FlashRotaryEmbedding(torch.nn.Module):
         self._update_cos_sin_cache(max_seqlen + seqlen_offset, device=q.device, dtype=q.dtype)
 
         if self.scale is None:
-            return apply_rotary_emb_func(
+            return apply_rotary_emb(
                 q, self._cos_cached[seqlen_offset:], self._sin_cached[seqlen_offset:],
                 self.interleaved, True, # inplace=True,
                 cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
-            ), apply_rotary_emb_func(
+            ), apply_rotary_emb(
                 k, self._cos_cached[seqlen_offset:], self._sin_cached[seqlen_offset:],
                 self.interleaved, True, # inplace=True
                 cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
@@ -521,7 +517,7 @@ class LlamaModel(LlamaPreTrainedModel):
             ((attention_mask is not None) and (not attention_mask.all().item()))
             and not use_cache
         ):
-            hidden_states, unpad_indices, cu_seqlens, max_seqlen = unpad_input(hidden_states, attention_mask)
+            hidden_states, unpad_indices, cu_seqlens, max_seqlen, _ = unpad_input(hidden_states, attention_mask)
             unpadded_lengths = (cu_seqlens, max_seqlen)
         else:
             unpadded_lengths = None

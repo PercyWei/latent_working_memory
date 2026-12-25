@@ -4,7 +4,7 @@
 
 ## 1. 准备环境、模型与数据
 
-项目通过 uv 管理环境，使用 Python 3.11、PyTorch 2.6.0。先执行 `uv sync`，再参考 [.env.example](../../../../.env.example) 完善各服务器的 `.env`。
+按[主环境说明](../../../../README.md#主环境与开发)准备 wheel，在根目录执行 `uv sync --frozen` 同步 Python 3.12 和 PyTorch 2.8.0 环境，再参考 [.env.example](../../../../.env.example) 完善各服务器的 `.env`。
 
 | 内容 | 默认位置 | 覆盖参数 |
 |---|---|---|

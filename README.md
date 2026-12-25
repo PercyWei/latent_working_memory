@@ -1,6 +1,6 @@
 # 20260912_latent_working_memory
 
-最后修订时间：20261224 17:50:51 Asia/Shanghai
+最后修订时间：20261225 11:31:39 Asia/Shanghai
 
 本项目用于研究 streaming mutable latent working memory，并开展 matched-budget context compression 实验。论文复现与新方法分开管理，入口见 [reproductions](reproductions/README.md)。
 
@@ -14,9 +14,29 @@
 
 通用执行约定见项目 `AGENTS.md`；命名、SwanLab、实验产物及研究笔记规则见 [项目规范索引](docs/README.md)。
 
-主环境使用 **Python 3.11**，默认启用 `dev`、`macos` 和 `torch2.6-cuda12.4`。`dev` 提供 `pytest` 和 `ruff`，`macos` 仅在 macOS 上安装本地测试所需的 `flashinfer-python==0.2.5`。`torch2.6-cuda12.4` 固定 **PyTorch 2.6.0**，并在 Linux x86_64 上安装匹配的 FlashInfer 与 FlashAttention 2。该组还从 PyPI 安装 `liger-kernel==0.8.4`，供 [v3.3.1 训练](src/latent_working_memory/v3_3_1/scripts/README.md#4-分阶段训练与恢复)按需启用。
+主实验各版本使用 **Python 3.12** 和同一套根目录环境。Linux x86_64 使用 **PyTorch 2.8.0+cu128、Triton 3.4.0、FlashAttention 2.8.3**（CXX11 ABI 为 `TRUE`）。v2 的变长 attention 使用 FlashAttention 2，v3.3.1 可启用 Liger Kernel 0.8.4，v4.1 的 Teacher 共享前缀使用 FlashInfer 0.2.6.post1。macOS arm64 使用 PyTorch 2.8.0，可运行 CPU 测试。FlashAttention、Triton 和 FlashInfer 仅在 Linux x86_64 安装，实际算子需要在 GPU 上验证。
 
-PyPI 镜像由各机器的 `~/.config/uv/uv.toml` 统一配置（当前约定使用[阿里云镜像](https://mirrors.aliyun.com/pypi/simple/)），`pyproject.toml` 不固定 PyPI 源。Linux 的 FlashInfer 与 FlashAttention 2 使用项目 `.wheels/` 下的本地 wheel，由 uv 管理安装。PyTorch 2.6.0 的 Linux x86_64 PyPI 构建使用 CUDA 12.4，macOS 安装对应平台构建。当前 GPU 服务器的 NVIDIA 550.144.03 驱动满足默认运行环境，安装依赖不修改服务器系统、驱动或系统 CUDA。
+首次配置时从仓库根目录运行以下命令。已有 Python 3.12 时可省略第一行。PyPI 及 Python 镜像由 `~/.config/uv/uv.toml` 或 `UV_CONFIG_FILE` 指定。
+
+```bash
+uv python install 3.12
+bash prepare_cuda_wheels.sh
+uv sync --frozen
+uv pip check
+```
+
+[准备脚本](prepare_cuda_wheels.sh)默认将文件放入 `~/wheels/`，并在当前 checkout 的 `.wheels/` 下建立软链接。使用共享目录时将第二行改为 `bash prepare_cuda_wheels.sh /dfs/data/wheels`。已有文件直接复用，保留软链接指向的源文件。macOS 更新跨平台锁文件时也需要这些 Linux wheel 的元数据。
+
+- PyTorch 和 FlashAttention 的构建与[复现环境](reproductions/README.md#评估环境)共用[下载清单](reproductions/requirements-cuda.txt)，分别来自 PyTorch CUDA 12.8 索引和 FlashAttention 的 GitHub Release。
+- FlashInfer 的预编译包 `0.2.6.post1+cu128torch2.8` 来自 [PyTorch 测试索引](https://download.pytorch.org/whl/test/flashinfer-python/)，仅主环境需要此包。
+- 各方法使用独立虚拟环境，保留对应的 Transformers、NumPy 等版本。C-DIC 在 `reproductions/cdic/` 单独锁定依赖，同样使用根目录的 `.wheels/`。
+
+本地开发默认安装 pytest、Ruff 和 zstandard。按需运行已有测试，使用 `-rs` 查看跳过原因。
+
+```bash
+uv run --frozen pytest -q -rs tests/data_preparation tests/v1 tests/v2
+uv run --frozen pytest -q -rs tests/v3 tests/v4 tests/v4_1
+```
 
 数据构造、主实验训练与评估统一使用项目根目录 `.venv/`，依赖由根目录 `pyproject.toml` 与 `uv.lock` 管理。通用数据构造入口位于 `src/latent_working_memory/data_preparation/`，训练与实验代码按阶段放在 `src/latent_working_memory/v1/` 的对应子目录，正式配置位于 `configs/`；执行记录与日志写入 `artifacts/`。
 
@@ -27,33 +47,6 @@ PyPI 镜像由各机器的 `~/.config/uv/uv.toml` 统一配置（当前约定使
 [fineweb_multisegment/](src/latent_working_memory/data_preparation/fineweb_multisegment/README.md) 负责跨 v2/v3 共用的多段文本构造：默认 K=512、每段名义长度 1–3K、3–5 段，各段与续文独立计入余量并向上取整，正文字符数由各段求和。无放回分批读取、累计去重，直到填满 32,000/128/128 条配额，每篇代表原文依次构造多个正文及续文均不重叠的窗口；与 FactQA 共用分段逻辑；根层 JSONL 保存正文、固定字符分段及独立续文候选，训练无需原始 Parquet。
 
 FactQA 与 multisegment 的目录前缀由实际 K、倍率与训练规模生成，后接 `--run-id`（默认执行时的上海日期）；命名标识不改变 seed 或样本。配置可复用，本次要排除的全部旧数据通过 `--previous-datasets` 显式列出，不递归继承历史排除。两个流程共用 `used-sources.jsonl`，仅记录实际用于构造的来源，FactQA 包括标注失败文档；`preparation.json.used_sources_file` 引用账本，避免重复保存列表，并保留运行标识、排除记录和真实创建时间。
-
-```bash
-uv python install 3.11
-bash prepare_cuda_wheels.sh
-uv sync
-uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14 pytest tests/v1
-uv run --frozen pytest tests/v3 tests/v4
-```
-
-首次配置环境时，先准备本地 wheel，再执行 `uv sync`；已有 Python 3.11 可省略第一条命令。uv 按默认依赖组同步 `.venv`，配置未变时沿用锁定版本。两个 CUDA wheel 属于正式依赖，Linux x86_64 环境同步时会保留并安装它们。训练和评估入口使用 `uv run --frozen`。
-
-[wheel 准备脚本](prepare_cuda_wheels.sh)在 `~/wheels/` 查找文件，并在项目 `.wheels/` 下建立软链接。缺失的文件从官方 GitHub Release 下载到 `~/wheels/`。服务器可提前接收上传的 wheel，再运行：
-
-```bash
-bash prepare_cuda_wheels.sh
-```
-
-也可指定查找与下载目录：`bash prepare_cuda_wheels.sh /path/to/wheels`。当前使用以下构建：
-
-- `flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl`
-- `flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl`
-
-准备脚本只管理文件，安装由 `uv sync` 完成。`.wheels/` 不提交 Git，`~/wheels/` 或指定目录中的源文件需保留；每个 checkout 各自建立软链接。uv 的跨平台依赖解析需要读取本地 wheel 元数据，因此 macOS 首次同步或更新锁文件前也需准备文件，实际只安装 macOS 对应依赖。
-
-wheel 已准备后，直接运行 `uv sync` 或 `uv run --frozen`；这两个包从本地路径安装，不再访问 GitHub。更新 wheel 版本或构建时，同步修改 `pyproject.toml` 中的路径及准备脚本中的下载地址，并重新生成 `uv.lock`。
-
-v1 保留原有 BF16 数值行为，v2 使用原生变长 attention；两者使用 PyTorch 2.14，运行及测试时显式选择 `uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14 ...`；仅安装该环境使用 `uv sync --no-group torch2.6-cuda12.4 --group torch2.14`。`torch2.6-cuda12.4` 与 `torch2.14` 互斥，前者包含为 PyTorch 2.6 构建的 FlashInfer 和 FA2 wheel。各组共用根目录 `.venv`，切换时会同步相应版本，不应在同一 checkout 中同时启动不同依赖组的任务。Linux 的 `torch2.14` 环境使用 CUDA 13，当前 R550 服务器只运行默认的 v3 环境。
 
 通用预训练构造入口为：
 
@@ -104,7 +97,7 @@ v1 测试覆盖损失与梯度、原文边界、规则句界、任务配额与�
 数据准备仅检查数据长度与来源契约；训练时检查实际基座窗口、输入/目标预算和合法 memory 容量。当前默认 memory 上限为 4096，压缩率为 2、4、8。4k 数据的训练需要配置可覆盖 4096-token 写入及 `memory + target + prompt + special tokens` 读取预算的基座；下面的训练入口用于已完成相应预算适配的数据和训练配置。
 
 ```bash
-CUDA_VISIBLE_DEVICES=4 uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14 python -m latent_working_memory.v1.pretrain.train \
+CUDA_VISIBLE_DEVICES=0 uv run --frozen python -m latent_working_memory.v1.pretrain.train \
   --phase pretrain \
   --config configs/v1/pretrain/llama-semantic-2048/model.json \
   --data-selection configs/v1/pretrain/llama-semantic-2048/selection.json \
@@ -115,7 +108,7 @@ CUDA_VISIBLE_DEVICES=4 uv run --frozen --no-group torch2.6-cuda12.4 --group torc
 每轮样本量、实际配额与步数保存在 `epoch-plan.json`。临时限制执行可用 `--stop-after-steps <累计步数>`，恢复时保持原 `--epochs`、配置、输出目录与进程数，增加 `--resume <该运行 checkpoint>`，并删除或提高临时步数上限。checkpoint 保存模型、optimizer、epoch 顺序与游标、选样及容量随机状态。旧 step 协议 checkpoint 不用于新协议精确续训。
 
 ```bash
-CUDA_VISIBLE_DEVICES=4 uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14 python -m latent_working_memory.v1.pretrain.evaluate \
+CUDA_VISIBLE_DEVICES=0 uv run --frozen python -m latent_working_memory.v1.pretrain.evaluate \
   --training-result artifacts/v1/pretrain-pilot/train/pretrain-pilot/training-result.json \
   --data-selection configs/v1/pretrain/llama-semantic-2048/selection.json \
   --output-dir artifacts/v1/pretrain-pilot/eval/pretrain-pilot-test \
@@ -181,8 +174,9 @@ C-DIC 的论文实现位于 `reproductions/cdic/`，复现实验统一记录在 
 [20260906 评估口径对齐](notes/reproduction_results/20260906_c_dic_evaluation_alignment_record.md) 已在相同 32 个 validation episodes 上比较初始化与训练后模型，并分列轮次范围、EOS 分母和 ROUGE recall/F1。全部轮次 PPL 从 16.9929 升至 23.0159，session 5 最后一轮从 22.5589 升至 28.2935；当前结果不支持论文效果已复现。
 
 ```bash
-PYTHONPATH=reproductions/cdic/src uv run pytest -q reproductions/cdic/tests
+bash prepare_cuda_wheels.sh
 uv sync --project reproductions/cdic --frozen
+uv run --project reproductions/cdic --frozen pytest -q reproductions/cdic/tests
 ```
 
 ### 独立实验入口

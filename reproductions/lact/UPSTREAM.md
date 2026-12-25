@@ -2,7 +2,7 @@
 
 创建时间：20261108 17:03:39 Asia/Shanghai
 
-最后修订时间：20261126 10:26:09 Asia/Shanghai
+最后修订时间：20261225 11:16:20 Asia/Shanghai
 
 ## 来源与迁入范围
 
@@ -26,7 +26,9 @@ LaCT 对应论文 [Test-Time Training Done Right v1](https://arxiv.org/abs/2505.
 | `evaluation/` | checkpoint 加载、组批、评估协议、记录收集、计分和结果比较，包含[论文对照数据](evaluation/ruler_paper_reference.json) |
 | `../evaluation_runtime.py` | 三方法共用的进程清理、时间、严格 JSON、基础 Git 来源，以及 `WorkerProgress` 快照和 `EvaluationProgress` 展示 |
 
-训练侧接入集中于 `source/flame/custom_models/__init__.py` 导入并注册官方 `lact_model`，以及本地单卡配置和梯度累积。备用入口 [train_760m_muon.sh](scripts/train_760m_muon.sh) 调用原 `flame.train`；训练环境和使用方式见[官方训练说明](source/lact/README.md)。
+[LaCT 注意力层](source/lact/lact_llm/lact_model/layer_lact_swiglu.py) 直接导入 FlashAttention 2.8.3。左填充的多 token 查询按五项返回值解包 `unpad_input`，使用有效查询、索引、累计长度和最大长度。
+
+备用单卡训练入口 [train_760m_muon.sh](scripts/train_760m_muon.sh) 调用 `flame.train`，由 `source/flame/custom_models/__init__.py` 注册 `lact_model`。[语言模型依赖](source/lact/lact_llm/requirement.txt) 引用[共用 CUDA 环境](../requirements-cuda.txt)，与评估环境共用 PyTorch 和 FlashAttention 的本地 wheel。训练另需 [flame](source/flame/pyproject.toml) 和 [torchtitan 固定提交](source/flame/README.md#setup)。
 
 ## LoCoMo 接入
 

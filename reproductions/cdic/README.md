@@ -2,7 +2,7 @@
 
 创建时间：20260904 16:19:08 CST（UTC+08:00）
 
-最后修订时间：20261224 16:09:47 CST（UTC+08:00）
+最后修订时间：20261225 11:31:39 Asia/Shanghai
 
 本目录用于分阶段复现 Context-Driven Incremental Compression（C-DIC）。由于当前没有公开的官方实现，所有论文未明确的行为均记录在 `ASSUMPTIONS.md`。
 
@@ -87,24 +87,20 @@ uv run --project reproductions/cdic --no-sync \
   --swanlab-tag scale:full
 ```
 
-## 服务器环境
+## 运行环境
 
-C-DIC 直接依赖当前 PyTorch、Transformers 和 PEFT，并在 `cdic_repro.icae` 中维护所需的 ICAE 实现，不再从同级 ICAE 复现仓库导入运行时代码。
+C-DIC 使用独立的 Python 3.12 环境 `reproductions/cdic/.venv/`。macOS arm64 使用 PyTorch 2.8.0 运行 CPU 测试。Linux x86_64 使用 PyTorch 2.8.0+cu128、Triton 3.4.0 和 FlashAttention 2.8.3。模型沿用 `cdic_repro.icae` 的注意力实现。安装时从根目录 `.wheels/` 复用 PyTorch 和 FlashAttention 的预编译包，其他依赖读取 uv 用户镜像配置。
 
-当前 lockfile 解析到 CUDA Toolkit 13.0 runtime，符合服务器最高支持 CUDA 13.0 的约束。
-
-`reproductions/cdic/.python-version` 已固定 Python 3.10，因此创建环境时不需要传入 ICAE 环境的 interpreter：
+在仓库根目录执行以下命令。准备脚本默认使用 `~/wheels/`，也可传入服务器的共享目录，如 `bash prepare_cuda_wheels.sh /dfs/data/wheels`。
 
 ```bash
-export UV_CACHE_DIR=/data/bywei/cache/uv
-export CUDA_VISIBLE_DEVICES=0
-
+bash prepare_cuda_wheels.sh
 uv sync --project reproductions/cdic --frozen
 uv run --project reproductions/cdic --no-sync \
   pytest -q reproductions/cdic/tests
 ```
 
-后续实验默认仅使用物理 GPU 0 和 1；单进程 smoke test 优先使用 GPU 0。
+后续实验仅使用物理 GPU 0 和 1。单进程冒烟测试先在当前终端运行 `export CUDA_VISIBLE_DEVICES=0`。
 
 ICAE checkpoint 使用转换后的 direct state dict，只保存当前参数名下的 LoRA 与 memory/control token embeddings；不接受上游 zero-placeholder 格式或额外 wrapper。MSC 的 `data_root` 固定指向项目内 `data/raw/msc`，loader 读取其下的 `msc/msc_dialogue/`。
 

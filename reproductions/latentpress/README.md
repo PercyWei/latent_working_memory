@@ -2,13 +2,13 @@
 
 创建时间：20261215 11:11:14 Asia/Shanghai
 
-最后修订时间：20261224 16:12:53 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 [LatentPress（arXiv:2609.01507）](https://arxiv.org/abs/2609.01507) 用冻结解码器的底层编码历史，学习一个投影和一个门控，将历史写成连续软槽。本项目用 `simple` 均匀压缩，支持 §4.2 的问答监督（`sourceqa`）和 UltraChat 重构与蒸馏（`uniform_fkl`）。评估时压缩用户与助手的全部历史，系统提示和问题留给解码器。[上游固定提交与掩码实现](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
 ## 环境与数据
 
-以下命令从 Linux x86-64 GPU 服务器的项目根目录执行。[公共安装器](../README.md#评估环境) 在 `~/envs/latentpress` 准备 Python 3.11 和[固定依赖](requirements-eval.txt)，复用 `~/wheels/` 中的 PyTorch 2.8.0+cu128 与 FlashAttention 2.8.3，缺失时按官方地址下载。训练与评估默认加载 BF16 基座，CUDA 使用 FlashAttention 2，关闭全局 autocast。FP32 投影与门控融合后转回基座精度。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。训练与评估默认加载 BF16 基座，CUDA 使用 FlashAttention 2，关闭全局 autocast。FP32 投影与门控融合后转回基座精度。
 
 ```bash
 bash reproductions/setup_eval_env.sh latentpress

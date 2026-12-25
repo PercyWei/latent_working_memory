@@ -2,13 +2,13 @@
 
 创建时间：20261221 16:12:36 Asia/Shanghai
 
-最后修订时间：20261224 16:11:05 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 GMSA（Group Merging and Layer Semantic Alignment）先用因果编码器处理正文，再对连续 token 分组取均值。浅层 Transformer 将全部组向量映射到解码器的输入空间。训练、评估和探索实验共用[模型实现](modeling.py)。[上游来源、权重映射与实现差异](UPSTREAM.md)
 
 ## 环境与权重
 
-以下 Bash 命令从项目根目录执行。[公共安装器](../README.md#评估环境) 在 Linux x86-64 上为 GMSA 安装 Python 3.11 和[固定依赖](requirements-eval.txt)，复用 `~/wheels/` 的 PyTorch 2.8.0+cu128 与 FlashAttention 2.8.3。模型权重使用 BF16，关闭全局 autocast，CUDA 使用 FlashAttention 2，CPU 使用 eager。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。模型权重使用 BF16，关闭全局 autocast。CUDA 使用 FlashAttention 2，CPU 使用 eager。
 
 ```bash
 bash reproductions/setup_eval_env.sh gmsa

@@ -4,12 +4,14 @@ from itertools import accumulate
 import math
 
 import torch
-from flashinfer import (
-    BatchPrefillWithRaggedKVCacheWrapper,
-    merge_state,
-    single_prefill_with_kv_cache,
-)
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
+
+if torch.version.cuda is not None:
+    from flashinfer import (
+        BatchPrefillWithRaggedKVCacheWrapper,
+        merge_state,
+        single_prefill_with_kv_cache,
+    )
 
 
 class SharedPrefixAttention:
@@ -69,7 +71,7 @@ class SharedPrefixAttention:
             kv_layout="HND", causal=False, pos_encoding_mode="NONE", sm_scale=scaling,
             return_lse=True, backend="fa2",
         )
-        # FlashInfer 0.2.5 返回 log2 LSE；AM 使用自然对数，合并仍使用原 log2 值。
+        # FlashInfer 的 FA2 后端返回 log2 LSE，AM 使用自然对数，合并仍使用原 log2 值。
         self.on_read(layer, query, output, mass * math.log(2))
         if self.compressed_end < prefix_k.shape[-2]:
             recent_output, recent_mass = single_prefill_with_kv_cache(

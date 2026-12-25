@@ -2,7 +2,7 @@
 
 创建时间：20261102 16:06:43 Asia/Shanghai
 
-最后修订时间：20261126 17:07:15 Asia/Shanghai
+最后修订时间：20261225 11:15:55 Asia/Shanghai
 
 v3.1.1 的 `stage=pretrain` 使用文本重建／续写（AE／LM）；`stage=post` 使用问答（QA），由 `training.update_mode` 选择仅更新压缩器（`compressor_only`）、仅更新边界（`boundary_only`）或联合更新（`joint`）。每次写入将一段正文压缩为固定 K 个记忆槽位（memory slots），已提交的记忆块保持不变；读取器（Reader）根据这些记忆及未压缩的 pending 和 recent 尾段回答问题。
 
@@ -445,7 +445,7 @@ K256 实验预设使用 `~/models/Qwen3-4B-Instruct-2507`，开启 FA2、BF16 au
 
 BF16 autocast 的 backward 与 optimizer 更新在 autocast 上下文外执行，使用 FP32 参数更新；梯度检查点恢复原前向精度。CPU 暂存支持两阶段，可与混合精度组合；模型参数、返回的 memory 和采样 KV 保留在 GPU，暂存只用于带梯度前向。
 
-FA2 需要 `flash-attn`，并使用 BF16 基座或 BF16 autocast。项目默认的 `torch2.6-cuda12.4` 依赖组在 Linux x86_64 安装 PyTorch 2.6、FlashInfer 和对应的 FA2 wheel，执行 `uv sync --frozen` 即可同步该环境；本地 wheel 优先的安装方式见[主环境说明](../../../README.md#主环境与开发)。保留 FP32 参数时，配置为：
+FA2 使用 BF16 基座或 BF16 autocast。Linux x86_64 的[主环境](../../../README.md#主环境与开发)使用 PyTorch 2.8.0+cu128 和 FlashAttention 2.8.3。准备好 wheel 后执行 `uv sync --frozen`。保留 FP32 参数时使用以下配置。
 
 ```json
 {
@@ -489,15 +489,16 @@ CUDA_VISIBLE_DEVICES=0 bash src/latent_working_memory/v3_1_1/scripts/train.sh \
 
 初始化来源与目标 run 须使用相同基座、K 和 LoRA 设置（rank、alpha、目标模块）。`joint/boundary_only` 均可从 AE／LM 预训练或 `compressor_only` checkpoint 加载压缩器。启用 GRPO 温度退火时，将 `--config` 改为 `configs/v3_1_1/post_k256_grpo_temp.json`；使用 SCST 温度退火时，改为 `configs/v3_1_1/post_k256_scst_temp.json`。每次新训练分别设置 `--run-id`，初始化来源由配置中的 `training.run.init_checkpoint` 或显式 `--init-checkpoint` 指定。
 
-阶段 A（`compressor_only`）→ 阶段 B（`boundary_only`）分别通过 `--epochs` 设置 N、M 轮；默认分别为 5 轮和 1 轮，关闭长度课程。两阶段启动后直接训练；阶段 A 每轮末验证并保存 checkpoint，阶段 B 按上述步数间隔验证并保存。阶段 A 默认加载 `pretrain_k256_20261113_copy2` 的第 157 步 checkpoint；可通过 `--init-checkpoint` 指定其他 AE／LM 或 `compressor_only` checkpoint，或在配置中将 `init_checkpoint` 设为 `null`，从基座初始化压缩器。以下阶段 A 示例使用单卡；阶段 B 示例按当前仅边界预设使用四卡，默认加载阶段 A 的第 160 步压缩器，重新初始化边界及 optimizer／scheduler：
+阶段 A（`compressor_only`）→ 阶段 B（`boundary_only`）分别通过 `--epochs` 设置 N、M 轮；默认分别为 5 轮和 1 轮，关闭长度课程。两阶段启动后直接训练；阶段 A 每轮末验证并保存 checkpoint，阶段 B 按上述步数间隔验证并保存。阶段 A 默认加载 `pretrain_k256_20261113_copy2` 的第 157 步 checkpoint；可通过 `--init-checkpoint` 指定其他 AE／LM 或 `compressor_only` checkpoint，或在配置中将 `init_checkpoint` 设为 `null`，从基座初始化压缩器。以下阶段 A 示例使用单卡。阶段 B 示例使用双卡并累积 4 步梯度，默认加载阶段 A 的第 160 步压缩器，重新初始化边界及 optimizer／scheduler：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 bash src/latent_working_memory/v3_1_1/scripts/train.sh \
   --config configs/v3_1_1/post_k256_conly.json \
   --run-id compressor-post_k256_20261120
 
-CUDA_VISIBLE_DEVICES=4,5,6,7 bash src/latent_working_memory/v3_1_1/scripts/train.sh \
+CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_1_1/scripts/train.sh \
   --config configs/v3_1_1/post_k256_bonly_grpo.json \
+  --gradient-accumulation-steps 4 \
   --run-id boundary-only-grpo_k256_20261121
 ```
 

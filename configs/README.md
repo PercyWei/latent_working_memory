@@ -1,7 +1,7 @@
 # 20260914_配置组织规则
 
 创建时间：20260914 11:48:20 UTC+08:00
-最后修订时间：20261120 11:29:27 Asia/Shanghai
+最后修订时间：20261225 11:15:05 Asia/Shanghai
 
 本规则用于本项目创建和整理配置。配置区分基础数据准备、具体实验与实验组；正式实验按下述目录组织。
 
@@ -65,7 +65,7 @@ Inner 稳定性对照沿用主配置，其余模型、数据、teacher 与优化
 
 评估策略二选一：`eval_every` 为正整数时按全局间隔及 epoch 结束评估；使用 `evals_per_epoch=4` 时将 `eval_every` 设为 `null`，按每个 epoch 的 25%／50%／75%／100% 位置向上取整并去重。实际全局评估点写入 `epoch-plan.json`。当前 warm-up 两组保留原间隔，其余四组采用每 epoch 4 次；`save_every` 独立控制 checkpoint 保存，最终 test 仍只执行一次。
 
-`CodecConfig.padding_free` 默认 false，六份 pooling 配置显式设为 true；开启后 Encoder／Decoder 复用 PyTorch 2.14 原生变长 FlashAttention，使用 `attention_implementation: "sdpa"`，预算改按有效位置总数计算。无需安装独立 flash-attn 包；CUDA 接口通过 Transformers `AttentionInterface` 接入，详见 [v2 开发记录](../src/latent_working_memory/v2/README.md)。
+`CodecConfig.padding_free` 默认关闭。启用后，Encoder 和 Decoder 通过 Transformers 的 `AttentionInterface` 调用 FlashAttention 2 的 `flash_attn_varlen_func`，按有效位置总数计算预算。配置中保留 `attention_implementation: "sdpa"`，用于对齐模块和带 KV cache 的生成。详见 [v2 开发记录](../src/latent_working_memory/v2/README.md)。
 
 先通过 `data_preparation.fineweb_multisegment` 和 `data_preparation/fineweb-multisegment/fineweb-multisegment-k512-seg1to3x_train32k.json` 构造自包含多段文本。默认 K=512、每段名义长度 1–3 倍 K、3–5 段，`content_reserve_ratio=1.5` 分别作用于每段和续文。每段保存 `ceil(4 × 名义长度 × 1.5)` 个字符，正文为 9216–46080 字符；续文独立保存 3072 字符至 `continuation`。整体长度按各窗口分别取整后求和，`estimated_tokens` 记录含余量正文的字符数÷4。按 `source_batch_size` 无放回分批读取、累计过滤去重，直到填满 32000/128/128 条配额，每篇选中文档只生成一条轨迹。与 FactQA 共用分段采样及字段结构；根层 JSONL 保存正文、来源、字符区间及续文候选，训练不再依赖原始 Parquet。
 
@@ -178,7 +178,7 @@ v1 的预训练与动态训练使用 verl 0.8.0 的自定义 engine。`EngineReg
 
 checkpoint 继续使用项目的单文件契约，保存 Writer、投影、Reader LoRA、optimizer、epoch/order/cursor 与各 rank RNG，冻结基座继续从配置引用加载。独立评估和动态初始化使用同一导出。固定 dev/test、同步评估及 SwanLab global step 的语义保持原样。
 
-依赖固定为 `verl==0.8.0`，因为 0.9.0 要求 Transformers 5.x，而本项目保留 4.x。该版本要求 NumPy <2，锁文件使用 1.26.4；PyTorch 和 Transformers 的具体版本由 `uv.lock` 管理；v3 默认启用 `torch2.6-cuda12.4` 依赖组，v1/v2 运行时显式使用 `--no-group torch2.6-cuda12.4 --group torch2.14`，排除 PyTorch 2.6 对应的 CUDA 依赖和 FA2 wheel。开发与验证应使用当前 Git worktree 根目录 `.venv/`，由本分支的 `uv.lock` 创建，不修改其他 worktree 的环境。
+主实验共用当前 Git worktree 根目录的 `.venv/`。按[主环境说明](../README.md#主环境与开发)准备 wheel，运行 `uv sync --frozen` 同步 `uv.lock` 锁定的依赖。Linux x86_64 使用 Python 3.12、PyTorch 2.8.0+cu128、Triton 3.4.0 和 FlashAttention 2.8.3。项目使用 Transformers 4.x，选用兼容的 `verl==0.8.0` 和 NumPy 1.26.4。
 
 ## 预训练 CPU 分词
 

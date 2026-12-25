@@ -56,9 +56,10 @@ def reference_teacher_attention(monkeypatch):
         output = output_a.float() * weights[0] + output_b.float() * weights[1]
         return output.to(output_a.dtype), masses.logsumexp(0) / math.log(2)
 
-    monkeypatch.setattr(attention, "single_prefill_with_kv_cache", single)
-    monkeypatch.setattr(attention, "BatchPrefillWithRaggedKVCacheWrapper", Ragged)
-    monkeypatch.setattr(attention, "merge_state", merge)
+    # 非 CUDA 构建不导入 FlashInfer，CPU 对照仍使用相同的三个算子入口。
+    monkeypatch.setattr(attention, "single_prefill_with_kv_cache", single, raising=False)
+    monkeypatch.setattr(attention, "BatchPrefillWithRaggedKVCacheWrapper", Ragged, raising=False)
+    monkeypatch.setattr(attention, "merge_state", merge, raising=False)
 
 
 @pytest.fixture

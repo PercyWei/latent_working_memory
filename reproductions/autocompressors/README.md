@@ -2,7 +2,7 @@
 
 创建时间：20261124 11:54:28 Asia/Shanghai
 
-最后修订时间：20261222 19:58:05 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -10,7 +10,7 @@
 
 推理默认以 BF16 加载模型权重，关闭模型级自动混合精度（autocast）。注意力由官方 Llama 实现调用 FlashAttention 2 计算。
 
-从 Linux x86-64 服务器的项目根目录创建并激活独立评估环境。依赖版本见 [requirements-eval.txt](requirements-eval.txt)。固定版本的官方源码随项目保存在 [source/AutoCompressors](source/AutoCompressors/)，安装器仅负责创建环境和安装依赖。
+从 Linux x86-64 服务器的项目根目录创建并激活 Python 3.12 独立评估环境。[依赖清单](requirements-eval.txt)固定 SentencePiece 0.2.0。评估加载随项目保存的 [AutoCompressors 实现](source/AutoCompressors/)。
 
 ```bash
 bash reproductions/setup_eval_env.sh autocompressors

@@ -2,7 +2,7 @@
 
 创建时间：20260915 19:10:20 UTC+08:00
 
-最后修订时间：20261120 11:29:27 Asia/Shanghai
+最后修订时间：20261225 11:15:55 Asia/Shanghai
 
 ## 当前入口：固定容量重构预训练
 
@@ -39,6 +39,8 @@
 所有路径共享来源、正文和末尾续文。新 warm-up 使用多段数据的最终前缀，长度分布不同于历史独立 single 数据；旧实验结果以原配置和数据保留，不能按新数据直接续训。当前 `selection.json` 指向新目录，**必须先构造数据，再启动训练**。构造目录由实际配置前缀和 `--run-id` 组成，省略标识时使用执行当天的上海日期；使用其他日期或自定义标识时，需将 `selection.json` 改为实际生成路径。已有消费配置中的 `20261008` 后缀保持不变：
 
 ```bash
+bash prepare_cuda_wheels.sh
+uv sync --frozen
 uv run --frozen python -m latent_working_memory.data_preparation.fineweb_multisegment \
   --config configs/data_preparation/fineweb-multisegment/fineweb-multisegment-k512-seg1to3x_train32k.json \
   --output-root data
@@ -48,21 +50,20 @@ uv run --frozen python -m latent_working_memory.data_preparation.fineweb_multise
 
 训练后端依赖 `verl==0.8.0`，复用 `codex/verl-v1@e0bfa37` 中经过收敛的 replicated 方案。它是项目对 verl 的 DDP engine 扩展，不使用旧 FSDP2 实验实现。尾批保留全部真实样本；空 rank 执行零权重占位计算参与同步，不增加样本计数。CUDA 采用 BF16 autocast、FP32 可训练权重，CPU 验证采用 FP32。
 
-变长输入只在末尾补齐，补齐状态不进入 pooling 或损失；causal attention 保证有效 token 不会读取末尾补齐位置。模型接收全有效二维 mask，避免 packed-position 检测生成阻止 FlashAttention 的四维 mask。对齐输出转回基座 dtype；基础 pooling 在 FP32 中使用连续分段归约，保持原分组边界并避免原子累加的顺序波动。两个模型各自使用 Transformers 原生逐层 checkpoint（`use_reentrant=False`），不在前向或重算期间切换 adapter。Decoder 的 attention dropout 固定为 0，训练模式用于启用逐层重算，参数仍全部冻结；读取不使用 `no_grad()`，保留到 memory 的梯度。生成时临时切换 Decoder 到 eval 以使用 KV cache，结束后恢复。
+矩形批次（`padding_free=false`）只在末尾补齐，补齐状态不进入 pooling 或损失。模型接收全有效二维 mask，因果 attention 保证有效 token 不会读取末尾补齐位置。对齐输出转回基座 dtype；基础 pooling 在 FP32 中使用连续分段归约，保持原分组边界并避免原子累加的顺序波动。两个模型各自使用 Transformers 原生逐层 checkpoint（`use_reentrant=False`），不在前向或重算期间切换 adapter。Decoder 的 attention dropout 固定为 0，训练模式用于启用逐层重算，参数仍全部冻结；读取不使用 `no_grad()`，保留到 memory 的梯度。生成时临时切换 Decoder 到 eval 以使用 KV cache，结束后恢复。
 
 `micro_batch_size` 是单卡一次并行的轨迹上限：六组固定为 8；六组 `global_batch_size=32`。每个实验使用两卡，对应正常满批梯度累积 2 次，尾批按实际样本数归一化。A／B 切换训练阶段时不改变 microbatch。同一 rank 的候选按预计读取长度排序，在相同容量下合批；AE／LM 任务和压缩次数可以不同。encoder／decoder 的有效位置预算为：A／B 32768／36928、C／D 16384／36928、E／F 32768／36928。默认多段正文的名义总长最多为 7680 tokens，含余量后 `len(text) / 4` 最多为 11520，实际 token 数依分词结果而定；长轨迹可能按位置预算进一步拆批；microbatch=8 是上限，不保证每批均有 8 条。
 
-每条样本分别拼接 prompt 与目标前缀，再统一右侧补齐，按各自目标位置计算损失。同一压缩步骤只调用一次批量读取；已结束轨迹从后续写入与读取中移除，记忆通过可微索引保留跨压缩步骤的梯度。损失先按各自目标 tokens、各自压缩次数平均，再按全局轨迹数平均。`resources/mean_microbatch_size` 记录轨迹组初始平均大小，`resources/mean_active_microbatch_size` 记录各次压缩时实际活跃的平均批大小。
+每条样本分别拼接 prompt 与目标前缀，按各自目标位置计算损失。同一压缩步骤只调用一次批量读取；已结束轨迹从后续写入与读取中移除，记忆通过可微索引保留跨压缩步骤的梯度。损失先按各自目标 tokens、各自压缩次数平均，再按全局轨迹数平均。`resources/mean_microbatch_size` 记录轨迹组初始平均大小，`resources/mean_active_microbatch_size` 记录各次压缩时实际活跃的平均批大小。
 
-六组配置启用 `model.padding_free=true`，使用 PyTorch 2.14 的公开 `torch.nn.attention.varlen.varlen_attn`。Encoder 和 Decoder 的有效 embeddings 展平成一条张量，传入各样本独立的 position IDs 与累计长度；Transformer 的 attention、MLP 和投影都只处理有效位置。输出按长度拆回原样本，连续记忆保留梯度。通过 Transformers `AttentionInterface` 注册薄适配函数，内部计算、反向与 GQA 均由 PyTorch 提供，无独立 `flash-attn` 依赖。对齐模块和带 KV cache 的生成继续使用原生 SDPA。
+pooling、weighted 和 spectral 预训练配置均启用 `model.padding_free=true`。Encoder 和 Decoder 将有效 embeddings 展平成一条张量，传入各样本独立的 position IDs 与累计长度。模型通过 Transformers 的 `AttentionInterface` 调用 FlashAttention 2 的 `flash_attn_varlen_func`，使用因果掩码，按 Q 与 KV 的头数处理 GQA。Attention、MLP 和投影只处理有效位置。输出按长度拆回原样本，连续记忆保留梯度。对齐模块和带 KV cache 的生成使用原生 SDPA。
 
 该模式需要 CUDA、BF16/FP16、完整 causal attention 和零 attention dropout，`attention_implementation` 保持 `sdpa`。`padding_free=false` 保留矩形补齐路径用于对照。位置预算在 padding-free 模式下按有效位置之和计算，在矩形模式下按补齐后位置数计算。每条样本仍独立检查模型窗口，展平总长不视为单条上下文长度。
 
 六份可执行起点配置位于 `configs/v2/pretrain/qwen3-4b_pooling_*`，包含 AE／AE＋LM × warm-up／直接多次压缩四组主实验，以及 `ae-static`、`ae-lm-static` 两组独立前缀压缩 baseline。本次六组均使用基础 pooling。默认完整 Encoder（`encoder_layers: null`）、K=512、Q=512、全局 batch=32、学习率 1e-4；两阶段共用 32000 条候选训练轨迹，warm-up 组为 1＋2 epochs，直接多次压缩组为 3 epochs，静态 baseline 使用 `independent_prefix_epochs=3`、`warmup_epochs=0`、`multiround_epochs=0`，独立前缀压缩 3 epochs，实际 optimizer steps 按筛选后的样本数计算。模型名沿用已有 Qwen3 配置；真实数据路径、基座 revision 与超参数需按实际实验确定。
 
 ```bash
-uv sync --frozen --no-group torch2.6-cuda12.4 --group torch2.14
-CUDA_VISIBLE_DEVICES=4,5 uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14 python -m torch.distributed.run \
+CUDA_VISIBLE_DEVICES=0,1 uv run --frozen python -m torch.distributed.run \
   --standalone --nproc_per_node=2 -m latent_working_memory.v2.pretrain.train \
   --experiment configs/v2/pretrain/qwen3-4b_pooling_ae-warmup/experiment.json \
   --output-dir artifacts/v2/reconstruction/qwen3-4b_pooling_ae-warmup_20260916 \
@@ -129,7 +130,7 @@ $$
 
 ## 静态训练与数据
 
-v2 使用根目录环境的 `torch2.14` 依赖组（PyTorch 2.14），与默认 `torch2.6-cuda12.4` 组互斥。执行 `uv run --frozen --no-group torch2.6-cuda12.4 --group torch2.14` 或使用已同步该环境的 `.venv/bin/python`。
+v2 使用根目录的 [Python 3.12 主环境](../../../README.md#主环境与开发)。完成同步后，使用 `uv run --frozen` 或 `.venv/bin/python` 启动。
 配置位于 `configs/v2/pretrain/gmsa-qwen3-4b/` 和 `configs/v2/finetune/gmsa-qwen3-4b/`。
 共享数据路径直接由参数指定，不预填不存在的训练集。使用规范 JSONL：
 
@@ -145,14 +146,14 @@ AE 只读取 input，使用上游重建指令；QA 使用首个参考答案训�
 示例双卡下 batch 为 `2 × 1 × 16 = 32`，单卡运行时全局 batch 不同。
 
 ```bash
-CUDA_VISIBLE_DEVICES=4,5 .venv/bin/python -m torch.distributed.run \
+CUDA_VISIBLE_DEVICES=0,1 .venv/bin/python -m torch.distributed.run \
   --standalone --nproc_per_node=2 -m latent_working_memory.v2.static.train \
   --model-config configs/v2/pretrain/gmsa-qwen3-4b/model.json \
   --training-config configs/v2/pretrain/gmsa-qwen3-4b/experiment.json \
   --train-file /path/to/shared/train.jsonl --eval-file /path/to/shared/dev.jsonl \
   --output-dir artifacts/v2/gmsa-static/pretrain
 
-CUDA_VISIBLE_DEVICES=4,5 .venv/bin/python -m torch.distributed.run \
+CUDA_VISIBLE_DEVICES=0,1 .venv/bin/python -m torch.distributed.run \
   --standalone --nproc_per_node=2 -m latent_working_memory.v2.static.train \
   --model-config configs/v2/pretrain/gmsa-qwen3-4b/model.json \
   --training-config configs/v2/finetune/gmsa-qwen3-4b/experiment.json \
@@ -171,7 +172,7 @@ CUDA_VISIBLE_DEVICES=4,5 .venv/bin/python -m torch.distributed.run \
 ## 静态生成评估
 
 ```bash
-CUDA_VISIBLE_DEVICES=4 .venv/bin/python -m latent_working_memory.v2.static.evaluate \
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m latent_working_memory.v2.static.evaluate \
   --checkpoint artifacts/v2/gmsa-static/finetune/final \
   --data /path/to/shared/test.jsonl --stage finetune \
   --max-context-tokens 4096 --max-target-tokens 1024 --max-new-tokens 128 \

@@ -3,13 +3,16 @@ name = "latent-working-memory"
 version = "0.1.0"
 description = "Research infrastructure for streaming mutable latent memory"
 readme = "README.md"
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "accelerate>=1.14,<2",
     "beautifulsoup4>=4.12,<5",
     "cachetools>=5,<8",
     "fastapi>=0.115,<1",
+    "flash-attn==2.8.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "flashinfer-python==0.2.6.post1+cu128torch2.8; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "html2text>=2024.2,<2027",
+    "liger-kernel==0.8.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "matplotlib>=3.11,<4",
     "nltk>=3.9,<4",
     "peft>=0.17,<1",
@@ -25,8 +28,10 @@ dependencies = [
     "swanlab>=0.10,<1",
     "tensordict>=0.8,<0.11",
     "tenacity>=9,<10",
-    "torch>=2.6,<3",
+    "torch==2.8.0+cu128; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch==2.8.0; sys_platform != 'linux' or platform_machine != 'x86_64'",
     "transformers>=4.55,<5",
+    "triton==3.4.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "verl==0.8.0",
     "wonderwords>=2.2,<3",
 ]
@@ -41,22 +46,11 @@ dev = [
     "ruff>=0.12,<0.14",
     "zstandard==0.22.0",
 ]
-macos = ["flashinfer-python==0.2.5; sys_platform == 'darwin'"]
-"torch2.6-cuda12.4" = [
-    "torch==2.6.0",
-    "flashinfer-python==0.2.5+cu124torch2.6; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "flash-attn==2.7.4.post1; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "liger-kernel==0.8.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
-]
-"torch2.14" = ["torch==2.14.0"]
-
-[tool.uv]
-default-groups = ["dev", "macos", "torch2.6-cuda12.4"]
-conflicts = [[{ group = "torch2.6-cuda12.4" }, { group = "torch2.14" }]]
 
 [tool.uv.sources]
-flash-attn = { path = ".wheels/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
-flashinfer-python = { path = ".wheels/flashinfer_python-0.2.5+cu124torch2.6-cp38-abi3-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
+torch = { path = ".wheels/torch-2.8.0+cu128-cp312-cp312-manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
+flash-attn = { path = ".wheels/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
+flashinfer-python = { path = ".wheels/flashinfer_python-0.2.6.post1+cu128torch2.8-cp39-abi3-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/latent_working_memory", "benchmarks"]
@@ -67,7 +61,7 @@ pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 extend-select = ["PLC0415"]

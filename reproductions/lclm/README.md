@@ -2,13 +2,13 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261222 21:22:48 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在七个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
 ## 环境与权重
 
-从 Linux x86-64 GPU 服务器的项目根目录执行以下 Bash 命令。安装器读取用户的 uv 配置，在 `~/envs/lclm` 创建 Python 3.11 环境，按[固定依赖](requirements-eval.txt)从 `~/wheels/` 复用 PyTorch 2.8.0+cu128 和 FlashAttention 2.8.3，缺失时下载对应的预编译 wheel。推理采用 BF16、FlashAttention 2，关闭全局 autocast。环境目录和镜像配置见[公共说明](../README.md#评估环境)。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。推理采用 BF16、FlashAttention 2，关闭全局 autocast。
 
 ```bash
 bash reproductions/setup_eval_env.sh lclm

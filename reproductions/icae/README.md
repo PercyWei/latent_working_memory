@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261224 16:11:06 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -12,11 +12,11 @@
 
 在 Linux x86-64 GPU 服务器的项目根目录运行以下命令，创建或更新独立的 ICAE v2 环境。Qwen3 自行训练和 Mistral 公开权重评估共用该环境。
 
-- **GPU 依赖**：Python 3.11、PyTorch `2.8.0+cu128`、FlashAttention `2.8.3`。安装脚本使用与 Torch 2.8、CUDA 12 和 C++11 ABI（`TRUE`）匹配的预编译 wheel。
+- **GPU 依赖**：Python 3.12、PyTorch `2.8.0+cu128`、FlashAttention `2.8.3`。安装脚本使用与 Torch 2.8、CUDA 12 和 C++11 ABI（`TRUE`）匹配的预编译 wheel。
 - **训练依赖**：Transformers `4.57.3`、PEFT `0.18.0`、Accelerate `1.10.1`、Datasets `3.6.0` 和 [Cut Cross-Entropy `25.9.3`（固定官方提交 `3de376c`）](https://github.com/apple/ml-cross-entropy/tree/3de376c106a1916bc5e1b619f9c77c87a461ee1c)。CCE 使用 Torch 2.8 配套的 Triton 3.4，不安装其 Transformers 扩展。[完整依赖](requirements-eval.txt)
-- **CCE wheel**：安装前将 `cut_cross_entropy-25.9.3-py3-none-any.whl` 放入服务器 `~/wheels/`，安装器直接读取本地文件，无需为 CCE 连接 GitHub。若设置了 `UV_FIND_LINKS`，则放入其指定目录。其余依赖沿用现有镜像与本地 wheel。
+- **CCE wheel**：安装前将 `cut_cross_entropy-25.9.3-py3-none-any.whl` 放入服务器 `~/wheels/` 或 `--wheel-dir` 指定的目录。若设置了 `UV_FIND_LINKS`，则放入其指定目录。其余依赖沿用现有镜像与本地 wheel。
 
-首次准备 CCE wheel 时，在可访问 GitHub 的机器上从固定提交构建，再将产物复制到服务器的 `~/wheels/`：
+首次准备 CCE wheel 时，在可访问 GitHub 的机器上从固定提交构建，再将产物复制到服务器所用的 wheel 目录。
 
 ```bash
 git clone https://github.com/apple/ml-cross-entropy.git /tmp/icae-cce
@@ -148,7 +148,7 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 
 `--swanlab-mode offline` 将记录保存到 `<output-dir>/swanlab/`，`--swanlab-mode disabled` 关闭 SwanLab。主进程在所有模式下都将标量写入 `<output-dir>/metrics.jsonl`。
 
-启用 SwanLab 需要仓库根目录的 `.venv/bin/python` 及已声明的 `swanlab`、`python-dotenv`。主进程通过独立的本地进程写曲线，训练 RNG 与 SDK 隔离。支持 `define_metric` 的仓库版 SDK 在 Linux/Python 3.11 依赖 protobuf 6，ICAE 环境保留 `protobuf==4.25.8`。[SwanLab 0.10.0 发布说明](https://github.com/SwanHubX/SwanLab/releases/tag/v0.10.0) · [SDK 依赖](https://pypi.org/pypi/swanlab/0.10.0/json)
+启用 SwanLab 需要仓库根目录的 `.venv/bin/python` 及已声明的 `swanlab`、`python-dotenv`。主进程通过独立的本地进程写曲线，训练 RNG 与 SDK 隔离。支持 `define_metric` 的仓库版 SDK 在 Linux/Python 3.12 依赖 protobuf 6，ICAE 环境保留 `protobuf==4.25.8`。[SwanLab 0.10.0 发布说明](https://github.com/SwanHubX/SwanLab/releases/tag/v0.10.0) · [SDK 依赖](https://pypi.org/pypi/swanlab/0.10.0/json)
 
 训练与验证共用一个 `job_type=train` 的 run，以输出目录名命名，自动附加 `scope:reproduction`、`method:icae-v2` 和当前阶段标签。配置记录基座、训练目标、LoRA、批量、并行与优化超参。`train` 分区记录 loss、学习率、梯度范数与 epoch，`dev/loss` 在实际验证的 step 写入。关闭梯度裁剪时省略梯度范数。在流式模式下，Trainer 的 epoch 表示当前步数占目标步数的比例。CUDA 的 `resources` 分区记录日志窗口内每次更新的平均耗时、各卡实际 Writer 正文 token 总吞吐和各卡已分配显存峰值的最大值。时间包含窗口内的验证与保存。横轴均为 optimizer step。
 
@@ -158,7 +158,7 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 - **损失计算**：仅对有效监督位置使用 CCE 融合词表投影与交叉熵，不保存完整 logits，训练与验证只返回 loss。采用 `cce_exact`，关闭梯度过滤并以 FP32 累加输入梯度；冻结 Reader 权重仍保留对记忆的反向传播。
 - **训练目标**：损失先对每篇的有效监督 token 求均值，再按文档等权汇总，梯度累积按窗口内的文档数归一化。融合算子、FlashAttention 2 的浮点归约以及不同批量下 LoRA dropout 的随机数顺序可能带来数值差异。
 - **基座共享**：每个训练进程加载一份冻结基座，Writer 与 Reader 使用独立模块并共享权重。LoRA 只挂在 Writer 上，Reader 的损失只使用基座原词表。Qwen3-4B 按 BF16 权重估算，每卡少驻留约 7.5 GiB。
-- 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。项目 v1/v2 的 verl 接入主要承担 DDP 初始化与优化器管理；ICAE 已具备这些能力，根环境的 `verl==0.8.0` 默认组合使用 Torch 2.6 / CUDA 12.4、FlashAttention 2.7.4，与 ICAE 的 Torch 2.8 / CUDA 12.8、FlashAttention 2.8.3 需要不同的二进制 wheel。ICAE 保持独立环境。
+- 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。ICAE 与主环境复用 PyTorch 和 FlashAttention 的预编译 wheel，分别管理 Accelerate 和 protobuf 版本。
 
 **预训练**
 

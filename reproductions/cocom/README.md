@@ -2,13 +2,13 @@
 
 创建时间：20261221 16:27:12 Asia/Shanghai
 
-最后修订时间：20261224 16:15:07 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 COCOM 用同一套 Qwen3 解码器和 LoRA 先压缩正文，再从连续记忆槽生成答案。可直接评估 janbakker 的 Qwen3 权重，也可用本地 JSONL 预训练并微调。[上游版本与因果顺序](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
 ## 环境与权重
 
-以下 Bash 命令从项目根目录执行。[公共安装器](../README.md#评估环境) 在 Linux x86-64 上使用 Python 3.11 和[固定依赖](requirements-eval.txt)，从 `~/wheels/` 复用 PyTorch 2.8.0+cu128 与 FlashAttention 2.8.3。模型使用 BF16，关闭全局 autocast。CUDA 使用 FlashAttention 2，CPU 使用 eager。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。模型使用 BF16，关闭全局 autocast。CUDA 使用 FlashAttention 2，CPU 使用 eager。
 
 ```bash
 bash reproductions/setup_eval_env.sh cocom

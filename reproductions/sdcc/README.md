@@ -2,7 +2,7 @@
 
 创建时间：20261125 21:08:04 Asia/Shanghai
 
-最后修订时间：20261222 19:58:05 Asia/Shanghai
+最后修订时间：20261225 11:16:29 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -10,7 +10,7 @@
 
 推理默认以 BF16 加载模型权重，关闭模型级自动混合精度（autocast）。编码器使用双向注意力，解码器使用因果注意力，两者均使用 FlashAttention 2。
 
-从服务器的项目根目录创建并激活独立评估环境。依赖版本见 [requirements-eval.txt](requirements-eval.txt)。
+从服务器的项目根目录创建并激活 Python 3.12 独立评估环境。依赖版本见 [requirements-eval.txt](requirements-eval.txt)。
 
 ```bash
 bash reproductions/setup_eval_env.sh sdcc

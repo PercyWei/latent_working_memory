@@ -2,13 +2,13 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261224 15:51:36 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
 ## 环境与权重
 
-从项目根目录运行。Linux x86-64 安装器在 `~/envs/ssa` 创建 Python 3.11 环境，按[固定依赖](requirements-eval.txt)在 `~/wheels/` 复用或下载 PyTorch 2.8.0+cu128 和 FlashAttention 2.8.3。训练走可微注意力路径，无需编译稀疏解码内核。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。训练走可微注意力路径，无需编译稀疏解码内核。
 
 ```bash
 bash reproductions/setup_eval_env.sh ssa

@@ -15,10 +15,11 @@ def test_required_cdic_sources_are_present() -> None:
         "ASSUMPTIONS.md",
         "configs/paper.yaml",
         "src/cdic_repro/config.py",
-        "src/cdic_repro/checkpoint.py",
+        "src/cdic_repro/experiments/checkpoint.py",
         "src/cdic_repro/credit.py",
         "src/cdic_repro/engine.py",
-        "src/cdic_repro/icae_adapter.py",
+        "src/cdic_repro/icae/adapter.py",
+        "src/cdic_repro/icae/checkpoint.py",
         "src/cdic_repro/memory_state.py",
         "src/cdic_repro/model_protocol.py",
         "src/cdic_repro/retrieval.py",
@@ -32,6 +33,8 @@ def test_required_cdic_sources_are_present() -> None:
 
 def test_cdic_python_sources_parse() -> None:
     for source in CDIC_ROOT.rglob("*.py"):
+        if ".venv" in source.relative_to(CDIC_ROOT).parts:
+            continue
         ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
 
 
@@ -40,6 +43,7 @@ def test_cdic_tree_contains_no_downloaded_artifacts() -> None:
     forbidden = [
         path.relative_to(CDIC_ROOT).as_posix()
         for path in CDIC_ROOT.rglob("*")
-        if path.is_file() and path.suffix in forbidden_suffixes
+        if ".venv" not in path.relative_to(CDIC_ROOT).parts
+        and path.is_file() and path.suffix in forbidden_suffixes
     ]
     assert not forbidden, f"Unexpected model/data artifacts: {forbidden}"

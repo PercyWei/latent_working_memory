@@ -2,7 +2,7 @@
 
 创建时间：20261108 17:03:39 Asia/Shanghai
 
-最后修订时间：20261128 15:17:55 Asia/Shanghai
+最后修订时间：20261225 11:16:29 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -10,14 +10,14 @@
 
 推理默认以 BF16 加载模型权重，关闭模型级自动混合精度（autocast）。注意力使用 FlashAttention 2。三个公开的 760M checkpoint（Momentum、Muon PreNorm 和 Muon PostNorm）的快速权重配置均为 `fp32_states=false`。
 
-从服务器项目根目录安装并激活 LaCT 独立评估环境。
+从服务器项目根目录安装并激活 LaCT 的 Python 3.12 独立评估环境。
 
 ```bash
 bash reproductions/setup_eval_env.sh lact
 source ~/envs/lact/bin/activate
 ```
 
-依赖版本见[环境配置记录](../20261109_environment_setup.md)，环境位置、uv 镜像和激活方式见[评估环境](../README.md#评估环境)。
+本环境仅用于 checkpoint 评估，使用[公共 CUDA 依赖](../requirements-cuda.txt)和 [FLA 0.4.1](requirements-eval.txt)。训练脚本还需要 [flame](source/flame/) 的训练依赖。环境位置、uv 镜像和激活方式见[评估环境](../README.md#评估环境)。
 
 ## 二、原论文复现
 

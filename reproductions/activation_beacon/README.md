@@ -2,13 +2,13 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261224 15:51:36 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
 ## 环境与权重
 
-在 Linux x86-64 GPU 服务器的项目根目录执行。安装器在 `~/envs/activation_beacon` 创建 Python 3.11 环境，从 `~/wheels/` 复用或下载 [PyTorch 2.8.0+cu128 与 FlashAttention 2.8.3 的预编译 wheel](requirements-eval.txt)。推理用 BF16 权重，关闭全局 autocast。CUDA 上使用 FlashAttention 2，离线 CPU 测试自动使用 eager attention。
+从项目根目录运行[公共安装器](../README.md#评估环境)，按[固定依赖](requirements-eval.txt)创建 Python 3.12 独立环境。推理使用 BF16 权重，关闭全局 autocast。CUDA 上使用 FlashAttention 2，离线 CPU 测试自动使用 eager attention。
 
 ```bash
 bash reproductions/setup_eval_env.sh activation_beacon

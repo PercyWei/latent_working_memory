@@ -2,7 +2,7 @@
 
 创建时间：20261108 17:05:19 Asia/Shanghai
 
-最后修订时间：20261128 15:17:55 Asia/Shanghai
+最后修订时间：20261225 11:16:29 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -10,14 +10,14 @@
 
 推理默认以 BF16 加载模型权重，关闭模型级自动混合精度（autocast）。全注意力使用 FlashAttention 2。
 
-从服务器项目根目录安装并激活独立评估环境，版本见[评估环境](../20261109_environment_setup.md)：
+从服务器项目根目录安装并激活 Python 3.12 独立评估环境，依赖见 [requirements-eval.txt](requirements-eval.txt)。
 
 ```bash
 bash reproductions/setup_eval_env.sh in_place_ttt
 source ~/envs/in_place_ttt/bin/activate
 ```
 
-环境位置、uv 镜像配置与激活方式见[评估环境](../README.md#评估环境)。
+本环境仅用于 checkpoint 评估。上游训练脚本依赖[独立的 VeOmni 环境](source/in_place_ttt/pyproject.toml)，本安装器不安装该训练包。环境位置、uv 镜像配置与激活方式见[评估环境](../README.md#评估环境)。
 
 ## 二、原论文复现
 

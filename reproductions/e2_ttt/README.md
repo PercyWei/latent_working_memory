@@ -2,7 +2,7 @@
 
 创建时间：20261108 17:02:06 Asia/Shanghai
 
-最后修订时间：20261128 15:17:55 Asia/Shanghai
+最后修订时间：20261225 11:16:02 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -10,7 +10,7 @@
 
 推理默认以 BF16 加载模型权重，关闭模型级自动混合精度（autocast）。窗口注意力使用 FlashAttention 2。TTT 状态更新和归一化沿用模型实现的计算精度。
 
-从服务器项目根目录安装并激活独立评估环境，版本见[评估环境](../20261109_environment_setup.md)：
+从服务器项目根目录安装并激活 Python 3.12 独立评估环境，依赖见 [requirements-eval.txt](requirements-eval.txt)。
 
 ```bash
 bash reproductions/setup_eval_env.sh e2_ttt

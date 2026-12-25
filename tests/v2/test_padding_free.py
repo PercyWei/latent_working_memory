@@ -13,7 +13,7 @@ from latent_working_memory.v2.pretrain.engine import initialize_device, precisio
 from latent_working_memory.v2.pretrain.objective import ReconstructionTask
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="native CUDA varlen attention")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashAttention 2 requires CUDA")
 @pytest.mark.parametrize("architecture", ["llama", "qwen3"])
 @pytest.mark.parametrize("compression", ["weighted", "spectral"])
 def test_padding_free_matches_dense_and_isolates_sequences(

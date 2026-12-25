@@ -6,13 +6,15 @@ from dataclasses import dataclass
 import torch
 from peft import LoraConfig, get_peft_model
 from torch import nn
-from torch.nn.attention.varlen import varlen_attn
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 from transformers import AttentionInterface, AutoConfig, AutoModelForCausalLM
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 from latent_working_memory.v2.compression import SlotCompression
+
+if torch.version.cuda is not None:
+    from flash_attn import flash_attn_varlen_func
 
 
 @dataclass(frozen=True)
@@ -34,7 +36,7 @@ class CodecConfig:
 
     def __post_init__(self):
         if self.padding_free and self.attention_implementation != "sdpa":
-            raise ValueError("padding_free uses PyTorch varlen attention with the sdpa dense path")
+            raise ValueError("padding_free uses FlashAttention 2 with the sdpa dense path")
         if self.feature_layer not in {"last", "mean"}:
             raise ValueError("feature_layer must be last or mean")
         if self.compression not in {"mean", "weighted", "spectral"}:
@@ -71,12 +73,14 @@ def varlen_attention_forward(
         return sdpa_attention_forward(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
         )
+    if not query.is_cuda:
+        raise ValueError("padding_free requires CUDA and FlashAttention 2")
     if dropout or getattr(module, "sliding_window", None) is not None:
         raise ValueError(
             "packed reconstruction requires zero attention dropout and full causal attention"
         )
     q, k, v = [x.squeeze(0).transpose(0, 1) for x in (query, key, value)]
-    output = varlen_attn(
+    output = flash_attn_varlen_func(
         q,
         k,
         v,
@@ -84,9 +88,8 @@ def varlen_attention_forward(
         cu_seq_lens,
         max_length,
         max_length,
-        scale=scaling,
-        window_size=(-1, 0),
-        enable_gqa=True,
+        softmax_scale=scaling,
+        causal=True,
     )
     return output.unsqueeze(0), None
 

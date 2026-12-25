@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261224 17:51:34 Asia/Shanghai
+最后修订时间：20261225 11:15:05 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -295,7 +295,7 @@ uv run --frozen -m benchmarks.musique.extend \
 
 ## 4. 分阶段训练与恢复
 
-在 Linux x86_64 的默认 CUDA 依赖组中，`uv sync --locked` 会安装 Liger Kernel 0.8.4。新训练可通过 `train.sh` 参数或配置文件分别启用两个算子。
+在 Linux x86_64 上，`uv sync --frozen` 会安装 Liger Kernel 0.8.4。新训练可通过 `train.sh` 参数或配置文件分别启用两个算子。
 
 | 算子 | 启动参数 | 配置项 |
 | --- | --- | --- |
