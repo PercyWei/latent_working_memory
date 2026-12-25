@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# 由主环境和复现环境的安装器加载。标准输出只返回 wheel 路径。
+# 由主环境和复现环境的安装器加载。prepare_wheel 的标准输出只返回 wheel 路径。
 prepare_wheel() (
   set -euo pipefail
   wheel_dir="$1"
+  if [[ "$wheel_dir" != /* ]]; then
+    wheel_dir="$PWD/$wheel_dir"
+  fi
   url="$2"
   name="${url##*/}"
   file="$wheel_dir/${name//%2B/+}"
@@ -17,3 +20,12 @@ prepare_wheel() (
   fi
   printf '%s\n' "$file"
 )
+
+link_project_wheel() {
+  local wheel="$1" target="$2/.wheels/${1##*/}"
+  mkdir -p -- "$2/.wheels"
+  if [[ ! -f "$target" || -L "$target" ]]; then
+    ln -sfn -- "$wheel" "$target"
+  fi
+  printf '已准备 wheel：%s\n' "$target"
+}

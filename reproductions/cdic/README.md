@@ -2,7 +2,7 @@
 
 创建时间：20260904 16:19:08 CST（UTC+08:00）
 
-最后修订时间：20261225 11:31:39 Asia/Shanghai
+最后修订时间：20261225 14:36:32 Asia/Shanghai
 
 本目录用于分阶段复现 Context-Driven Incremental Compression（C-DIC）。由于当前没有公开的官方实现，所有论文未明确的行为均记录在 `ASSUMPTIONS.md`。
 
@@ -89,13 +89,12 @@ uv run --project reproductions/cdic --no-sync \
 
 ## 运行环境
 
-C-DIC 使用独立的 Python 3.12 环境 `reproductions/cdic/.venv/`。macOS arm64 使用 PyTorch 2.8.0 运行 CPU 测试。Linux x86_64 使用 PyTorch 2.8.0+cu128、Triton 3.4.0 和 FlashAttention 2.8.3。模型沿用 `cdic_repro.icae` 的注意力实现。安装时从根目录 `.wheels/` 复用 PyTorch 和 FlashAttention 的预编译包，其他依赖读取 uv 用户镜像配置。
+C-DIC 使用独立的 `pyproject.toml` 和 `uv.lock`，Python 3.12 环境默认安装在 `~/envs/cdic`。macOS arm64 使用 PyTorch 2.8.0 运行 CPU 测试。Linux x86_64 使用 PyTorch 2.8.0+cu128、Triton 3.4.0 和 FlashAttention 2.8.3。模型沿用 `cdic_repro.icae` 的注意力实现。安装时从根目录 `.wheels/` 复用 PyTorch 和 FlashAttention 的预编译包，其他依赖读取 uv 用户镜像配置。
 
-在仓库根目录执行以下命令。准备脚本默认使用 `~/wheels/`，也可传入服务器的共享目录，如 `bash prepare_cuda_wheels.sh /dfs/data/wheels`。
+在仓库根目录运行[统一安装器](../README.md#评估环境)。`--env-root` 指定环境根目录，`--wheel-dir` 指定共享 wheel 目录。安装器将 `reproductions/cdic/.venv` 软链接到 `<环境根目录>/envs/cdic`，后续命令无需另设环境变量。若 `reproductions/cdic/.venv` 已是实体目录，请先将其移出仓库，再运行安装器。
 
 ```bash
-bash prepare_cuda_wheels.sh
-uv sync --project reproductions/cdic --frozen
+bash reproductions/setup_eval_env.sh cdic
 uv run --project reproductions/cdic --no-sync \
   pytest -q reproductions/cdic/tests
 ```

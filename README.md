@@ -1,6 +1,6 @@
 # 20260912_latent_working_memory
 
-最后修订时间：20261225 11:31:39 Asia/Shanghai
+最后修订时间：20261225 14:35:56 Asia/Shanghai
 
 本项目用于研究 streaming mutable latent working memory，并开展 matched-budget context compression 实验。论文复现与新方法分开管理，入口见 [reproductions](reproductions/README.md)。
 
@@ -174,9 +174,8 @@ C-DIC 的论文实现位于 `reproductions/cdic/`，复现实验统一记录在 
 [20260906 评估口径对齐](notes/reproduction_results/20260906_c_dic_evaluation_alignment_record.md) 已在相同 32 个 validation episodes 上比较初始化与训练后模型，并分列轮次范围、EOS 分母和 ROUGE recall/F1。全部轮次 PPL 从 16.9929 升至 23.0159，session 5 最后一轮从 22.5589 升至 28.2935；当前结果不支持论文效果已复现。
 
 ```bash
-bash prepare_cuda_wheels.sh
-uv sync --project reproductions/cdic --frozen
-uv run --project reproductions/cdic --frozen pytest -q reproductions/cdic/tests
+bash reproductions/setup_eval_env.sh cdic
+uv run --project reproductions/cdic --no-sync pytest -q reproductions/cdic/tests
 ```
 
 ### 独立实验入口

@@ -1,6 +1,6 @@
 # 论文复现
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261225 14:35:56 Asia/Shanghai
 
 本目录保存论文方法的独立复现。训练和评估入口、依赖环境、源码来源及结果分别在各方法目录维护。
 
@@ -30,7 +30,7 @@
 | [评估数据准备](20261108_ttt_data_preparation.md) | 三种 TTT 方法的数据规模、下载和构造命令 |
 | [TTT 历史安装记录](20261109_environment_setup.md) | 三种 TTT 方法当时的使用环境及验证结果 |
 | [复现状态](20261110_ttt_reproduction_status.md) | 正式评估进度、小样本验证结论、数值差异、资源测量及历史 B1 耗时外推 |
-| [setup_eval_env.sh](setup_eval_env.sh) | 安装除 C-DIC 外的 14 个方法各自的独立环境 |
+| [setup_eval_env.sh](setup_eval_env.sh) | 安装 15 个复现方法各自的独立环境 |
 | [evaluation_runtime.py](evaluation_runtime.py) | 三方法共用的进程清理、时间、严格 JSON、基础 Git 来源、worker 进度快照与统一展示 |
 | [reporting/](reporting/comparison.py) | 三方法共用的论文对比图表与 HTML 渲染 |
 
@@ -38,11 +38,11 @@
 
 ## 评估环境
 
-在 Linux x86-64 服务器上预先安装 Python 3.12 和 uv，从项目根目录运行安装器。[公共 CUDA 依赖](requirements-cuda.txt) 固定 PyTorch `2.8.0+cu128`、Triton `3.4.0` 和 FlashAttention `2.8.3`（CXX11 ABI 为 `TRUE`）。各方法的 `requirements-eval.txt` 引用这份清单和[看板依赖](requirements-dashboard.txt)，分别管理模型与评估库。[C-DIC](cdic/README.md) 使用独立 uv 项目。Benchmark 看板启动脚本使用项目根目录的 `.venv/bin/python`。
+在 Linux x86-64 服务器上预先安装 Python 3.12 和 uv，从项目根目录运行安装器。[公共 CUDA 依赖](requirements-cuda.txt) 固定 PyTorch `2.8.0+cu128`、Triton `3.4.0` 和 FlashAttention `2.8.3`（CXX11 ABI 为 `TRUE`）。[C-DIC](cdic/README.md#运行环境) 使用自己的 `pyproject.toml` 和 `uv.lock`，其余方法的 `requirements-eval.txt` 引用公共 CUDA 清单和[看板依赖](requirements-dashboard.txt)，分别管理模型与评估库。Benchmark 看板启动脚本使用项目根目录的 `.venv/bin/python`。
 
 安装器读取已存在的 `${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml` 或 `UV_CONFIG_FILE` 指定的配置。PyTorch 和 FlashAttention 的 wheel 优先从 `~/wheels/` 复用，缺失时按公共清单中的官方地址下载。`--wheel-dir` 可指定已有的共享目录。其余包使用 uv 配置的索引或镜像，并从该 wheel 目录查找本地包。若设置 `UV_FIND_LINKS`，其余包按该变量查找。[ICAE](icae/README.md#一环境准备) 另需预先放入 CCE wheel。
 
-方法参数为上表的入口目录名。默认环境为 `~/envs/<方法>`，ICAE 使用 `~/envs/icae-v2`。`--env-root` 可将环境放在 `<环境根目录>/envs/`。安装器复用现有的 Python 3.12 环境，并在安装后运行 `uv pip check`。已有环境使用其他 Python 版本时，选择新的环境根目录即可保留原环境。
+方法参数为上表的入口目录名。默认环境为 `~/envs/<方法>`，ICAE 使用 `~/envs/icae-v2`。`--env-root` 可将环境放在 `<环境根目录>/envs/`。C-DIC 的 `reproductions/cdic/.venv` 软链接指向同一环境根目录下的 `envs/cdic`，供 `uv run --project` 使用。安装器复用现有的 Python 3.12 环境，并在安装后运行 `uv pip check`。已有环境使用其他 Python 版本时，选择新的环境根目录即可保留原环境。
 
 ```bash
 # 默认路径
