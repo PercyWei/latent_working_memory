@@ -9,7 +9,7 @@ import pytest
 
 from benchmarks.qa_extension.ordering import ContextBudgetError, paragraph_text, supporting_lengths
 from latent_working_memory.v3_3_1 import (
-    STAGES, EncodingConfig, ExpansionConfig, ExperimentConfig, ModelConfig,
+    STAGES, EncodingConfig, ExperimentConfig, ModelConfig,
     OnlineStageCObjectiveConfig, StageAObjectiveConfig, TrainingConfig, TrainingDataConfig,
     TrainingLoopConfig,
 )
@@ -221,32 +221,6 @@ def test_pack_maps_only_positive_paragraph_overlap(body_length, hops, evidence, 
     assert sample["loo_scores"] == scores
 
 
-@pytest.mark.parametrize(
-    ("max_rounds", "expansions"),
-    [(4, [1, 2, 3]), (2, [2]), (1, [])],
-)
-def test_pack_explicit_actions_fall_back_to_largest_overlap(max_rounds, expansions):
-    cfg = ExperimentConfig(stage="stage_b_explicit", model=ModelConfig.for_stage(
-        "stage_b_explicit",
-        encoding=EncodingConfig(max_chunk_tokens=16, min_chunk_tokens=16),
-        expansion=replace(ExpansionConfig.for_stage("stage_b_explicit"), max_rounds=max_rounds),
-    ))
-    paragraphs = [{"title": "A", "text": "a" * 30}, {"title": "D", "text": "z" * 8}]
-    answer = "<answer>Nile</answer>"
-    row = qa_row(paragraphs, [0], actions=[
-        "Read this. <expand>1</expand>", "Read again. <expand>1</expand>", answer,
-    ])
-    if not expansions:
-        with pytest.raises(ValueError, match="packed E-CoT actions exceed max_rounds"):
-            pack_qa(row, ByteTokenizer(), cfg, 64, seed=1)
-        return
-    sample = pack_qa(row, ByteTokenizer(), cfg, 64, seed=1)
-    assert sample["evidence_hops"] == [(0, 1, 2)]
-    actions = [f"<expand>{i}</expand>" for i in expansions]
-    actions[0] = "Read this. " + actions[0]
-    assert sample["actions"] == [*actions, answer]
-
-
 def test_byte_tokenizer_preserves_character_boundaries():
     text = "abc你def🙂ghi"
     tokenizer = ByteTokenizer()
@@ -357,14 +331,22 @@ def test_cursor_rank_materialization_matches_global_cursor(pool, stage, monkeypa
         lm_path=pool("lm", [{"split": "train", "paragraphs": ["First item. Second item." * 4]}]),
     )
     if stage != "stage0":
-        data = replace(
-            data,
-            qa_path=pool("qa", [
+        if stage == "stage_a":
+            rows = [
                 qa_row([*evidence, *noise], [0, 1], id="multihop"),
                 qa_row([large, *noise], [0], id="deferred-support"),
                 qa_row([large], [], id="deferred-no-support"),
                 qa_row([*evidence, *noise], [1], id="single-hop"),
-            ]),
+            ]
+        else:
+            extras = [{"title": str(i), "text": "x" * 240} for i in range(72)]
+            rows = [
+                qa_row([*evidence, *extras], supports, id=i, native_paragraph_count=2)
+                for i, supports in enumerate(([0, 1], [1]))
+            ]
+        data = replace(
+            data,
+            qa_path=pool("qa", rows),
             instruct_path=pool("instruct", [{"split": "train", "question": "Say A.", "answer": "A"}]),
         )
     deferred_ids = set()

@@ -30,17 +30,11 @@ def validation_caps(config, completed_steps):
 
 
 def stage_b_schedule(config, step):
-    """B2 的样本配额与自选概率分别使用，max_self_prob 为零时仍可进入 B2。"""
-    if config.stage not in {"stage_b", "stage_b_explicit"}:
-        return False, None
+    """Stage B 在 B1 使用教师轨迹，进入 B2 后线性增加自主展开概率。"""
+    if config.stage != "stage_b":
+        return None
     training = config.training
     progress = (step + 1) / training.loop.total_steps
     objective = training.objective
     fraction = (progress - objective.b1_ratio) / (1 - objective.b1_ratio)
-    return progress > objective.b1_ratio, objective.max_self_prob * min(1.0, max(0.0, fraction))
-
-
-def gate_temperature(training, step):
-    objective = training.objective
-    progress = step / max(training.loop.total_steps - 1, 1)
-    return (1 - progress) * objective.gate_temperature + progress * objective.gate_temp_end
+    return objective.max_self_prob * min(1.0, max(0.0, fraction))

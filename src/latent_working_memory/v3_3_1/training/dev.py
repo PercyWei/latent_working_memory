@@ -8,7 +8,6 @@ import torch.distributed as dist
 
 from latent_working_memory.runtime import capture_rng, restore_rng
 
-from ..generation import ACTION_PATTERN
 from ..losses import coarse_effective_rank, inter_chunk_cosine_similarity
 from ..scoring import score_answer
 from .continuous_gain import gain_diagnostics
@@ -17,7 +16,7 @@ from .samples import (
     continuation_sample, instruct_ids, interleaved_lm_sample, lm_chunks, ntp_layout, pack_qa,
     reconstruction_sample,
 )
-from .schedule import stage_b_schedule, validation_caps
+from .schedule import validation_caps
 
 
 def _write_metrics(coarse, add):
@@ -47,71 +46,48 @@ def _route_metrics(model, memory, sample, first, ordered, add):
         expanded.update(remaining)
 
 
-def _qa_metrics(model, row, sample, add, is_no_expand):
-    stage, tok = model.config.stage, model.tokenizer
+def _qa_metrics(model, row, sample, add):
+    tok = model.tokenizer
     max_new_tokens = model.config.training.dev.max_new_tokens
-    explicit = stage == "stage_b_explicit"
     chunks = sample["chunks"]
     coarse = model.encode_chunks(chunks)
     _write_metrics(coarse, add)
-    memory = model.prefill_memory(chunks, sample["system_ids"], coarse=coarse, explicit=explicit)
+    memory = model.prefill_memory(chunks, sample["system_ids"], coarse=coarse)
     prefix = model._question(sample["question_ids"])
     references = [row["answer"], *row.get("answer_aliases", [])]
-    direct = model._generate(model._view(memory, set()), prefix, max_new_tokens, action=explicit)
-    if explicit:
-        action = ACTION_PATTERN.fullmatch(tok.decode(direct, skip_special_tokens=False))
-        coarse_text = action[2] if action else None
-    else:
-        coarse_text = tok.decode(direct, skip_special_tokens=True)
-    coarse_f1, coarse_em = score_answer(coarse_text, references) if coarse_text is not None else (0.0, 0)
+    direct = model._generate(model._view(memory, set()), prefix, max_new_tokens)
+    coarse_text = tok.decode(direct, skip_special_tokens=True)
+    coarse_f1, coarse_em = score_answer(coarse_text, references)
     add("read/zero_expand_coarse_acc", coarse_em)
+    evidence = set(sample["evidence"])
     if model.config.training.online_gain:
         add("read/zero_expand_f1", coarse_f1)
-
-    if stage in {"stage_b", "stage_c"}:
         # 教师探针与自主展开只共享尚未展开任何块的首轮决策。
         first = model._decision(memory, set(), prefix, None)
         _route_metrics(model, memory, sample, first, bool(row.get("hop_order")), add)
         result = model._read_from_decision(memory, first, max_new_tokens)
         prediction = tok.decode(result["token_ids"], skip_special_tokens=True)
-    elif explicit:
-        result = model._read_from_action(memory, prefix, direct, max_new_tokens)
-        prediction = result["answer"]
-    else:
-        expanded = set(sample["evidence"]) if stage == "stage_a" else set()
-        prediction = coarse_text
-        if expanded:
-            ids = model._generate(model._view(memory, expanded), prefix, max_new_tokens)
-            prediction = tok.decode(ids, skip_special_tokens=True)
-        result = {"ecr": model._ecr(memory, expanded)}
-    if "expansions" in result:
         rounds = len(result["expansions"])
-        r0 = rounds == 0 and prediction is not None
-        if model.config.training.online_gain:
-            expanded = {j for step in result["expansions"] for j in step}
-            evidence = set(sample["evidence"])
-            add("route/evidence_recall", len(evidence & expanded) / len(evidence))
-            add("route/all_evidence_recall", evidence <= expanded)
-            add(f"halt/r0_rate_{sample['qa_length']}", r0)
-            add("halt/r0_rate", r0)
-            add("halt/avg_rounds", rounds)
-        else:
-            if "qa_length" in sample:
-                group = "no_expand" if is_no_expand else "need_expand"
-                add(f"halt/{group}_r0_rate_{sample['qa_length']}", r0)
-            if is_no_expand:
-                add("halt/no_expand_r0_rate", r0)
-            else:
-                add("halt/need_expand_r0_rate", r0)
-                add("halt/avg_rounds", rounds)
-    add("read/ecr", result["ecr"])
-    f1, em = score_answer(prediction, references) if prediction is not None else (0.0, 0)
+        expanded = {j for step in result["expansions"] for j in step}
+        add("route/evidence_recall", len(evidence & expanded) / len(evidence))
+        add("route/all_evidence_recall", evidence <= expanded)
+        add(f"halt/r0_rate_{sample['qa_length']}", rounds == 0)
+        add("halt/r0_rate", rounds == 0)
+        add("halt/avg_rounds", rounds)
+        add("read/ecr", result["ecr"])
+    else:
+        prediction = coarse_text
+        if evidence:
+            ids = model._generate(model._view(memory, evidence), prefix, max_new_tokens)
+            prediction = tok.decode(ids, skip_special_tokens=True)
+        add("read/ecr", model._ecr(memory, evidence))
+    f1, em = score_answer(prediction, references)
     add("dev/em", em)
     add("dev/f1", f1)
     return memory
 
 
-def _validate_qa(model, row, sample, qa_type, is_no_expand, b2, add, trajectories):
+def _validate_qa(model, row, sample, qa_type, add, trajectories):
     cfg = model.config
 
     def add_qa(key, value, weight=1):
@@ -126,7 +102,7 @@ def _validate_qa(model, row, sample, qa_type, is_no_expand, b2, add, trajectorie
         for group in (qa_type, sample["qa_length"]):
             add(f"qa_group/{group}/{metric}", value, weight)
 
-    memory = _qa_metrics(model, row, sample, add_qa, is_no_expand=is_no_expand)
+    memory = _qa_metrics(model, row, sample, add_qa)
     if cfg.training.online_gain:
         # 验证用模型自身的硬路由走完整轨迹，按发生决策的轮次汇总。
         sample["self_expand"] = True
@@ -149,12 +125,8 @@ def _validate_qa(model, row, sample, qa_type, is_no_expand, b2, add, trajectorie
                     add_qa("halt/premature_stop_rate", gain > 0)
                 else:
                     add_qa("halt/unprofitable_expand_rate", gain <= 0)
-        return
-    if is_no_expand and ("qa_length" in sample or b2 or cfg.stage == "stage_c"):
-        sample["evidence"] = []
-        if "actions" in sample:
-            sample["actions"] = sample["actions"][-1:]
-    add("dev/loss", model(sample, memory=memory))
+    else:
+        add("dev/loss", model(sample, memory=memory))
 
 
 def _validate_instruct(model, row, add):
@@ -240,7 +212,6 @@ def validate(model, completed_steps, pools=None):
     state = capture_rng(model.device)
     training = model.training
     qa_cap, lm_cap = validation_caps(cfg, completed_steps)
-    b2, _ = stage_b_schedule(cfg, completed_steps - 1)
 
     def add(key, value, weight=1):
         totals[key][0] += float(value) * weight
@@ -255,9 +226,7 @@ def validate(model, completed_steps, pools=None):
                 if name in ("qa", "qa_singlehop"):
                     qa_type = "singlehop" if name == "qa_singlehop" else "multihop"
                     sample = pack_qa(row, tok, cfg, qa_cap, i, cfg.seed)
-                    _validate_qa(
-                        model, row, sample, qa_type, i in pool.no_expand_indices, b2, add, trajectories,
-                    )
+                    _validate_qa(model, row, sample, qa_type, add, trajectories)
                 elif name == "instruct":
                     _validate_instruct(model, row, add)
                 else:

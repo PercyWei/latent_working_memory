@@ -30,11 +30,6 @@ def chunked_cross_entropy(hidden, labels, lm_head, reduction="mean", chunk_size=
     return total / count if reduction == "mean" else total
 
 
-def token_cross_entropy(logits, labels):
-    """对齐后的监督 token 取均值，忽略标签为 -100 的位置。"""
-    return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1))
-
-
 def answer_nll(logits, labels):
     """答案序列的负对数似然，按目标 token 求和。"""
     return F.cross_entropy(
@@ -81,14 +76,6 @@ def routing_loss(scores, remaining, loss_type="kl", loo_scores=None, temperature
     raise ValueError(f"unknown router loss: {loss_type}")
 
 
-def halting_loss(halt_logits, halt_targets, pos_weight=1.0):
-    logits = halt_logits.float()
-    targets = torch.as_tensor(halt_targets, dtype=logits.dtype, device=logits.device)
-    return F.binary_cross_entropy_with_logits(
-        logits, targets, pos_weight=logits.new_tensor(pos_weight)
-    )
-
-
 def collaborative_qa_loss(answer, route, halt, objective):
     return answer + objective.route_weight * route + objective.halt_weight * halt
 
@@ -111,18 +98,3 @@ def inter_chunk_cosine_similarity(coarse):
         raise ValueError("inter-chunk cosine requires at least two chunks")
     vectors = F.normalize(coarse.float().mean(dim=1), dim=-1)
     return (vectors.sum(0).square().sum() - vectors.square().sum()) / (n * (n - 1))
-
-
-@torch.no_grad()
-def coarse_diagnostics(coarse):
-    """单个文档内逐块去除 token 均值。秩和 RMS 按块平均，余弦按块对平均。"""
-    x = coarse.float()
-    mean = x.mean(dim=1, keepdim=True)
-    residual = x - mean
-    return {
-        "effective_rank": coarse_effective_rank(x).item(),
-        "centered_effective_rank": coarse_effective_rank(residual).item(),
-        "mean_rms": mean.square().mean(dim=(1, 2)).sqrt().mean().item(),
-        "residual_rms": residual.square().mean(dim=(1, 2)).sqrt().mean().item(),
-        "inter_chunk_cos": inter_chunk_cosine_similarity(x).item() if len(x) > 1 else None,
-    }

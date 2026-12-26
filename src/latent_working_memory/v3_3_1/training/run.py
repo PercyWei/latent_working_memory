@@ -195,7 +195,7 @@ def main(argv=None):
     with run_lock(run_dir, exclusive=True):
         if args.resume:
             config = load_config(plan / "config.json")
-        end_step = execution_end_step(config, args.stop_at_step, args.writer_grad_every)
+        end_step = execution_end_step(config, args.stop_at_step)
         if not args.resume:
             if run_dir.exists() and any(run_dir.iterdir()):
                 raise FileExistsError(f"run directory already contains data: {run_dir}")
@@ -218,8 +218,6 @@ def main(argv=None):
             command.extend(["--resume", "--checkpoint", str(checkpoint)])
         if args.stop_at_step is not None:
             command.extend(["--stop-at-step", str(args.stop_at_step)])
-        if args.writer_grad_every is not None:
-            command.extend(["--writer-grad-every", str(args.writer_grad_every)])
         status = {
             "action": "resume" if args.resume else "train",
             "command": command,

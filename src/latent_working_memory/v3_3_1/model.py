@@ -55,7 +55,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
     def __init__(self, config: ExperimentConfig, backbone=None, tokenizer=None, device=None):
         encoding = config.model.encoding
         expansion = config.model.expansion
-        has_latent_controller = expansion is not None and expansion.router_type is not None
+        has_latent_controller = expansion is not None
         dtype = getattr(torch, config.compute.dtype)
         if device is None:
             device = (
@@ -83,7 +83,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         if (base.rope_scaling or {}).get("rope_type", "default") != "default":
             raise ValueError("compact prefill requires fixed default RoPE")
         if base.attention_dropout:
-            raise ValueError("chunk replay requires zero backbone attention dropout")
+            raise ValueError("compact prefill requires zero backbone attention dropout")
         if has_latent_controller and expansion.router_type == "inner_attention":
             router_layers = (
                 expansion.router_layers
@@ -127,8 +127,6 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             self.m9 = HaltingGateHead(d, expansion.latent_readout)
         else:
             self.m6 = self.m7 = self.m8 = self.m9 = None
-        if config.stage == "stage_c" and config.training.objective.use_soft_gate:
-            self.gate_temperature = config.training.objective.gate_temperature
         self.place_on_device(device)
         self.configure_stage()
 
@@ -165,16 +163,11 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             "stage0": {2, 3, 4} if stage0_phase == 1 else {1, 2, 3, 4},
             "stage_a": {4, 5},
             "stage_b": {5, 6, 7, 8, 9},
-            "stage_b_explicit": {5},
             "stage_c": set(range(1, 10)),
         }
         active = stages[stage]
-        if stage == "stage_c":
-            control = training.objective.attribution_control
-            if control == "c1_frozen_comp":
-                active -= {1, 2, 3}
-            elif control == "c3_single_step_q":
-                active = {1, 2, 3}
+        if stage == "stage_c" and training.objective.attribution_control == "c1_frozen_comp":
+            active -= {1, 2, 3}
         self._adapter_grad = {
             "encoder": 1 in active,
             **({"decoder": 5 in active} if self._has_decoder_lora else {}),
@@ -241,8 +234,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             return 0
         return budget.take(total_tokens, units, reserve_half)
 
-    def encode_chunks(self, chunks, chunk_indices=None, pooled=None, budget=None):
-        """可选的 pooled 列表按编码批次收集投影前的表示，供写入诊断复用。"""
+    def encode_chunks(self, chunks, chunk_indices=None, budget=None):
         encoding, compute = self.config.model.encoding, self.config.compute
         if not chunks or any(len(c.token_ids) > encoding.max_chunk_tokens for c in chunks):
             raise ValueError("expected nonempty memory with chunks within max_chunk_tokens")
@@ -277,8 +269,6 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                     step_context=partial(self._adapter_scope, "encoder"),
                 )
                 features = encoded if gist is not None else torch.stack([self.m2(h) for h in encoded])
-                if pooled is not None:
-                    pooled.append(features.detach())
                 return self.m3(features)
             selected = [chunks[j] for j in indices]
             result = []
@@ -300,8 +290,6 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                 features = torch.stack(
                     [self.m2(h[: len(x)]) for x, h in zip(inputs, hidden, strict=True)]
                 )
-                if pooled is not None:
-                    pooled.append(features.detach())
                 result.append(self.m3(features))
             return torch.cat(result)
 
@@ -317,7 +305,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             return list(self.encode_chunks(list(chain.from_iterable(chunk_groups))).split(sizes))
         return [self.encode_chunks(group) for group in chunk_groups]
 
-    def prefill_memory(self, chunks, system_ids=(), coarse=None, explicit=False, skip_chunks=()):
+    def prefill_memory(self, chunks, system_ids=(), coarse=None, skip_chunks=()):
         if self.config.stage == "stage0":
             raise ValueError(BLOCK_PREFILL_STAGE_ERROR)
         if not chunks:
@@ -328,7 +316,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         similarity = isinstance(self.m8, SimilarityRouter)
         budget = self._activation_budget()
         unexpanded = None
-        if skip and coarse is None and not explicit and not similarity:
+        if skip and coarse is None and not similarity:
             unexpanded = [j for j in range(len(chunks)) if j not in skip]
             if not unexpanded and any(
                 len(c.token_ids) > self.config.model.encoding.max_chunk_tokens for c in chunks
@@ -347,18 +335,6 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                 raise ValueError("coarse tensor must have shape [N,m,d] for the supplied chunks")
             slots = coarse
         self._activate("decoder")
-        labels = [()] * len(chunks)
-        if explicit:
-            if self.tokenizer is None:
-                raise ValueError("explicit actions require a tokenizer")
-            labels = [
-                self.tokenizer.encode(f"[{j + 1}]", add_special_tokens=False)
-                for j in range(len(chunks))
-            ]
-            slots = [
-                torch.cat((label, c)) if len(label) else c
-                for c, label in zip(slots, self._embed_blocks(labels), strict=True)
-            ]
         units = [self.m4.coarse(c) for c in slots]
         use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
         if not use_ckpt:
@@ -391,8 +367,6 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             ),
             coarse_kv,
             coarse if similarity else None,
-            tuple(map(len, labels)),
-            explicit,
             activation_budget=budget,
         )
 
@@ -531,30 +505,23 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         with torch.no_grad() if detach_fine and torch.is_grad_enabled() else nullcontext():
             self._prefill_fine_batch([(memory, missing)], mode, memory.activation_budget)
 
-    def _view(self, memory, expanded, gates=None, mode=None, *, detach_fine=False):
+    def _view(self, memory, expanded, mode=None, *, detach_fine=False):
         """图内 KV 仅在当前样本复用；推理按访问顺序保留展开块。"""
         mode = mode or self._answer_prefill_mode()
         self._prefill_expanded(memory, sorted(expanded), mode=mode, detach_fine=detach_fine)
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
         columns, remaining = [], []
-        biases = []
-        if gates:
-            zero = next(iter(gates.values())).new_zeros(())
-            biases.append(zero.expand(offset))
         for j, kv in enumerate(memory.coarse_kv):
             if j in expanded:
                 kv = memory.expanded_kv[j]
                 memory.expanded_kv.move_to_end(j)
             else:
                 remaining.append(j)
-                first = offset + self.m4.content_offset + memory.id_lengths[j]
+                first = offset + self.m4.content_offset
                 columns.extend(range(first, first + self.config.model.encoding.num_coarse_tokens))
-            length = kv[0][0].size(2)
-            if gates:
-                biases.append(gates.get(j, zero).expand(length))
             units.append(kv)
-            offset += length
+            offset += kv[0][0].size(2)
         cap = self.config.compute.max_cached_expanded
         if mode == "s_chain":
             for j in memory.expanded_chain[cap:]:
@@ -563,7 +530,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         else:
             while len(memory.expanded_kv) > cap:
                 memory.expanded_kv.popitem(last=False)
-        return MemoryView(units, remaining, columns, torch.cat(biases) if gates else None)
+        return MemoryView(units, remaining, columns)
 
     def _question(self, ids):
         if not len(ids):
@@ -579,26 +546,21 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                 prefix = prefix[:-len(latent)]
         return torch.cat((prefix, latent))
 
-    def _decision(
-        self, memory, expanded, prefix, previous, use_latent=True, halt_only=False, mode=None, *, detach_fine=False,
-    ):
+    def _decision(self, memory, expanded, prefix, previous, mode=None):
         if not self._has_latent_controller:
             raise RuntimeError("_decision requires a latent controller")
-        if use_latent:
-            prefix = self._latent_prefix(prefix, previous)
-        z, scores, _ = self._decision_states(
-            memory, expanded, prefix, len(prefix), use_latent, halt_only, mode=mode, detach_fine=detach_fine,
-        )
+        prefix = self._latent_prefix(prefix, previous)
+        z, scores, _ = self._decision_states(memory, expanded, prefix, len(prefix), halt_only=False, mode=mode)
         return prefix, z, scores, self.m9(z)[0]
 
-    def _decision_states(self, memory, expanded, suffix, end, use_latent, halt_only, mode=None, *, detach_fine=False):
+    def _decision_states(self, memory, expanded, suffix, end, halt_only, mode=None, *, detach_fine=False):
         """end 是决策前缀长度。在线训练后接答案时，路由行和跨轮状态仍在此前缀内。"""
         expansion = self.config.model.expansion
         k = expansion.num_latent_tokens
         view = self._view(memory, expanded, mode=mode or self._loop_prefill_mode(), detach_fine=detach_fine)
         if not torch.is_grad_enabled() and view.rotated_kv is None:
             view.rotated_kv = prepare_context_kv(self.decoder, view.units)
-        rows = k if use_latent and expansion.latent_readout != "last_token" else 1
+        rows = k if expansion.latent_readout != "last_token" else 1
         hidden, slices = suffix_forward(
             self.decoder,
             view.units,
@@ -612,7 +574,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             step_context=partial(self._adapter_scope, "decoder"),
             checkpoint_keep_layers=self._checkpoint_keep_layers(len(suffix), memory.activation_budget, view.units),
         )
-        z = hidden[:, end - (k if use_latent else 1):end]
+        z = hidden[:, end - k:end]
         if halt_only:
             return z, None, hidden
         if isinstance(self.m8, InnerAttentionRouter):
@@ -626,7 +588,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
     def _ecr(self, memory, expanded):
         overhead = sum(u[0][0].size(2) for u in memory.system_kv) + int(self.m4.wrap_memory)
         fine_extra = 2 * int(self.m4.wrap_fine)
-        # 从实际 KV 宽度计数，已自然包含保留的粗块边界与编号。
+        # 从实际 KV 宽度计数，已包含保留的粗块边界。
         mixed = sum(
             len(memory.token_ids[j]) + fine_extra if j in expanded else kv[0][0].size(2)
             for j, kv in enumerate(memory.coarse_kv)
@@ -649,7 +611,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         permitted = [j for j in candidates if self._permitted(memory, expanded, j)]
         if not permitted:
             return ()
-        if getattr(self.config.training.objective, "router_teacher_order", "evidence") == "oracle_greedy":
+        if self.config.training.objective.router_teacher_order == "oracle_greedy":
             if scores is None:
                 raise ValueError("oracle_greedy requires router scores")
             score_values = scores.detach().float()
@@ -697,12 +659,12 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
 
     def _predict(self, view, prefix, targets, budget=None):
         if not len(targets):
-            raise ValueError("a supervised answer/action must contain at least one token")
+            raise ValueError("a supervised answer must contain at least one token")
         suffix = torch.cat((prefix, self._embed(targets[:-1])))
         if not torch.is_grad_enabled() and view.rotated_kv is None:
             view.rotated_kv = prepare_context_kv(self.decoder, view.units)
         h, _ = suffix_forward(
-            self.decoder, view.units, suffix[None], context_bias=view.bias,
+            self.decoder, view.units, suffix[None],
             rotated_kv=view.rotated_kv if not torch.is_grad_enabled() else None,
             use_checkpoint=self.config.compute.checkpoint_decoder and torch.is_grad_enabled(),
             step_context=partial(self._adapter_scope, "decoder"),
@@ -710,8 +672,8 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         )
         return self.lm_head(h[0, -len(targets) :])
 
-    def _answer_predictions(self, memory, expanded, prefix, targets, gates=None, mode=None, *, detach_fine=False):
-        view = self._view(memory, expanded, gates, mode=mode, detach_fine=detach_fine)
+    def _answer_predictions(self, memory, expanded, prefix, targets, mode=None, *, detach_fine=False):
+        view = self._view(memory, expanded, mode=mode, detach_fine=detach_fine)
         logits = self._predict(view, prefix, targets, memory.activation_budget)
         return logits, self._ids(targets)
 
@@ -821,21 +783,19 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             )
         return h, target
 
-    def _training_memory(self, sample, coarse, memory, explicit=False, skip_chunks=()):
+    def _training_memory(self, sample, coarse, memory, skip_chunks=()):
         """复用预填结果时仅复制展开缓存，避免不同监督轨迹互相改写 LRU 顺序。"""
         if memory is not None:
             return replace(memory, expanded_kv=memory.expanded_kv.copy())
         return self.prefill_memory(
             sample["chunks"], sample.get("system_ids", ()), coarse,
-            explicit=explicit, skip_chunks=skip_chunks,
+            skip_chunks=skip_chunks,
         )
 
-    # 直接绑定阶段目标，训练引擎和梯度诊断沿用同一组前向入口。
     forward_stage0 = objectives.stage0_loss
     forward_stage_a = objectives.stage_a_loss
     forward_stage_b = objectives.stage_b_loss
     forward_stage_c = objectives.stage_c_loss
-    forward_stage_b_explicit = objectives.stage_b_explicit_loss
 
     def forward(self, sample, metrics=None, *, coarse=None, memory=None):
         stage = self.config.stage
@@ -846,7 +806,7 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         elif stage == "stage0":
             loss = self.forward_stage0(sample, coarse=coarse)
         else:
-            loss = getattr(self, f"forward_{stage}")(sample, coarse=coarse, memory=memory)
+            loss = self.forward_stage_a(sample, coarse=coarse, memory=memory)
         if metrics is not None and not metrics:
             metrics["ans_loss"] = loss.detach()
         return loss

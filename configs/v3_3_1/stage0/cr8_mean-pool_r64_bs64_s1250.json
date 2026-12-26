@@ -33,7 +33,9 @@
         "up_proj",
         "down_proj"
       ]
-    }
+    },
+    "fine_prefill_loop": null,
+    "fine_prefill_answer": null
   },
   "compute": {
     "dtype": "bfloat16",

@@ -14,7 +14,9 @@ from .samples import (
     interleaved_lm_sample, lm_chunks,
     ntp_layout, pack_qa, pack_reconstruction, qa_length_orders,
 )
-from .schedule import stage_b_schedule
+
+# Stage A 全部主 QA 共用这一条洗牌序列，键名随游标保存到 checkpoint。
+_STAGE_A_QA = "need_expand"
 
 
 def sampling_groups(config, pools, rng):
@@ -25,26 +27,10 @@ def sampling_groups(config, pools, rng):
             for source, indices in pool.groups.items():
                 for length in QA_LENGTHS:
                     groups[f"{source}/{length}"] = indices.copy()
-        elif pool.views:
-            # 正则只从短上下文取样，独立洗牌，不推进主 QA 的配额和游标。
-            short = [i for i in pool.groups["no_expand"] if pool.views[i][1] <= 8192]
-            if short:
-                groups["no_expand"] = short
-            for group, indices in pool.groups.items():
-                for i in indices:
-                    length = pool.views[i][0]
-                    groups.setdefault(f"{length}/{group}", []).append(i)
-                for length in QA_LENGTHS:
-                    if config.training.objective.qa_ratio and f"{length}/{group}" not in groups:
-                        raise ValueError(f"empty QA stratum: {length}/{group} in {pool.path}")
-        elif name == "qa":
-            groups.update({k: v.copy() for k, v in pool.groups.items() if v})
         else:
-            groups[name] = list(range(len(pool.offsets)))
-        if (
-            config.stage != "stage0" and not config.training.online_gain
-            and name == "instruct" and pool.contextual
-        ):
+            key = _STAGE_A_QA if name == "qa" else name
+            groups[key] = list(range(len(pool.offsets)))
+        if config.stage == "stage_a" and name == "instruct" and pool.contextual:
             groups["instruct_ctx"] = pool.contextual.copy()
     if config.training.continuous_gain:
         for source in QA_SOURCES:
@@ -66,15 +52,11 @@ def _validate_groups(config, pools, groups):
             raise ValueError("QA training requires at least 90% multihop dispersion")
         if objective.qa_ratio and "qa" not in pools:
             raise ValueError("QA sampling requires qa_path")
-        if config.training.online_gain and objective.zero_expand_ratio and "lm" not in groups:
-            raise ValueError("online_gain requires lm_path for zero-expand continuation")
-        if (
-            objective.zero_expand_ratio
-            and "lm" not in groups
-            and "no_expand" not in groups
-            and "instruct_ctx" not in groups
-        ):
-            raise ValueError("zero-expand sampling requires LM data, contextual instruct, or no_expand QA")
+        if objective.zero_expand_ratio and "lm" not in groups:
+            if config.training.online_gain:
+                raise ValueError("online_gain requires lm_path for zero-expand continuation")
+            if "instruct_ctx" not in groups:
+                raise ValueError("zero-expand sampling requires LM data or contextual instruct")
         if objective.instruct_ratio and "instruct" not in groups:
             raise ValueError("general instruct sampling requires instruct_path")
 
@@ -130,102 +112,13 @@ def sample_online_qa(cursor, materialize):
                 break
         else:
             raise ValueError(f"no question fits {length} in {pool.path}")
-    row["qa_view"] = (length, None, orders[length])
+    row["qa_view"] = (length, orders[length])
     sample = pack_qa(row, cursor.tokenizer, cfg, data.max_context_tokens)
     if cfg.training.continuous_gain:
         sample["qa_type"] = "singlehop" if source in SINGLEHOP_SOURCES else "multihop"
     if cfg.stage == "stage_c":
         sample["self_expand"] = self_expand
     return sample
-
-
-def _sample_qa_view(cursor, zero, materialize):
-    data = cursor.config.training.data
-    if zero:
-        key = group = "no_expand"
-    else:
-        counts = cursor.qa_counts()
-        totals = {
-            name: counts[f"{name}/need_expand"] + counts[f"{name}/no_expand"]
-            for name in QA_LENGTHS
-        }
-        # 先补累计长度配额，再将该档的累计停机数取到最近整数。
-        n = sum(totals.values()) + 1
-        length = max(QA_LENGTHS, key=lambda k: n * data.qa_length_ratios[k] - totals[k])
-        quota = math.floor((totals[length] + 1) * data.qa_no_expand_ratio + 0.5)
-        group = "no_expand" if counts[f"{length}/no_expand"] < quota else "need_expand"
-        key = f"{length}/{group}"
-    index = cursor._take_index(key)
-    self_expand = (
-        cursor.config.stage == "stage_c" and group == "need_expand"
-        and cursor.rng.random() < cursor.config.training.objective.self_expand_prob
-    )
-    if not materialize:
-        return None
-    row = cursor.train_pools["qa"][index]
-    sample = pack_qa(row, cursor.tokenizer, cursor.config, 8192 if zero else data.max_context_tokens)
-    if zero:
-        sample.update(kind="zero_expand_reg", evidence=[])
-    elif group == "no_expand":
-        sample["evidence"] = []
-    elif cursor.config.stage == "stage_c":
-        sample["self_expand"] = self_expand
-    return sample
-
-
-def sample_coverage(cursor, kind, cap, materialize):
-    """离线分组和 Stage A 共用的采样路径，零展开可取续写、上下文指令或 QA。"""
-    cfg, tok, rng = cursor.config, cursor.tokenizer, cursor.rng
-    stage = cfg.stage
-    zero = kind == "zero_expand_reg"
-    if zero:
-        cap = min(cap, 8192)
-        has_instruct_ctx = "instruct_ctx" in cursor.order
-        has_no_expand = "no_expand" in cursor.order
-        has_zero_qa = has_instruct_ctx or has_no_expand
-        if "lm" in cursor.order and (not has_zero_qa or rng.random() < 0.5):
-            row = cursor._take("lm", materialize)
-            if materialize:
-                sample = continuation_sample(lm_chunks(row, tok, cfg, cap), tok)
-                if stage == "stage_c":
-                    sample["is_continuation"] = True
-                return sample
-            return None
-        if has_instruct_ctx and (not has_no_expand or rng.random() < 0.5):
-            row = cursor._take("instruct_ctx", materialize)
-            if materialize:
-                return compressed_instruct_sample(row, tok, cfg, cap)
-            return None
-    if cfg.training.data.qa_length_ratios is not None:
-        return _sample_qa_view(cursor, zero, materialize)
-    return _sample_qa(cursor, kind, cap, materialize)
-
-
-def _coverage_group(cursor, kind, b2):
-    """单长度 QA 分组。Stage B 后半程按自然占比限制零展开样本的上采样倍率。"""
-    stage = cursor.config.stage
-    objective = cursor.config.training.objective
-    rng = cursor.rng
-    if kind == "zero_expand_reg":
-        group = "no_expand"
-    elif "no_expand" not in cursor.order:
-        group = "need_expand"
-    elif stage in {"stage_b", "stage_b_explicit"}:
-        group = "need_expand"
-        if b2:
-            count = len(cursor.order["no_expand"])
-            natural = count / (count + len(cursor.order.get("need_expand", ())))
-            effective_ratio = min(
-                objective.no_expand_ratio_b2, objective.no_expand_max_upsample * natural,
-            )
-            if rng.random() < effective_ratio:
-                group = "no_expand"
-    else:
-        groups = ("no_expand", "need_expand")
-        group = rng.choices(groups, [len(cursor.order.get(k, ())) for k in groups])[0]
-    if group not in cursor.order:
-        raise ValueError(f"{stage} {kind} sampling requires a {group} QA sample")
-    return group
 
 
 def dat_extra_limit(n, gold_count):
@@ -268,19 +161,23 @@ def dat_bm25_extras(chunks, other, question, tokenizer, k, rng):
     return hits + rng.sample(remaining, k - len(hits))
 
 
-def _sample_qa(cursor, kind, cap, materialize):
+def sample_stage_a(cursor, kind, cap, materialize):
+    """Stage A 按长度课程采样 QA，零展开正则取续写或带上下文的指令。"""
     cfg, tok, rng = cursor.config, cursor.tokenizer, cursor.rng
-    stage = cfg.stage
-    objective = cfg.training.objective
-    zero = kind == "zero_expand_reg"
-    b2, _ = stage_b_schedule(cfg, cursor.step)
-    group = _coverage_group(cursor, kind, b2)
-    # 当前轮剩余部分和一次完整重排覆盖组内每个样本，允许超窗证据递延到下一档课程。
-    size = len(cursor.order[group])
-    defer = stage == "stage_a" and cap < cfg.training.data.length_curriculum[-1]
+    if kind == "zero_expand_reg":
+        cap = min(cap, 8192)
+        if "lm" in cursor.order and ("instruct_ctx" not in cursor.order or rng.random() < 0.5):
+            row = cursor._take("lm", materialize)
+            return continuation_sample(lm_chunks(row, tok, cfg, cap), tok) if materialize else None
+        row = cursor._take("instruct_ctx", materialize)
+        return compressed_instruct_sample(row, tok, cfg, cap) if materialize else None
+
+    # 当前轮剩余部分和一次完整重排覆盖每个样本，允许超窗证据递延到下一档课程。
+    size = len(cursor.order[_STAGE_A_QA])
+    defer = cap < cfg.training.data.length_curriculum[-1]
     pool = cursor.train_pools["qa"]
-    for _ in range(2 * size - cursor.offsets[group]):
-        index = cursor._take_index(group)
+    for _ in range(2 * size - cursor.offsets[_STAGE_A_QA]):
+        index = cursor._take_index(_STAGE_A_QA)
         sample_seed = rng.getrandbits(63)
         # 短窗口课程需要所有卡判定同一题是否递延，其余情况只读本卡样本。
         if not materialize and not defer:
@@ -299,19 +196,10 @@ def _sample_qa(cursor, kind, cap, materialize):
             if not defer:
                 raise
     else:
-        raise ValueError(f"no eligible {group} QA sample fits the {cap}-token curriculum")
+        raise ValueError(f"no eligible QA sample fits the {cap}-token curriculum")
     cursor.multihop_index += pool.multihop[index]
     if not materialize:
         return None
-    sample["kind"] = kind
-    if zero or (group == "no_expand" and (b2 or stage == "stage_c")):
-        sample["evidence"] = []
-        if "actions" in sample:
-            sample["actions"] = sample["actions"][-1:]
-    elif stage == "stage_c":
-        # 每次抽样只决定一次整条硬轨迹的策略，不消耗分片游标的随机流。
-        sample["self_expand"] = random.Random(sample_seed + 1).random() < objective.self_expand_prob
-    elif stage == "stage_a":
-        extra = _stage_a_extras(sample, row["question"], tok, objective.dat_strategy, sample_seed)
-        sample["expanded"] = [*sample["evidence"], *extra]
+    extra = _stage_a_extras(sample, row["question"], tok, cfg.training.objective.dat_strategy, sample_seed)
+    sample["expanded"] = [*sample["evidence"], *extra]
     return sample

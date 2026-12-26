@@ -28,7 +28,9 @@
       "max_expand_per_round": 3,
       "max_expand_ratio_per_round": 0.2,
       "max_total_expanded": null,
-      "min_ecr": 0.0
+      "min_ecr": 0.0,
+      "router_aggregation": "linear_mass",
+      "router_rel_threshold": null
     },
     "lora": {
       "encoder": {
@@ -50,7 +52,9 @@
         "up_proj",
         "down_proj"
       ]
-    }
+    },
+    "fine_prefill_loop": "independent",
+    "fine_prefill_answer": "independent"
   },
   "compute": {
     "dtype": "bfloat16",
@@ -99,7 +103,9 @@
       "instruct_weight": 0.25,
       "loo_temperature": 1.0,
       "halt_expand_cost": 0.05,
-      "r0_answer_weight": 0.025
+      "r0_answer_weight": 0.025,
+      "router_loss": "kl",
+      "router_teacher_order": "evidence"
     },
     "loop": {
       "total_steps": 1000,

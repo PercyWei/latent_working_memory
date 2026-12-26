@@ -111,7 +111,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     local_rows = []
     with torch.inference_mode():
         for batch in batches(prepared, args.batch_size):
-            local_rows.extend(evaluate_lm_batch(model, batch, tokenizer, config, args.max_tokens))
+            local_rows.extend(evaluate_lm_batch(model, batch, tokenizer, config))
         if rank == 0:
             weight = model.decoder.embed_tokens.weight
             norms = torch.stack([block.float().norm(dim=-1).sum() for block in weight.split(4096)])

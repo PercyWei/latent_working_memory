@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 import random
-import re
 from typing import NamedTuple
 
 from benchmarks.qa_extension.ordering import (
@@ -150,41 +149,25 @@ def qa_length_orders(row, tokenizer, config, index, requested=None):
     return orders
 
 
-def _pack_actions(actions, paragraph_chunks):
-    expanded, packed = set(), []
-    for action in actions:
-        tag = re.search(r"<expand>\s*(\d+)\s*</expand>\s*$", action)
-        if tag:
-            prefix = action[: tag.start()]
-            for i in paragraph_chunks[int(tag[1]) - 1]:
-                if i not in expanded:
-                    expanded.add(i)
-                    packed.append(prefix + f"<expand>{i + 1}</expand>")
-                    prefix = ""
-        else:
-            packed.append(action)
-    return packed
-
-
 def pack_qa_order(row, tokenizer, config, order):
-    """展开增益打分与 B/C 训练共用同一份段号序列。"""
+    """按选定的段落顺序渲染上下文并映射证据块。"""
     enc = config.model.encoding
     context, spans, _ = render_ordered_paragraphs(row["paragraphs"], order)
     chunks = chunk_text(
         context, tokenizer, max_chunk_tokens=enc.max_chunk_tokens,
         min_chunk_tokens=enc.min_chunk_tokens,
     )
-    return qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+    return qa_sample_from_chunks(row, tokenizer, chunks, spans)
 
 
 def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, dispersion_ratio=None):
     """按当前阶段的分块设置构造问答样本，映射段级监督至块。"""
     if "qa_view" in row:
-        length, tokens, order = row["qa_view"]
+        length, order = row["qa_view"]
         sample = pack_qa_order(row, tokenizer, config, order)
         actual = sum(len(c.token_ids) for c in sample["chunks"])
-        if actual > max_tokens or (not config.training.online_gain and tokens != actual):
-            raise ValueError(f"{row['id']}: {length} differs from its scored context or exceeds budget")
+        if actual > max_tokens:
+            raise ValueError(f"{row['id']}: {length} exceeds budget")
         sample["qa_length"] = length
         return sample
     if dispersion_ratio is None:
@@ -196,17 +179,16 @@ def pack_qa(row, tokenizer, config, max_tokens, multihop_index=0, seed=0, disper
     return pack_qa_order(row, tokenizer, config, order)
 
 
-def qa_sample_from_chunks(row, tokenizer, config, chunks, spans):
+def qa_sample_from_chunks(row, tokenizer, chunks, spans):
     """正文和分块固定后，将真值段落映射到对应块。"""
     support = row["supporting_indices"]
-    overlap_sizes = {
-        j: {
-            i: overlap for i, chunk in enumerate(chunks)
-            if (overlap := min(pe, chunk.char_end) - max(ps, chunk.char_start)) > 0
-        }
+    mapped = {
+        j: tuple(
+            i for i, chunk in enumerate(chunks)
+            if min(pe, chunk.char_end) > max(ps, chunk.char_start)
+        )
         for j, (ps, pe) in spans.items()
     }
-    mapped = {j: tuple(overlaps) for j, overlaps in overlap_sizes.items()}
     scores = row.get("loo_scores")
     if scores is not None and len(scores) != len(row["paragraphs"]):
         raise ValueError("loo_scores must align with paragraphs")
@@ -229,18 +211,6 @@ def qa_sample_from_chunks(row, tokenizer, config, chunks, spans):
             for i in indices:
                 block_scores[i] = max(block_scores[i], scores[j])
         sample["loo_scores"] = block_scores
-    if "actions" in row and config.stage == "stage_b_explicit":
-        max_rounds = config.model.expansion.max_rounds
-        actions = _pack_actions(row["actions"], mapped)
-        if len(actions) > max_rounds:
-            primary = {
-                j: (max(overlaps, key=lambda i: (overlaps[i], -i)),) if overlaps else ()
-                for j, overlaps in overlap_sizes.items()
-            }
-            actions = _pack_actions(row["actions"], primary)
-            if len(actions) > max_rounds:
-                raise ValueError("packed E-CoT actions exceed max_rounds")
-        sample["actions"] = actions
     return sample
 
 

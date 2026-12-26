@@ -1,7 +1,6 @@
 """复用模型的编码、预填和决策计算，执行单条与批量贪心解码。"""
 
 from itertools import islice
-import re
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -12,14 +11,8 @@ from .memory import BLOCK_PREFILL_STAGE_ERROR, ContextMemory, MemoryView
 from .modules import InnerAttentionRouter, SimilarityRouter
 
 
-ACTION_PATTERN = re.compile(
-    r"\s*(?:<think>.*?</think>\s*)?(?:<expand>\s*(\d+)\s*</expand>|<answer>(.*?)</answer>)\s*",
-    re.DOTALL,
-)
-
-
 class GenerationMixin:
-    """隐式展开、显式动作与停机诊断共用的推理方法，不持有参数。"""
+    """隐式展开与停机诊断共用的推理方法，不持有参数。"""
 
     def _stop_token_ids(self) -> set[int]:
         eos = self.backbone.get_base_model().generation_config.eos_token_id
@@ -29,11 +22,11 @@ class GenerationMixin:
             if isinstance(token, int)
         }
 
-    def _generate(self, view, prefix, max_new_tokens, action=False) -> list[int]:
-        return self._generate_with_scores(view, prefix, max_new_tokens, action, score=False)[0]
+    def _generate(self, view, prefix, max_new_tokens) -> list[int]:
+        return self._generate_with_scores(view, prefix, max_new_tokens, score=False)[0]
 
     def _generate_with_scores(
-        self, view, prefix, max_new_tokens, action=False, score=True,
+        self, view, prefix, max_new_tokens, score=True,
     ) -> tuple[list[int], list[float], list[float]]:
         self._activate("decoder")
         if torch.is_grad_enabled():
@@ -46,7 +39,7 @@ class GenerationMixin:
         ctx_len = rotated_kv[0][0].size(2) if rotated_kv else 0
         return self._greedy_decode_batch(
             [prefix], max_new_tokens, self._stop_token_ids(), cache, [ctx_len],
-            score=score, action=action,
+            score=score,
         )[0]
 
     def _pad_prompts(self, prompts, ctx_lens):
@@ -62,7 +55,7 @@ class GenerationMixin:
         return prompt, torch.cat((context_mask, query_mask), dim=1)
 
     def _greedy_decode_batch(
-        self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False, action=False,
+        self, prompts, max_new_tokens, eos, cache, ctx_lens, score=False,
     ):
         batch_size = len(prompts)
         budgets = [max_new_tokens] * batch_size if isinstance(max_new_tokens, int) else max_new_tokens
@@ -94,13 +87,7 @@ class GenerationMixin:
             for row, token in enumerate(next_ids[:, 0].tolist()):
                 if not finished[row]:
                     tokens[row].append(token)
-                    finished[row] = (
-                        token in eos
-                        or bool(action and ACTION_PATTERN.fullmatch(
-                            self.tokenizer.decode(tokens[row], skip_special_tokens=False)
-                        ))
-                        or step + 1 == budgets[row]
-                    )
+                    finished[row] = token in eos or step + 1 == budgets[row]
             if all(finished):
                 break
             inputs = {"input_ids": next_ids}
@@ -206,7 +193,6 @@ class GenerationMixin:
                 tuple(torch.tensor(c.token_ids, dtype=torch.int32, device="cpu") for c in sample["chunks"]),
                 system_kv.get(sys_ids, []), caches,
                 slots if keep_coarse or isinstance(self.m8, SimilarityRouter) else None,
-                (0,) * len(caches), False,
             )
             for sample, sys_ids, slots, caches in zip(samples, systems, coarse, coarse_kv, strict=True)
         ]
@@ -286,7 +272,7 @@ class GenerationMixin:
         """在预填好的粗块前缀上只计算首轮 M9，各长度按实际可见块数施加 RoPE。"""
         self._activate("decoder")
         views = [
-            MemoryView([*memory.system_kv, *memory.coarse_kv[:count]], [], [], None)
+            MemoryView([*memory.system_kv, *memory.coarse_kv[:count]], [], [])
             for memory, count in zip(memories, chunk_counts, strict=True)
         ]
         prefixes = [self._latent_prefix(self._question(sample["question_ids"]), None) for sample in samples]
@@ -462,10 +448,8 @@ class GenerationMixin:
     def read_loop(self, memory, question_ids, max_new_tokens=32):
         if not self._has_latent_controller:
             raise RuntimeError("read_loop requires a latent controller")
-        if memory.explicit or max_new_tokens < 1:
-            raise ValueError(
-                "implicit reading requires ordinary memory and a positive token budget"
-            )
+        if max_new_tokens < 1:
+            raise ValueError("read_loop requires a positive token budget")
         first = self._decision(memory, set(), self._question(question_ids), None)
         return self._read_from_decision(memory, first, max_new_tokens)
 
@@ -488,46 +472,3 @@ class GenerationMixin:
             prefix, z, scores, halt = self._decision(memory, expanded, prefix, z)
         ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens)
         return {"token_ids": ids, "expansions": tuple(trace), "ecr": self._ecr(memory, expanded)}
-
-    @torch.no_grad()
-    def explicit_read_loop(self, memory, question_ids, max_new_tokens=64):
-        expansion = self.config.model.expansion
-        if expansion is None:
-            raise RuntimeError("explicit_read_loop requires model.expansion")
-        if not memory.explicit or max_new_tokens < 1:
-            raise ValueError(
-                "explicit reading requires numbered memory and a positive token budget"
-            )
-        prefix = self._question(question_ids)
-        ids = self._generate(self._view(memory, set()), prefix, max_new_tokens, action=True)
-        return self._read_from_action(memory, prefix, ids, max_new_tokens)
-
-    def _read_from_action(self, memory, prefix, ids, max_new_tokens):
-        expanded, trace = set(), []
-        answer, status = None, "round_limit"
-        max_rounds = self.config.model.expansion.max_rounds
-        for r in range(max_rounds):
-            action = ACTION_PATTERN.fullmatch(self.tokenizer.decode(ids, skip_special_tokens=False))
-            if action is None:
-                status = "invalid_action"
-                break
-            if action[2] is not None:
-                answer, status = action[2].strip(), "answer"
-                break
-            if r + 1 == max_rounds:
-                break
-            j = int(action[1]) - 1
-            if not self._permitted(memory, expanded, j):
-                status = "invalid_expansion"
-                break
-            expanded.add(j)
-            trace.append((j,))
-            prefix = torch.cat((prefix, self._embed(ids)))
-            ids = self._generate(self._view(memory, expanded), prefix, max_new_tokens, action=True)
-        return {
-            "answer": answer,
-            "status": status,
-            "token_ids": ids,
-            "expansions": tuple(trace),
-            "ecr": self._ecr(memory, expanded),
-        }

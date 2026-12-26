@@ -22,7 +22,6 @@ def default_swanlab_group(config) -> str:
         "stage0": "shared_stage-0",
         "stage_a": "inplace-loop_stage-a",
         "stage_b": "inplace-loop_stage-b",
-        "stage_b_explicit": "explicit-loop_stage-b",
         "stage_c": "inplace-loop_stage-c",
     }[config.stage]
 
@@ -41,14 +40,11 @@ def default_swanlab_tags(config) -> tuple[str, ...]:
     if stage == "stage_a":
         strategy = objective.dat_strategy
         tags.append("dat:none" if strategy == "baseline" else f"dat:{strategy}")
-    elif stage in ("stage_b", "stage_b_explicit"):
+    elif stage == "stage_b":
         tags.append("dat:none")
 
-    if stage in ("stage_b", "stage_c"):
-        if config.training.online_gain:
-            halt = "cont-gain" if config.training.continuous_gain else "binary-gain"
-        else:
-            halt = "coverage"
+    if config.training.online_gain:
+        halt = "cont-gain" if config.training.continuous_gain else "binary-gain"
         expansion = config.model.expansion
         if expansion.router_type == "similarity":
             router = "sim"
@@ -59,7 +55,7 @@ def default_swanlab_tags(config) -> tuple[str, ...]:
         tags.extend((f"halt:{halt}", f"router:{router}"))
 
     if stage == "stage_c":
-        tags.append("ans-view:soft-gate" if objective.use_soft_gate else "ans-view:hard")
+        tags.append("ans-view:hard")
     if stage != "stage0":
         answer = config.model.fine_prefill_answer
         loop = config.model.fine_prefill_loop or answer
@@ -68,15 +64,7 @@ def default_swanlab_tags(config) -> tuple[str, ...]:
             prefill += f"_{_FINE_PREFILL_TAGS[answer]}"
         tags.append(f"fine-prefill:{prefill}")
     if stage == "stage_c":
-        control = objective.attribution_control
-        comp_grad = {
-            "c1_frozen_comp": "frozen",
-            "full": "partial",
-            "dense": "dense",
-            "dense_hard": "dense",
-            "c2_no_route_grad": "no-decision",
-            "no_route_kl": "no-route-kl",
-        }.get(control, control.replace("_", "-"))
+        comp_grad = {"c1_frozen_comp": "frozen", "dense_hard": "dense"}[objective.attribution_control]
         tags.append(f"comp-grad:{comp_grad}")
     return tuple(tags)
 
@@ -200,21 +188,10 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
     loop = config.training.loop
     metrics = output_dir / "metrics.jsonl"
     gains = output_dir / "gain_diagnostics.jsonl"
-    gradients = output_dir / "writer_gradients.jsonl"
     if resume_step is not None:
         _restore_metrics(metrics, resume_step)
         if config.training.continuous_gain:
             _restore_metrics(gains, resume_step, "train")
-        # 梯度诊断仅在指定步追加，恢复时即使关闭诊断也须截去未提交的尾部。
-        if gradients.exists():
-            with gradients.open("r+b") as stream:
-                offset = 0
-                for line in stream:
-                    if not line.endswith(b"\n") or json.loads(line)["step"] > resume_step:
-                        stream.truncate(offset)
-                        os.fsync(stream.fileno())
-                        break
-                    offset += len(line)
     with ExitStack() as stack:
         run = None
         if settings.tracking:
@@ -277,12 +254,7 @@ def tracking_run(config, output_dir, device, world_size, resume_step=None):
         if config.training.continuous_gain:
             gain_stream = stack.enter_context(gains.open("xb" if resume_step is None else "ab", buffering=0))
 
-        def record(step, values=None, writer_metrics=None, diagnostics=None):
-            if writer_metrics is not None:
-                with gradients.open("ab", buffering=0) as output:
-                    _append_metrics(output, step, writer_metrics)
-            if values is None:
-                return
+        def record(step, values, diagnostics=None):
             if diagnostics:
                 _append_metrics(gain_stream, step, diagnostics)
             _append_metrics(stream, step, values)

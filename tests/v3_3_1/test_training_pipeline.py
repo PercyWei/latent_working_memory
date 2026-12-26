@@ -12,9 +12,9 @@ import pytest
 from tensordict import TensorDict
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
-from benchmarks.qa_extension import BM25, paragraph_text
+from benchmarks.qa_extension import BM25
 from latent_working_memory.v3_3_1 import (
     STAGES,
     AdapterLoraConfig,
@@ -40,7 +40,6 @@ from latent_working_memory.v3_3_1 import (
     save_config,
 )
 from latent_working_memory.v3_3_1.chunking import Chunk
-from latent_working_memory.v3_3_1.preparation.loo import attribute_sample, run_loo
 from latent_working_memory.v3_3_1.preparation.stage0 import build_stage0
 from latent_working_memory.v3_3_1.preparation.qa_pool import build_qa_pool
 from latent_working_memory.v3_3_1.training.balancing import sample_work
@@ -49,7 +48,7 @@ from latent_working_memory.v3_3_1.training.pools import SamplePool
 from latent_working_memory.v3_3_1.training.dev import validate
 from latent_working_memory.v3_3_1.training.run import _c1_config, _dat_config
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
-from latent_working_memory.v3_3_1.training.schedule import context_cap, stage_b_schedule, validation_caps
+from latent_working_memory.v3_3_1.training.schedule import context_cap, validation_caps
 from latent_working_memory.v3_3_1.training.tracking import resolve_swanlab_group, resolve_swanlab_tags
 from latent_working_memory.v3_3_1.training.train import train
 
@@ -61,14 +60,6 @@ def write_rows(path, rows):
 
 def read_rows(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines()]
-
-
-def gain_row(index, identifier, *, probability=0.8, gain=0.05):
-    zero_ll = math.log(probability)
-    return {
-        "index": index, "id": str(identifier), "zero_expand_ll": zero_ll,
-        "gold_expand_ll": zero_ll + gain, "expand_gain": gain,
-    }
 
 
 def local_model_config(stage, encoding, **wrapping):
@@ -188,7 +179,6 @@ def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
         "halt:cont-gain", "router:linear-kl", "ans-view:hard", "fine-prefill:indep",
         "comp-grad:frozen", "study:c1",
     ]
-    assert not c1.training.objective.use_grad_cache and not c1.training.objective.use_soft_gate
 
 
 def test_continuous_c1_matches_reader_gradients_before_clipping(local_model):
@@ -237,12 +227,13 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     lm = dict(paragraphs=["First short paragraph.", "Another paragraph.", "The last paragraph."],
               source="fineweb", title="")
     qa = dict(
-        source="musique", question="Which river?", answer="Nile", native_paragraph_count=2,
+        source="musique", question="Which river?", answer="Nile", native_paragraph_count=3,
         paragraphs=[
             {"title": "Map", "text": "A bridge."},
-            {"title": "River", "text": "Nile."},
             # 留出一个完整块的间隔，使验证能够实际测量桥接跳。
             {"title": "Archive", "text": "A catalog of monuments and towns."},
+            {"title": "River", "text": "Nile."},
+            {"title": "Distractor", "text": "Extra context. " * 1100},
         ],
     )
     paths = {}
@@ -250,8 +241,8 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
         for pool, rows in {
             "lm": [lm],
             "qa": [
-                {**qa, "supporting_indices": [0, 1], "hop_order": [1, 0]},
-                {**qa, "supporting_indices": [0], "hop_order": [0]},
+                {**qa, "supporting_indices": [2], "hop_order": [2]},
+                {**qa, "supporting_indices": [0, 2], "hop_order": [2, 0]},
             ],
             "instruct": [{"question": "Say A.", "answer": "A"}],
         }.items():
@@ -261,14 +252,6 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
             paths[("" if split == "train" else "dev_") + pool + "_path"] = write_rows(
                 tmp_path / f"{split}-{pool}.jsonl", records
             )
-    gain_paths = {
-        ("" if split == "train" else "dev_") + "qa_gain_path": write_rows(
-            tmp_path / f"{split}-gain.jsonl", [
-                gain_row(0, f"{split}-qa-0", gain=0.2), gain_row(1, f"{split}-qa-1"),
-            ],
-        )
-        for split in ("train", "dev")
-    }
     loop = TrainingLoopConfig(
         total_steps=3, gradient_accumulation_steps=3, dev_every=2, save_every=1, save_total_limit=2,
     )
@@ -352,36 +335,44 @@ def test_training_pipeline(tmp_path, local_model, monkeypatch):
     assert train(s0, "cpu", resume=True, checkpoint=resumed["checkpoint"]) == resumed
 
     checkpoints = {"stage0": resumed["checkpoint"]}
-    for stage, previous in (("stage_a", "stage0"), ("stage_b", "stage_a"),
-                            ("stage_b_explicit", "stage_a"), ("stage_c", "stage_b")):
+    for stage, previous in (("stage_a", "stage0"), ("stage_b", "stage_a"), ("stage_c", "stage_b")):
+        if stage == "stage_a":
+            data = TrainingDataConfig.for_stage(stage, **paths, length_curriculum=(4096, 16384))
+        else:
+            # 短训练主要取原始长度，验证集同时覆盖原始和扩长视图。
+            data = TrainingDataConfig.for_stage(
+                stage, **paths, max_dev_samples=2,
+                qa_length_ratios={"original": 0.96, "4k": 0.01, "8k": 0.01, "8k-16k": 0.01, "16k-32k": 0.01},
+            )
         cfg = replace(
             base,
             stage=stage,
             model=local_model_config(stage, base.model.encoding, num_sink_tokens=4),
             training=TrainingConfig.for_stage(
                 stage,
-                data=TrainingDataConfig.for_stage(
-                    stage, **(paths if stage == "stage_a" else paths | gain_paths),
-                ),
-                loop=replace(loop, total_steps=2, gradient_accumulation_steps=4),
+                data=data,
+                loop=replace(loop, total_steps=2, gradient_accumulation_steps=8),
                 scheduler=scheduler,
                 swanlab=swanlab,
             ),
         )
         directory = plan(stage, cfg)
         cursor = MixedSampleCursor(cfg, tokenizer)
-        kinds = {s["kind"] for batch in cursor.next_step() for s in batch}
-        assert kinds == {"qa_collab", "zero_expand_reg", "general_instruct"}
+        try:
+            kinds = {s["kind"] for batch in cursor.next_step() for s in batch}
+            assert kinds == {"qa_collab", "zero_expand_reg", "general_instruct"}
+        finally:
+            cursor.close()
         result = train(directory, "cpu", init_checkpoint=checkpoints[previous])
         checkpoints[stage] = result["checkpoint"]
     metrics = read_rows(tmp_path / "stage_c/train/metrics.jsonl")
-    assert [r["train/gate_temperature"] for r in metrics] == pytest.approx([1.0, 0.4])
+    assert all("train/r0_gain" in r and "train/r0_answer_loss" in r for r in metrics)
     assert "dev/loss" not in metrics[0]
     expected = {
         "train/ans_loss", "train/route_loss", "train/halt_loss", "train/reg_loss",
         "write/coarse_effective_rank", "write/inter_chunk_cos", "route/recall_at_1",
         "route/recall_at_k", "route/hop1_recall_at_k", "route/bridge_recall_at_k",
-        "halt/no_expand_r0_rate", "halt/need_expand_r0_rate", "halt/avg_rounds",
+        "halt/r0_rate", "halt/r0_rate_original", "halt/r0_rate_16k-32k", "halt/avg_rounds",
         "read/ecr", "read/zero_expand_coarse_acc",
         "read/uncompressed_instruct_acc", "dev/loss", "dev/em", "dev/f1",
     }
@@ -522,7 +513,7 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
     try:
         assert global_cursor.order["instruct_ctx"] == [1]
         assert global_cursor.order["need_expand"] == [0]
-        assert "no_expand" not in global_cursor.order
+        assert global_cursor.order.keys() == {"need_expand", "lm", "instruct", "instruct_ctx"}
         zero_samples = {}
         for _ in range(loop.total_steps):
             expected = global_cursor.next_step(world_size=2)
@@ -550,8 +541,8 @@ def test_stage_a_zero_expand_uses_lm_and_contextual_instruct(tmp_path, local_mod
             assert torch.isfinite(model.forward_stage_a(sample))
 
 
-@pytest.mark.parametrize("stage", ["stage_b", "stage_b_explicit", "stage_c"])
-def test_stage_bc_zero_expand_uses_lm_contextual_instruct_and_qa(tmp_path, local_model, stage):
+@pytest.mark.parametrize("stage", ["stage_b", "stage_c"])
+def test_stage_bc_zero_expand_uses_only_lm(tmp_path, local_model, stage):
     base, tokenizer, _ = local_model
     contextual = {"question": "Which city?", "answer": "Cairo", "context": "Cairo is on the Nile."}
     qa = {
@@ -563,7 +554,6 @@ def test_stage_bc_zero_expand_uses_lm_contextual_instruct_and_qa(tmp_path, local
             {"split": "train", "paragraphs": ["A river flows past the village. " * 3]},
         ]),
         "qa_path": write_rows(tmp_path / "qa.jsonl", [qa]),
-        "qa_gain_path": write_rows(tmp_path / "gain.jsonl", [gain_row(0, qa["id"])]),
         "instruct_path": write_rows(tmp_path / "instruct.jsonl", [
             {"split": "train", "question": "Say A.", "answer": "A"},
             {"split": "train", **contextual},
@@ -575,29 +565,18 @@ def test_stage_bc_zero_expand_uses_lm_contextual_instruct_and_qa(tmp_path, local
     )
     cursor = MixedSampleCursor(config, tokenizer)
     try:
-        assert cursor.order["instruct_ctx"] == [1]
-        counts = Counter()
+        assert "instruct_ctx" not in cursor.order
+        lm = memory_prompt(tokenizer, "Continue the passage.")
         for _ in range(100):
             sample = cursor._sample("zero_expand_reg", 1024)
             assert sample["evidence"] == []
-            counts[tuple(sample["question_ids"])] += 1
-        lm = tuple(memory_prompt(tokenizer, "Continue the passage.")["question_ids"])
-        instruct = tuple(chat_prompt(tokenizer, contextual["question"])["question_ids"])
-        (qa_prefix,) = counts.keys() - {lm, instruct}
-        assert counts[lm] == pytest.approx(50, abs=15)
-        assert counts[instruct] == pytest.approx(25, abs=12)
-        assert counts[qa_prefix] == pytest.approx(25, abs=12)
+            assert sample["question_ids"] == lm["question_ids"]
     finally:
         cursor.close()
 
-    data = replace(config.training.data, qa_gain_path=None, lm_path=None)
-    cursor = MixedSampleCursor(replace(config, training=replace(config.training, data=data)), tokenizer)
-    try:
-        assert cursor.order["need_expand"] == [0]
-        assert "no_expand" not in cursor.order
-        assert tuple(cursor._sample("zero_expand_reg", 1024)["question_ids"]) == instruct
-    finally:
-        cursor.close()
+    data = replace(config.training.data, lm_path=None)
+    with pytest.raises(ValueError, match="requires lm_path"):
+        MixedSampleCursor(replace(config, training=replace(config.training, data=data)), tokenizer)
 
 
 def test_validate_contextual_dev_instruct(tmp_path, local_model, monkeypatch):
@@ -664,20 +643,18 @@ def test_stage_templates_round_trip():
             config.training.data, None if config.stage == "stage0" else "multihop-gold-qa",
         )
         data, objective = payload["training"]["data"], payload["training"]["objective"]
-        if config.stage in {"stage_b", "stage_b_explicit", "stage_c"}:
-            assert data["qa_gain_path"] is data["dev_qa_gain_path"] is None
-            assert objective["no_expand_min_prob"] == 0.75
-            assert objective["no_expand_max_gain"] == 0.1
-            if config.stage != "stage_c":
-                assert objective["no_expand_ratio_b2"] == 0.15
-                assert objective["no_expand_max_upsample"] == 2.0
-        else:
-            for field in ("qa_gain_path", "dev_qa_gain_path"):
-                assert field not in data
-                with pytest.raises(ValueError, match=field):
-                    config_from_dict(payload | {"training": payload["training"] | {
-                        "data": data | {field: "gain.jsonl"},
-                    }})
+        assert config.training.online_gain == (config.stage in {"stage_b", "stage_c"})
+        if config.training.online_gain:
+            defaults = ExperimentConfig(stage=config.stage).training
+            assert data["qa_length_ratios"] == defaults.data.qa_length_ratios
+            assert config.training.objective == defaults.objective
+            assert objective["halt_supervision"] == "online_gain"
+        for field in ("qa_gain_path", "dev_qa_gain_path"):
+            assert field not in data
+            with pytest.raises(ValueError, match=field):
+                config_from_dict(payload | {"training": payload["training"] | {
+                    "data": data | {field: "gain.jsonl"},
+                }})
 
 
 def test_stage0_variant_templates_round_trip():
@@ -849,147 +826,27 @@ def test_dev_pool_stratifies_and_checks_full_document_ids(tmp_path):
 )
 def test_dev_pool_quota_ties_and_full_coverage(tmp_path, limit, selected):
     rows = [
-        {"id": i, "split": "dev", "source": "wikipedia" if i < 2 else "fineweb"}
-        for i in range(6)
+        {"id": i, "split": "dev", "source": source}
+        for i, source in enumerate(["musique", "musique", "2wiki", "2wiki", "hotpotqa", "hotpotqa"])
     ]
     path = write_rows(tmp_path / "dev.jsonl", rows)
-    gains = write_rows(tmp_path / "gain.jsonl", [
-        gain_row(i, str(i), gain=0.2 if i < 4 else 0.05) for i in range(6)
-    ])
-    options = {"gain_path": gains, "no_expand_min_prob": 0.75, "no_expand_max_gain": 0.10}
-    pool = SamplePool(path, "qa", limit=limit, dev=True, **options)
+    pool = SamplePool(path, "qa", limit=limit, dev=True)
     try:
         assert [pool[i]["id"] for i in range(len(pool.offsets))] == selected
-        expected = {i for i, original in enumerate(selected) if original >= 4}
-        assert pool.no_expand_indices == expected
-        assert pool.groups == {
-            "no_expand": sorted(expected),
-            "need_expand": [i for i in range(len(selected)) if i not in expected],
-        }
+        assert pool.ids == {(r["source"], str(r["id"])) for r in rows}
         if limit >= len(rows):
-            uncapped = SamplePool(path, "qa", limit=None, dev=True, **options)
+            uncapped = SamplePool(path, "qa", limit=None, dev=True)
             assert pool.offsets == uncapped.offsets
-            assert pool.groups == uncapped.groups
             assert pool.identity == uncapped.identity
     finally:
         pool.close()
 
 
-@pytest.mark.parametrize("issue", ["index", "id", "short", "long"])
-def test_sidecar_errors_include_unselected_rows(tmp_path, issue):
-    rows = [{"id": i, "split": "train"} for i in range(2)]
-    path = write_rows(tmp_path / "qa.jsonl", rows)
-    scores = [gain_row(i, i) for i in range(2)]
-    if issue == "short":
-        scores.pop()
-    elif issue == "long":
-        scores.append(gain_row(2, 2))
-    else:
-        scores[1][issue] = 9
-    gains = write_rows(tmp_path / "gain.jsonl", scores)
-    with pytest.raises(ValueError):
-        SamplePool(
-            path, "qa", limit=1, dev=False, gain_path=gains,
-            no_expand_min_prob=0.75, no_expand_max_gain=0.1,
-        )
-
-
-def test_threshold_changes_and_sidecar_edits_invalidate_cursor(tmp_path):
-    rows = [{"split": "train", "id": i} for i in range(4)]
-    scores = [
-        gain_row(0, 0, probability=0.75, gain=0.10),
-        gain_row(1, 1, probability=0.80, gain=0.11),
-        gain_row(2, 2, probability=0.70, gain=0.05),
-        gain_row(3, 3, probability=0.70, gain=0.20),
-    ]
-    stage = "stage_c"
-    config = ExperimentConfig(stage=stage, training=TrainingConfig.for_stage(
-        stage, data=TrainingDataConfig.for_stage(
-            stage, qa_path=write_rows(tmp_path / "qa.jsonl", rows),
-            qa_gain_path=write_rows(tmp_path / "gain.jsonl", scores), max_train_samples=3,
-        ),
-    ))
-    training = config.training
-    config = replace(config, training=replace(
-        training, objective=replace(training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0),
-    ))
-    training = config.training
-    original = MixedSampleCursor(config, None)
-    relaxed = replace(training.objective, no_expand_min_prob=0.7, no_expand_max_gain=0.12)
-    regrouped = MixedSampleCursor(replace(config, training=replace(training, objective=relaxed)), None)
-    scores[3] = gain_row(3, 3, probability=0.70, gain=0.25)
-    write_rows(tmp_path / "gain.jsonl", scores)
-    rescored = MixedSampleCursor(config, None)
-    try:
-        assert original.train_pools["qa"].groups == {"no_expand": [0], "need_expand": [1, 2]}
-        assert regrouped.train_pools["qa"].groups == {"no_expand": [0, 1, 2], "need_expand": []}
-        assert rescored.order == original.order
-        state = original.state_dict()
-        for cursor in (regrouped, rescored):
-            with pytest.raises(ValueError, match="different training data"):
-                cursor.load_state_dict(state)
-    finally:
-        for cursor in (original, regrouped, rescored):
-            cursor.close()
-
-
-@pytest.mark.parametrize("stage", ["stage_b", "stage_b_explicit"])
-def test_b2_caps_no_expand_upsampling(tmp_path, local_model, stage, monkeypatch):
-    base, tokenizer, _ = local_model
-    rows = [
-        {
-            "split": "train", "id": i, "question": "Which river?", "answer": "Nile",
-            "paragraphs": [{"title": "River", "text": "Nile."}], "supporting_indices": [0],
-            "actions": ["<expand>1</expand>", "<answer>Nile</answer>"],
-        }
-        for i in range(20)
-    ]
-    training = TrainingConfig.for_stage(stage, data=TrainingDataConfig.for_stage(
-        stage, qa_path=write_rows(tmp_path / "qa.jsonl", rows),
-        qa_gain_path=write_rows(tmp_path / "gain.jsonl", [
-            gain_row(i, i, gain=0.2 if i else 0.05) for i in range(20)
-        ]),
-    ))
-    objective = replace(
-        training.objective, qa_ratio=1, zero_expand_ratio=0, instruct_ratio=0, max_self_prob=0,
-    )
-    config = replace(
-        base, stage=stage, model=local_model_config(stage, base.model.encoding),
-        training=replace(training, objective=objective, loop=TrainingLoopConfig(total_steps=10)),
-    )
-    assert stage_b_schedule(config, 3) == (False, 0.0)
-    assert stage_b_schedule(config, 4) == (True, 0.0)
-    cursor = MixedSampleCursor(config, tokenizer)
-    try:
-        monkeypatch.setattr(cursor.rng, "random", lambda: 0.0)
-        assert cursor._sample("qa_collab", 1024)["evidence"]  # B.1
-        cursor.step = 4
-        monkeypatch.setattr(cursor.rng, "random", lambda: 0.125)
-        assert cursor._sample("qa_collab", 1024)["evidence"]  # Above the 2 × 0.05 cap.
-        monkeypatch.setattr(cursor.rng, "random", lambda: 0.075)
-        sample = cursor._sample("qa_collab", 1024)
-        assert sample["evidence"] == []
-        if stage == "stage_b_explicit":
-            assert sample["actions"] == ["<answer>Nile</answer>"]
-    finally:
-        cursor.close()
-
-
-@pytest.mark.parametrize(
-    "name,value", [
-        ("no_expand_min_prob", 0), ("no_expand_min_prob", 1.01),
-        ("no_expand_max_gain", -0.01), ("b1_ratio", 1), ("max_self_prob", -0.01),
-        ("no_expand_ratio_b2", 1.01), ("no_expand_max_upsample", 0),
-    ],
-)
-def test_stage_bc_objective_rejects_invalid_sampling_parameters(name, value):
-    stages = ["stage_b", "stage_b_explicit"]
-    if name in {"no_expand_min_prob", "no_expand_max_gain"}:
-        stages.append("stage_c")
-    for stage in stages:
-        objective = TrainingConfig.for_stage(stage).objective
-        with pytest.raises(ValueError, match=name):
-            replace(objective, **{name: value})
+@pytest.mark.parametrize("name,value", [("b1_ratio", 1), ("max_self_prob", -0.01)])
+def test_stage_b_objective_rejects_invalid_sampling_parameters(name, value):
+    objective = TrainingConfig.for_stage("stage_b").objective
+    with pytest.raises(ValueError, match=name):
+        replace(objective, **{name: value})
 
 
 @pytest.mark.parametrize("invalid", [{"split": "test"}, {"source": []}])
@@ -1071,8 +928,8 @@ def test_expansion_router_layers_json():
         ("stage_a", "data", "max_context_tokens", None),
         ("stage_b", "data", "length_curriculum", None),
         ("stage_a", "objective", "b1_ratio", 0.4),
-        ("stage_b_explicit", "objective", "route_weight", 1.0),
-        ("stage_b_explicit", "optimizer", "latent_lr", None),
+        ("stage_a", "objective", "route_weight", 1.0),
+        ("stage_a", "optimizer", "latent_lr", None),
     ],
 )
 def test_config_rejects_stage_mismatched_fields(stage, section, field, value):
@@ -1099,7 +956,7 @@ def test_config_rejects_unknown_fields_and_mismatched_objective():
 
 
 def test_preparation(tmp_path, local_model):
-    config, tokenizer, teacher = local_model
+    config, tokenizer, _ = local_model
     wiki = [{"title": f"Town {i}", "text": f"Which river crosses town {i}?"} for i in range(60)]
     bm = BM25([*wiki, wiki[0], {"title": "Leak", "text": "Contains NEW-YORK."}])
     assert len(bm.passages) == len(wiki) + 1 and bm.rank("river")
@@ -1135,98 +992,7 @@ def test_preparation(tmp_path, local_model):
     (row,) = read_rows(qa_path)
     assert row["supporting_indices"] == [0, 1] and row["hop_order"] == [1, 0]
     assert set(stats["added_distractors"]) == {"relevant", "random"}
-    loo_path = tmp_path / "loo.jsonl"
-    for _ in range(2):
-        run_loo(qa_path, loo_path, teacher, tokenizer, min_tokens=1, delta_ev=-1.0)
-        (attributed,) = read_rows(loo_path)
-        assert len(attributed["loo_scores"]) == len(row["paragraphs"])
-        assert set(attributed["supporting_indices"]) <= {0, 1}
     model = MemoryCoupledLatentLoopModel(
         replace(config, compute=ComputeConfig()), tokenizer=tokenizer,
     )
     assert model.decoder.config._attn_implementation == "sdpa"
-
-
-@pytest.mark.parametrize(
-    ("top_m", "pair_top_k", "normalize", "expected_calls"),
-    [
-        (2, 6, True, [(), (1,), (3,)]),
-        (5, 2, True, [(), (0,), (1,), (2,), (3,), (4,), (0, 4)]),
-        (5, 0, False, [(), (0,), (1,), (2,), (3,), (4,)]),
-    ],
-)
-def test_loo_screening_pairs_and_hop_order(
-    local_model, monkeypatch, top_m, pair_top_k, normalize, expected_calls,
-):
-    _, tokenizer, teacher = local_model
-    row = {
-        "id": "controlled-loo",
-        "question": "Which river passes Launch?",
-        "answer": "AB",
-        "paragraphs": [
-            {"title": "Noise", "text": "A separate topic."},
-            {"title": "Launch", "text": "The relevant city is Bridge."},
-            {"title": "Related", "text": "A different city."},
-            {"title": "Bridge", "text": "Its river is AB."},
-            {"title": "Other", "text": "Another topic."},
-        ],
-        "native_paragraph_count": 5,
-    }
-    paragraph_strings = [paragraph_text(p) for p in row["paragraphs"]]
-    parts = [tokenizer.encode(p, add_special_tokens=False) for p in paragraph_strings]
-    prompt = chat_prompt(tokenizer, row["question"])
-    system, question = prompt["system_ids"], prompt["question_ids"]
-    answer = tokenizer.encode(row["answer"], add_special_tokens=False)
-    prefix = system + [token for part in parts for token in part]
-    qa = question + answer[:-1]
-    calls = []
-
-    def forward(input_ids, past_key_values=None, use_cache=False, output_attentions=False):
-        suffix = input_ids[0].tolist()
-        if past_key_values is None:
-            assert suffix == prefix
-            keys = input_ids[:, None, :, None]
-            return SimpleNamespace(past_key_values=DynamicCache([(keys, keys)]))
-        cached = past_key_values.layers[0].keys.flatten().tolist()
-        assert suffix[-len(qa):] == qa
-        if output_attentions:
-            assert cached == prefix and teacher.config._attn_implementation == "eager"
-            rows = torch.zeros(1, 2, len(qa), len(prefix) + len(qa))
-            start = len(system)
-            for part, q, a in zip(parts, [4, 5, 2, 1, 3], [4, 1, 2, 5, 3], strict=True):
-                stop = start + len(part)
-                rows[..., 0, start:stop] = q / len(prefix)
-                rows[..., -1, start:stop] = a / len(prefix)
-                start = stop
-            return SimpleNamespace(attentions=(rows.flip(-2), rows))
-
-        assert teacher.config._attn_implementation == "sdpa"
-        context = tokenizer.decode((cached + suffix[:-len(qa)])[len(system):])
-        removed = tuple(j for j, p in enumerate(paragraph_strings) if p not in context)
-        offset = len(system) + sum(len(p) for p in parts[:min(removed, default=len(parts))])
-        assert cached == prefix[:offset]
-        calls.append(removed)
-        drop = {(): 0, (1,): 1, (3,): 2, (0, 4): 3}.get(removed, 0)
-        probabilities = torch.tensor([0.8, 0.6]) * math.exp(-drop)
-        logits = torch.full((1, len(qa), len(tokenizer)), -torch.inf)
-        logits[0, -len(answer):, 0] = (-probabilities).log1p()
-        logits[0, torch.arange(-len(answer), 0), answer] = probabilities.log()
-        return SimpleNamespace(last_hidden_state=logits)
-
-    monkeypatch.setattr(teacher.model, "forward", forward)
-    monkeypatch.setattr(teacher.lm_head, "forward", lambda hidden: hidden)
-
-    result = attribute_sample(
-        teacher, tokenizer, row, min_tokens=1, top_m=top_m, pair_top_k=pair_top_k,
-        normalize_by_length=normalize,
-    )
-    assert calls == expected_calls
-    scale = 1 if normalize else len(answer)
-    assert result["loo_scores"] == pytest.approx([0.0, 1.0 * scale, 0.0, 2.0 * scale, 0.0])
-    assert result["hop_order"][:2] == [1, 3]
-    if (0, 4) in expected_calls:
-        assert result["supporting_indices"] == [0, 1, 3, 4]
-        assert result["loo_pairs"] == [{"indices": [0, 4], "score": pytest.approx(3.0)}]
-    else:
-        assert result["supporting_indices"] == [1, 3]
-        assert result["loo_pairs"] == []

@@ -27,7 +27,6 @@ GROUPS = {
     "stage0": "shared_stage-0",
     "stage_a": "inplace-loop_stage-a",
     "stage_b": "inplace-loop_stage-b",
-    "stage_b_explicit": "explicit-loop_stage-b",
     "stage_c": "inplace-loop_stage-c",
 }
 
@@ -40,32 +39,21 @@ def test_template_metadata(path):
     assert resolve_swanlab_group(config) == GROUPS[config.stage]
 
     pooling = "pooling:gist" if "gist" in path.stem else "pooling:mean-pool"
-    halt = "halt:coverage"
-    if "continuous-gain" in path.stem:
-        halt = "halt:cont-gain"
-    elif "online-gain" in path.stem:
-        halt = "halt:binary-gain"
+    halt = "halt:cont-gain" if "continuous-gain" in path.stem else "halt:binary-gain"
     if config.stage == "stage0":
         expected = [pooling]
-    elif config.stage in ("stage_a", "stage_b_explicit"):
+    elif config.stage == "stage_a":
         expected = [pooling, "dat:none", "fine-prefill:indep"]
     elif config.stage == "stage_b":
         router = "router:log-or" if "p1-router" in path.stem else "router:linear-kl"
         expected = [pooling, "dat:none", halt, router, "fine-prefill:indep"]
     else:
-        view, grad = {
-            "full": ("soft-gate", "partial"),
-            "c1_frozen_comp": ("soft-gate", "frozen"),
-            "c2_no_route_grad": ("soft-gate", "no-decision"),
-            "no_route_kl": ("soft-gate", "no-route-kl"),
-            "dense": ("soft-gate", "dense"),
-            "dense_hard": ("hard", "dense"),
-        }[config.training.objective.attribution_control]
-        expected = [halt, "router:linear-kl", f"ans-view:{view}", "fine-prefill:indep", f"comp-grad:{grad}"]
+        assert config.training.objective.attribution_control == "dense_hard"
+        expected = [halt, "router:linear-kl", "ans-view:hard", "fine-prefill:indep", "comp-grad:dense"]
     assert resolve_swanlab_tags(config) == expected
 
 
-@pytest.mark.parametrize("stage", ["stage_a", "stage_b_explicit", "stage_b", "stage_c"])
+@pytest.mark.parametrize("stage", ["stage_a", "stage_b", "stage_c"])
 @pytest.mark.parametrize("mode,tag", [
     ("independent", "indep"), ("s_independent", "s-indep"), ("s_chain", "s-chain"),
 ])
@@ -94,7 +82,7 @@ def test_mixed_fine_prefill_tag(stage, loop, answer, tag):
 
 
 def test_explicit_metadata_overrides():
-    config = ExperimentConfig(stage="stage_b_explicit")
+    config = ExperimentConfig(stage="stage_a")
     settings = SwanLabConfig(group="custom", tags=("dat:mixed", "study:ablation"))
     config = replace(config, training=replace(config.training, swanlab=settings))
     assert resolve_swanlab_group(config) == "custom"

@@ -32,8 +32,6 @@ def checkpoint_config(summary):
     saved = summary["config"]
     expansion = saved.get("expansion")
     if expansion is not None:
-        if config.stage == "stage_b_explicit":
-            expansion = {"router_aggregation": None, **expansion}
         expansion = ExpansionConfig(**expansion)
     loop = saved.get("fine_prefill_loop", None if config.stage in ("stage0", "stage_a") else "independent")
     answer = saved.get("fine_prefill_answer", None if config.stage == "stage0" else "independent")
@@ -87,26 +85,21 @@ def replay_batches(summary, details, indices, batch_size, device):
     if model._has_latent_controller and "router_rel_threshold" in inputs:
         config = with_router_rel_threshold(config, args.router_rel_threshold)
     model.config = config
-    prefill = summary["task"] in ("qa_block_prefill", "qa_sink_prefill")
-    strict_runtime = prefill or dat or summary["task"] in ("qa_auto_p1", "qa_router_cap")
-    if prefill and (not config.training.continuous_gain or step != config.training.loop.total_steps):
-        raise ValueError("expected the final continuous-gain Stage B checkpoint")
-    if strict_runtime:
-        if (config.compute.dtype != summary["config"]["dtype"]
+    if dat and (config.compute.dtype != summary["config"]["dtype"]
                 or model.decoder.config._attn_implementation != summary["config"]["attention_implementation"]):
-            raise ValueError("replay precision or attention backend differs from the QA run")
-    # 正式 gold_expand 先按完整题集分卡、分批，再在批内排除无标注题。P4 和 P4S 还需复用原始粗向量。
-    subset = None if prefill or dat else indices
+        raise ValueError("replay precision or attention backend differs from the QA run")
+    # DAT 沿用正式评估的分卡和批次，批内再筛选待重放的题目。
+    subset = None if dat else indices
     path = Path(args.data)
     if args.benchmark in DOCUMENT_FILES:
-        work = document_batches(args, path, model, tokenizer, rank, world, subset, keep_coarse=prefill)
+        work = document_batches(args, path, model, tokenizer, rank, world, subset)
     else:
         work = (
             (batch, None)
             for batch in musique_replay_batches(args, path, config, tokenizer, subset, rank, world)
         )
     for batch, memories in work:
-        if prefill or dat:
+        if dat:
             keep = [k for k, (i, _, _) in enumerate(batch) if i in indices]
             if not keep:
                 continue
@@ -118,7 +111,7 @@ def replay_batches(summary, details, indices, batch_size, device):
         if memories is None:
             samples = [sample for _, _, sample in batch]
             coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
-            memories = model.prefill_memory_batch(samples, coarse, keep_coarse=prefill)
+            memories = model.prefill_memory_batch(samples, coarse)
             del coarse
         yield model, tokenizer, batch, memories
         del memories

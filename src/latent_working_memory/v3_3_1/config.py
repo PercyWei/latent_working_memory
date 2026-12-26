@@ -10,7 +10,7 @@ from pathlib import Path
 from ..v3_1_1.io import write_json
 
 DEFAULT_MODEL_PATH = "~/models/Qwen3-4B-Instruct-2507"
-STAGES = ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
+STAGES = ("stage0", "stage_a", "stage_b", "stage_c")
 FINE_PREFILL_MODES = ("independent", "s_independent", "s_chain")
 QA_LENGTHS = ("original", "4k", "8k", "8k-16k", "16k-32k")
 MULTIHOP_SOURCES = ("musique", "hotpotqa", "2wiki")
@@ -102,10 +102,6 @@ class WrappingConfig:
         if self.wrap_coarse and self.wrap_fine and self.num_sink_tokens:
             object.__setattr__(self, "num_sink_tokens", 0)
 
-    @property
-    def enable_sink(self) -> bool:
-        return bool(self.num_sink_tokens)
-
     @classmethod
     def for_stage(cls, stage: str, **overrides) -> "WrappingConfig":
         defaults = {"wrap_fine": None, "num_sink_tokens": None} if stage == "stage0" else {}
@@ -114,45 +110,34 @@ class WrappingConfig:
 
 @dataclass(frozen=True)
 class ExpansionConfig:
-    num_latent_tokens: int | None = 2
-    router_type: str | None = "inner_attention"
+    num_latent_tokens: int = 2
+    router_type: str = "inner_attention"
     router_layers: tuple[int, ...] | None = None
-    latent_readout: str | None = "last_token"
-    latent_update: str | None = "overwrite"
+    latent_readout: str = "last_token"
+    latent_update: str = "overwrite"
     max_rounds: int = 5
-    halt_threshold: float | None = 0.5
-    cum_prob_threshold: float | None = 0.8
-    max_expand_per_round: int | None = 3
+    halt_threshold: float = 0.5
+    cum_prob_threshold: float = 0.8
+    max_expand_per_round: int = 3
     max_expand_ratio_per_round: float | None = 0.2
     max_total_expanded: int | None = None
     min_ecr: float = 0.0
-    router_aggregation: str | None = "linear_mass"
+    router_aggregation: str = "linear_mass"
     router_rel_threshold: float | None = None
 
     def __post_init__(self):
-        if self.num_latent_tokens is not None:
-            _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
-        if self.router_type is not None:
-            _choice("router_type", self.router_type, ("inner_attention", "similarity"))
-        if self.router_aggregation is not None:
-            if self.router_type is None:
-                raise ValueError("router_type=None requires router_aggregation=None")
-            _choice("router_aggregation", self.router_aggregation, ("linear_mass", "logsumexp"))
-            if self.router_type == "similarity" and self.router_aggregation == "logsumexp":
-                raise ValueError("similarity router does not support router_aggregation=logsumexp")
+        _integer("num_latent_tokens", self.num_latent_tokens, 1, 16)
+        _choice("router_type", self.router_type, ("inner_attention", "similarity"))
+        _choice("router_aggregation", self.router_aggregation, ("linear_mass", "logsumexp"))
+        if self.router_type == "similarity" and self.router_aggregation == "logsumexp":
+            raise ValueError("similarity router does not support router_aggregation=logsumexp")
         if self.router_rel_threshold is not None:
-            if self.router_type is None:
-                raise ValueError("router_type=None requires router_rel_threshold=None")
             _number("router_rel_threshold", self.router_rel_threshold, maximum=1, positive=True)
-        if self.latent_readout is not None:
-            _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
-        if self.latent_update is not None:
-            _choice("latent_update", self.latent_update, ("overwrite", "append"))
+        _choice("latent_readout", self.latent_readout, ("last_token", "all_mean", "all_weighted"))
+        _choice("latent_update", self.latent_update, ("overwrite", "append"))
         if self.router_type == "similarity" and self.router_layers is not None:
             raise ValueError("similarity router requires router_layers=None")
         if self.router_layers is not None:
-            if self.router_type is None:
-                raise ValueError("router_type=None requires router_layers=None")
             if not isinstance(self.router_layers, (tuple, list)) or not self.router_layers:
                 raise ValueError(
                     "router_layers must be None or a nonempty sequence of layer indices"
@@ -163,12 +148,9 @@ class ExpansionConfig:
                 raise ValueError("router_layers must have distinct indices")
             object.__setattr__(self, "router_layers", tuple(self.router_layers))
         _integer("max_rounds", self.max_rounds)
-        if self.halt_threshold is not None:
-            _number("halt_threshold", self.halt_threshold, maximum=1)
-        if self.cum_prob_threshold is not None:
-            _number("cum_prob_threshold", self.cum_prob_threshold, maximum=1, positive=True)
-        if self.max_expand_per_round is not None:
-            _integer("max_expand_per_round", self.max_expand_per_round)
+        _number("halt_threshold", self.halt_threshold, maximum=1)
+        _number("cum_prob_threshold", self.cum_prob_threshold, maximum=1, positive=True)
+        _integer("max_expand_per_round", self.max_expand_per_round)
         if self.max_expand_ratio_per_round is not None:
             _number("max_expand_ratio_per_round", self.max_expand_ratio_per_round, maximum=1, positive=True)
         if self.max_total_expanded is not None:
@@ -186,20 +168,6 @@ class ExpansionConfig:
         _choice("stage", stage, STAGES)
         if stage in ("stage0", "stage_a"):
             return None
-        if stage == "stage_b_explicit":
-            return cls(
-                num_latent_tokens=None,
-                router_type=None,
-                router_layers=None,
-                router_aggregation=None,
-                router_rel_threshold=None,
-                latent_readout=None,
-                latent_update=None,
-                halt_threshold=None,
-                cum_prob_threshold=None,
-                max_expand_per_round=None,
-                max_expand_ratio_per_round=None,
-            )
         return cls()
 
 
@@ -282,20 +250,6 @@ class ModelConfig:
                 raise ValueError(f"{stage} requires {name}=None")
             if not must_be_null and value is None:
                 raise ValueError(f"{stage} requires {name}")
-        if self.expansion is None:
-            return
-        if stage == "stage_b_explicit":
-            if self.fine_prefill_loop != self.fine_prefill_answer:
-                raise ValueError("stage_b_explicit requires fine_prefill_loop == fine_prefill_answer")
-            for name in (
-                *_REQUIRED_LATENT_FIELDS, "router_layers", "router_rel_threshold", "max_expand_ratio_per_round",
-            ):
-                if getattr(self.expansion, name) is not None:
-                    raise ValueError(f"{stage} requires model.expansion.{name}=None")
-        else:
-            for name in _REQUIRED_LATENT_FIELDS:
-                if getattr(self.expansion, name) is None:
-                    raise ValueError(f"{stage} requires model.expansion.{name}")
 
     @property
     def coarse_unit_tokens(self) -> int:
@@ -381,12 +335,12 @@ _DATA_DEFAULTS = {
     "stage_a": {**_QA_DATA_DEFAULTS, "length_curriculum": (4096, 16384, 32768)},
     **{
         stage: {
-            **_QA_DATA_DEFAULTS, "qa_gain_path": None, "dev_qa_gain_path": None,
+            **_QA_DATA_DEFAULTS,
+            **dict.fromkeys(_MIXED_QA_FIELDS),
             "max_context_tokens": 32768,
-            **({"qa_length_ratios": None, "qa_no_expand_ratio": None, **dict.fromkeys(_MIXED_QA_FIELDS)}
-               if stage in {"stage_b", "stage_c"} else {}),
+            "qa_length_ratios": {"original": 0.2, "4k": 0.15, "8k": 0.15, "8k-16k": 0.2, "16k-32k": 0.3},
         }
-        for stage in ("stage_b", "stage_b_explicit", "stage_c")
+        for stage in ("stage_b", "stage_c")
     },
 }
 _SCOPED_DATA_FIELDS = set().union(*_DATA_DEFAULTS.values())
@@ -414,10 +368,7 @@ class TrainingDataConfig:
     max_context_tokens: int | None = None
     max_train_samples: int | None = None
     max_dev_samples: int | None = None
-    qa_gain_path: str | None = None
-    dev_qa_gain_path: str | None = None
     qa_length_ratios: dict[str, float] | None = None
-    qa_no_expand_ratio: float | None = None
     qa_singlehop_path: str | None = None
     dev_qa_singlehop_path: str | None = None
     qa_source_ratios: dict[str, float] | None = None
@@ -425,7 +376,7 @@ class TrainingDataConfig:
     def __post_init__(self):
         for name in (
             "lm_path", "qa_path", "instruct_path", "dev_lm_path", "dev_qa_path", "dev_instruct_path",
-            "qa_gain_path", "dev_qa_gain_path", "qa_singlehop_path", "dev_qa_singlehop_path",
+            "qa_singlehop_path", "dev_qa_singlehop_path",
         ):
             _text(name, getattr(self, name), optional=True)
         if self.dispersion_ratio is not None:
@@ -448,10 +399,7 @@ class TrainingDataConfig:
                 raise ValueError("qa_length_ratios must sum to one")
             if self.max_context_tokens != 32768:
                 raise ValueError("multi-length QA requires max_context_tokens=32768")
-            if self.qa_no_expand_ratio is not None:
-                _number("qa_no_expand_ratio", self.qa_no_expand_ratio, maximum=1, positive=True, exclusive_max=True)
-        elif self.qa_no_expand_ratio is not None:
-            raise ValueError("qa_no_expand_ratio requires qa_length_ratios")
+            object.__setattr__(self, "qa_length_ratios", ratios.copy())
         if self.length_curriculum is not None:
             if not isinstance(self.length_curriculum, (tuple, list)) or not self.length_curriculum:
                 raise ValueError("length_curriculum must contain token budgets")
@@ -481,28 +429,6 @@ def _validate_mix(objective):
     total = objective.qa_ratio + objective.zero_expand_ratio + objective.instruct_ratio
     if not math.isclose(total, 1):
         raise ValueError("qa_ratio, zero_expand_ratio and instruct_ratio must sum to one")
-
-
-def _validate_no_expand_thresholds(objective):
-    _number("no_expand_min_prob", objective.no_expand_min_prob, maximum=1, positive=True)
-    _number("no_expand_max_gain", objective.no_expand_max_gain)
-
-
-def _validate_sampling(objective):
-    _validate_no_expand_thresholds(objective)
-    _number("b1_ratio", objective.b1_ratio, maximum=1, exclusive_max=True)
-    _number("max_self_prob", objective.max_self_prob, maximum=1)
-    _number("no_expand_ratio_b2", objective.no_expand_ratio_b2, maximum=1)
-    _number("no_expand_max_upsample", objective.no_expand_max_upsample, positive=True)
-
-
-def _validate_routing_loss(objective):
-    _choice("router_loss", objective.router_loss, ("kl", "or_nll"))
-    _choice("router_teacher_order", objective.router_teacher_order, ("evidence", "oracle_greedy"))
-    for name in ("route_weight", "halt_weight"):
-        _number(name, getattr(objective, name))
-    for name in ("halt_pos_weight", "loo_temperature"):
-        _number(name, getattr(objective, name), positive=True)
 
 
 @dataclass(frozen=True)
@@ -537,98 +463,6 @@ class StageAObjectiveConfig:
     def __post_init__(self):
         _validate_mix(self)
         _choice("dat_strategy", self.dat_strategy, ("baseline", "random", "mixed"))
-
-
-@dataclass(frozen=True)
-class StageBObjectiveConfig:
-    qa_ratio: float = 0.60
-    zero_expand_ratio: float = 0.25
-    instruct_ratio: float = 0.15
-    b1_ratio: float = 0.40
-    max_self_prob: float = 0.80
-    no_expand_min_prob: float = 0.75
-    no_expand_max_gain: float = 0.10
-    no_expand_ratio_b2: float = 0.15
-    no_expand_max_upsample: float = 2.0
-    route_weight: float = 1.0
-    halt_weight: float = 0.5
-    halt_pos_weight: float = 1.0
-    loo_temperature: float = 1.0
-    router_loss: str = "kl"
-    router_teacher_order: str = "evidence"
-
-    def __post_init__(self):
-        _validate_mix(self)
-        _validate_sampling(self)
-        _validate_routing_loss(self)
-
-
-@dataclass(frozen=True)
-class StageBExplicitObjectiveConfig:
-    qa_ratio: float = 0.60
-    zero_expand_ratio: float = 0.25
-    instruct_ratio: float = 0.15
-    b1_ratio: float = 0.40
-    max_self_prob: float = 0.80
-    no_expand_min_prob: float = 0.75
-    no_expand_max_gain: float = 0.10
-    no_expand_ratio_b2: float = 0.15
-    no_expand_max_upsample: float = 2.0
-
-    def __post_init__(self):
-        _validate_mix(self)
-        _validate_sampling(self)
-
-
-@dataclass(frozen=True)
-class StageCObjectiveConfig:
-    attribution_control: str = "full"
-    qa_ratio: float = 0.60
-    zero_expand_ratio: float = 0.25
-    instruct_ratio: float = 0.15
-    no_expand_min_prob: float = 0.75
-    no_expand_max_gain: float = 0.10
-    self_expand_prob: float = 0.5
-    route_weight: float = 1.0
-    halt_weight: float = 0.5
-    zero_expand_weight: float = 0.25
-    instruct_weight: float = 0.25
-    halt_pos_weight: float = 1.0
-    loo_temperature: float = 1.0
-    gate_temperature: float = 1.0
-    gate_temp_end: float = 0.4
-    candidate_pool_size: int = 4
-    num_hard_negatives: int = 4
-    router_loss: str = "kl"
-    router_teacher_order: str = "evidence"
-
-    def __post_init__(self):
-        _choice(
-            "attribution_control",
-            self.attribution_control,
-            (
-                "full", "c1_frozen_comp", "c2_no_route_grad", "c3_single_step_q",
-                "c4_route_only", "c4_soft_gate_only", "no_route_kl", "dense", "dense_hard",
-            ),
-        )
-        _validate_mix(self)
-        _validate_no_expand_thresholds(self)
-        _validate_routing_loss(self)
-        _number("self_expand_prob", self.self_expand_prob, maximum=1)
-        _number("zero_expand_weight", self.zero_expand_weight)
-        _number("instruct_weight", self.instruct_weight)
-        _number("gate_temperature", self.gate_temperature, positive=True)
-        _number("gate_temp_end", self.gate_temp_end, positive=True)
-        _integer("candidate_pool_size", self.candidate_pool_size)
-        _integer("num_hard_negatives", self.num_hard_negatives, 0)
-
-    @property
-    def use_soft_gate(self) -> bool:
-        return self.attribution_control not in {"c3_single_step_q", "c4_route_only", "dense_hard"}
-
-    @property
-    def use_grad_cache(self) -> bool:
-        return self.attribution_control not in {"dense", "dense_hard"}
 
 
 @dataclass(frozen=True)
@@ -675,8 +509,6 @@ class OnlineStageCObjectiveConfig(OnlineGainObjective):
     r0_answer_weight: float = 0.025
     zero_expand_weight: float = 0.25
     instruct_weight: float = 0.25
-    use_soft_gate = False
-    use_grad_cache = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -689,18 +521,16 @@ class OnlineStageCObjectiveConfig(OnlineGainObjective):
         _number("instruct_weight", self.instruct_weight)
 
 
-_ONLINE_OBJECTIVES = {"stage_b": OnlineStageBObjectiveConfig, "stage_c": OnlineStageCObjectiveConfig}
-_OFFLINE_GAIN_FIELDS = ("qa_gain_path", "dev_qa_gain_path", "qa_no_expand_ratio")
+StageBObjectiveConfig = OnlineStageBObjectiveConfig
+StageCObjectiveConfig = OnlineStageCObjectiveConfig
+
 _OBJECTIVES = {
     "stage0": Stage0ObjectiveConfig,
     "stage_a": StageAObjectiveConfig,
-    "stage_b": StageBObjectiveConfig,
-    "stage_b_explicit": StageBExplicitObjectiveConfig,
-    "stage_c": StageCObjectiveConfig,
+    "stage_b": OnlineStageBObjectiveConfig,
+    "stage_c": OnlineStageCObjectiveConfig,
 }
-_OBJECTIVE_STAGES = {
-    cls: stage for objectives in (_OBJECTIVES, _ONLINE_OBJECTIVES) for stage, cls in objectives.items()
-}
+_OBJECTIVE_STAGES = {cls: stage for stage, cls in _OBJECTIVES.items()}
 
 
 @dataclass(frozen=True)
@@ -726,7 +556,6 @@ _LR_DEFAULTS = {
     },
     "stage_a": {"wrapping_lr": 5e-5, "decoder_lora_lr": 5e-5},
     "stage_b": {"decoder_lora_lr": 1e-5, "latent_lr": 1e-4, "router_halt_lr": 2e-4},
-    "stage_b_explicit": {"decoder_lora_lr": 1e-5},
     "stage_c": {
         "encoder_lora_lr": 1e-5,
         "encoder_module_lr": 2e-5,
@@ -795,7 +624,6 @@ class DevConfig:
         _integer("max_new_tokens", self.max_new_tokens)
 
 
-_DEV_DEFAULTS = {"stage_b_explicit": {"max_new_tokens": 64}}
 _SWANLAB_TAG = re.compile(r"([a-z0-9][a-z0-9_-]*):([a-z0-9][a-z0-9_.-]*)")
 
 
@@ -850,9 +678,7 @@ class TrainingConfig:
     run: RunConfig = field(default_factory=RunConfig)
     data: TrainingDataConfig = field(default_factory=TrainingDataConfig)
     objective: (
-        Stage0ObjectiveConfig | StageAObjectiveConfig | StageBObjectiveConfig
-        | StageBExplicitObjectiveConfig | StageCObjectiveConfig
-        | OnlineStageBObjectiveConfig | OnlineStageCObjectiveConfig
+        Stage0ObjectiveConfig | StageAObjectiveConfig | OnlineStageBObjectiveConfig | OnlineStageCObjectiveConfig
     ) = field(default_factory=Stage0ObjectiveConfig)
     loop: TrainingLoopConfig = field(default_factory=TrainingLoopConfig)
     optimizer: OptimizerConfig = field(
@@ -869,7 +695,7 @@ class TrainingConfig:
             "data": TrainingDataConfig(**_DATA_DEFAULTS[stage]),
             "objective": _OBJECTIVES[stage](),
             "optimizer": OptimizerConfig(**_LR_DEFAULTS[stage]),
-            "dev": None if stage == "stage0" else DevConfig(**_DEV_DEFAULTS.get(stage, {})),
+            "dev": None if stage == "stage0" else DevConfig(),
         }
         config = cls(**(defaults | overrides))
         config._validate_stage(stage)
@@ -900,13 +726,6 @@ class TrainingConfig:
             _number("halt_expand_cost", self.objective.halt_expand_cost, positive=True)
         elif any(getattr(self.data, field) is not None for field in _MIXED_QA_FIELDS):
             raise ValueError("mixed QA fields require continuous_gain")
-        if self.online_gain:
-            if self.data.qa_length_ratios is None:
-                raise ValueError("online_gain requires qa_length_ratios")
-            if any(getattr(self.data, name) is not None for name in _OFFLINE_GAIN_FIELDS):
-                raise ValueError("online_gain does not use offline QA gains or quotas")
-        elif self.data.qa_length_ratios is not None and self.data.qa_no_expand_ratio is None:
-            raise ValueError("offline multi-length QA requires qa_no_expand_ratio")
         if stage == "stage0":
             if self.run.init_checkpoint is not None:
                 raise ValueError("init_checkpoint is forbidden in stage0")
@@ -949,10 +768,6 @@ class ExperimentConfig:
         else:
             _validate_groups(self, {"training": TrainingConfig})
             self.training._validate_stage(self.stage)
-        if self.compute.use_liger_swiglu and self.stage == "stage_c":
-            # Liger SwiGLU 反传会覆写保存的门控与上投影，不能重复取同一张图的梯度。
-            if self.training.objective.use_grad_cache:
-                raise ValueError("Stage C with Liger SwiGLU does not support GradCache")
 
 
 def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):
@@ -971,11 +786,11 @@ def _config_fields(payload, cls, section, required=(), excluded=(), arrays=()):
     return payload.copy()
 
 
-def _excluded_training_fields(stage, online_gain, continuous_gain):
+def _excluded_training_fields(stage, continuous_gain):
     return {
         "run": ("init_checkpoint",) if stage == "stage0" else (),
         "data": (_SCOPED_DATA_FIELDS - _DATA_DEFAULTS[stage].keys()).union(
-            _OFFLINE_GAIN_FIELDS if online_gain else (), () if continuous_gain else _MIXED_QA_FIELDS
+            () if continuous_gain else _MIXED_QA_FIELDS
         ),
         "optimizer": _SCOPED_LR_FIELDS - _LR_DEFAULTS[stage].keys(),
     }
@@ -1007,25 +822,17 @@ def config_from_dict(payload) -> ExperimentConfig:
         if name != "lora" and not (name == "expansion" and model[name] is None):
             section = _config_fields(model[name], cls, f"model.{name}")
             if name == "expansion":
-                if stage == "stage_b_explicit":
-                    section.setdefault("router_aggregation", None)
-                    section.setdefault("router_rel_threshold", None)
-                elif stage in ("stage_b", "stage_c") and "router_type" in section and section["router_type"] is None:
-                    raise ValueError(f"{stage} requires model.expansion.router_type")
+                for key in _REQUIRED_LATENT_FIELDS:
+                    if key in section and section[key] is None:
+                        raise ValueError(f"{stage} requires model.expansion.{key}")
                 layers = section.get("router_layers")
                 if layers is not None and not isinstance(layers, list):
                     raise ValueError("model.expansion.router_layers must be null or an array")
             elif name == "encoding" and "min_chunk_tokens" in section:
                 if section["min_chunk_tokens"] is None:
                     raise ValueError("model.encoding.min_chunk_tokens must be an integer")
-            value = cls(**section)
-            if name == "expansion" and not {"router_aggregation", "router_rel_threshold"} & model[name].keys():
-                # 保留旧模板的原始字段集，不影响配置比较和新构造的 expansion。
-                object.__setattr__(value, "_legacy_router_defaults", True)
-            model[name] = value
+            model[name] = cls(**section)
     top["model"] = ModelConfig.for_stage(stage, **model)
-    if not {"fine_prefill_loop", "fine_prefill_answer"} & model.keys():
-        object.__setattr__(top["model"], "_legacy_fine_prefill_defaults", True)
     top["compute"] = ComputeConfig(**_config_fields(top["compute"], ComputeConfig, "compute"))
 
     groups = {**_TRAINING_GROUPS, "objective": _OBJECTIVES[stage]}
@@ -1036,16 +843,10 @@ def config_from_dict(payload) -> ExperimentConfig:
         excluded=("dev",) if stage == "stage0" else (),
     )
     supervision = training["objective"].get("halt_supervision") if isinstance(training["objective"], dict) else None
-    online_gain = stage in _ONLINE_OBJECTIVES and supervision in ("online_gain", "continuous_gain")
-    if online_gain:
-        groups["objective"] = _ONLINE_OBJECTIVES[stage]
-    excluded = _excluded_training_fields(stage, online_gain, supervision == "continuous_gain")
-    defaults = {
-        "data": _DATA_DEFAULTS[stage],
-        "optimizer": _LR_DEFAULTS[stage],
-        "dev": _DEV_DEFAULTS.get(stage, {}),
-    }
-    if online_gain and supervision == "continuous_gain":
+    continuous_gain = supervision == "continuous_gain"
+    excluded = _excluded_training_fields(stage, continuous_gain)
+    defaults = {"data": _DATA_DEFAULTS[stage], "optimizer": _LR_DEFAULTS[stage]}
+    if continuous_gain:
         defaults["objective"] = {"halt_expand_cost": 0.03}
     arrays = {"data": ("length_curriculum",), "swanlab": ("tags",)}
     for name, cls in groups.items():
@@ -1066,32 +867,18 @@ def config_to_dict(config: ExperimentConfig) -> dict:
         payload["model_name_or_path"] = str(Path("~") / source.relative_to(Path.home()))
 
     model = payload["model"]
-    if (
-        getattr(config.model, "_legacy_fine_prefill_defaults", False)
-        and config.model.fine_prefill_loop in (None, "independent")
-        and config.model.fine_prefill_answer in (None, "independent")
-    ):
-        del model["fine_prefill_loop"], model["fine_prefill_answer"]
     expansion = model["expansion"]
     if expansion is not None and expansion["router_layers"] is not None:
         expansion["router_layers"] = list(expansion["router_layers"])
     model["lora"]["target_modules"] = list(model["lora"]["target_modules"])
 
-    training = payload["training"]
-    if getattr(config.model.expansion, "_legacy_router_defaults", False):
-        del expansion["router_aggregation"], expansion["router_rel_threshold"]
-        objective = training["objective"]
-        if objective.get("router_loss") == "kl" and objective["router_teacher_order"] == "evidence":
-            del objective["router_loss"], objective["router_teacher_order"]
+    training = {name: group for name, group in payload["training"].items() if group is not None}
     training["swanlab"]["tags"] = list(training["swanlab"]["tags"])
-    if config.stage == "stage0":
-        del training["dev"]
     if config.stage == "stage_a":
         training["data"]["length_curriculum"] = list(training["data"]["length_curriculum"])
-    excluded = _excluded_training_fields(config.stage, config.training.online_gain, config.training.continuous_gain)
-    for group, names in excluded.items():
-        for name in names:
-            del training[group][name]
+    for group, excluded in _excluded_training_fields(config.stage, config.training.continuous_gain).items():
+        training[group] = {name: value for name, value in training[group].items() if name not in excluded}
+    payload["training"] = training
     return payload
 
 

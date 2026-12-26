@@ -44,16 +44,6 @@ def test_stage_model_defaults_and_json_round_trip(stage):
 
     if stage in ("stage0", "stage_a"):
         assert model["expansion"] is None
-    elif stage == "stage_b_explicit":
-        assert model["expansion"] == {
-            **dict.fromkeys(_LATENT_SETTINGS),
-            "router_layers": None,
-            "router_rel_threshold": None,
-            "max_expand_ratio_per_round": None,
-            "max_rounds": 5,
-            "max_total_expanded": None,
-            "min_ecr": 0.0,
-        }
     else:
         assert config.model.expansion == ExpansionConfig()
 
@@ -61,7 +51,7 @@ def test_stage_model_defaults_and_json_round_trip(stage):
     del model["fine_prefill_loop"], model["fine_prefill_answer"]
     legacy = config_from_dict(payload)
     assert legacy == config
-    assert config_to_dict(legacy) == payload
+    assert config_to_dict(legacy) == config_to_dict(config)
 
 
 @pytest.mark.parametrize("stage", STAGES)
@@ -80,11 +70,10 @@ def test_fine_prefill_requires_stage_specific_nulls(stage, field):
 @pytest.mark.parametrize("stage,overrides,expected", [
     ("stage_a", {"fine_prefill_answer": "s_chain"}, (None, "s_chain")),
     ("stage_b", {"fine_prefill_loop": "s_independent"}, ("s_independent", "independent")),
-    ("stage_b_explicit", {"fine_prefill_loop": "s_chain", "fine_prefill_answer": "s_chain"},
-     ("s_chain", "s_chain")),
     ("stage_c", {"fine_prefill_answer": "s_chain"}, ("independent", "s_chain")),
 ])
 def test_explicit_fine_prefill_round_trip(stage, overrides, expected):
+    assert FINE_PREFILL_MODES == ("independent", "s_independent", "s_chain")
     payload = config_to_dict(ExperimentConfig(stage=stage))
     model = payload["model"]
     del model["fine_prefill_loop"], model["fine_prefill_answer"]
@@ -93,13 +82,6 @@ def test_explicit_fine_prefill_round_trip(stage, overrides, expected):
     assert (config.model.fine_prefill_loop, config.model.fine_prefill_answer) == expected
     model["fine_prefill_loop"], model["fine_prefill_answer"] = expected
     assert json.loads(json.dumps(config_to_dict(config))) == payload
-
-
-def test_explicit_stage_requires_same_fine_prefill_modes():
-    assert FINE_PREFILL_MODES == ("independent", "s_independent", "s_chain")
-    model = ModelConfig.for_stage("stage_b_explicit", fine_prefill_answer="s_chain")
-    with pytest.raises(ValueError, match="stage_b_explicit requires fine_prefill_loop == fine_prefill_answer"):
-        ExperimentConfig(stage="stage_b_explicit", model=model)
 
 
 def test_fine_prefill_can_change_only_for_cross_stage_initialization(tmp_path):
@@ -117,24 +99,21 @@ def test_fine_prefill_can_change_only_for_cross_stage_initialization(tmp_path):
             TrainingEngine(resumed).load_checkpoint(checkpoint, resume=True)
 
 
-@pytest.mark.parametrize("stage", ("stage_b", "stage_b_explicit", "stage_c"))
+@pytest.mark.parametrize("stage", ("stage_b", "stage_c"))
 def test_legacy_router_defaults(stage):
     config = ExperimentConfig(stage=stage)
     payload = config_to_dict(config)
     expansion = payload["model"]["expansion"]
     del expansion["router_aggregation"], expansion["router_rel_threshold"]
-    if stage != "stage_b_explicit":
-        objective = payload["training"]["objective"]
-        del objective["router_loss"], objective["router_teacher_order"]
+    objective = payload["training"]["objective"]
+    del objective["router_loss"], objective["router_teacher_order"]
     loaded = config_from_dict(payload)
     assert loaded == config
     assert loaded.model.expansion.router_rel_threshold is None
-    if stage == "stage_b_explicit":
-        assert loaded.model.expansion.router_aggregation is None
-    else:
-        assert loaded.model.expansion.router_aggregation == "linear_mass"
-        assert loaded.training.objective.router_loss == "kl"
-        assert loaded.training.objective.router_teacher_order == "evidence"
+    assert loaded.model.expansion.router_aggregation == "linear_mass"
+    assert loaded.training.objective.router_loss == "kl"
+    assert loaded.training.objective.router_teacher_order == "evidence"
+    assert config_to_dict(loaded) == config_to_dict(config)
 
 
 @pytest.mark.parametrize("path", sorted(Path("configs/v3_3_1").rglob("*.json")))
@@ -161,7 +140,7 @@ def test_stage0_requires_unused_model_fields_to_be_null(field, value):
         config_from_dict(payload)
 
 
-@pytest.mark.parametrize("stage", ("stage_a", "stage_b_explicit", "stage_b", "stage_c"))
+@pytest.mark.parametrize("stage", ("stage_a", "stage_b", "stage_c"))
 @pytest.mark.parametrize(
     "group,field",
     [("wrapping", "wrap_fine"), ("wrapping", "num_sink_tokens"), ("lora", "decoder")],
@@ -178,24 +157,10 @@ def test_stage_a_requires_null_expansion():
         ExperimentConfig(stage="stage_a", model=ModelConfig.for_stage("stage_a", expansion=ExpansionConfig()))
 
 
-@pytest.mark.parametrize("stage", ("stage_b_explicit", "stage_b", "stage_c"))
+@pytest.mark.parametrize("stage", ("stage_b", "stage_c"))
 def test_expansion_stages_require_expansion(stage):
     with pytest.raises(ValueError, match=rf"{stage} requires model\.expansion"):
         ExperimentConfig(stage=stage, model=ModelConfig.for_stage(stage, expansion=None))
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        *_LATENT_SETTINGS.items(), ("router_layers", [0]), ("router_rel_threshold", 0.5),
-        ("max_expand_ratio_per_round", 0.2),
-    ],
-)
-def test_explicit_expansion_requires_latent_settings_to_be_null(field, value):
-    payload = config_to_dict(ExperimentConfig(stage="stage_b_explicit"))
-    payload["model"]["expansion"][field] = value
-    with pytest.raises(ValueError, match=rf"{field}=None"):
-        config_from_dict(payload)
 
 
 @pytest.mark.parametrize("stage", ("stage_b", "stage_c"))
@@ -224,10 +189,7 @@ def test_wrapping_rejects_invalid_present_values(kwargs, field):
 def test_sink_normalization_requires_both_wrapping_levels():
     stage0 = WrappingConfig.for_stage("stage0", wrap_coarse=True)
     assert stage0.num_sink_tokens is None
-    assert not stage0.enable_sink
     coarse_only = WrappingConfig(wrap_coarse=True, wrap_fine=False, num_sink_tokens=64)
     assert coarse_only.num_sink_tokens == 64
-    assert coarse_only.enable_sink
     both = WrappingConfig(wrap_coarse=True, wrap_fine=True, num_sink_tokens=64)
     assert both.num_sink_tokens == 0
-    assert not both.enable_sink

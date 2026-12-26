@@ -54,19 +54,17 @@ def test_logsumexp_matches_log_attention_mass_up_to_head_normalizers():
         assert (actual.softmax(-1) - reference).abs().max() < 1e-5
 
 
-@pytest.mark.parametrize("gated", [False, True])
 @torch.inference_mode()
-def test_router_logits_preserve_suffix_attention(gated):
+def test_router_logits_preserve_suffix_attention():
     model = tiny_model(expansion=ExpansionConfig(router_aggregation="logsumexp", router_layers=(0,))).eval()
     sample = tiny_sample()
     memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
-    gates = {0: torch.tensor(-1.5)} if gated else None
-    view = model._view(memory, {0}, gates)
+    view = model._view(memory, {0})
     question = model._question(sample["question_ids"])
     prefix = model._latent_prefix(question, None)
     args = (
         model.decoder, view.units, prefix[None], model.router_layers,
-        torch.tensor([len(prefix) - 1]), torch.tensor(view.columns), view.bias,
+        torch.tensor([len(prefix) - 1]), torch.tensor(view.columns),
     )
     hidden, probabilities = suffix_forward(*args)
     routed, logits = suffix_forward(*args, router_logits=True)
@@ -77,13 +75,12 @@ def test_router_logits_preserve_suffix_attention(gated):
     log_mass = probabilities[0].unflatten(-1, (n, -1)).sum(-1).log()
     expected = math.log(2) * log_mass.mean(1)[:, 0]
     torch.testing.assert_close(scores.softmax(-1), expected.softmax(-1), rtol=0, atol=1e-6)
-    if not gated:
-        _, _, full, _ = model._decision(memory, {0}, question, None)
-        torch.testing.assert_close(full[view.remaining], scores[0])
-        # 第 0 层的粗块和问题保持相对位置，只增加参与全局归一化的系统前缀。
-        longer = model.prefill_memory(sample["chunks"], sample["system_ids"] * 32)
-        _, _, shifted, _ = model._decision(longer, {0}, question, None)
-        assert (full.softmax(0) - shifted.softmax(0)).abs().max() < 1e-5
+    _, _, full, _ = model._decision(memory, {0}, question, None)
+    torch.testing.assert_close(full[view.remaining], scores[0])
+    # 第 0 层的粗块和问题保持相对位置，只增加参与全局归一化的系统前缀。
+    longer = model.prefill_memory(sample["chunks"], sample["system_ids"] * 32)
+    _, _, shifted, _ = model._decision(longer, {0}, question, None)
+    assert (full.softmax(0) - shifted.softmax(0)).abs().max() < 1e-5
 
 
 @pytest.mark.parametrize("readout", ["last_token", "all_weighted"])

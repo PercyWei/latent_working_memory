@@ -52,7 +52,9 @@
         "up_proj",
         "down_proj"
       ]
-    }
+    },
+    "fine_prefill_loop": "independent",
+    "fine_prefill_answer": "independent"
   },
   "compute": {
     "dtype": "bfloat16",

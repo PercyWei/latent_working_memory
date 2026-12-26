@@ -12,7 +12,7 @@ from transformers import DynamicCache
 from ..attention import forward_decoder_layers
 from ..losses import chunked_cross_entropy, coarse_effective_rank, inter_chunk_cosine_similarity
 from ..scoring import score_answer
-from ..training.samples import interleaved_lm_sample, lm_chunks, ntp_layout, reconstruction_sample
+from ..training.samples import interleaved_lm_sample, ntp_layout, reconstruction_sample
 
 
 def loss_metrics(ntp_loss, ntp_raw_loss, ntp_no_ctx_loss, ae_loss, ntp_share):
@@ -183,21 +183,7 @@ def _evaluate_lm_item(model, row, tokenizer, config, index, chunks, coarse):
     return result, x[:-ae_tokens], reference_ids
 
 
-def evaluate_lm_row(model, row, tokenizer, config, max_tokens, index, generate):
-    chunks = lm_chunks(row, tokenizer, config, max_tokens)
-    coarse = model.encode_chunks(chunks)
-    with model.without_adapters():
-        result, prompt, reference_ids = _evaluate_lm_item(
-            model, row, tokenizer, config, index, chunks, coarse,
-        )
-        if generate:
-            prediction_ids, = _greedy_tokens_batch(model, [prompt], min(len(reference_ids) + 16, 1024))
-    if generate:
-        result.update(_ae_generation_metrics(tokenizer, prediction_ids, reference_ids))
-    return result
-
-
-def evaluate_lm_batch(model, batch_items, tokenizer, config, max_tokens):
+def evaluate_lm_batch(model, batch_items, tokenizer, config):
     """以已按 max_tokens 切分的样本批量编码粗记忆和生成重构。"""
     coarse_list = model.encode_chunks_batch([chunks for _, _, _, chunks in batch_items])
     results, generation = [], []

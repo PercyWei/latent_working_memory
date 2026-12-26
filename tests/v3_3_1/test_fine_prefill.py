@@ -12,14 +12,13 @@ from latent_working_memory.v3_3_1 import (
     ComputeConfig,
     ExpansionConfig,
     MemoryCoupledLatentLoopModel,
-    StageCObjectiveConfig,
     TrainingEngine,
     WrappingConfig,
+    config_to_dict,
     load_config,
 )
 from latent_working_memory.v3_3_1.attention import prepare_context_kv
 from latent_working_memory.v3_3_1.evaluation import qa, qa_replay
-from test_block_prefill import _dense_reference
 from test_memory_coupled_latent_loop import tiny_model, tiny_sample
 import test_p1_router
 import test_training_pipeline
@@ -28,6 +27,54 @@ from test_training_pipeline import local_model_config, read_rows
 
 local_model = test_training_pipeline.local_model
 qa_data = test_p1_router.qa_data
+
+
+def _dense_reference(model, memory, blocks, mode, system_ids):
+    """在原序列上直接给 Qwen3 一个稠密因果掩码，对照分段计算的每一层 KV。"""
+    # 跨块允许的边以 (当前块, 在前的块) 表示。P1S–P3S 的粗块仍独立预填。
+    links = {
+        "P0": set(), "P1": {"FF"}, "P2": {"FC"}, "P3": {"FF", "FC"},
+        "P4": {"FF", "FC", "CF", "CC"}, "P5": set(), "P6": {"FF"},
+    }[mode.removesuffix("S")]
+    if mode.endswith("S"):
+        links.add("FS")
+        if mode == "P4S":
+            links.add("CS")
+    system = model._embed(system_ids)
+    if model.m4.wrap_memory:
+        system = torch.cat((system, model.m4.mem_start))
+    units = [system]
+    position = len(system)
+    positions = list(range(position))
+    keep = positions.copy()
+    ranges = [("S", slice(0, position), slice(0, position))]
+    for i, coarse in enumerate(memory.coarse):
+        if i in blocks:
+            kind, drop, inputs = "F", model.m4.fine_drop_prefix, blocks[i]
+        elif mode in ("P5", "P6"):
+            continue
+        else:
+            kind, drop, inputs = "C", model.m4.coarse_drop_prefix, model.m4.coarse(coarse)
+        start = len(positions)
+        units.append(inputs)
+        positions.extend(range(position - drop, position + len(inputs) - drop))
+        keep.extend(range(start + drop, len(positions)))
+        ranges.append((kind, slice(start, len(positions)), slice(start + drop, len(positions))))
+        position += len(inputs) - drop
+
+    size = len(positions)
+    mask = torch.full((size, size), -torch.inf)
+    for i, (kind, unit, content) in enumerate(ranges):
+        mask[unit, unit] = 0
+        for earlier, _, body in ranges[:i]:
+            if kind + earlier in links:
+                mask[content, body] = 0
+    mask.masked_fill_(torch.ones_like(mask, dtype=torch.bool).triu(1), -torch.inf)
+    kv = model.decoder(
+        inputs_embeds=torch.cat(units)[None], position_ids=torch.tensor([positions]),
+        attention_mask=mask[None, None], use_cache=True,
+    ).past_key_values
+    return tuple((k[:, :, keep], v[:, :, keep]) for k, v in kv)
 
 
 def _set_modes(model, loop, answer):
@@ -278,26 +325,24 @@ def test_online_chain_teacher_trajectory(loop, limit):
     _check_reader_gradients(model, loss)
 
 
-@pytest.mark.parametrize("control", (None, "full", "c2_no_route_grad", "c4_soft_gate_only"))
-def test_coverage_chain_gradients(control):
-    stage = "stage_c" if control else "stage_b"
-    model = tiny_model(
-        stage, expansion=ExpansionConfig(max_rounds=3, halt_threshold=1.0),
-        objective=StageCObjectiveConfig(attribution_control=control, candidate_pool_size=2) if control else None,
-    )
+@pytest.mark.parametrize("stage", ("stage_b", "stage_c"))
+def test_online_chain_gradients(stage):
+    model = tiny_model(stage, expansion=ExpansionConfig(max_rounds=3, halt_threshold=1.0))
     _set_modes(model, "s_chain", "s_chain")
     sample = tiny_sample(5)
     loss = model(sample)
     _check_reader_gradients(model, loss)
-    if control:
+    if stage == "stage_c":
         for param in (model.m4.mem_start, model.m4.fine_start, model.m4.fine_end):
             assert param.grad.isfinite().all() and param.grad.norm() > 0
         assert any(p.grad.norm() > 0 for p in model.m3.parameters())
 
 
-def _fine_qa_args(tmp_path, local_model, qa_data, stage):
+def _fine_qa_args(tmp_path, local_model, qa_data, stage, training=None):
     base, tokenizer, backbone = local_model
-    config = replace(base, stage=stage, model=local_model_config(stage, base.model.encoding), training=None)
+    config = replace(
+        base, stage=stage, model=local_model_config(stage, base.model.encoding), training=training,
+    )
     model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
     if stage == "stage_b":
         with torch.no_grad():
@@ -307,6 +352,41 @@ def _fine_qa_args(tmp_path, local_model, qa_data, stage):
         "--checkpoint", str(path), "--data", qa_data, "--device", "cpu",
         "--max-new-tokens", "2", "--no-llm-as-judge",
     ]
+
+
+def test_qa_stage_b_checkpoint_9_fine_prefill(tmp_path, local_model, qa_data):
+    training = load_config(f"{test_p1_router.STAGE_B}.json").training
+    args = _fine_qa_args(tmp_path, local_model, qa_data, "stage_b", training)
+    path = args[args.index("--checkpoint") + 1]
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    # 按 #9 的 state.pt 保留 loo_temperature，省略路由和原文块预填的六个选项。
+    model = state["config"]["model"]
+    expansion = model["expansion"]
+    objective = state["config"]["training"]["objective"]
+    assert objective["halt_supervision"] == "continuous_gain"
+    assert objective["loo_temperature"] == 1.0
+    del model["fine_prefill_loop"], model["fine_prefill_answer"]
+    del expansion["router_aggregation"], expansion["router_rel_threshold"]
+    del objective["router_loss"], objective["router_teacher_order"]
+    torch.save(state, path)
+
+    output = qa.main([*args, "--fine-prefill-loop", "independent", "--fine-prefill-answer", "s_chain"])
+    summary = json.loads((output / "summary.json").read_text())
+    detail, = read_rows(output / "details.jsonl")
+    assert summary["overall"]["samples"] == 1
+    assert detail["adaptive_expand_expansions"]
+    assert summary["config"]["halt_supervision"] == "continuous_gain"
+    for name, value in (("fine_prefill_loop", "independent"), ("fine_prefill_answer", "s_chain")):
+        assert summary["inputs"][name] == summary["config"][name] == value
+    canonical = config_to_dict(qa_replay.checkpoint_config(summary))
+    assert canonical["model"]["fine_prefill_loop"] == "independent"
+    assert canonical["model"]["fine_prefill_answer"] == "s_chain"
+    assert canonical["model"]["expansion"] == {
+        **expansion, "router_aggregation": "linear_mass", "router_rel_threshold": None,
+    }
+    assert canonical["training"]["objective"] == {
+        **objective, "router_loss": "kl", "router_teacher_order": "evidence",
+    }
 
 
 def test_qa_fine_prefill_overrides_and_replay(tmp_path, local_model, qa_data):
@@ -333,7 +413,7 @@ def test_qa_fine_prefill_overrides_and_replay(tmp_path, local_model, qa_data):
     assert legacy.model.fine_prefill_loop == legacy.model.fine_prefill_answer == "independent"
 
 
-@pytest.mark.parametrize("stage", ["stage0", "stage_a", "stage_b_explicit"])
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
 def test_qa_rejects_invalid_fine_prefill_loop(tmp_path, local_model, qa_data, stage):
     args = _fine_qa_args(tmp_path, local_model, qa_data, stage)
     with pytest.raises(ValueError, match="fine_prefill_loop"):

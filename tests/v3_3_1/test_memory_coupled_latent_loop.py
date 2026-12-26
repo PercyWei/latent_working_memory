@@ -24,7 +24,6 @@ from latent_working_memory.v3_3_1 import (
     ModelConfig,
     ModelLoraConfig,
     StageAObjectiveConfig,
-    StageCObjectiveConfig,
     TrainingConfig,
     TrainingEngine,
     WrappingConfig,
@@ -35,7 +34,6 @@ from latent_working_memory.v3_3_1 import (
 )
 from latent_working_memory.v3_3_1 import attention
 from latent_working_memory.v3_3_1.attention import suffix_forward
-from latent_working_memory.v3_3_1.generation import ACTION_PATTERN
 from latent_working_memory.v3_3_1.modules import AdaptiveMeanPoolCompressor
 from latent_working_memory.v3_3_1.training.balancing import local_samples, sample_work
 from latent_working_memory.v3_3_1.training.dev import validate
@@ -171,7 +169,6 @@ def test_compact_rope_against_full_sequence(wrapping, coarse_drop, fine_drop, pa
 def test_wrapping_disables_sink_when_both_chunk_types_are_wrapped():
     wrapping = WrappingConfig(wrap_coarse=True, wrap_fine=True, num_sink_tokens=4)
     assert wrapping.num_sink_tokens == 0
-    assert wrapping.enable_sink is False
 
 
 def test_inner_attention_router_layers():
@@ -215,7 +212,7 @@ def test_candidate_matrix():
         assert len(result["token_ids"]) == 1 and result["ecr"] > 0
 
 
-class ActionCodec:
+class AsciiTokenizer:
     eos_token_id = None
 
     def encode(self, text, add_special_tokens=False):
@@ -254,28 +251,6 @@ def test_read_loops_and_ecr():
     rounds = expanded["expansions"]
     assert tuple(map(len, rounds)) == (2, 1) and sorted(rounds[0] + rounds[1]) == [0, 1, 2]
     assert expanded["ecr"] == 11 / (4 + 11 + 3 * 2)
-
-    model.tokenizer = ActionCodec()
-    numbered = model.prefill_memory(chunks, system, explicit=True)
-    assert numbered.id_lengths == (3, 3, 3)
-    for second, status in [
-        ("<answer>OK</answer>", "answer"),
-        ("<expand>2</expand>", "invalid_expansion"),
-    ]:
-        # Drive only the LM head; every token still traverses suffix generation and action parsing.
-        script = iter(("<expand>2</expand>" + second).encode("ascii"))
-
-        def scripted_token(module, inputs, logits):
-            result = torch.full_like(logits, -torch.inf)
-            result[..., next(script)] = 0
-            return result
-
-        with model.lm_head.register_forward_hook(scripted_token):
-            result = model.explicit_read_loop(numbered, question, max_new_tokens=24)
-        assert result["status"] == status and result["expansions"] == ((1,),)
-        assert result["answer"] == ("OK" if status == "answer" else None)
-        # Two unexpanded [id] labels remain, each with its actual encoded width.
-        assert result["ecr"] == 11 / (4 + 2 * (3 + 2) + 6 + 2)
 
 
 @torch.no_grad()
@@ -368,52 +343,8 @@ def test_contextualized_mask_matches_4d_reference(m2_type):
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.parametrize(
-    ("kind", "dropout", "n", "mask_type", "m2_type"),
-    [
-        ("qa_collab", 0.2, 4, "chunk_independent", "mean_pool"),
-        ("zero_expand_reg", 0.15, 9, "chunk_independent", "mean_pool"),
-        ("qa_collab", 0.0, 9, "chunk_independent", "mean_pool"),
-        ("qa_collab", 0.2, 7, "chunk_contextualized", "gist"),
-        ("qa_collab", 0.0, 7, "chunk_contextualized", "mean_pool"),
-    ],
-)
-def test_gradcache_matches_autograd(kind, dropout, n, mask_type, m2_type):
-    model = tiny_model(
-        encoding=EncodingConfig(num_coarse_tokens=3, mask_type=mask_type, pooling_type=m2_type),
-        expansion=ExpansionConfig(router_type="similarity"),
-        encoder_dropout=dropout,
-    )
-    engine = TrainingEngine(model)
-    sample = {**tiny_sample(n), "kind": kind}
-    start = capture_rng(engine.device)
-    coarse = model.encode_chunks(sample["chunks"])
-    loss = model.forward_stage_c(sample, coarse)
-    if n >= 6 and kind == "qa_collab":
-        # The sparse estimator equals direct autograd stopped only at omitted C_j rows.
-        g = torch.autograd.grad(loss, coarse, retain_graph=True)[0]
-        negatives = [i for i in range(n) if i not in sample["evidence"]]
-        top = sorted(negatives, key=lambda i: -float(g[i].norm()))[:4]
-        mask = torch.zeros_like(g)
-        mask[[*sample["evidence"], *top]] = 1
-        coarse.register_hook(lambda grad: grad * mask)
-    loss.backward()
-    expected = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
-    assert any(p.grad is not None and p.grad.norm() > 0 for p in model.module_parameters()["m1"])
-    assert any(p.grad is not None and p.grad.norm() > 0 for p in model.module_parameters()["m5"])
-    after = torch.get_rng_state()
-    model.zero_grad(set_to_none=True)
-    restore_rng(start, engine.device)
-    torch.testing.assert_close(engine.backward_stage_c(sample), loss.detach())
-    actual = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
-    assert actual.keys() == expected.keys()
-    for name in expected:
-        torch.testing.assert_close(actual[name], expected[name], rtol=3e-4, atol=3e-6)
-    assert torch.equal(torch.get_rng_state(), after)
-
-
 @pytest.mark.parametrize(("stage", "router_type"), [
-    ("stage0", None), ("stage_a", None), ("stage_b_explicit", None),
+    ("stage0", None), ("stage_a", None),
     *product(("stage_b", "stage_c"), ("inner_attention", "similarity")),
 ])
 @pytest.mark.parametrize("mask_type", ("chunk_independent", "chunk_contextualized"))
@@ -430,7 +361,6 @@ def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_typ
     )
     if stage == "stage0":
         model.configure_stage(stage0_phase=2)
-    model.tokenizer = ActionCodec()
     with torch.no_grad():
         for name, p in model.named_parameters():
             if ".lora_B." in name:
@@ -441,8 +371,6 @@ def test_gradient_checkpointing_parity(monkeypatch, stage, mask_type, router_typ
         sample = {"kind": "ntp", "chunks": sample["chunks"], "spans": ((1, 1), (1, 1))}
         # Exercise the chunked LM head and the frozen decoder across a long target.
         sample["chunks"][1::2] = [Chunk((17,) * 257), Chunk((18,) * 256)]
-    elif stage == "stage_b_explicit":
-        sample["actions"] = ("<expand>1</expand>", "<answer>OK</answer>")
     initial = capture_rng(model.device)
     config = model.config
     calls = Counter()
@@ -588,7 +516,7 @@ def test_stage0_validation_reuses_coarse(tmp_path, monkeypatch, mask_type):
     model = tiny_model(
         "stage0", encoding=EncodingConfig(max_chunk_tokens=16, num_coarse_tokens=3, mask_type=mask_type),
     ).eval()
-    model.tokenizer = ActionCodec()
+    model.tokenizer = AsciiTokenizer()
     path = tmp_path / "dev.jsonl"
     row = {"split": "dev", "source": "fineweb", "paragraphs": [chr(65 + i) * 14 for i in range(6)]}
     path.write_text(json.dumps(row) + "\n")
@@ -661,16 +589,13 @@ def test_layer_local_adapter_scope(monkeypatch, name):
         assert layer._active_adapter is active and not layer._disable_adapters
 
 
-@pytest.mark.parametrize("stage", ("stage_a", "stage_b", "stage_b_explicit", "stage_c"))
+@pytest.mark.parametrize("stage", ("stage_a", "stage_b", "stage_c"))
 @torch.no_grad()
 def test_reuse_validation_memory(monkeypatch, stage):
     model = tiny_model(stage).eval()
-    model.tokenizer = ActionCodec()
     sample = tiny_sample()
     coarse = model.encode_chunks(sample["chunks"])
-    memory = model.prefill_memory(
-        sample["chunks"], sample["system_ids"], coarse, explicit=stage == "stage_b_explicit"
-    )
+    memory = model.prefill_memory(sample["chunks"], sample["system_ids"], coarse)
     expected = model(sample)
 
     def unexpected_call(*args, **kwargs):
@@ -685,9 +610,8 @@ def test_reuse_validation_memory(monkeypatch, stage):
 
 @pytest.mark.parametrize("backend", ("eager", "sdpa"))
 @pytest.mark.parametrize("empty", (False, True))
-@pytest.mark.parametrize("explicit", (False, True))
 @torch.no_grad()
-def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
+def test_incremental_generation_parity(monkeypatch, backend, empty):
     model = tiny_model(
         compute=ComputeConfig(dtype="float32", attention_implementation=backend),
         expansion=ExpansionConfig(router_type="similarity"),
@@ -695,11 +619,6 @@ def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
     model.backbone.get_base_model().generation_config.eos_token_id = None
     sample = tiny_sample()
 
-    class Tokenizer(ActionCodec):
-        def decode(self, ids, skip_special_tokens=True):
-            return f"<answer>{ids}</answer>" if len(ids) == 4 else str(ids)
-
-    model.tokenizer = Tokenizer()
     make_view = model._view
     if empty:
         def empty_view(*args, **kwargs):
@@ -707,24 +626,21 @@ def test_incremental_generation_parity(monkeypatch, backend, empty, explicit):
 
         monkeypatch.setattr(model, "_view", empty_view)
 
-    def naive(view, prefix, max_new_tokens, action=False):
+    def naive(view, prefix, max_new_tokens):
         tokens = []
         for _ in range(max_new_tokens):
             hidden, _ = suffix_forward(model.decoder, view.units, prefix[None])
             token = int(model.lm_head(hidden[0, -1]).argmax())
             tokens.append(token)
-            if action and ACTION_PATTERN.fullmatch(model.tokenizer.decode(tokens, skip_special_tokens=False)):
-                break
             prefix = torch.cat((prefix, model._embed([token])))
         return tokens
 
-    memory = model.prefill_memory(sample["chunks"], sample["system_ids"], explicit=explicit)
-    read = model.explicit_read_loop if explicit else model.read_loop
-    actual = read(memory, sample["question_ids"], max_new_tokens=6)
-    assert len(actual["token_ids"]) == (4 if explicit else 6)
+    memory = model.prefill_memory(sample["chunks"], sample["system_ids"])
+    actual = model.read_loop(memory, sample["question_ids"], max_new_tokens=6)
+    assert len(actual["token_ids"]) == 6
     with monkeypatch.context() as patch:
         patch.setattr(model, "_generate", naive)
-        assert actual == read(memory, sample["question_ids"], max_new_tokens=6)
+        assert actual == model.read_loop(memory, sample["question_ids"], max_new_tokens=6)
 
     view = model._view(memory, set())
     prefix = model._question(sample["question_ids"])
@@ -771,42 +687,21 @@ def test_online_qa_and_auxiliary_loss_weights(template, variant):
         assert torch.equal(model(aux), nll)
 
 
-def test_c2_blocks_route_gradients():
-    # The first decision gates all candidates, the second supervises hard coverage only.
-    for control in ("full", "c2_no_route_grad"):
-        model = tiny_model(
-            expansion=ExpansionConfig(max_rounds=2),
-            objective=StageCObjectiveConfig(
-                attribution_control=control, halt_weight=0.0, route_weight=0.0,
-            ),
-        )
-        sample = tiny_sample(4)
-        coarse = model.encode_chunks(sample["chunks"]).detach().requires_grad_()
-        loss = model.forward_stage_c(sample, coarse)
-        gradient = torch.autograd.grad(loss, coarse, allow_unused=True)[0]
-        assert (gradient is not None and bool(gradient.norm())) == (control == "full")
-        direct = model.forward_stage_c({**sample, "kind": "zero_expand_reg"}, coarse)
-        assert torch.autograd.grad(direct, coarse)[0].norm() > 0
-
-
-@pytest.mark.parametrize(
-    ("control", "expected_m7_rows", "expected_m9_rows"),
-    [("full", [3, 3], [3, 3, 3]), ("c3_single_step_q", [], [1])],
-)
 @torch.no_grad()
-def test_stage_c_decision_readout(control, expected_m7_rows, expected_m9_rows):
-    model = tiny_model(
-        expansion=ExpansionConfig(num_latent_tokens=3),
-        objective=StageCObjectiveConfig(attribution_control=control),
-    ).eval()
+def test_stage_c_decision_readout():
+    model = tiny_model(expansion=ExpansionConfig(num_latent_tokens=3)).eval()
+    training = load_config(
+        "configs/v3_3_1/stage_c/cr8_mean-pool_r64_bs64_s1000_dense-hard_continuous-gain.json"
+    ).training
+    model.config = replace(model.config, training=training)
     m7_rows, m9_rows = [], []
     with (
         model.m7.register_forward_pre_hook(lambda _, args: m7_rows.append(args[0].size(0))),
         model.m9.register_forward_pre_hook(lambda _, args: m9_rows.append(args[0].size(1))),
     ):
         model.forward_stage_c(tiny_sample())
-    assert m7_rows == expected_m7_rows
-    assert m9_rows == expected_m9_rows
+    assert m7_rows == [3, 3]
+    assert m9_rows == [3, 3, 3]
 
 
 def test_stage0_rank_load_balancing(monkeypatch):
@@ -939,7 +834,7 @@ def test_engine_step_and_stage_checkpoints(tmp_path):
     ],
 )
 def test_chunk_text_boundary_priorities(text, width, min_width, first_end):
-    tokenizer = ActionCodec()
+    tokenizer = AsciiTokenizer()
     chunks = chunk_text(text, tokenizer, width, min_width)
     assert chunks[0].char_end == first_end
     assert all(min_width <= len(chunk.token_ids) <= width for chunk in chunks[:-1])
@@ -953,7 +848,7 @@ def test_chunk_text_boundary_priorities(text, width, min_width, first_end):
 @pytest.mark.parametrize(("newline_at", "first_end"), ((12, 16), (13, 14)))
 def test_chunk_text_default_min_width(newline_at, first_end):
     text = "x" * newline_at + "\n" + "x" * 20
-    assert chunk_text(text, ActionCodec(), max_chunk_tokens=16)[0].char_end == first_end
+    assert chunk_text(text, AsciiTokenizer(), max_chunk_tokens=16)[0].char_end == first_end
 
 
 def test_chunk_text_fast_tokenizer_multibyte_boundaries():
@@ -1028,7 +923,7 @@ def test_chunk_rejects_invalid_character_span(span):
 
 
 def test_honest_ecr():
-    chunks = chunk_text("x" * 41, ActionCodec(), 16)
+    chunks = chunk_text("x" * 41, AsciiTokenizer(), 16)
     for wrapping, width, fine_extra in zip(WRAPPING_PRESETS, (4, 6, 4), (2, 2, 0), strict=True):
         cfg_model = ModelConfig(
             encoding=EncodingConfig(num_coarse_tokens=4),

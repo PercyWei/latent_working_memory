@@ -39,8 +39,6 @@ class ContextMemory:
     system_kv: list[UnitKV]
     coarse_kv: Sequence[UnitKV | None]
     coarse: Tensor | None
-    id_lengths: tuple[int, ...]
-    explicit: bool
     expanded_kv: OrderedDict[int, UnitKV] = field(default_factory=OrderedDict)
     activation_budget: ActivationBudget | None = None
     expanded_mode: str | None = None
@@ -64,5 +62,4 @@ class MemoryView:
     units: list[UnitKV]
     remaining: list[int]
     columns: list[int]
-    bias: Tensor | None
     rotated_kv: tuple[tuple[Tensor, Tensor], ...] | None = None

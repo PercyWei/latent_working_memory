@@ -3,28 +3,26 @@
 import pytest
 import torch
 
-from latent_working_memory.v3_3_1.training.objectives import collaborative_loss
+from latent_working_memory.v3_3_1.training.online_gain import online_qa_loss
 from test_memory_coupled_latent_loop import tiny_model
 
 
-@pytest.mark.parametrize("stage", ["stage0", "stage_a", "stage_b_explicit"])
+@pytest.mark.parametrize("stage", ["stage0", "stage_a"])
 def test_implicit_expansion_requires_latent_controller(stage):
     model = tiny_model(stage)
     with pytest.raises(RuntimeError, match="_decision requires a latent controller"):
         model._decision(None, set(), None, None)
     with pytest.raises(RuntimeError, match="read_loop requires a latent controller"):
         model.read_loop(None, ())
-    with pytest.raises(RuntimeError, match="collaborative_loss requires a latent controller"):
-        collaborative_loss(model, {})
+    with pytest.raises(RuntimeError, match="online_qa_loss requires a latent controller"):
+        online_qa_loss(model, {}, None, None, None)
 
 
 @pytest.mark.parametrize("stage", ["stage0", "stage_a"])
-def test_explicit_expansion_requires_expansion_config(stage):
+def test_permitted_requires_expansion_config(stage):
     model = tiny_model(stage)
     with pytest.raises(RuntimeError, match=r"_permitted requires model\.expansion"):
         model._permitted(None, set(), 0)
-    with pytest.raises(RuntimeError, match=r"explicit_read_loop requires model\.expansion"):
-        model.explicit_read_loop(None, ())
 
 
 def test_trainable_state_load_accepts_only_allowed_omissions():

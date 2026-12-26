@@ -149,7 +149,7 @@ def _prepare_musique(item, tokenizer, config, max_tokens):
             raise ContextBudgetError(
                 f"{row['id']}: official MuSiQue context ({length}) exceeds --max-tokens {max_tokens}"
             )
-        sample = qa_sample_from_chunks(row, tokenizer, config, chunks, spans)
+        sample = qa_sample_from_chunks(row, tokenizer, chunks, spans)
     else:
         sample = pack_qa(
             row, tokenizer, config, max_tokens,
@@ -434,7 +434,6 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         summary["inputs"]["ignore_halt_rounds"] = halt_policies
     if config.stage in _ADAPTIVE_STAGES:
         summary["config"]["expansion"] = asdict(config.model.expansion)
-    if config.training.online_gain:
         summary["config"]["halt_supervision"] = config.training.objective.halt_supervision
     if config.training.continuous_gain:
         summary["config"]["halt_expand_cost"] = config.training.objective.halt_expand_cost

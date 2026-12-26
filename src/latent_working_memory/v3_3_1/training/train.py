@@ -19,24 +19,18 @@ from .checkpoint import checkpoint_file, resume_checkpoint
 from .data import MixedSampleCursor
 from .dev import validate
 from .tracking import TrainingProgress, format_duration, format_pools, tracking_run
-from .writer_grad import validate_writer_probe, writer_gradients, writer_probe_samples
 
 
 def add_execution_args(parser):
     parser.add_argument(
         "--stop-at-step", type=int, help="在指定的全局优化步验证、保存并暂停，沿用计划中的完整调度",
     )
-    parser.add_argument(
-        "--writer-grad-every", type=int, help="在初始化时和每隔指定优化步数记录固定样本的写入端分项梯度",
-    )
 
 
-def execution_end_step(config, stop_at_step, writer_grad_every):
+def execution_end_step(config, stop_at_step):
     total = config.training.loop.total_steps
     if stop_at_step is not None and not 1 <= stop_at_step <= total:
         raise ValueError(f"--stop-at-step must be in [1, {total}]")
-    if writer_grad_every is not None:
-        validate_writer_probe(config, writer_grad_every)
     return total if stop_at_step is None else stop_at_step
 
 
@@ -57,10 +51,10 @@ def _primary_io(engine):
         raise RuntimeError(f"primary training output failed: {status[0]}") from error
 
 
-def _load_plan(plan_dir, resume, checkpoint, init_checkpoint, stop_at_step, writer_grad_every):
+def _load_plan(plan_dir, resume, checkpoint, init_checkpoint, stop_at_step):
     config = load_config(plan_dir / "config.json")
     run = config.training.run
-    end_step = execution_end_step(config, stop_at_step, writer_grad_every)
+    end_step = execution_end_step(config, stop_at_step)
     output_dir = plan_dir.parent / "train"
     if run.run_id is not None:
         run_dir = Path(run.output_root).expanduser().resolve() / run.run_id
@@ -75,7 +69,6 @@ def _load_plan(plan_dir, resume, checkpoint, init_checkpoint, stop_at_step, writ
         (output_dir / name).exists()
         for name in (
             "metrics.jsonl",
-            "writer_gradients.jsonl",
             "checkpoints",
             "summary.json",
             "swanlab.json",
@@ -134,12 +127,6 @@ def _initialize(config, output_dir, device, checkpoint, end_step, stack):
             print("[train] continuous_gain: sampling QA by source and length", flush=True)
         elif config.training.online_gain:
             print("[train] online_gain: QA views sampled by length at training time", flush=True)
-        elif counts := cursor.qa_counts():
-            print(
-                "[train] QA pools " + " ".join(
-                    f"{key}={len(cursor.order[key]):,}" for key in sorted(counts)
-                ), flush=True,
-            )
         extra = (
             f" resumed={checkpoint.parent.name}"
             if checkpoint is not None
@@ -179,12 +166,12 @@ def _step_resources(engine, started):
 
 def train(
     plan_dir, device="cuda", resume=False, checkpoint=None, init_checkpoint=None,
-    stop_at_step=None, writer_grad_every=None,
+    stop_at_step=None,
 ):
     """单进程可直接调用。多卡由 torchrun 设置 rank 并启动相同的函数。"""
     plan_dir = Path(plan_dir).expanduser().resolve()
     config, checkpoint, end_step = _load_plan(
-        plan_dir, resume, checkpoint, init_checkpoint, stop_at_step, writer_grad_every,
+        plan_dir, resume, checkpoint, init_checkpoint, stop_at_step,
     )
     output_dir = plan_dir.parent / "train"
     loop = config.training.loop
@@ -192,8 +179,6 @@ def train(
         engine, cursor, setup_start = _initialize(config, output_dir, device, checkpoint, end_step, stack)
         model, device = engine.model, engine.device
         is_primary = engine.rank == 0
-        if writer_grad_every is not None:
-            writer_samples = writer_probe_samples(cursor, engine)
         with _primary_io(engine) as primary:
             if primary:
                 if init_checkpoint is not None:
@@ -208,11 +193,6 @@ def train(
                         engine.completed_steps if resume else None,
                     )
                 )
-        if writer_grad_every is not None and not resume:
-            writer_metrics = writer_gradients(engine, writer_samples)
-            with _primary_io(engine) as primary:
-                if primary:
-                    record(0, writer_metrics=writer_metrics)
 
         if is_primary:
             progress = TrainingProgress(config, engine.completed_steps, end_step)
@@ -227,9 +207,6 @@ def train(
             if config.training.continuous_gain:
                 diagnostics["train"] = scalars.pop("gain_diagnostics")
             step = engine.completed_steps
-            writer_metrics = None
-            if writer_grad_every is not None and step % writer_grad_every == 0:
-                writer_metrics = writer_gradients(engine, writer_samples)
             resources = _step_resources(engine, started)
             if is_primary:
                 values = progress.log_step(step, scalars, resources, prev_phase)
@@ -253,7 +230,7 @@ def train(
 
             with _primary_io(engine) as primary:
                 if primary:
-                    record(step, values, writer_metrics, diagnostics)
+                    record(step, values, diagnostics)
             if final or step % loop.save_every == 0:
                 ckpt_started = time.perf_counter()
                 checkpoint = engine.save_checkpoint(output_dir, cursor.state_dict() if is_primary else None)

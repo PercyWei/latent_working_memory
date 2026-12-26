@@ -104,8 +104,8 @@ class MixedSampleCursor:
         if kind == "general_instruct":
             row = self._take("instruct", materialize)
             return {"kind": kind, **instruct_ids(row, tok)} if materialize else None
-        if not cfg.training.online_gain:
-            return sampling.sample_coverage(self, kind, cap, materialize)
+        if cfg.stage == "stage_a":
+            return sampling.sample_stage_a(self, kind, cap, materialize)
         if kind != "zero_expand_reg":
             return sampling.sample_online_qa(self, materialize)
         row = self._take("lm", materialize)
@@ -122,7 +122,7 @@ class MixedSampleCursor:
         for _ in range(loop.gradient_accumulation_steps):
             kind = None if self.config.stage == "stage0" else self._kind()
             slots = list(range(loop.micro_batch_size * world_size))
-            if kind == "qa_collab" and self.config.training.data.qa_length_ratios is not None:
+            if kind == "qa_collab" and self.config.training.online_gain:
                 # 消除固定配额周期与 rank 编号的相关性。全局和各分片使用同一个排列。
                 self.rng.shuffle(slots)
             batch = [None] * len(slots)

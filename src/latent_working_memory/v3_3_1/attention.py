@@ -287,7 +287,6 @@ def suffix_forward(
     router_layers=(),
     readout_rows=None,
     coarse_columns=None,
-    context_bias=None,
     rotated_kv=None,
     use_checkpoint=False,
     step_context=_null_step_context,
@@ -313,25 +312,23 @@ def suffix_forward(
         # 批量推理时上下文和问题分别左填充。RoPE 使用每条样本实际可见的位置。
         suffix_positions = attention_mask.long().cumsum(-1)[:, context_length:] - 1
         suffix_cos, suffix_sin = decoder.rotary_emb(hidden, suffix_positions.clamp_min(0))
-    bias = None if context_bias is None else F.pad(context_bias.float(), (0, length))
     backend = decoder.config._attn_implementation
     offset_sdpa_mask = backend == "sdpa" and (
         (context_length > 0 and length > 1) or attention_mask is not None
     )
     future = None
-    if bias is not None or router_layers or backend == "eager" or offset_sdpa_mask:
+    if router_layers or backend == "eager" or offset_sdpa_mask:
         future = positions[None, :] > positions[context_length:, None]
     mask = attention_mask
     is_causal = backend == "flash_attention_2" or (backend == "sdpa" and context_length == 0)
-    if bias is None:
-        interface = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
-        if backend == "eager" or offset_sdpa_mask:
-            # 带上下文的 SDPA 需要右下对齐掩码。
-            mask = ~future[None, None]
-            if attention_mask is not None:
-                mask = mask & attention_mask[:, None, None, :]
-            if backend == "eager":
-                mask = hidden.new_zeros(mask.shape).masked_fill_(~mask, -torch.inf)
+    interface = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
+    if backend == "eager" or offset_sdpa_mask:
+        # 带上下文的 SDPA 需要右下对齐掩码。
+        mask = ~future[None, None]
+        if attention_mask is not None:
+            mask = mask & attention_mask[:, None, None, :]
+        if backend == "eager":
+            mask = hidden.new_zeros(mask.shape).masked_fill_(~mask, -torch.inf)
     slices = {}
     ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
     for index, layer in enumerate(decoder.layers):
@@ -352,40 +349,27 @@ def suffix_forward(
                     k = torch.cat((context_k.expand(batch, -1, -1, -1), k), dim=2)
                     v = torch.cat((context_v.expand(batch, -1, -1, -1), v), dim=2)
                 drop = attention.attention_dropout if attention.training else 0.0
-                groups = (k.size(1), attention.num_key_value_groups)
-                if bias is not None:
-                    grouped_q = q.unflatten(1, groups)
-                    scores = torch.einsum("bhgqd,bhkd->bhgqk", grouped_q.float(), k.float())
-                    masked_logits = (scores * attention.scaling + bias).masked_fill(future, -torch.inf)
-                    probabilities = masked_logits.softmax(-1)
-                    weights = F.dropout(probabilities.to(v.dtype), p=drop, training=attention.training)
-                    attended = torch.einsum("bhgqk,bhkd->bqhgd", weights, v)
-                    if route:
-                        router_values = masked_logits if router_logits else probabilities
-                        router_slice = router_values.flatten(1, 2)[
-                            :, :, readout_rows[:, None], coarse_columns
-                        ]
-                else:
-                    attended, _ = interface(
-                        attention, q, k, v, mask,
-                        dropout=drop, scaling=attention.scaling, is_causal=is_causal,
-                    )
-                    if route:
-                        q_r = q[:, :, readout_rows, :].unflatten(1, groups)
-                        r_scores = torch.einsum("bhgqd,bhkd->bhgqk", q_r.float(), k.float())
-                        r_scores = r_scores * attention.scaling
-                        invalid = future[readout_rows]
-                        if attention_mask is not None:
-                            invalid = invalid | ~attention_mask[:, None, None, None, :]
-                        r_masked = r_scores.masked_fill(invalid, -torch.inf).flatten(1, 2)
-                        router_values = r_masked if router_logits else r_masked.softmax(-1)
-                        if coarse_columns.ndim == 1:
-                            router_slice = router_values[..., coarse_columns]
-                        else:
-                            columns = coarse_columns[:, None, None, :].expand(
-                                -1, router_values.size(1), router_values.size(2), -1,
-                            )
-                            router_slice = router_values.gather(-1, columns)
+                attended, _ = interface(
+                    attention, q, k, v, mask,
+                    dropout=drop, scaling=attention.scaling, is_causal=is_causal,
+                )
+                if route:
+                    groups = (k.size(1), attention.num_key_value_groups)
+                    q_r = q[:, :, readout_rows, :].unflatten(1, groups)
+                    r_scores = torch.einsum("bhgqd,bhkd->bhgqk", q_r.float(), k.float())
+                    r_scores = r_scores * attention.scaling
+                    invalid = future[readout_rows]
+                    if attention_mask is not None:
+                        invalid = invalid | ~attention_mask[:, None, None, None, :]
+                    r_masked = r_scores.masked_fill(invalid, -torch.inf).flatten(1, 2)
+                    router_values = r_masked if router_logits else r_masked.softmax(-1)
+                    if coarse_columns.ndim == 1:
+                        router_slice = router_values[..., coarse_columns]
+                    else:
+                        columns = coarse_columns[:, None, None, :].expand(
+                            -1, router_values.size(1), router_values.size(2), -1,
+                        )
+                        router_slice = router_values.gather(-1, columns)
                 next_hidden = _finish_layer(layer, h, attended)
                 return (next_hidden, router_slice) if route else next_hidden
 

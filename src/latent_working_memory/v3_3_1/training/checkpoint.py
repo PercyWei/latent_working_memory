@@ -11,7 +11,7 @@ import torch.distributed as dist
 from latent_working_memory.runtime import restore_rng
 
 from ..config import config_from_dict, config_to_dict
-from .schedule import gate_temperature, stage0_phase
+from .schedule import stage0_phase
 
 
 def checkpoint_file(path):
@@ -96,17 +96,12 @@ def initialize_from_stage(engine, state, saved):
     """只继承前一阶段已有的参数。新模块沿用当前阶段的初始化。"""
     model, config = engine.model, engine.config
     source, target = saved.stage, config.stage
-    predecessors = {
-        "stage0": (), "stage_a": ("stage0",), "stage_b": ("stage_a",),
-        "stage_b_explicit": ("stage_a",), "stage_c": ("stage_b", "stage_b_explicit"),
-    }
-    if engine.completed_steps or source not in predecessors[target]:
+    predecessors = {"stage_a": "stage0", "stage_b": "stage_a", "stage_c": "stage_b"}
+    if engine.completed_steps or source != predecessors.get(target):
         raise ValueError(f"cannot initialize {target} from {source}")
 
     if target == "stage_c" and saved.training.continuous_gain != config.training.continuous_gain:
         raise ValueError("continuous_gain Stage B and Stage C must be paired")
-    if target == "stage_c" and config.training.online_gain and not saved.training.online_gain:
-        raise ValueError("online_gain Stage C requires an online_gain Stage B checkpoint")
 
     saved_model, target_model = saved.model, config.model
     saved_lora, target_lora = saved_model.lora, target_model.lora
@@ -134,7 +129,7 @@ def initialize_from_stage(engine, state, saved):
             p for name, p in model.m4.named_parameters()
             if name in {"fine_start", "fine_end", "sink"}
         ]
-    elif source in ("stage_a", "stage_b_explicit") and model._has_latent_controller:
+    elif source == "stage_a":
         added = [p for name in ("m6", "m7", "m8", "m9") for p in groups[name]]
     allowed_missing = set()
     if added:
@@ -153,14 +148,10 @@ def resume_training(engine, state, saved):
     engine.completed_steps = state["step"]
     engine.cursor_state = state["cursor_state"]
     # checkpoint 对应刚完成的更新，下一次 step 才能切换优化器阶段。
-    training = engine.config.training
-    last_step = max(0, engine.completed_steps - 1)
     if engine.config.stage == "stage0":
-        phase = stage0_phase(training, last_step)
+        phase = stage0_phase(engine.config.training, max(0, engine.completed_steps - 1))
         if engine.model.stage0_phase != phase:
             engine._configure_optimizer(phase)
-    if engine.config.stage == "stage_c" and training.objective.use_soft_gate:
-        engine.model.gate_temperature = gate_temperature(training, last_step)
     engine.optimizer.load_state_dict(state["optimizer"])
     engine.scheduler.load_state_dict(state["scheduler"])
     restore_rng(state["rng"][engine.rank], engine.device)

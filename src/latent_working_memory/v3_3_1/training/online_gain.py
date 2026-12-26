@@ -1,4 +1,4 @@
-"""Stage B 与 Stage C Dense Hard 的在线展开收益监督。"""
+"""Stage B 与 Stage C 的在线展开收益监督。"""
 
 import random
 
@@ -27,6 +27,8 @@ def _prefill_teacher_evidence(model, memory, evidence, first):
 
 def online_qa_loss(model, sample, coarse, memory, metrics):
     """用同一条硬展开轨迹监督路由、停机和作答。训练和验证均不以 M9 截断轨迹。"""
+    if not model._has_latent_controller:
+        raise RuntimeError("online_qa_loss requires a latent controller")
     cfg = model.config
     objective = cfg.training.objective
     continuous = cfg.training.continuous_gain
@@ -60,7 +62,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
             and not (same_mode and terminal)
         )
         z, scores, hidden = model._decision_states(
-            memory, expanded, suffix, len(prefix), use_latent=True, halt_only=terminal,
+            memory, expanded, suffix, len(prefix), halt_only=terminal,
             detach_fine=detach_fine,
         )
         added = ()

@@ -1,4 +1,4 @@
-"""verl 训练引擎，支持 Stage C 全块直接反传和 GradCache 选块重算。"""
+"""基于 verl 的分阶段训练引擎。"""
 
 from contextlib import contextmanager
 from math import ceil
@@ -16,7 +16,6 @@ from latent_working_memory.runtime import capture_rng, initialize_device
 from .training import checkpoint, schedule
 from .training.balancing import local_samples
 from .training.continuous_gain import gain_diagnostics
-from .training.grad_cache import backward_with_replay
 
 
 class TrainingEngine(BaseEngine):
@@ -148,18 +147,9 @@ class TrainingEngine(BaseEngine):
         """累积单样本梯度，按全局样本数归一化由 optimizer_step 完成。"""
         if not self.model.training:
             self.model.train()
-        kind = sample["kind"]
-        objective = self.config.training.objective
-        if objective.attribution_control == "c3_single_step_q" and (
-            kind != "qa_collab" or not sample["evidence"]
-        ):
-            return torch.zeros((), device=self.device)
-        # 连续收益 C 和 C-1 共用硬展开前向，冻结的写入端由 encode_chunks 自动关闭梯度。
-        if kind == "general_instruct" or not objective.use_grad_cache:
-            loss = self.model.forward_stage_c(sample, metrics=metrics)
-            loss.backward()
-            return loss.detach()
-        return backward_with_replay(self.model, sample, metrics)
+        loss = self.model.forward_stage_c(sample, metrics=metrics)
+        loss.backward()
+        return loss.detach()
 
     def forward_backward_batch(self, data, loss_function=None, forward_only=False):
         batches = data.get_non_tensor("microbatches")
@@ -170,13 +160,11 @@ class TrainingEngine(BaseEngine):
             keys += ("r0_answer_loss", "r0_gain", "r0_positive_gain", "instruct_loss")
             if training.continuous_gain:
                 keys += ("r0_quality", "covered_stop_rate")
-        elif stage == "stage_c":
-            keys += ("zero_expand_loss", "zero_expand_lm_loss", "zero_expand_qa_loss", "instruct_loss")
         if stage == "stage_a" or (stage == "stage_b" and training.continuous_gain):
             keys += ("qa_expanded_tokens",)
         totals = torch.zeros(len(keys), 2, device=self.device, dtype=torch.float64)
         trajectories = []
-        _, self_probability = schedule.stage_b_schedule(self.config, self.completed_steps)
+        self_probability = schedule.stage_b_schedule(self.config, self.completed_steps)
         for sample in local_samples(self.model, batches, self.rank, self.world_size, self_probability):
             assert sample is not None
             if self_probability is not None and "self_probability" not in sample:
@@ -208,8 +196,8 @@ class TrainingEngine(BaseEngine):
             dist.all_reduce(totals)
         values = totals.tolist()
         self._normalizer = values[0][1]
-        # 在线收益与 Stage C 的分项只在产生该项的样本上取均值，反传仍按全局样本数归一化。
-        per_component = stage in {"stage0", "stage_c"} or training.online_gain
+        # 在线收益的分项只在产生该项的样本上取均值，反传仍按全局样本数归一化。
+        per_component = stage == "stage0" or training.online_gain
         metrics = {
             key: total / (count if per_component or key == "qa_expanded_tokens" else self._normalizer)
             for key, (total, count) in zip(keys, values, strict=True)
@@ -222,8 +210,6 @@ class TrainingEngine(BaseEngine):
             )
         if stage == "stage0":
             metrics["stage0_phase"] = self.model.stage0_phase
-        if stage == "stage_c" and training.objective.use_soft_gate:
-            metrics["gate_temperature"] = self.model.gate_temperature
         return {"metrics": metrics}
 
     def step(self, samples):
@@ -240,8 +226,6 @@ class TrainingEngine(BaseEngine):
         if self.config.stage == "stage0" and self.model.stage0_phase == 1:
             if schedule.stage0_phase(training, self.completed_steps) == 2:
                 self._configure_optimizer(2)
-        if self.config.stage == "stage_c" and training.objective.use_soft_gate:
-            self.model.gate_temperature = schedule.gate_temperature(training, self.completed_steps)
         data = TensorDict({}, batch_size=[])
         data.set_non_tensor("microbatches", batches)
         with self.train_mode():

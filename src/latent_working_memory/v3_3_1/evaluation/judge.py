@@ -14,11 +14,7 @@ from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..scoring import (
-    ANSWER_VIEWS, AUTO_P1_VIEWS, PREFILL_VIEWS, ROUTER_CAP_VIEWS, SINK_PREFILL_VIEWS,
-    summarize_answer_ablation, summarize_auto_p1, summarize_block_prefill, summarize_qa_groups,
-    summarize_router_cap, summarize_sink_prefill,
-)
+from ..scoring import ANSWER_VIEWS, summarize_answer_ablation, summarize_qa_groups
 from .dat_scoring import summarize_dat
 from .halting_grid import print_grid, round_views, summarize_grid
 from .qa_sources import (
@@ -29,10 +25,6 @@ from .qa_sources import (
 
 VIEW_ORDER = ("zero_expand", "gold_expand", "adaptive_expand")
 _ABLATIONS = {
-    "qa_block_prefill": (PREFILL_VIEWS, summarize_block_prefill, "block-prefill", "by_evidence_blocks"),
-    "qa_sink_prefill": (SINK_PREFILL_VIEWS, summarize_sink_prefill, "sink-prefill", "by_evidence_blocks"),
-    "qa_auto_p1": (AUTO_P1_VIEWS, summarize_auto_p1, "auto-p1", "by_extra_bucket"),
-    "qa_router_cap": (ROUTER_CAP_VIEWS, summarize_router_cap, "router-cap", None),
     "qa_answer_ablation": (ANSWER_VIEWS, summarize_answer_ablation, "answer-ablation", "by_expansion"),
 }
 
@@ -314,8 +306,7 @@ def score_qa_run(
             result = {**config, **summarize(graded, judged=True)}
             result["judge_cache"] = judge_cache
             result["judge_requests"] = sum(row["judge_requests"] for row in rows.values())
-            groups = result[group_key] if group_key else {}
-            for label, stats in (("overall", result["overall"]), *groups.items()):
+            for label, stats in (("overall", result["overall"]), *result[group_key].items()):
                 print(f"[{tag}] {label} n={stats['samples']} Judge "
                       + " ".join(f"{v}={stats['scores'][v]['judge_acc']:.2%}" for v in views), flush=True)
         elif grid:
@@ -352,7 +343,7 @@ def main(argv=None) -> Path:
     add_judge_provider_argument(parser)
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
-    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、DAT、停机联合诊断、作答或预填对照可复用的已评分目录")
+    parser.add_argument("--reuse-judge-from", type=Path, nargs="+", default=(), help="独立 QA、DAT、停机联合诊断或作答对照可复用的已评分目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--overwrite", action="store_true")

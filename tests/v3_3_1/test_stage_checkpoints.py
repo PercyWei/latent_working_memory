@@ -58,7 +58,7 @@ def test_stage0_initializes_stage_a_with_new_wrapping_and_decoder(tmp_path):
         }
 
 
-def test_stage_a_initializes_latent_and_explicit_stages(tmp_path):
+def test_stage_a_initializes_latent_controller(tmp_path):
     source = TrainingEngine(tiny_model("stage_a"))
     path, state = _save_checkpoint(source, tmp_path)
     saved_weights = state["model"]
@@ -72,9 +72,6 @@ def test_stage_a_initializes_latent_and_explicit_stages(tmp_path):
         assert {name.split(".")[0] for name in added} == {"m6", "m7", "m8", "m9"}
         assert target.model.m6.weight.shape[0] == tokens
         assert target.config.model.expansion.max_rounds == rounds
-
-    target = TrainingEngine(tiny_model("stage_b_explicit"))
-    assert not _check_initialization(target, path, saved_weights)
 
 
 def test_stage_b_initializes_stage_c_with_new_policy_and_budget(tmp_path):
@@ -104,16 +101,6 @@ def test_stage_b_requires_matching_latent_structure(tmp_path, change):
         target.load_checkpoint(path, resume=False)
 
 
-def test_explicit_stage_initializes_stage_c(tmp_path):
-    source = TrainingEngine(tiny_model("stage_b_explicit"))
-    path, state = _save_checkpoint(source, tmp_path)
-    assert all(getattr(source.model, f"m{i}") is None for i in range(6, 10))
-    expansion = ExpansionConfig(router_type="similarity", num_latent_tokens=4)
-    target = TrainingEngine(tiny_model("stage_c", expansion=expansion))
-    added = _check_initialization(target, path, state["model"])
-    assert {name.split(".")[0] for name in added} == {"m6", "m7", "m8", "m9"}
-
-
 @pytest.mark.parametrize("change", [
     {"wrapping": WrappingConfig(wrap_coarse=True)},
     {"wrapping": WrappingConfig(wrap_memory=False)},
@@ -132,7 +119,7 @@ def test_stage0_requires_compatible_inherited_wrapping(tmp_path, change):
 ])
 def test_stage_a_requires_compatible_decoder_and_full_wrapping(tmp_path, change):
     path = TrainingEngine(tiny_model("stage_a")).save_checkpoint(tmp_path)
-    target = TrainingEngine(tiny_model("stage_b_explicit", **change))
+    target = TrainingEngine(tiny_model("stage_b", **change))
     with pytest.raises(ValueError, match="inherited method configuration differs"):
         target.load_checkpoint(path, resume=False)
 
@@ -185,10 +172,9 @@ def test_resume_requires_matching_world_size(tmp_path):
 
 @pytest.mark.parametrize(("source_stage", "target_stage", "missing"), [
     ("stage0", "stage_a", "m4.mem_start"),
-    ("stage_a", "stage_b_explicit", "m4.fine_start"),
     ("stage_a", "stage_b", "m4.fine_start"),
     ("stage_b", "stage_c", "m6.weight"),
-    ("stage_b_explicit", "stage_c", "m4.fine_start"),
+    ("stage_b", "stage_c", "m4.fine_start"),
     ("stage_b", "stage_b", "m6.weight"),
 ])
 def test_checkpoint_requires_all_inherited_parameters(tmp_path, source_stage, target_stage, missing):

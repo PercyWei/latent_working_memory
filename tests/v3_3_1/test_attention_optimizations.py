@@ -99,11 +99,10 @@ def test_partial_checkpointing_matches_full_checkpointing(decoder):
 
 
 @pytest.mark.parametrize(
-    ("unit_lengths", "length", "route", "biased"),
-    [((2, 3), 4, False, False), ((2, 3), 4, True, False), ((2, 3), 4, True, True),
-     ((2, 3), 4, False, True), ((2, 3), 1, True, False), ((), 4, False, False)],
+    ("unit_lengths", "length", "route"),
+    [((2, 3), 4, False), ((2, 3), 4, True), ((2, 3), 1, True), ((), 4, False)],
 )
-def test_suffix_sdpa_eager_parity(decoder, unit_lengths, length, route, biased):
+def test_suffix_sdpa_eager_parity(decoder, unit_lengths, length, route):
     suffix = torch.randn(2, length, decoder.config.hidden_size, requires_grad=True)
     units = [
         tuple(
@@ -113,30 +112,25 @@ def test_suffix_sdpa_eager_parity(decoder, unit_lengths, length, route, biased):
         for size in unit_lengths
     ]
     context_length = sum(unit_lengths)
-    bias = torch.randn(context_length, requires_grad=True) if biased else None
     router_layers = (0, 1) if route else ()
     rows = torch.tensor([0, 2] if length > 1 else [0])
     columns = torch.tensor([1, context_length - 1])
     inputs = (suffix, *(x for unit in units for kv in unit for x in kv), *decoder.layers.parameters())
-    if biased:
-        inputs = (*inputs, bias)
     signal = torch.randn_like(suffix)
     outputs = []
     for backend in ("eager", "sdpa"):
         decoder.set_attn_implementation(backend)
         hidden, slices = suffix_forward(
-            decoder, units, suffix, router_layers, rows, columns, bias,
+            decoder, units, suffix, router_layers, rows, columns,
             use_checkpoint=backend == "sdpa",
         )
         loss = (hidden * signal).sum() + sum(p.square().sum() for p in slices.values())
         grads = torch.autograd.grad(loss, inputs)
-        if biased:
-            assert grads[-1].abs().sum() > 0
         outputs.append((hidden, slices, grads))
 
         with torch.no_grad():
             rotated = prepare_context_kv(decoder, units)
-            cached = suffix_forward(decoder, units, suffix, router_layers, rows, columns, bias, rotated)
+            cached = suffix_forward(decoder, units, suffix, router_layers, rows, columns, rotated)
         torch.testing.assert_close(cached, (hidden, slices))
 
     torch.testing.assert_close(outputs[0], outputs[1], atol=2e-5, rtol=2e-5)
