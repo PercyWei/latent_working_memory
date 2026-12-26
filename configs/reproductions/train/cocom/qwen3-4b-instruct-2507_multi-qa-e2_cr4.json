@@ -3,7 +3,7 @@
   "stage": "finetune",
   "provenance": "开源续训",
   "priority": "P0",
-  "status": "running",
+  "status": "completed",
   "env": "~/envs/cocom",
   "entrypoint": "reproductions/cocom/scripts/train.sh",
   "cuda_visible_devices": "0",
@@ -53,5 +53,5 @@
       "--resume"
     ]
   },
-  "notes": "用 PISCO RAG 筛出的多文档问答训练 2 轮，自动沿用 4× 社区权重的 sep=false。zcy-memory 实测 9.16 s/step、65.08 GiB，ETA ~36.0h，当前正在运行。"
+  "notes": "用 PISCO RAG 筛出的多文档问答训练 2 轮（14,152 步），自动沿用 4× 社区权重的 sep=false。zcy-memory 实测 130,574.8 秒（约 36.3 小时），已完成训练并上传 ModelScope。"
 }

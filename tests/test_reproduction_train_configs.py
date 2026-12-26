@@ -17,7 +17,7 @@ TRAIN = ROOT / "configs/reproductions/train"
 
 # 相对路径对应固定的阶段、优先级和状态，独立于待测目录。
 CASES = {
-    "cocom/qwen3-4b-instruct-2507_multi-qa-e2_cr4.json": ("finetune", "P0", "running"),
+    "cocom/qwen3-4b-instruct-2507_multi-qa-e2_cr4.json": ("finetune", "P0", "completed"),
     "cocom/qwen3-4b-instruct-2507_multi-qa-e2_cr16.json": ("finetune", "P1", "planned"),
     "pisco/qwen3-0.6b-4b_pretrain-e1_cr4.json": ("pretrain", "P0", "planned"),
     "pisco/qwen3-0.6b-4b_finetune-e1_cr4.json": ("finetune", "P0", "planned"),

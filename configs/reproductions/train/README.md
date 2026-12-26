@@ -1,9 +1,9 @@
 # 20261225_复现方法自训与续训配置
 
 创建时间：20261225 15:57:16 Asia/Shanghai
-最后修订时间：20261225 16:10:46 Asia/Shanghai
+最后修订时间：20261226 16:10:00 Asia/Shanghai
 
-8 种方法共 22 份配置，按单个训练阶段组织。COCOM 从社区权重继续微调，其余方法从头自训。状态以 2026 年 12 月 25 日的记录为准。各阶段使用 Qwen3-4B-Instruct-2507，PISCO 另用 Qwen3-0.6B 作为压缩器。
+8 种方法共 22 份配置，按单个训练阶段组织。COCOM 从社区权重继续微调，其余方法从头自训。状态以 2026 年 12 月 26 日的记录为准。各阶段使用 Qwen3-4B-Instruct-2507，PISCO 另用 Qwen3-0.6B 作为压缩器。
 
 ## 启动一个阶段
 
@@ -47,18 +47,11 @@ ICAE 4× 的实际参数未写入 `training_summary.json`，两阶段配置依�
 | LatentPress | `sourceqa` | [已新增 4×](latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr4.json) | `artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4` | `percyWeeei/latent-working-memory:reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4` | `0` | 无 | 1,000 步，实测 1,154.8 秒 |
 | LatentPress | `sourceqa` | [已新增 8×](latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr8.json) | `artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8` | `percyWeeei/latent-working-memory:reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8` | `0` | 无 | 1,000 步，实测 1,133.4 秒 |
 | LatentPress | `sourceqa` | [已新增 16×](latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr16.json) | `artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr16` | `percyWeeei/latent-working-memory:reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr16` | `0` | 无 | 1,000 步，实测 1,132.9 秒 |
-
-## 训练中
-
-COCOM 两个倍率均自动沿用社区权重的 `sep=false`。单步耗时和显存来自 `zcy-memory` 实测，预计总时长按 2 轮计算。
-
-| 方法 | 阶段 | 配置 | 产物目录 | MS 备份路径 | 默认 GPU | 续训 | 关键说明 |
-|---|---|---|---|---|---|---|---|
-| COCOM | `finetune` | [P0 4×](cocom/qwen3-4b-instruct-2507_multi-qa-e2_cr4.json) | `artifacts/reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4` | `percyWeeei/latent-working-memory:reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4` | `0` | `--resume` | 9.16 s/step，65.08 GiB，预计 36.0 小时 |
+| COCOM | `finetune` | [P0 4×](cocom/qwen3-4b-instruct-2507_multi-qa-e2_cr4.json) | `artifacts/reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4` | `percyWeeei/latent-working-memory:reproductions/cocom/train/qwen3-4b-instruct-2507_multi-qa-e2_cr4` | `0` | `--resume` | 14,152 步，实测 130,574.8 秒（约 36.3 小时），已上传 MS |
 
 ## 主线 P0·P1 待训
 
-PISCO 每个倍率先预训练，再用同倍率产物微调。两个阶段各按 50 万条样本估算，每轮约 3,907 步。
+COCOM 两个倍率均自动沿用社区权重的 `sep=false`；16× 单步耗时和显存来自 `zcy-memory` 实测，预计总时长按 2 轮计算。PISCO 每个倍率先预训练，再用同倍率产物微调。两个阶段各按 50 万条样本估算，每轮约 3,907 步。
 
 | 方法 | 阶段 | 配置 | 产物目录 | MS 备份路径 | 默认 GPU | 续训 | 关键说明 |
 |---|---|---|---|---|---|---|---|
