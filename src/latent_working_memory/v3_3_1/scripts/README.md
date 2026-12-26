@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261227 01:32:15 Asia/Shanghai
+最后修订时间：20261227 01:43:49 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -28,7 +28,9 @@ SwanLab 默认按 `<arch>_<stage>` 分组。Stage 0 使用 `shared_stage-0`，St
 | `eval_dat.sh` | `evaluation.diagnostics.dat` | 联合评估 Baseline、DAT-Random、DAT-Mixed 的 Stage A，按条件做同题配对 |
 | `eval_halting_length.sh` | `evaluation.diagnostics.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
-| `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
+| `dashboard.sh` | `evaluation.dashboard` | 按数据集并排比较不同运行、checkpoint 与评估条件的汇总及逐题结果 |
+
+`evaluation.diagnostics.qa_replay` 读取原评估摘要，按其中记录的路由阈值和原文块预填策略重建输入。停机网格的 CPU 汇总入口为 `evaluation.halting_grid`，用法见[第 4.10 节](#410-停机阈值与展开预算联合诊断)。
 
 ---
 
@@ -314,11 +316,11 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_qa.s
 
 两个脚本都接受 `state.pt`、`global_step_<N>` 目录或训练运行目录。传入训练运行目录时自动选择步数最大的 checkpoint。标准 checkpoint 布局默认写入该训练 run 的 `eval/global_step_<N>/<output_id>/`，上例的完整布局为 `artifacts/v3-3-1/<run_id>/eval/global_step_<N>/<output_id>/`。独立的 `state.pt` 默认写入 `artifacts/v3-3-1/eval/<checkpoint_所在目录名>/<output_id>/`。每次评估生成 `summary.json`、`details.jsonl` 和 `qualitative.md`。
 
-LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。MuSiQue 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。MuSiQue 原版 `musique_ans_v1.0_dev.jsonl` 的默认 `output-id` 为 `musique_dev`。LoCoMo 和 QASPER 分别写入 `locomo` 和 `qasper_test`。其余 JSONL 数据默认取去掉扩展名的文件名。若该名称不区分大小写为 `qa`、`train`、`dev` 或 `test`，则使用所在目录名，例如 `musique-dev-ext/dev.jsonl` 对应 `musique-dev-ext`。
+LM 的默认 `output-id` 为 `lm_<split>`，默认划分为 `test`。AE 复用整篇文档的粗块，采用 `chunk_contextualized` 时，所选块之前的文档内容也参与编码。MuSiQue 将粗记忆按配置包裹后放入 ChatML 用户消息的 `Context:\n` 和 `\n\nQuestion: ` 之间，使用面向简短答案的 `QA_SYSTEM_PROMPT`。QA 的 `dataset_id` 由 benchmark 与输入文件确定，四套标准数据集的标识见[第 4.7 节](#47-独立-qa-评估)。其他 MuSiQue 输入取文件主名，若主名不区分大小写为 `qa`、`train`、`dev` 或 `test`，则取所在目录名。默认 `output_id` 在 `dataset_id` 后按命令行条件追加后缀。
 
 已有非空输出目录默认拒绝覆盖。用 `--output-id` 设置末级目录名，用 `--overwrite` 替换目标评估目录。`--output-root` 将标准 checkpoint 的结果重定向到 `<output_root>/<run_id>/eval/global_step_<N>/<output_id>/`，将独立 checkpoint 的结果重定向到 `<output_root>/eval/<checkpoint_所在目录名>/<output_id>/`。
 
-本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
+本地评估看板默认扫描 `artifacts/v3-3-1`，也可指定多个 run 对比。QA 按 `summary.json` 的 `inputs.dataset_id` 分组，同一 checkpoint 的不同条件可单独勾选，与同一数据集的 Vanilla 并排查看。图例按 Stage 0、A、B、C 分行，每个阶段内先列 gist，再列 mean-pool，同类运行按名称自然排序。看板跳过名为 `backup` 和 `.locks` 的目录及其子目录，即使通过 `--input` 直接指定也会跳过。
 
 扫描默认根目录时，看板同时读取 `artifacts/baselines/vanilla/eval/Qwen3-4B-Instruct-2507/` 下 seed 42 的[同题 Vanilla 基线](../../baselines/vanilla/README.md)。MuSiQue 原版（`official`）与扩长版（`ext`）各展示 32、128 tokens 两档。LoCoMo 和 QASPER test 分别展示 50、128 tokens。全文 ECR 取 1×，多 checkpoint 趋势图用水平线显示。
 
@@ -378,11 +380,13 @@ done
 
 ### 4.3 Stage B 展开增益与循环路由训练
 
-二值和连续两种[在线展开收益](../README.md#stage-b--c-在线展开收益)训练都直接使用段落池。`training.data.qa_length_ratios` 指定五档主 QA 配额。下列四卡示例沿用已分配的物理卡。
+二值和连续两种[在线展开收益](../README.md#stage-b--c-在线展开收益)训练都直接使用段落池。`training.data.qa_length_ratios` 指定五档主 QA 配额。
+
+全局 batch 等于卡数、每卡微批大小和梯度累积次数的乘积。每卡微批为 1 时，**双卡累积 32 次、四卡累积 16 次**都得到全局 batch 64。下列示例仅在已分配四卡时使用。改用 `CUDA_VISIBLE_DEVICES=0,1` 时，需在配置副本中将 `training.loop.gradient_accumulation_steps` 设为 32，沿用 16 则全局 batch 为 32。第 4.2 节的 `--dat-stage-b-from` 固定沿用四卡模板并校验全局 batch。
 
 #### 连续收益 Stage B
 
-使用第 3.3 节的多跳和单跳池，从 Stage A 的第 1,500 步初始化。四卡各累积 16 个单样本微批，全局 batch 为 64。
+使用第 3.3 节的多跳和单跳池，从 Stage A 的第 1,500 步初始化。下例使用四卡。
 
 ```bash
 continuous_b="mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
@@ -394,9 +398,15 @@ CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_GPUS=1,3,5,7 \
 
 连续收益版 B/C 在 `train/summary.json` 的 `qa_sample_counts` 按来源和长度记录实际抽样次数。`train/gain_diagnostics.jsonl` 保存逐步五档成本诊断及验证步的分组指标，详见[训练目标与指标](../README.md#stage-b--c-在线展开收益)。
 
+#### P1 路由
+
+训练时将连续收益命令的 `--config` 指向 [Stage B P1 模板](../../../../configs/v3_3_1/stage_b/cr8_mean-pool_r64_bs64_s1600_continuous-gain_p1-router.json)，另设 `--run-id`，按上面的卡数核对累积次数。`model.expansion` 用 `router_aggregation=logsumexp` 聚合块内注意力 logits，自主展开采用 `router_rel_threshold=0.5`。`training.objective` 用 `router_loss=or_nll` 监督剩余证据块的总概率，`router_teacher_order=oracle_greedy` 每轮选得分最高的合法证据块。
+
+仅比较选块阈值时，可直接在已有 Stage B/C checkpoint 上使用 `eval_qa.sh --router-rel-threshold 0.2`。该参数只调整自主选块，路由聚合和训练权重沿用 checkpoint。
+
 #### 二值收益 Stage B
 
-直接使用第 3 节的 `multihop-gold-qa`、`lm` 和 `instruct`。配置指定从 Stage A 的 `global_step_1500` 初始化。按四卡、每卡微批 1、累积 16 次设计，全局 batch 为 64。示例沿用已分配的四张卡。
+直接使用第 3 节的 `multihop-gold-qa`、`lm` 和 `instruct`。配置指定从 Stage A 的 `global_step_1500` 初始化。下例使用四卡。
 
 ```bash
 online_b="mean-pool_cr8-r64-bs64-s1600_stage-b_online-gain_$(TZ=Asia/Shanghai date +%Y%m%d)"
@@ -484,7 +494,7 @@ Stage 0 使用 `causal` 读取，关闭解码时的适配器。真值展开时�
 
 #### 数据与评分
 
-| 结果目录 | 输入与范围 | 默认生成上限 | 任务评分 |
+| `dataset_id` | 输入与范围 | 默认生成上限 | 任务评分 |
 | --- | --- | ---: | --- |
 | `musique_dev` | [MuSiQue-Ans v1.0 dev](../../../../benchmarks/musique/README.md)，2,417 题 | 32 | EM、F1 |
 | `musique-dev-ext` | 同一批题的 16K–32K 扩长版 | 32 | EM、F1 |
@@ -513,6 +523,27 @@ LoCoMo 和 QASPER 复用公共评估的聊天模板、系统提示和题面。�
 - QASPER 仅按 `full_text` 原序拼接章节名和非空段落，保留涉及图表与不可回答的题目。每个预测取全部参考答案中的最高 F1，按原序首个最高分标注记录 `<模式>_answer_type`，按此类型汇总的 F1 见 `<模式>_by_answer_type` 和看板的“QASPER 官方答案类型”。跨模式对照按标注是否一致可答分组，`answerable`、`mixed`、`unanswerable` 分别为 1,208、164、79 题。
 - QASPER 对每份可回答标注独立匹配，将段落内部换行替换为空格并去除首尾空白。整组证据须非空且每段均能唯一匹配正文段落。按标注顺序选择第一组有效证据作真值展开，保留其余有效组用于检索评分。共 1,221 题符合条件。
 
+#### 同一 checkpoint 的条件对照
+
+`--fine-prefill-loop` 覆盖决策轮的原文块预填（Stage B/C），`--fine-prefill-answer` 覆盖作答预填（Stage A/B/C）。两项均可取 `independent`、`s_independent` 或 `s_chain`，对应目录短名 `indep`、`s-indep`、`s-chain`。未指定的项沿用 checkpoint。`--router-rel-threshold t` 适用于 Stage B/C，要求 `0 < t ≤ 1`。每轮按概率降序选择合法块，保留概率至少为本轮最高合法概率 `t` 倍的块，同时遵守展开预算。
+
+默认目录名从 `dataset_id` 开始，只为显式参数追加后缀，顺序为阈值、预填、停机诊断。阈值 0.2 对应 `_rel020`，0.125 对应 `_rel0p125`。两种预填相同时写一次短名，不同时按决策、作答顺序写两项。只传一项时使用 `_pf-loop-<短名>` 或 `_pf-ans-<短名>`。例如联用 `--router-rel-threshold 0.2 --fine-prefill-loop independent --fine-prefill-answer s_chain` 得到 `musique_dev_rel020_pf-indep_s-chain`。显式 `--output-id` 原样使用，仅停机诊断仍追加 `_halting` 或 `_halting_grid`。`inputs.dataset_id` 始终保留原数据集标识。
+
+**#9 零重训三条件对照**使用连续收益 Stage B 第 1,600 步与 MuSiQue 原版。固定作答策略为 `s_chain`，依次改变决策策略。已有的默认 `musique_dev` 结果可作为决策与作答均用 `independent` 的基线。
+
+```bash
+scripts=src/latent_working_memory/v3_3_1/scripts
+run=artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_80k-batched_20261219
+checkpoint="$run/train/checkpoints/global_step_1600"
+for loop in independent s_independent s_chain; do
+  CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_qa.sh" \
+    --checkpoint "$checkpoint" --benchmark musique --no-llm-as-judge \
+    --fine-prefill-loop "$loop" --fine-prefill-answer s_chain
+done
+```
+
+结果依次写入 `$run/eval/global_step_1600/` 下的 `musique_dev_pf-indep_s-chain`、`musique_dev_pf-s-indep_s-chain`、`musique_dev_pf-s-chain`。用 `dashboard.sh` 选择 `musique_dev`，即可按条件对照分数、展开轨迹和答案。
+
 #### 统一指标与产物
 
 每批写入 `details.rank<N>.jsonl`。所有进程结束后按原序合并为 `details.jsonl`，同时写出 `summary.json` 和 `qualitative.md`。`evidence_sets` 保存所有有效块集合，`evidence_chunks` 为真值展开采用的集合。块号从 0 开始，取与证据字符区间重叠的全部块。同一块只展开一次。无有效标注时跳过真值展开及对应 Judge，零展开和自主展开仍照常评分。
@@ -534,7 +565,7 @@ Stage B 和 C 的 `--compare-halting` 只运行三组自主展开，用来判断
 | `force_first` | 首轮强制尝试展开，从第二轮起按原阈值判定 |
 | `ignore_halt` | 全程忽略 M9，由选块约束和轮数上限决定何时作答 |
 
-三组均按 M8 选块，保留每轮上限、累计概率阈值和总预算。读完全部块或没有可选块时提前作答。Dense Hard 的 `max_rounds=5` 包含最终作答，最多实际展开 4 轮。
+三组均按 M8 选块，使用相同的每轮上限、累计概率或相对峰值阈值和总预算。读完全部块或没有可选块时提前作答。Dense Hard 的 `max_rounds=5` 包含最终作答，最多实际展开 4 轮。
 
 以下命令在 MuSiQue 原版 2,417 题上诊断 Dense Hard 的第 1,000 步 checkpoint，沿用官方候选顺序和默认 Judge。
 
@@ -547,7 +578,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,3,5,7 LWM_ALLOWED_PHYSICAL_G
   --compare-halting --max-tokens 32768 --max-new-tokens 32 --batch-size 16
 ```
 
-诊断目录在默认数据集名或 `--output-id` 后追加 `_halting`。上例写入 `$run/eval/global_step_1000/musique_dev_halting/`，与常规看板结果分开。Judge 分开调度和续评方式同上节，`--run-dir` 指向诊断目录。
+诊断目录在常规评估目录名后追加 `_halting`。上例写入 `$run/eval/global_step_1000/musique_dev_halting/`，与常规看板结果分开。Judge 分开调度和续评方式同上节，`--run-dir` 指向诊断目录。
 
 - `details.jsonl` 和 `qualitative.md` 按题并列答案、展开轨迹和实际决策轮的 M9 停机概率。结束原因包括 M9 主动停机（`m9`）、读完全部块（`all_expanded`）、没有可选块（`no_selection`）和达到轮数上限（`round_limit`）。
 - `summary.json` 沿用自主展开指标，另统计各策略的停机原因。在强制忽略 M9 的轮次，`<策略>_by_round` 中的主动停机率为空。
@@ -576,7 +607,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash src/latent_working_memory/v3_3_1/scripts/eval_halt
 
 ### 4.10 停机阈值与展开预算联合诊断
 
-`eval_qa.sh --halting-grid` 复用第 4.7 节的两种 MuSiQue 输入。每题按 M8 的原始选块规则一直展开到上限、读完全部块或无块可选。M9 只记录停机概率。同一轮决策和作答共享上下文 KV，生成的答案不带入下一轮。R0 在第一次展开前使用自主循环的隐状态作答，与常规 `zero_expand` 的输入不同。
+`eval_qa.sh --halting-grid` 复用第 4.7 节的两种 MuSiQue 输入。每题按 M8 的原始选块规则一直展开到上限、读完全部块或无块可选。M9 只记录停机概率。同一轮决策和作答使用相同预填策略时共享上下文 KV，生成的答案不带入下一轮。R0 在第一次展开前使用自主循环的隐状态作答，与常规 `zero_expand` 的输入不同。
 
 两种在线收益 Stage B 的 `max_rounds=5` 包含最终作答。默认将阈值 0.05、0.1、0.2、0.3、0.4、0.5 与最多展开 1、2、3、4 轮交叉组合。每题在预算内首次满足 `p_stop >= 阈值` 时作答，否则取预算上限或更早的自然终点。另有 0–4 轮忽略 M9 的对照（`off`），共 29 组。改变 M8 选块规则需要重新推理。
 

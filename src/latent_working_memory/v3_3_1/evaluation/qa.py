@@ -24,6 +24,7 @@ from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import FINE_PREFILL_MODES
 from ..scoring import summarize_qa_groups
+from . import FINE_PREFILL_TAGS, QA_BENCHMARK_IDS, qa_dataset_name
 from ._common import (
     add_common_arguments,
     base_summary,
@@ -52,12 +53,26 @@ _VIEW_LABELS = {
 
 
 def default_qa_output_id(data_path: str | Path) -> str:
-    path = Path(data_path).expanduser().resolve()
-    if path.name == SPLIT_FILES["dev"]:
-        return "musique_dev"
-    if path.stem.casefold() in {"qa", "train", "dev", "test"}:
-        return validate_output_id(path.parent.name)
-    return validate_output_id(path.stem)
+    return validate_output_id(qa_dataset_name(Path(data_path).expanduser().resolve()))
+
+
+def _condition_suffix(args) -> str:
+    suffix = ""
+    threshold = args.router_rel_threshold
+    if threshold is not None:
+        percent = threshold * 100
+        rounded = round(percent)
+        tag = f"{rounded:03d}" if abs(percent - rounded) < 1e-6 else f"{threshold:g}".replace(".", "p")
+        suffix += f"_rel{tag}"
+    loop = FINE_PREFILL_TAGS.get(args.fine_prefill_loop)
+    answer = FINE_PREFILL_TAGS.get(args.fine_prefill_answer)
+    if loop and answer:
+        suffix += f"_pf-{loop}" if loop == answer else f"_pf-{loop}_{answer}"
+    elif loop:
+        suffix += f"_pf-loop-{loop}"
+    elif answer:
+        suffix += f"_pf-ans-{answer}"
+    return suffix
 
 
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=None, halting_grid=False, prepared=None):
@@ -242,6 +257,7 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         raise ValueError("QA results must cover consecutive input indices")
     summary = base_summary(task, output_id, checkpoint, step, config, model, {
         "data": str(data_path),
+        "dataset_id": args.dataset_id,
         "max_samples": args.max_samples,
         "max_tokens": args.max_tokens,
         "max_new_tokens": args.max_new_tokens,
@@ -353,13 +369,14 @@ def main(argv: Sequence[str] | None = None) -> Path:
     checkpoint = resolve_checkpoint(args.checkpoint)
     default_path = DOCUMENT_FILES.get(args.benchmark, Path("data/benchmarks/musique") / SPLIT_FILES["dev"])
     data_path = Path(args.data or default_path).expanduser().resolve()
-    output_id = args.output_id or {"locomo": "locomo", "qasper": "qasper_test"}.get(args.benchmark)
-    if output_id is None:
-        output_id = default_qa_output_id(data_path)
+    args.dataset_id = QA_BENCHMARK_IDS.get(args.benchmark) or default_qa_output_id(data_path)
+    output_id = validate_output_id(args.dataset_id if args.output_id is None else args.output_id)
+    if args.output_id is None:
+        output_id += _condition_suffix(args)
     if args.halting_grid:
-        output_id = f"{validate_output_id(output_id)}_halting_grid"
+        output_id += "_halting_grid"
     elif args.compare_halting:
-        output_id = f"{validate_output_id(output_id)}_halting"
+        output_id += "_halting"
     output = run_distributed_evaluation(
         args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate,
     )

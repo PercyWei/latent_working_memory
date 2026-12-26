@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -421,10 +422,47 @@ def test_qa_stage_b_checkpoint_9_fine_prefill(tmp_path, local_model, qa_data):
     }
 
 
-def test_qa_fine_prefill_overrides_and_replay(tmp_path, local_model, qa_data):
+@pytest.mark.parametrize(("options", "output_id"), [
+    ("", "musique-dev-ext"),
+    ("--fine-prefill-loop s_chain --fine-prefill-answer s_chain", "musique-dev-ext_pf-s-chain"),
+    ("--fine-prefill-loop independent --fine-prefill-answer s_chain", "musique-dev-ext_pf-indep_s-chain"),
+    ("--fine-prefill-loop s_independent", "musique-dev-ext_pf-loop-s-indep"),
+    ("--fine-prefill-answer s_chain", "musique-dev-ext_pf-ans-s-chain"),
+    ("--router-rel-threshold 0.2", "musique-dev-ext_rel020"),
+    ("--router-rel-threshold 0.05", "musique-dev-ext_rel005"),
+    ("--router-rel-threshold 0.5", "musique-dev-ext_rel050"),
+    ("--router-rel-threshold 1.0", "musique-dev-ext_rel100"),
+    ("--router-rel-threshold 0.125", "musique-dev-ext_rel0p125"),
+    (
+        "--fine-prefill-loop independent --fine-prefill-answer s_chain --router-rel-threshold 0.2",
+        "musique-dev-ext_rel020_pf-indep_s-chain",
+    ),
+    ("--router-rel-threshold 0.2 --halting-grid", "musique-dev-ext_rel020_halting_grid"),
+    ("--fine-prefill-answer s_chain --compare-halting", "musique-dev-ext_pf-ans-s-chain_halting"),
+    ("--output-id musique-dev-ext_rel020 --router-rel-threshold 0.2", "musique-dev-ext_rel020"),
+    ("--output-id custom --fine-prefill-answer s_chain --router-rel-threshold 0.5", "custom"),
+    ("--output-id custom --fine-prefill-answer s_chain --halting-grid", "custom_halting_grid"),
+    ("--output-id custom --router-rel-threshold 0.2 --compare-halting", "custom_halting"),
+])
+def test_qa_condition_output_id(tmp_path, local_model, qa_data, options, output_id):
+    data = tmp_path / "musique-dev-ext/dev.jsonl"
+    data.parent.mkdir()
+    Path(qa_data).rename(data)
+    args = _fine_qa_args(tmp_path, local_model, str(data), "stage_b")
+    output = qa.main([*args, *options.split()])
+    summary = json.loads((output / "summary.json").read_text())
+    assert output.name == summary["output_id"] == output_id
+    assert summary["inputs"]["dataset_id"] == "musique-dev-ext"
+
+
+@pytest.mark.parametrize("legacy_summary", [False, True])
+def test_qa_fine_prefill_overrides_and_replay(tmp_path, local_model, qa_data, legacy_summary):
     args = _fine_qa_args(tmp_path, local_model, qa_data, "stage_b")
     output = qa.main([*args, "--fine-prefill-loop", "s_independent", "--fine-prefill-answer", "s_chain"])
     summary = json.loads((output / "summary.json").read_text())
+    assert summary["inputs"]["dataset_id"] == "musique"
+    if legacy_summary:
+        del summary["inputs"]["dataset_id"]
     details = read_rows(output / "details.jsonl")
     config = qa_replay.checkpoint_config(summary)
     assert details[0]["adaptive_expand_expansions"]

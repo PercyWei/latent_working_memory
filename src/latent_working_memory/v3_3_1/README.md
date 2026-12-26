@@ -2,20 +2,21 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261227 01:32:15 Asia/Shanghai
+最后修订时间：20261227 01:43:49 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
 | 文件 | 职责 |
 | --- | --- |
-| `config.py` | 定义实验配置、阶段校验及 JSON 读写。`model.encoding.mask_type` 选择 `chunk_independent` 或 `chunk_contextualized`。 |
+| [config/](config/) | `model.py` 与 `training.py` 定义模型和训练配置，`_validation.py` 提供公共校验，`io.py` 负责 JSON 读写。`model.encoding.mask_type` 选择 `chunk_independent` 或 `chunk_contextualized`。 |
 | `chunking.py` | 统一纯文本切分（`chunk_text`，在 `[min_chunk_tokens, max_chunk_tokens]` 即默认 `[448, 512]` 区间内按句子/换行、词边界、硬切三级回退并保留原文字符区间）与实际混合视图压缩率 `honest_ecr`。 |
 | `modules.py` | M2 汇聚、M3 投影、M4 token 包裹与 ephemeral sink，以及 M6–M9 的 latent token、轮间状态、路由和停机模块。 |
 | `attention.py` | 每层缓存经 `k_norm` 的 Pre-RoPE key 和 value。等长粗块预填后整批移除 ephemeral sink，沿批维一次拆分 KV，训练时保留视图。短后缀按紧凑位置读取所有可见键，使用 FP32 logits 计算路由。 |
 | [adapters.py](adapters.py) | PEFT 的编码与解码 LoRA、混合精度计算、切换时的梯度和 dropout 状态，以及梯度检查点重算时的逐层切换。 |
 | [model.py](model.py) | 持有模型参数，执行块编码、KV 预填、逐轮决策和答案预测。`forward` 按配置调用各阶段的训练目标。 |
-| [memory.py](memory.py) | 保存单个样本的读取视图、激活预算、CPU int32 原文、常驻粗 KV、按需展开的 LRU 缓存及相似度路由所需的粗向量。 |
-| [generation.py](generation.py) | 单条和批量贪心解码、隐式展开循环及停机诊断，复用模型的预填和决策计算。 |
+| [memory.py](memory.py) | 保存读取视图、激活预算、CPU int32 原文、粗块与展开块 KV 及相似度路由所需的粗向量。 |
+| [prefill.py](prefill.py) | 按决策或作答策略预填原文块，管理 KV 复用并组装粗细混合视图。 |
+| [generation.py](generation.py) | 单条和批量贪心解码、隐式展开循环、轨迹重放及停机诊断。 |
 | [training/objectives.py](training/objectives.py) | 组织 Stage 0 到 Stage C 的各项监督、权重和训练指标。模型直接绑定各阶段的损失函数作为 `forward_stage*` 入口。 |
 | [losses.py](losses.py) | 监督损失、展开收益、粗向量有效秩与块间相似度。 |
 | [engine.py](engine.py) | 继承 verl 的 `BaseEngine`，执行反向传播、梯度归约和优化器更新。多卡每步将 FP32 梯度和参数使用标记一起归约，全局未使用的参数保留 `None` 梯度。 |
@@ -29,8 +30,9 @@
 | [training/data.py](training/data.py) | `MixedSampleCursor` 管理任务配额、全局抽样顺序、各卡样本位置和断点恢复。各卡推进相同的采样随机流。 |
 | [training/sampling.py](training/sampling.py) | 按阶段选择采样组，控制 Stage 0 监督 token 比例、Stage A 超窗递延及 Stage B/C 的来源、长度与展开策略。 |
 | [training/samples.py](training/samples.py) | 将原始记录和选定的段落顺序转换为分块、输入 token、答案与证据标注。 |
-| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，[qa_metrics.py](evaluation/qa_metrics.py) 提供预测评分、压缩率和展开统计，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
-| `evaluation/diagnostics/` | `equal_ecr` 将 B 或 C-1 的平均有效压缩率对齐到 C，`answer_ablation` 分离 latent 和额外原文块对作答的影响，`dat` 配对评估 Stage A 阅读器，`halting_length` 比较不同正文长度下的首轮停机概率。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，[qa_metrics.py](evaluation/qa_metrics.py) 提供预测评分、压缩率和展开统计。 |
+| [dashboard.py](evaluation/dashboard.py) | Streamlit 入口。[dashboard_data.py](evaluation/dashboard_data.py) 扫描结果、适配 Vanilla 并按数据集和条件分组，[dashboard_views.py](evaluation/dashboard_views.py) 渲染图表、统计表与逐样本对照。 |
+| `evaluation/diagnostics/` | `qa_replay` 按原题号和评估参数重建输入。`equal_ecr` 将 B 或 C-1 的平均有效压缩率对齐到 C，`answer_ablation` 分离 latent 和额外原文块对作答的影响，`dat` 配对评估 Stage A 阅读器，`halting_length` 比较不同正文长度下的首轮停机概率。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh` 和 `prepare_singlehop.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据
@@ -52,6 +54,7 @@
 | --- | --- |
 | `stage`、`seed`、`model_name_or_path` | 阶段、随机种子与本地基座路径。模板用 `~/` 表示当前用户的主目录，加载时展开。 |
 | `model.encoding`、`model.wrapping`、`model.expansion`、`model.lora` | 分块与粗编码、token 包裹与 ephemeral sink、循环展开与停机，以及写入与读取的 LoRA 配置。 |
+| `model.fine_prefill_loop`、`model.fine_prefill_answer` | 分别控制决策轮与作答时的原文块预填。Stage 0 两项均为 `null`，Stage A 仅启用作答，Stage B/C 均启用。启用项默认 `independent`。 |
 | `compute` | 权重精度、attention 实现、逐层梯度检查点、编码批大小和展开 KV 缓存容量。`compute.gradient_checkpointing` 设为 `true` 时两端均启用，设为 `false` 时两端均关闭，设为 `"encoder"` 或 `"decoder"` 时只启用对应端。Stage 0 模板使用 `"encoder"`。 |
 | `compute.use_liger_rmsnorm` | 默认 `false`。启用 [Liger RMSNorm](training/kernels.py)，覆盖层输入、注意力后、Q/K 和最终归一化，沿用各层 epsilon，反传不覆写上游梯度。 |
 | `compute.use_liger_swiglu` | 默认 `false`。启用 [Liger SwiGLU](training/kernels.py)，复用现有 LoRA 投影。 |
@@ -65,6 +68,8 @@
 Stage 0 按 `model.wrapping.wrap_coarse` 和 `wrap_memory` 启用 M4 的粗块和记忆标记，`wrap_fine`、`num_sink_tokens` 和 `model.lora.decoder` 均为 `null`。Stage A 起配置这三个字段，并按需创建细块标记和 `ephemeral sink`。Block Attention 中，已包裹块的起始标记兼作局部 sink，未包裹块在 `num_sink_tokens > 0` 时前置共享可学习的 `ephemeral sink`，其 KV 在单块预填后立即丢弃。模板默认使用 `wrap_coarse=false` 和 `wrap_memory=true`，Stage A 起默认使用 `wrap_fine=true` 和 `num_sink_tokens=1`。当 `wrap_coarse` 与 `wrap_fine` 同为 `true` 时，`num_sink_tokens` 自动置零。`training.optimizer.wrapping_lr` 设置 M4 的学习率，Stage 0 预热阶段使用 `warmup_module_lr`。
 
 压缩指令输入以基座原生 ChatML 角色标记为外层，在 `user` 消息的 `Context:\n` 后插入经 `M4` 包裹的记忆序列（启用 `wrap_memory` 时外包 `<|mem_*|>`，启用块包裹时内包逐块 `<|coarse_*|>` 或 `<|fine_*|>`），再以 `\n\n` 连接任务指令。训练 QA 和 MuSiQue 评估在记忆后接 `\n\nQuestion: ` 与问题并使用 `QA_SYSTEM_PROMPT`（`Answer the question using the provided context. Give only a short answer.`）；AE 和零展开 LM 续写共用记忆槽与默认系统提示。无压缩通用指令在 `user` 消息内直接以 `\n\n` 拼接非空 `context` 与 `question`。完整序列对照见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md#chatml-组合方式与各阶段序列形态)。
+
+原文块预填有三种策略。`independent` 逐块独立预填，`s_independent` 让各块额外读取系统前缀，`s_chain` 还可读取文档顺序中排在前面的已展开块。前两者按最近使用顺序保留 KV，`s_chain` 只复用展开序列的最长公共前缀。三者均保持粗块独立预填。
 
 Stage 0 和 Stage A 的 `model.expansion` 为 `null`。Stage B 和 Stage C 创建 M6–M9，默认用 `inner_attention` 根据基座的注意力分配对块评分。`router_layers: null` 选择上半部分层，即从零编号的 `L // 2` 到 `L - 1`，其中 `L` 为基座层数。也可指定非空的层索引列表。`similarity` 按 latent 状态与粗块表示的相似度评分，要求 `router_layers: null`。
 
@@ -113,8 +118,8 @@ Stage A 开启梯度检查点时，Baseline 和两组 DAT 每条样本的读取�
 两套在线方案由 `training.objective.halt_supervision` 区分。两阶段从基础 QA 池构造五档输入，保留全部证据。`training.data.qa_length_ratios` 按原版、4K、8K、8K–16K、16K–32K 分配主 QA 的 20%、15%、15%、20%、30%。`train/summary.json` 的 `qa_sample_counts` 汇总各档主 QA 的实际采样数。只有主 QA 进入[在线收益训练循环](training/online_gain.py)。
 
 - **训练轨迹**从仅有粗表示与初始 latent 的 R0 开始。Stage B 按上述日程逐轮选块，Stage C 每题以 0.5 的概率选择自主硬路由，其余走教师轨迹。训练忽略 M9 的预测，到证据收齐、无合法选择或用尽预算时作答。默认最多 5 个状态、4 次展开。推理时 M9 仍按阈值决定是否停止。
-- **回答质量**在每轮决策前缀后追加移位的真值答案，共用一次因果前向。M8、M9 及传给下一轮的状态只读答案之前的位置。所有目标 token（含 EOS）的 argmax 均命中时，两版均取 `r_t=1`。未全部命中时，二值版取 0，[连续版](training/continuous_gain.py)取 `exp(-NLL_sum / L)`，即 L 个目标 token 条件概率的几何平均。质量信号不回传梯度。
-- **M8** 在每次实际展开前，对未覆盖的真值证据计算路由损失，与 M9 的标签独立。默认使用 KL，P1 路由模板使用 `or_nll`。
+- **回答质量**在每轮决策前缀后追加移位的真值答案。R0 或两种预填策略相同时可合并决策与作答前向，策略不同时对已展开的原文按作答策略另行预填。M8、M9 及传给下一轮的状态只读答案之前的位置。所有目标 token（含 EOS）的 argmax 均命中时，两版均取 `r_t=1`。未全部命中时，二值版取 0，[连续版](training/continuous_gain.py)取 `exp(-NLL_sum / L)`，即 L 个目标 token 条件概率的几何平均。质量信号不回传梯度。
+- **M8** 在每次实际展开前，对未覆盖的真值证据计算路由损失，与 M9 的标签独立。默认使用 KL。[P1 路由模板](scripts/README.md#p1-路由)用 `or_nll` 最大化剩余真值块的总概率，教师每轮选择当前得分最高的合法证据块。
 - **M9** 对每个有真实后继的状态计算 `G_t = max_{j>t}(r_j - r_t - c × (j-t))`，其中 `c = halt_expand_cost`。停机目标为 `G_t <= 0`，BCE 乘以 `abs(G_t)` 后按有效决策数取均值。
 - **终止轮 T** 在二值版只提供回答质量。连续版若已收齐证据且还有轮次和合法候选，则假设再展开一次质量不变，取 `G_T = -c`，以相同的加权 BCE 监督停机。直接复用当前状态，无额外展开、路由 KL 或答案前向。预算耗尽或无合法候选时，终轮不监督 M9。
 - **主 QA 损失**为 `NLL_final + r0_answer_weight × NLL_R0 + route_weight × 路由损失 + halt_weight × BCE`，路由与停机系数分别为 1.0、0.5。B 的答案 NLL 按 token 求和，R0 系数为 0.1。C 按 token 平均，R0 系数为 0.025，Dense Hard 对全部粗块直接反传。R0 即终轮时只计算一次 NLL。LM 与通用指令在 B 中沿用原始序列损失，在 C 中分别乘以 0.25。
@@ -126,7 +131,7 @@ Stage A 开启梯度检查点时，Baseline 和两组 DAT 每条样本的读取�
 **连续收益版 Stage B 和 Stage C 的训练加速**
 
 - **选择性梯度检查点**。Stage B 每条样本的读取端预算为 80,000 token × 层。Stage C 的独立分块编码、预填和多轮读取共享 40,000 token × 层。开启检查点时，按填充后的长度计费，每次编码或批量预填粗块、原文块最多用掉剩余预算的一半，给系统提示和后续决策留出空间。后缀每读取 16 个上下文 token 额外计 1 个 token。预算内保留上层激活，其余层在反传时重算。实际显存峰值取决于输入和硬件。
-- **教师证据批量预填**。Stage B 在纯教师阶段（默认第 1–640 步）启用，Stage C 对整题走教师轨迹的样本启用。R0 选出首块后，一次预填允许展开的真值证据块，遵守轮次、总展开块数、最低 ECR 和缓存容量限制。每轮只读取该轮已展开的原文，其他块保持粗表示。自主展开仍按实际选择逐轮预填。
+- **教师证据批量预填**。仅在 `router_teacher_order=evidence` 且两种预填均为 `independent` 时可用。Stage B 在纯教师阶段（默认第 1–640 步）启用，Stage C 对整题走教师轨迹的样本启用。R0 选出首块后，一次预填允许展开的真值证据块，遵守轮次、总展开块数、最低 ECR 和缓存容量限制。每轮只读取该轮已展开的原文，其他块保持粗表示。自主展开仍按实际选择逐轮预填。
 - **多卡负载均衡**。每步汇集一次各卡已打包的样本。Stage B 根据冻结编码成本和当前自选概率估计工作量。Stage C 计入全块编码反传及重算成本，按每题已抽定的教师或自主策略估计原文预填和多轮读取量。C-1 沿用相同的成本估计，保持每卡样本顺序一致。只在同一微批内调换样本，且仅当最重卡的预计负载下降时采用。每步全局样本、任务顺序和每卡样本数不变。批量预填和换卡可能改变 dropout 掩码，换卡还可能改变自选结果和梯度求和顺序。
 
 ### 训练与验证指标
@@ -139,7 +144,7 @@ Stage C 的 `train/loss` 记录加权目标。各分项在实际参与该项的�
 
 常规独立 QA 评估在 Stage 0、A、B、C 均包含零展开与真值展开。Stage 0 将粗表示、展开的证据原文和 ChatML 拼成单一因果前缀，使用冻结的基座解码。Stage A 起使用 Block Attention 预填和 decoder LoRA。
 
-Stage B 和 C 还评估自主展开，三种模式共享粗表示和预填充的 KV。自主循环只接收上下文、系统提示和问题，按需预填新增原文块，并将已停机的样本移出下一轮决策批次。MuSiQue 原版、扩长版、LoCoMo 与 QASPER 的输入、生成预算和运行命令见[独立 QA 评估](scripts/README.md#47-独立-qa-评估)。
+Stage B 和 C 还评估自主展开，三种模式共享粗表示和粗块 KV。自主循环只接收上下文、系统提示和问题，按需预填原文块，并将已停机的样本移出下一轮决策批次。[独立 QA 评估](scripts/README.md#47-独立-qa-评估)列出各数据集的输入与生成预算，以及同一 checkpoint 的预填策略与路由阈值对照命令。
 
 LoCoMo 和 QASPER 复用公共 benchmark 的正文、任务提示、官方评分和 Judge 协议。同一段对话或论文只分块、压缩一次，Stage A 起可跨题共享系统前缀与粗块 KV。每道题的展开集合、原文 KV、latent 和解码状态独立。只有真值展开和事后证据诊断读取标注。
 

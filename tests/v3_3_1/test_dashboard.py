@@ -9,7 +9,7 @@ from pyarrow.ipc import open_stream
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from latent_working_memory.v3_3_1.evaluation import dashboard
+from latent_working_memory.v3_3_1.evaluation import dashboard, dashboard_data, dashboard_views
 
 
 LM_METRICS = {
@@ -705,8 +705,180 @@ def test_dashboard_warns_and_drops_qa_judge_data_when_details_change(tmp_path):
     assert [block.value for block in app.code] == ["Reference City\nReference", "Reference"]
 
 
-def test_dashboard_has_no_bare_expressions_for_streamlit_magic():
-    tree = ast.parse(Path(dashboard.__file__).read_text(encoding="utf-8"))
+def _write_condition(root, output_id, score, overrides, dataset_id="musique_dev", step=100):
+    extended = output_id.startswith("musique-dev-ext")
+    source = "musique-dev-ext" if extended else "musique"
+    data = "musique-dev-ext/dev.jsonl" if extended else "musique/musique_ans_v1.0_dev.jsonl"
+    inputs = {"data": f"/remote/{data}", **overrides}
+    if dataset_id is not None:
+        inputs["dataset_id"] = dataset_id
+    scores = {
+        **QA_METRICS, "adaptive_expand_em": 0.0, "adaptive_expand_f1": score,
+        "adaptive_expand_ecr": 2.5, "adaptive_expand_evidence_recall": score,
+    }
+    summary = {
+        "task": "qa", "benchmark": "musique", "output_id": output_id, "inputs": inputs,
+        "checkpoint": {"stage": "stage_b", "step": step},
+        "config": {
+            "fine_prefill_loop": overrides.get("fine_prefill_loop", "independent"),
+            "fine_prefill_answer": overrides.get("fine_prefill_answer", "independent"),
+            "expansion": {"router_rel_threshold": overrides.get("router_rel_threshold")},
+        },
+        "overall": {"samples": 1, **scores}, "by_source": {source: {"samples": 1, **scores}},
+    }
+    row = {
+        "source": source, "index": 0, "id": "2hop-1", "question": "Where?", "references": ["City"],
+        "zero_expand_prediction": "Coarse", "adaptive_expand_prediction": f"{output_id} at {step}", **scores,
+    }
+    directory = root / f"run9/eval/global_step_{step}" / output_id
+    directory.mkdir(parents=True)
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (directory / "details.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def _write_vanilla(root, variant):
+    directory = root / "vanilla" / variant
+    directory.mkdir(parents=True)
+    summary = {
+        "method": "vanilla", "benchmark": "musique", "split": "dev", "data": {},
+        "settings": {
+            "input_variant": variant, "max_new_tokens": 32, "seed": 42,
+            "model": {"model_name_or_path": "/remote/Qwen3-4B-Instruct-2507"},
+        },
+        "metrics": {"metric": "answer_f1", "score": 1.0, "exact_match": 1.0, "samples": 1, "groups": []},
+    }
+    row = {
+        "question_id": "2hop-1", "question": "Where?", "references": ["City"],
+        "predicted_answer": f"Vanilla {variant}", "score": 1.0, "exact_match": 1.0,
+    }
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (directory / "details.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def test_dashboard_compares_same_checkpoint_conditions_with_vanilla(tmp_path):
+    conditions = [
+        ("musique_dev", {}, "pf:indep", 0.1),
+        ("musique_dev_pf-indep_s-chain", {"fine_prefill_loop": "independent", "fine_prefill_answer": "s_chain"},
+         "pf:indep/s-chain", 0.2),
+        ("musique_dev_pf-s-indep_s-chain", {"fine_prefill_loop": "s_independent", "fine_prefill_answer": "s_chain"},
+         "pf:s-indep/s-chain", 0.3),
+        ("musique_dev_pf-s-chain", {"fine_prefill_loop": "s_chain", "fine_prefill_answer": "s_chain"},
+         "pf:s-chain", 0.4),
+        ("musique_dev_rel020", {"router_rel_threshold": 0.2}, "pf:indep rel:0.2", 0.5),
+    ]
+    for output_id, overrides, _, score in conditions:
+        dataset_id = None if "router_rel_threshold" in overrides else "musique_dev"
+        _write_condition(tmp_path, output_id, score, overrides, dataset_id)
+    _write_condition(tmp_path, "musique-dev-ext_rel020", 0.6, {"router_rel_threshold": 0.2}, None)
+    for variant in ("official", "ext"):
+        _write_vanilla(tmp_path, variant)
+
+    entries = dashboard.discover_eval_entries([tmp_path])
+    methods = [e for e in entries if e["dataset_id"] == "musique_dev" and e["step"] == 100]
+    expected = {f"run9 [{tag}]": score for _, _, tag, score in conditions}
+    assert {e["run_name"] for e in methods} == {"run9"}
+    assert {e["series_label"] for e in methods} == expected.keys()
+    assert len({e["condition_key"] for e in methods}) == len(conditions)
+    assert {e["config_tag"] for e in methods} == {"", "pf:indep/s-chain", "pf:s-indep/s-chain", "pf:s-chain", "rel:0.2"}
+
+    app = _app(tmp_path)
+    assert not app.exception and not app.error
+    dataset = app.sidebar.selectbox("dataset:qa")
+    assert set(dataset.options) == {"musique_dev", "musique-dev-ext"}
+    dataset.select("musique_dev").run()
+    assert not app.exception and not app.error and not app.warning
+    assert {widget.key for widget in app.sidebar.checkbox} == {
+        f"run:qa:musique_dev:{name}" for name in [*expected, "Vanilla · 32"]
+    }
+    assert not any("checkpoint step" in widget.label for widget in app.selectbox)
+    quality, efficiency, evidence = _chart_specs(app)
+    rows = _chart_data(quality)
+    assert {r["run"]: r["value"] for r in rows if r["metric"] == "adaptive_expand_f1"} == expected
+    assert {r["run"] for r in rows if r["metric"] == "full_context_f1"} == {"Vanilla · 32"}
+    colors = quality["layer"][0]["layer"][0]["encoding"]["color"]["scale"]
+    assert len(set(colors["range"])) == len(expected) + 1
+    threshold_color = colors["range"][colors["domain"].index("run9 [pf:indep rel:0.2]")]
+    for chart in (efficiency, evidence):
+        assert {r["run"] for r in _chart_data(chart)} == expected.keys()
+    comparison = app.dataframe[0].value
+    adaptive = comparison[comparison["模式"] == "自主展开"].set_index("运行")
+    assert adaptive["F1"].to_dict() == expected
+    assert adaptive.loc["run9 [pf:indep/s-chain]", "fine_prefill"] == "indep/s-chain"
+    assert adaptive["router_rel_threshold"].dropna().to_dict() == {"run9 [pf:indep rel:0.2]": 0.2}
+    assert set(app.dataframe[1].value["运行"]) == {*expected, "Vanilla · 32"}
+    assert {f"{name} at 100" for name, *_ in conditions} | {"Vanilla official"} <= {c.value for c in app.code}
+
+    app.sidebar.checkbox("run:qa:musique_dev:run9 [pf:s-chain]").uncheck().run()
+    assert not app.exception and not app.error
+    assert set(app.dataframe[0].value["运行"]) == (set(expected) - {"run9 [pf:s-chain]"}) | {"Vanilla · 32"}
+    assert "musique_dev_pf-s-chain at 100" not in _rendered_text(app)
+    app.sidebar.selectbox("dataset:qa").select("musique-dev-ext").run()
+    assert not app.exception and not app.error
+    assert set(app.dataframe[0].value["运行"]) == {"run9 [rel:0.2]", "Vanilla · 32"}
+    assert {"Vanilla ext", "musique-dev-ext_rel020 at 100"} <= {c.value for c in app.code}
+    ext_colors = _chart_specs(app)[0]["layer"][0]["layer"][0]["encoding"]["color"]["scale"]
+    assert ext_colors["range"][ext_colors["domain"].index("run9 [rel:0.2]")] == threshold_color
+
+
+def test_dashboard_condition_steps_are_independently_selectable(tmp_path):
+    for step in (100, 200):
+        _write_condition(tmp_path, "musique_dev", 0.1, {}, step=step)
+        _write_condition(tmp_path, "custom", 0.3, {"fine_prefill_answer": "s_chain"}, step=step)
+    app = _app(tmp_path)
+    assert not app.exception and not app.error
+    baseline, other = "run9 [pf:indep]", "run9 [pf:indep/s-chain]"
+    assert {(r["run"], r["step"]) for r in _chart_data(_chart_specs(app)[0])} == {
+        (name, step) for name in (baseline, other) for step in (100, 200)
+    }
+    app.selectbox(f"stats-step:qa:musique_dev:{baseline}").select(100)
+    app.selectbox(f"qa-samples-step:qa:musique_dev:{other}").select(100).run()
+    assert not app.exception
+    assert app.dataframe[0].value.set_index("运行")["步数"].to_dict() == {baseline: 100, other: 200}
+    assert {"musique_dev at 200", "custom at 100"} <= {c.value for c in app.code}
+
+
+@pytest.mark.parametrize(("output_id", "inputs", "dataset_id"), [
+    ("musique_dev_rel0p125_pf-s-chain", {}, "musique_dev"),
+    ("musique-dev-ext_rel020", {}, "musique-dev-ext"),
+    ("qasper_test_pf-ans-s-chain", {}, "qasper_test"),
+    ("locomo_rel005", {}, "locomo"),
+    ("arbitrary_rel020", {}, "arbitrary_rel020"),
+    ("arbitrary_pf-s-chain", {}, "arbitrary_pf-s-chain"),
+    ("custom", {"data": "/remote/musique-dev-ext/dev.jsonl", "router_rel_threshold": 0.2}, "musique-dev-ext"),
+    ("locomo_rel020", {"dataset_id": "other"}, "other"),
+])
+def test_dashboard_resolves_dataset_id(tmp_path, output_id, inputs, dataset_id):
+    directory = _write_eval(tmp_path / output_id, "qa", 100, "run9", stage="stage_b")
+    path = directory / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["inputs"].update(inputs)
+    path.write_text(json.dumps(summary))
+    entry, = dashboard.discover_eval_entries([directory])
+    assert entry["dataset_id"] == dataset_id
+    assert entry["output_id"] == output_id
+
+
+def test_dashboard_compares_legacy_conditions_without_override_fields(tmp_path):
+    step = tmp_path / "run9/eval/global_step_100"
+    for suffix in ("", "_rel020", "_pf-s-chain", "_rel0p125_pf-s-indep_s-chain"):
+        _write_eval(step / f"musique_dev{suffix}", "qa", 100, "run9", stage="stage_b")
+
+    app = _app(tmp_path)
+    assert not app.exception and not app.error
+    table = app.dataframe[0].value.set_index("run")
+    assert table["fine_prefill"].to_dict() == {
+        "run9 [pf:indep]": "indep", "run9 [pf:indep rel:0.2]": "indep",
+        "run9 [pf:s-chain]": "s-chain", "run9 [pf:s-indep/s-chain rel:0.125]": "s-indep/s-chain",
+    }
+    assert table["router_rel_threshold"].dropna().to_dict() == {
+        "run9 [pf:indep rel:0.2]": 0.2, "run9 [pf:s-indep/s-chain rel:0.125]": 0.125,
+    }
+    assert set(app.dataframe[1].value["run"]) == set(table.index)
+
+
+@pytest.mark.parametrize("module", [dashboard, dashboard_data, dashboard_views])
+def test_dashboard_has_no_bare_expressions_for_streamlit_magic(module):
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     docstrings = {
         node.body[0] for node in ast.walk(tree)
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
