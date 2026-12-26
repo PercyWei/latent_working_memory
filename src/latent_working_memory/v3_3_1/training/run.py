@@ -6,13 +6,15 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
 
 from latent_working_memory.devices import visible_devices
+from latent_working_memory.v3_1_1.execution import stop_process
 from latent_working_memory.v3_1_1.io import write_json
-from latent_working_memory.v3_1_1.training.run import _execute
 from latent_working_memory.v4_1.execution import run_lock
 from ..config import load_config, merge_swanlab_tags, parse_swanlab_tag, save_config
 from .checkpoint import checkpoint_file
@@ -21,6 +23,44 @@ from .train import add_execution_args, execution_end_step
 
 def _now():
     return datetime.now(ZoneInfo("Asia/Shanghai"))
+
+
+def _execute(command, environment, log_path):
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+
+    process, previous = None, {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, interrupted)
+        with log_path.open("a", encoding="utf-8") as log:
+            invocation = "$ " + shlex.join(command) + "\n"
+            print(invocation, end="", flush=True)
+            log.write(invocation)
+            log.flush()
+            process = subprocess.Popen(
+                command, env=environment, start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", bufsize=1,
+            )
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                log.flush()
+            returncode = process.wait()
+    except BaseException:
+        for signum in previous:
+            signal.signal(signum, signal.SIG_IGN)
+        if process is not None:
+            stop_process(process)
+        raise
+    finally:
+        if process is not None:
+            process.stdout.close()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def _dat_config(strategy, stage_a_dir, world_size):

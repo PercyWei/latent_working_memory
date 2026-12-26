@@ -5,7 +5,12 @@ from dataclasses import replace
 from hashlib import blake2b
 import json
 import math
+import os
 from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +51,7 @@ from latent_working_memory.v3_3_1.training.balancing import sample_work
 from latent_working_memory.v3_3_1.training.data import MixedSampleCursor
 from latent_working_memory.v3_3_1.training.pools import SamplePool
 from latent_working_memory.v3_3_1.training.dev import validate
-from latent_working_memory.v3_3_1.training.run import _c1_config, _dat_config
+from latent_working_memory.v3_3_1.training.run import _c1_config, _dat_config, _execute
 from latent_working_memory.v3_3_1.training.samples import chat_prompt, memory_prompt, ntp_span_indices
 from latent_working_memory.v3_3_1.training.schedule import context_cap, validation_caps
 from latent_working_memory.v3_3_1.training.tracking import resolve_swanlab_group, resolve_swanlab_tags
@@ -101,6 +106,25 @@ def local_model(tmp_path):
         compute=ComputeConfig(dtype="float32", attention_implementation="sdpa"),
     )
     return config, tokenizer, teacher
+
+
+def test_execute_tees_output_and_propagates_exit_code(tmp_path, capsys):
+    log = tmp_path / "train.log"
+    log.write_text("previous run\n", encoding="utf-8")
+    command = [
+        sys.executable, "-c",
+        "import os, sys; print(os.environ['RUN_LABEL'], flush=True); "
+        "print('error', file=sys.stderr); sys.exit(7)",
+    ]
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _execute(command, {**os.environ, "RUN_LABEL": "stage A"}, log)
+    assert error.value.returncode == 7
+    assert error.value.cmd == command
+    output = f"$ {shlex.join(command)}\nstage A\nerror\n"
+    assert capsys.readouterr().out == output
+    assert log.read_text(encoding="utf-8") == "previous run\n" + output
+    assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
 
 
 @pytest.mark.parametrize("strategy", ["random", "mixed"])
