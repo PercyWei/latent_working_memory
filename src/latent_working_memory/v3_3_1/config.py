@@ -11,6 +11,7 @@ from ..v3_1_1.io import write_json
 
 DEFAULT_MODEL_PATH = "~/models/Qwen3-4B-Instruct-2507"
 STAGES = ("stage0", "stage_a", "stage_b", "stage_b_explicit", "stage_c")
+FINE_PREFILL_MODES = ("independent", "s_independent", "s_chain")
 QA_LENGTHS = ("original", "4k", "8k", "8k-16k", "16k-32k")
 MULTIHOP_SOURCES = ("musique", "hotpotqa", "2wiki")
 SINGLEHOP_SOURCES = ("squad", "nq")
@@ -246,9 +247,15 @@ class ModelConfig:
     wrapping: WrappingConfig = field(default_factory=WrappingConfig)
     expansion: ExpansionConfig | None = field(default_factory=ExpansionConfig)
     lora: ModelLoraConfig = field(default_factory=ModelLoraConfig)
+    fine_prefill_loop: str | None = "independent"
+    fine_prefill_answer: str | None = "independent"
 
     def __post_init__(self):
         _validate_groups(self, _MODEL_GROUPS, optional=("expansion",))
+        for name in ("fine_prefill_loop", "fine_prefill_answer"):
+            mode = getattr(self, name)
+            if mode is not None:
+                _choice(name, mode, FINE_PREFILL_MODES)
 
     @classmethod
     def for_stage(cls, stage: str, **overrides) -> "ModelConfig":
@@ -256,6 +263,8 @@ class ModelConfig:
             "wrapping": WrappingConfig.for_stage(stage),
             "expansion": ExpansionConfig.for_stage(stage),
             "lora": ModelLoraConfig.for_stage(stage),
+            "fine_prefill_loop": None if stage in ("stage0", "stage_a") else "independent",
+            "fine_prefill_answer": None if stage == "stage0" else "independent",
         }
         return cls(**(defaults | overrides))
 
@@ -266,6 +275,8 @@ class ModelConfig:
             ("model.wrapping.num_sink_tokens", self.wrapping.num_sink_tokens, stage0),
             ("model.expansion", self.expansion, stage in ("stage0", "stage_a")),
             ("model.lora.decoder", self.lora.decoder, stage0),
+            ("model.fine_prefill_loop", self.fine_prefill_loop, stage in ("stage0", "stage_a")),
+            ("model.fine_prefill_answer", self.fine_prefill_answer, stage0),
         ):
             if must_be_null and value is not None:
                 raise ValueError(f"{stage} requires {name}=None")
@@ -274,6 +285,8 @@ class ModelConfig:
         if self.expansion is None:
             return
         if stage == "stage_b_explicit":
+            if self.fine_prefill_loop != self.fine_prefill_answer:
+                raise ValueError("stage_b_explicit requires fine_prefill_loop == fine_prefill_answer")
             for name in (
                 *_REQUIRED_LATENT_FIELDS, "router_layers", "router_rel_threshold", "max_expand_ratio_per_round",
             ):
@@ -1010,7 +1023,9 @@ def config_from_dict(payload) -> ExperimentConfig:
                 # 保留旧模板的原始字段集，不影响配置比较和新构造的 expansion。
                 object.__setattr__(value, "_legacy_router_defaults", True)
             model[name] = value
-    top["model"] = ModelConfig(**model)
+    top["model"] = ModelConfig.for_stage(stage, **model)
+    if not {"fine_prefill_loop", "fine_prefill_answer"} & model.keys():
+        object.__setattr__(top["model"], "_legacy_fine_prefill_defaults", True)
     top["compute"] = ComputeConfig(**_config_fields(top["compute"], ComputeConfig, "compute"))
 
     groups = {**_TRAINING_GROUPS, "objective": _OBJECTIVES[stage]}
@@ -1051,6 +1066,12 @@ def config_to_dict(config: ExperimentConfig) -> dict:
         payload["model_name_or_path"] = str(Path("~") / source.relative_to(Path.home()))
 
     model = payload["model"]
+    if (
+        getattr(config.model, "_legacy_fine_prefill_defaults", False)
+        and config.model.fine_prefill_loop in (None, "independent")
+        and config.model.fine_prefill_answer in (None, "independent")
+    ):
+        del model["fine_prefill_loop"], model["fine_prefill_answer"]
     expansion = model["expansion"]
     if expansion is not None and expansion["router_layers"] is not None:
         expansion["router_layers"] = list(expansion["router_layers"])

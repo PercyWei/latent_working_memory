@@ -123,7 +123,7 @@ def stage_b_explicit_loss(model, sample, coarse=None, memory=None):
         if action is None:
             raise ValueError(f"invalid explicit training action {text!r}")
         ids = model.tokenizer.encode(text, add_special_tokens=False)
-        view = model._view(memory, expanded)
+        view = model._view(memory, expanded, mode=model._answer_prefill_mode())
         logits.append(model._predict(view, prefix, ids))
         labels.append(model._ids(ids))
         if action[2] is not None:

@@ -211,25 +211,33 @@ class GenerationMixin:
             for sample, sys_ids, slots, caches in zip(samples, systems, coarse, coarse_kv, strict=True)
         ]
 
-    def _prefill_views(self, memories, expanded_sets):
-        # 各轮只预填新增的原文块。切换到真值视图时，仅保留仍需读取的展开块。
+    def _prefill_views(self, memories, expanded_sets, mode=None):
+        """跨样本合批预填新增块。链式预填必须在同一批内处理一条样本的整个后缀。"""
+        self._activate("decoder")
+        mode = mode or self._answer_prefill_mode()
+        batch, size = [], 0
         for memory, expanded in zip(memories, expanded_sets, strict=True):
-            for j in memory.expanded_kv.keys() - expanded:
-                del memory.expanded_kv[j]
-        missing = (
-            (memory, j)
-            for memory, expanded in zip(memories, expanded_sets, strict=True)
-            for j in sorted(expanded) if j not in memory.expanded_kv
-        )
-        while batch := list(islice(missing, 32)):
-            caches = prefill_units(
-                self.decoder, self._fine_units([m.token_ids[j] for m, j in batch]),
-                [self.m4.fine_drop_prefix] * len(batch),
-            )
-            for (memory, j), cache in zip(batch, caches, strict=True):
-                memory.expanded_kv[j] = cache
+            if memory.expanded_with_grad and not torch.is_grad_enabled():
+                memory.clear_expanded()
+            missing = self._plan_expanded(memory, sorted(expanded), mode, torch.is_grad_enabled())
+            if mode != "s_chain":
+                for j in memory.expanded_kv.keys() - expanded:
+                    del memory.expanded_kv[j]
+            elif batch and size + len(missing) > 32:
+                self._prefill_fine_batch(batch, mode)
+                batch, size = [], 0
+            while missing:
+                width = len(missing) if mode == "s_chain" else 32 - size
+                group, missing = missing[:width], missing[width:]
+                batch.append((memory, group))
+                size += len(group)
+                if size >= 32:
+                    self._prefill_fine_batch(batch, mode)
+                    batch, size = [], 0
+        if batch:
+            self._prefill_fine_batch(batch, mode)
         return [
-            self._view(memory, expanded)
+            self._view(memory, expanded, mode=mode)
             for memory, expanded in zip(memories, expanded_sets, strict=True)
         ]
 
@@ -297,7 +305,9 @@ class GenerationMixin:
         expanded = [set() for _ in traces]
         for r in range(max(map(len, traces))):
             active = [i for i, trace in enumerate(traces) if r < len(trace)]
-            views = self._prefill_views([memories[i] for i in active], [expanded[i] for i in active])
+            views = self._prefill_views(
+                [memories[i] for i in active], [expanded[i] for i in active], mode=self._loop_prefill_mode(),
+            )
             z = self._latent_states_batch(views, [prefixes[i] for i in active])
             for k, i in enumerate(active):
                 prefixes[i] = self._latent_prefix(prefixes[i], z[k:k + 1])
@@ -327,8 +337,9 @@ class GenerationMixin:
         c = self._decode_contexts(*self._pad_contexts(views), prefixes, max_new_tokens)
         return zip(b, c, strict=True)
 
-    def _decision_batch(self, memories, expanded_sets, prefixes, answer_tokens=None):
-        views = self._prefill_views(memories, expanded_sets)
+    def _decision_batch(self, memories, expanded_sets, prefixes, answer_tokens=None, *, answer_memories=None):
+        loop_mode = self._loop_prefill_mode()
+        views = self._prefill_views(memories, expanded_sets, mode=loop_mode)
         padded_kv, ctx_lens = self._pad_contexts(views)
         prompts, mask = self._pad_prompts(prefixes, ctx_lens)
         expansion = self.config.model.expansion
@@ -346,9 +357,14 @@ class GenerationMixin:
             columns, rotated_kv=padded_kv, attention_mask=mask,
             router_logits=isinstance(self.m8, InnerAttentionRouter) and self.m8.aggregation == "logsumexp",
         )
-        # 诊断时让作答直接接管同轮已旋转、填充的上下文。生成的答案不进入后续决策。
+        # 仅当两种策略产生相同视图时，诊断作答才接管决策的上下文。
         decoded = None
         if answer_tokens is not None:
+            if loop_mode != self._answer_prefill_mode() and any(expanded_sets):
+                del padded_kv
+                if answer_memories is None:
+                    answer_memories = [m.without_expanded() for m in memories]
+                padded_kv, ctx_lens = self._pad_contexts(self._prefill_views(answer_memories, expanded_sets))
             decoded = self._decode_contexts(padded_kv, ctx_lens, prefixes, answer_tokens)
         del padded_kv
         z = hidden[:, -k:]
@@ -378,6 +394,9 @@ class GenerationMixin:
         halt_probs = [[] for _ in samples]
         stop_reasons = ["round_limit"] * len(samples)
         answers = [[] for _ in samples]
+        answer_memories = None
+        if collect_rounds and self._loop_prefill_mode() != self._answer_prefill_mode():
+            answer_memories = [m.without_expanded() for m in memories]
         active = list(range(len(samples)))
         expansion = self.config.model.expansion
         for r in range(expansion.max_rounds):
@@ -390,6 +409,7 @@ class GenerationMixin:
             z, scores, probs, decoded = self._decision_batch(
                 [memories[i] for i in active], [expanded[i] for i in active],
                 [prefixes[i] for i in active], max_new_tokens if collect_rounds else None,
+                answer_memories=[answer_memories[i] for i in active] if answer_memories is not None else None,
             )
             stopped = (probs >= expansion.halt_threshold).tolist()
             continuing = []
@@ -417,7 +437,8 @@ class GenerationMixin:
         # 轨迹中 no_selection 的终态已经随决策作答。读完全部块或达到上限的终态无需决策。
         pending = [i for i, reason in enumerate(stop_reasons) if not collect_rounds or reason != "no_selection"]
         if pending:
-            views = self._prefill_views([memories[i] for i in pending], [expanded[i] for i in pending])
+            final_memories = answer_memories if answer_memories is not None else memories
+            views = self._prefill_views([final_memories[i] for i in pending], [expanded[i] for i in pending])
             decoded = self._decode_contexts(
                 *self._pad_contexts(views), [prefixes[i] for i in pending], max_new_tokens,
             )

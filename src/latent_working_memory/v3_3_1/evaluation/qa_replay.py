@@ -14,7 +14,7 @@ from benchmarks.qa_extension import read_qa_rows
 
 from ..config import ComputeConfig, EncodingConfig, ExpansionConfig, WrappingConfig, config_from_dict
 from ._common import load_eval_model
-from .qa import musique_batches, with_router_rel_threshold
+from .qa import musique_batches, with_fine_prefill, with_router_rel_threshold
 from .qa_documents import DOCUMENT_FILES, document_batches
 
 
@@ -22,7 +22,11 @@ def checkpoint_config(summary):
     checkpoint = summary["checkpoint"]
     state = torch.load(checkpoint["path"], map_location="cpu", weights_only=False, mmap=True)
     config = config_from_dict(state["config"])
-    threshold = summary.get("inputs", {}).get("router_rel_threshold")
+    inputs = summary.get("inputs", {})
+    config = with_fine_prefill(
+        config, loop=inputs.get("fine_prefill_loop"), answer=inputs.get("fine_prefill_answer"),
+    )
+    threshold = inputs.get("router_rel_threshold")
     if threshold is not None:
         config = with_router_rel_threshold(config, threshold)
     saved = summary["config"]
@@ -31,10 +35,13 @@ def checkpoint_config(summary):
         if config.stage == "stage_b_explicit":
             expansion = {"router_aggregation": None, **expansion}
         expansion = ExpansionConfig(**expansion)
+    loop = saved.get("fine_prefill_loop", None if config.stage in ("stage0", "stage_a") else "independent")
+    answer = saved.get("fine_prefill_answer", None if config.stage == "stage0" else "independent")
     if (state["step"] != checkpoint["step"] or config.stage != checkpoint["stage"]
             or config.seed != saved["seed"] or config.model_name_or_path != saved["model_name_or_path"]
             or config.model.encoding != EncodingConfig(**saved["encoding"])
             or config.model.wrapping != WrappingConfig(**saved["wrapping"])
+            or config.model.fine_prefill_loop != loop or config.model.fine_prefill_answer != answer
             or config.model.expansion != expansion):
         raise ValueError(f"checkpoint and evaluation config differ: {checkpoint['path']}")
     return config
@@ -64,7 +71,8 @@ def replay_batches(summary, details, indices, batch_size, device):
     """在原始全量题号空间分卡，仅编码指定样本，文档问答共享预填结果。"""
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
-    args = argparse.Namespace(benchmark=summary["benchmark"], **summary["inputs"])
+    inputs = summary["inputs"]
+    args = argparse.Namespace(benchmark=summary["benchmark"], **inputs)
     args.batch_size = batch_size
     checkpoint = summary["checkpoint"]
     dat = summary["task"] == "qa_dat"
@@ -72,9 +80,13 @@ def replay_batches(summary, details, indices, batch_size, device):
     model, tokenizer, config, step = load_eval_model(checkpoint["path"], device, (checkpoint["stage"],), compute)
     if step != checkpoint["step"]:
         raise ValueError("QA checkpoint step changed")
-    if model._has_latent_controller and "router_rel_threshold" in summary["inputs"]:
+    # DAT 沿用 Stage B 的轨迹和评估输入，Stage A 只执行作答。
+    config = with_fine_prefill(
+        config, loop=None if dat else inputs.get("fine_prefill_loop"), answer=inputs.get("fine_prefill_answer"),
+    )
+    if model._has_latent_controller and "router_rel_threshold" in inputs:
         config = with_router_rel_threshold(config, args.router_rel_threshold)
-        model.config = config
+    model.config = config
     prefill = summary["task"] in ("qa_block_prefill", "qa_sink_prefill")
     strict_runtime = prefill or dat or summary["task"] in ("qa_auto_p1", "qa_router_cap")
     if prefill and (not config.training.continuous_gain or step != config.training.loop.total_steps):

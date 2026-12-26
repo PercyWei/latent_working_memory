@@ -173,9 +173,11 @@ def run_on_devices(device_name, module_name, argv, evaluate):
                 dist.destroy_process_group()
 
 
-def load_eval_model(checkpoint, device, allowed_stages=("stage0",), compute=None):
+def load_eval_model(checkpoint, device, allowed_stages=("stage0",), compute=None, config_override=None):
     state = torch.load(checkpoint, weights_only=False, map_location="cpu")
     config = config_from_dict(state["config"])
+    if config_override is not None:
+        config = config_override(config)
     if config.stage not in allowed_stages:
         raise ValueError(f"evaluation requires a {' or '.join(allowed_stages)} checkpoint, got {config.stage}")
     if compute is not None:
@@ -228,6 +230,9 @@ def base_summary(task, output_id, checkpoint, step, config, model, inputs_dict):
             "model_name_or_path": config.model_name_or_path,
             "encoding": asdict(config.model.encoding),
             "wrapping": asdict(config.model.wrapping),
+            **({"fine_prefill_answer": config.model.fine_prefill_answer} if config.stage != "stage0" else {}),
+            **({"fine_prefill_loop": config.model.fine_prefill_loop}
+               if config.model.fine_prefill_loop is not None else {}),
             **({"ntp_token_share": config.training.objective.ntp_token_share} if config.stage == "stage0" else {}),
             "seed": config.seed,
             "dtype": config.compute.dtype,

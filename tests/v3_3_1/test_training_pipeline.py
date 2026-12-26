@@ -150,9 +150,9 @@ def test_dat_reuses_baseline_plans_and_pairs_checkpoints(tmp_path, strategy):
         assert config_from_dict(expected) == config
     assert resolve_swanlab_group(dat_a) == "inplace-loop_stage-a"
     assert resolve_swanlab_group(dat_b) == "inplace-loop_stage-b"
-    assert resolve_swanlab_tags(dat_a) == ["pooling:mean-pool", f"dat:{strategy}"]
+    assert resolve_swanlab_tags(dat_a) == ["pooling:mean-pool", f"dat:{strategy}", "fine-prefill:indep"]
     assert resolve_swanlab_tags(dat_b) == [
-        "pooling:mean-pool", f"dat:{strategy}", "halt:cont-gain", "router:linear-kl",
+        "pooling:mean-pool", f"dat:{strategy}", "halt:cont-gain", "router:linear-kl", "fine-prefill:indep",
     ]
 
 
@@ -185,7 +185,8 @@ def test_c1_reuses_continuous_dense_hard_plan(tmp_path):
     assert config_from_dict(expected) == c1
     assert resolve_swanlab_group(c1) == "inplace-loop_stage-c"
     assert resolve_swanlab_tags(c1) == [
-        "halt:cont-gain", "router:linear-kl", "ans-view:hard", "comp-grad:frozen", "study:c1",
+        "halt:cont-gain", "router:linear-kl", "ans-view:hard", "fine-prefill:indep",
+        "comp-grad:frozen", "study:c1",
     ]
     assert not c1.training.objective.use_grad_cache and not c1.training.objective.use_soft_gate
 

@@ -14,6 +14,8 @@ from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import config_to_dict, merge_swanlab_tags
 
+_FINE_PREFILL_TAGS = {"independent": "indep", "s_independent": "s-indep", "s_chain": "s-chain"}
+
 
 def default_swanlab_group(config) -> str:
     return {
@@ -57,6 +59,15 @@ def default_swanlab_tags(config) -> tuple[str, ...]:
         tags.extend((f"halt:{halt}", f"router:{router}"))
 
     if stage == "stage_c":
+        tags.append("ans-view:soft-gate" if objective.use_soft_gate else "ans-view:hard")
+    if stage != "stage0":
+        answer = config.model.fine_prefill_answer
+        loop = config.model.fine_prefill_loop or answer
+        prefill = _FINE_PREFILL_TAGS[loop]
+        if loop != answer:
+            prefill += f"_{_FINE_PREFILL_TAGS[answer]}"
+        tags.append(f"fine-prefill:{prefill}")
+    if stage == "stage_c":
         control = objective.attribution_control
         comp_grad = {
             "c1_frozen_comp": "frozen",
@@ -66,7 +77,6 @@ def default_swanlab_tags(config) -> tuple[str, ...]:
             "c2_no_route_grad": "no-decision",
             "no_route_kl": "no-route-kl",
         }.get(control, control.replace("_", "-"))
-        tags.append("ans-view:soft-gate" if objective.use_soft_gate else "ans-view:hard")
         tags.append(f"comp-grad:{comp_grad}")
     return tuple(tags)
 

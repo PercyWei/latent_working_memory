@@ -29,6 +29,7 @@ from benchmarks.vendor.qasper import score_answer as score_qasper
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..chunking import chunk_text, honest_ecr
+from ..config import FINE_PREFILL_MODES
 from ..preparation.records import batches, prefetch
 from ..scoring import score_answer, summarize_qa_groups
 from ..training.samples import pack_qa, qa_sample_from_chunks
@@ -322,6 +323,18 @@ def with_router_rel_threshold(config, threshold):
     return replace(config, model=replace(config.model, expansion=expansion))
 
 
+def with_fine_prefill(config, *, loop=None, answer=None):
+    if loop is None and answer is None:
+        return config
+    model = replace(
+        config.model,
+        fine_prefill_loop=config.model.fine_prefill_loop if loop is None else loop,
+        fine_prefill_answer=config.model.fine_prefill_answer if answer is None else answer,
+    )
+    # ExperimentConfig.__post_init__ 同时校验两处覆盖与 checkpoint 阶段的约束。
+    return replace(config, model=model)
+
+
 def _evaluate(args, checkpoint, data_path, output, output_id, device):
     rank = dist.get_rank() if dist.is_initialized() else 0
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -340,7 +353,10 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         first_row = _normalize_qa_row(first_row)
         shard = islice(enumerate(chain((first_row,), rows)), rank, None, world)
     stages = _ADAPTIVE_STAGES if args.compare_halting or args.halting_grid else ("stage0", "stage_a", *_ADAPTIVE_STAGES)
-    model, tokenizer, config, step = load_eval_model(checkpoint, device, allowed_stages=stages)
+    model, tokenizer, config, step = load_eval_model(
+        checkpoint, device, allowed_stages=stages,
+        config_override=partial(with_fine_prefill, loop=args.fine_prefill_loop, answer=args.fine_prefill_answer),
+    )
     if args.router_rel_threshold is not None:
         if not model._has_latent_controller:
             raise ValueError("--router-rel-threshold requires a latent controller")
@@ -410,9 +426,10 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "read_mode": read_mode,
     })
     summary["benchmark"] = args.benchmark
-    if args.router_rel_threshold is not None:
-        # 记录显式覆盖，重放时先应用同一参数再核对 checkpoint。
-        summary["inputs"]["router_rel_threshold"] = args.router_rel_threshold
+    # 记录显式覆盖，重放时先应用同一参数再核对 checkpoint。
+    for name in ("router_rel_threshold", "fine_prefill_loop", "fine_prefill_answer"):
+        if getattr(args, name) is not None:
+            summary["inputs"][name] = getattr(args, name)
     if args.compare_halting:
         summary["inputs"]["ignore_halt_rounds"] = halt_policies
     if config.stage in _ADAPTIVE_STAGES:
@@ -482,6 +499,8 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser.add_argument("--max-new-tokens", type=int, help="MuSiQue / LoCoMo / QASPER 默认 32 / 50 / 128")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--router-rel-threshold", type=float, help="覆盖自主展开的相对峰值阈值，范围 (0, 1]")
+    parser.add_argument("--fine-prefill-loop", choices=FINE_PREFILL_MODES, help="覆盖决策轮的原文块预填策略")
+    parser.add_argument("--fine-prefill-answer", choices=FINE_PREFILL_MODES, help="覆盖作答时的原文块预填策略")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--compare-halting", action="store_true",

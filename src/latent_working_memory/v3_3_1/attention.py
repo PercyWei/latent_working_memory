@@ -150,6 +150,119 @@ def prefill_units(
     return [tuple(layers) for layers in caches]
 
 
+def _context_batches(q_lengths, key_rows, width, device, flash):
+    """每段的 KV 依次包含可见前文和本段。限制单次索引展开量，整段保留。"""
+    start = offset = 0
+    while start < len(q_lengths):
+        end = start + 1
+        size = len(key_rows[start])
+        while end < len(q_lengths) and size + len(key_rows[end]) <= 131072:
+            size += len(key_rows[end])
+            end += 1
+        qs = q_lengths[start:end]
+        ks = [len(row) for row in key_rows[start:end]]
+        indices = torch.cat(key_rows[start:end])
+        low, high = torch.aminmax(indices)
+        if low < 0 or high >= width:
+            raise ValueError("key row index out of range for packed KV")
+        counts = {}
+        if flash:
+            counts = {
+                "cu_seq_lens_q": torch.tensor([0, *accumulate(qs)], device=device, dtype=torch.int32),
+                "cu_seq_lens_k": torch.tensor([0, *accumulate(ks)], device=device, dtype=torch.int32),
+                "max_length_q": max(qs), "max_length_k": max(ks),
+            }
+        yield slice(offset, offset + sum(qs)), indices.to(device), qs, ks, counts
+        offset += sum(qs)
+        start = end
+
+
+def _context_attention(attention, q, k, v, batches):
+    backend = attention.config._attn_implementation
+    interface = eager_attention_forward if backend == "eager" else ALL_ATTENTION_FUNCTIONS[backend]
+    drop_p = attention.attention_dropout if attention.training else 0.0
+    outputs = []
+    for span, indices, qs, ks, counts in batches:
+        queries = q[:, :, span]
+        keys, values = k.index_select(2, indices), v.index_select(2, indices)
+        if backend == "flash_attention_2":
+            out, _ = interface(
+                attention, queries, keys, values, None, dropout=drop_p,
+                scaling=attention.scaling, is_causal=True, **counts,
+            )
+            outputs.append(out)
+        else:
+            for query, key, value in zip(queries.split(qs, 2), keys.split(ks, 2), values.split(ks, 2), strict=True):
+                n, m = query.size(2), key.size(2)
+                mask = q.new_full((1, 1, n, m), -torch.inf).triu(m - n + 1)
+                out, _ = interface(
+                    attention, query, key, value, mask, dropout=drop_p,
+                    scaling=attention.scaling, is_causal=False,
+                )
+                outputs.append(out)
+    return torch.cat(outputs, dim=1)
+
+
+def prefill_units_with_context(
+    decoder, units, positions, key_rows, q_lengths, drop_prefix, *,
+    fixed_units=(), fixed_positions=(), use_checkpoint=False,
+    step_context=_null_step_context, checkpoint_keep_layers=0,
+) -> list[UnitKV]:
+    """打包新单元，每个因果段按 key_rows 读取 [固定 KV, 新单元] 中的指定列。"""
+    if not units:
+        return []
+    lengths = list(map(len, units))
+    if any(not 0 <= drop < n for drop, n in zip(drop_prefix, lengths, strict=True)):
+        raise ValueError("each prefill unit must retain at least one token")
+    fixed_width = sum(unit[0][0].size(2) for unit in fixed_units)
+    if len(fixed_positions) != fixed_width or len(positions) != sum(lengths) or sum(q_lengths) != len(positions):
+        raise ValueError("prefill positions and query lengths must cover the packed tokens")
+    for row, n in zip(key_rows, q_lengths, strict=True):
+        if (not isinstance(row, Tensor) or row.ndim != 1 or row.dtype not in (torch.int32, torch.int64)
+                or not 0 < n <= len(row)):
+            raise ValueError("each key row must be a 1D integer index tensor covering its query segment")
+
+    hidden = torch.cat(units, dim=0)[None].to(decoder.embed_tokens.weight.dtype)
+    position_ids = torch.tensor(list(fixed_positions) + list(positions), device=hidden.device, dtype=torch.long)
+    cos, sin = decoder.rotary_emb(hidden, position_ids[None])
+    cos, sin = cos[:, None], sin[:, None]
+    flash = decoder.config._attn_implementation == "flash_attention_2"
+    batches = list(_context_batches(q_lengths, key_rows, position_ids.numel(), hidden.device, flash))
+    caches = [[] for _ in units]
+    ckpt_until = len(decoder.layers) - max(0, checkpoint_keep_layers)
+    for index, layer in enumerate(decoder.layers):
+        last = index + 1 == len(decoder.layers)
+
+        def layer_step(h, fixed_k=None, fixed_v=None, layer=layer, index=index, last=last):
+            with step_context(index):
+                q, k_pre, v = _qkv(layer, h)
+                if last:
+                    return h, k_pre, v
+                k_all = torch.cat((fixed_k, k_pre), dim=2) if fixed_k is not None else k_pre
+                v_all = torch.cat((fixed_v, v), dim=2) if fixed_v is not None else v
+                q = q * cos[:, :, fixed_width:] + rotate_half(q) * sin[:, :, fixed_width:]
+                k = k_all * cos + rotate_half(k_all) * sin
+                attended = _context_attention(layer.self_attn, q, k, v_all, batches)
+                return _finish_layer(layer, h, attended), k_pre, v
+
+        args = (hidden,)
+        if fixed_units and not last:
+            keys, values = zip(*(unit[index] for unit in fixed_units), strict=True)
+            args = (hidden, torch.cat(keys, dim=2), torch.cat(values, dim=2))
+        hidden, k_pre, v = (
+            checkpoint(layer_step, *args, use_reentrant=False)
+            if use_checkpoint and index < ckpt_until else layer_step(*args)
+        )
+        for cache, key, value, drop in zip(
+            caches, k_pre.split(lengths, dim=2), v.split(lengths, dim=2), drop_prefix, strict=True,
+        ):
+            key, value = key[:, :, drop:], value[:, :, drop:]
+            if not torch.is_grad_enabled():
+                key, value = key.clone(), value.clone()
+            cache.append((key, value))
+    return [tuple(layers) for layers in caches]
+
+
 def prepare_context_kv(decoder, units) -> UnitKV:
     """将独立单元的 KV 合并到紧凑位置，供同一上下文的后缀复用。"""
     if not units:

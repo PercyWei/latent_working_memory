@@ -37,6 +37,10 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
     ):
         raise ValueError("online QA requires distinct in-range gold evidence chunks")
     memory = model._training_memory(sample, coarse, memory)
+    loop_mode = model._loop_prefill_mode()
+    answer_mode = model._answer_prefill_mode()
+    same_mode = loop_mode == answer_mode
+    answer_memory = memory if same_mode else memory.without_expanded()
 
     targets = model._ids(sample["answer_ids"])
     answer_inputs = model._embed(targets[:-1])
@@ -48,10 +52,16 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         remaining = [j for j in evidence if j not in expanded]
         terminal = not remaining or t + 1 == expansion.max_rounds
         prefix = model._latent_prefix(prefix, z)
-        # 因果注意力。答案仅追加到本轮后缀，跨轮传递的 prefix 和 z 均不含答案。
-        suffix = torch.cat((prefix, answer_inputs))
+        # R0 尚未展开，后续仅在两阶段视图相同时合并决策和答案前向。
+        combined = same_mode or t == 0
+        suffix = torch.cat((prefix, answer_inputs)) if combined else prefix
+        detach_fine = (
+            loop_mode == "s_chain" and bool(expanded) and torch.is_grad_enabled()
+            and not (same_mode and terminal)
+        )
         z, scores, hidden = model._decision_states(
             memory, expanded, suffix, len(prefix), use_latent=True, halt_only=terminal,
+            detach_fine=detach_fine,
         )
         added = ()
         if not terminal:
@@ -63,7 +73,13 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         # 两版共享同一条硬轨迹。中间轮的质量不回传，R0 和终轮复用答案 NLL。
         supervised = t == 0 or not added
         with torch.set_grad_enabled(supervised and torch.is_grad_enabled()):
-            logits = model.lm_head(hidden[0, len(prefix) - 1:])
+            if supervised and (not combined or detach_fine):
+                # 预算耗尽也会提前结束轨迹，需为终轮作答重建带梯度的原文 KV。
+                logits, _ = model._answer_predictions(answer_memory, expanded, prefix, targets)
+            elif combined:
+                logits = model.lm_head(hidden[0, len(prefix) - 1:])
+            else:
+                logits = model._predict(model._view(answer_memory, expanded, mode=answer_mode), prefix, targets)
             exact = logits.detach().argmax(-1).eq(targets).all()
             if supervised or continuous:
                 nll = answer_nll(logits, targets)
@@ -79,6 +95,7 @@ def online_qa_loss(model, sample, coarse, memory, metrics):
         # B 只在纯教师阶段预填，C 在采样时已为整道题确定是否走教师轨迹。
         if (
             t == 0 and continuous and model.training and torch.is_grad_enabled()
+            and loop_mode == answer_mode == "independent"
             and not p_self and not sample.get("self_expand")
             and objective.router_teacher_order == "evidence"
         ):

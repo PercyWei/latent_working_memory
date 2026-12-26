@@ -48,10 +48,10 @@ def test_template_metadata(path):
     if config.stage == "stage0":
         expected = [pooling]
     elif config.stage in ("stage_a", "stage_b_explicit"):
-        expected = [pooling, "dat:none"]
+        expected = [pooling, "dat:none", "fine-prefill:indep"]
     elif config.stage == "stage_b":
         router = "router:log-or" if "p1-router" in path.stem else "router:linear-kl"
-        expected = [pooling, "dat:none", halt, router]
+        expected = [pooling, "dat:none", halt, router, "fine-prefill:indep"]
     else:
         view, grad = {
             "full": ("soft-gate", "partial"),
@@ -61,8 +61,36 @@ def test_template_metadata(path):
             "dense": ("soft-gate", "dense"),
             "dense_hard": ("hard", "dense"),
         }[config.training.objective.attribution_control]
-        expected = [halt, "router:linear-kl", f"ans-view:{view}", f"comp-grad:{grad}"]
+        expected = [halt, "router:linear-kl", f"ans-view:{view}", "fine-prefill:indep", f"comp-grad:{grad}"]
     assert resolve_swanlab_tags(config) == expected
+
+
+@pytest.mark.parametrize("stage", ["stage_a", "stage_b_explicit", "stage_b", "stage_c"])
+@pytest.mark.parametrize("mode,tag", [
+    ("independent", "indep"), ("s_independent", "s-indep"), ("s_chain", "s-chain"),
+])
+def test_single_fine_prefill_tag(stage, mode, tag):
+    config = ExperimentConfig(stage=stage)
+    loop = None if stage == "stage_a" else mode
+    model = replace(config.model, fine_prefill_loop=loop, fine_prefill_answer=mode)
+    tags = resolve_swanlab_tags(replace(config, model=model))
+    assert tags[-2 if stage == "stage_c" else -1] == f"fine-prefill:{tag}"
+
+
+@pytest.mark.parametrize("stage", ["stage_b", "stage_c"])
+@pytest.mark.parametrize("loop,answer,tag", [
+    ("independent", "s_independent", "indep_s-indep"),
+    ("independent", "s_chain", "indep_s-chain"),
+    ("s_independent", "independent", "s-indep_indep"),
+    ("s_independent", "s_chain", "s-indep_s-chain"),
+    ("s_chain", "independent", "s-chain_indep"),
+    ("s_chain", "s_independent", "s-chain_s-indep"),
+])
+def test_mixed_fine_prefill_tag(stage, loop, answer, tag):
+    config = ExperimentConfig(stage=stage)
+    model = replace(config.model, fine_prefill_loop=loop, fine_prefill_answer=answer)
+    tags = resolve_swanlab_tags(replace(config, model=model))
+    assert tags[-2 if stage == "stage_c" else -1] == f"fine-prefill:{tag}"
 
 
 def test_explicit_metadata_overrides():
@@ -70,7 +98,9 @@ def test_explicit_metadata_overrides():
     settings = SwanLabConfig(group="custom", tags=("dat:mixed", "study:ablation"))
     config = replace(config, training=replace(config.training, swanlab=settings))
     assert resolve_swanlab_group(config) == "custom"
-    assert resolve_swanlab_tags(config) == ["pooling:mean-pool", "dat:mixed", "study:ablation"]
+    assert resolve_swanlab_tags(config) == [
+        "pooling:mean-pool", "dat:mixed", "fine-prefill:indep", "study:ablation",
+    ]
 
 
 def test_merge_tags_preserves_first_key_order():
@@ -118,7 +148,9 @@ def test_tracking_run_writes_metadata_only_on_creation(tmp_path, monkeypatch, gr
     assert fresh["name"] == "experiment"
     assert fresh["group"] == (group or "inplace-loop_stage-b")
     assert fresh["job_type"] == "train"
-    assert fresh["tags"] == ["pooling:mean-pool", "dat:none", "halt:cont-gain", "router:linear-kl"]
+    assert fresh["tags"] == [
+        "pooling:mean-pool", "dat:none", "halt:cont-gain", "router:linear-kl", "fine-prefill:indep",
+    ]
     assert fresh["config"] == {**config_to_dict(config), "world_size": 4, "effective_batch_size": 64}
     assert resumed["resume"] == "must" and resumed["id"] == run.id
     assert resumed["workspace"] == "team"

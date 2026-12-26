@@ -3,6 +3,7 @@
 from .chunking import Chunk, chunk_text, honest_ecr
 from .config import (
     DEFAULT_MODEL_PATH,
+    FINE_PREFILL_MODES,
     STAGES,
     AdapterLoraConfig,
     ComputeConfig,
@@ -38,6 +39,7 @@ from .model import MemoryCoupledLatentLoopModel
 
 __all__ = [
     "DEFAULT_MODEL_PATH",
+    "FINE_PREFILL_MODES",
     "STAGES",
     "AdapterLoraConfig",
     "Chunk",

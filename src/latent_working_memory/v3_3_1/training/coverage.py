@@ -61,13 +61,16 @@ def coverage_qa_loss(
     prefix, z = model._question(sample["question_ids"]), None
     expanded, routes, halts, targets = set(), [], [], []
     gates = None
+    loop_mode = model._loop_prefill_mode()
+    detach_fine = loop_mode == "s_chain" and torch.is_grad_enabled()
     for r in range(expansion.max_rounds):
         remaining = [j for j in evidence if j not in expanded]
         last = r + 1 == expansion.max_rounds
         # 收齐证据或到达决策上限时，Stage C 只读停机头，省去路由注意力切片。
         halt_only = stage_c and not single and (last or (not remaining and not label_free_gate))
         prefix, z, scores, halt = model._decision(
-            decision, expanded, prefix, z, use_latent=not single, halt_only=halt_only
+            decision, expanded, prefix, z, use_latent=not single, halt_only=halt_only,
+            detach_fine=detach_fine,
         )
         if remaining and not label_free_gate and not halt_only:
             routes.append(
@@ -109,7 +112,9 @@ def coverage_qa_loss(
             gates = dict(zip(pool, log_g, strict=True))
             if supervised_halt:
                 hard = expanded.union(added)
-                _, _, _, next_halt = model._decision(decision, hard, prefix, z, halt_only=True)
+                _, _, _, next_halt = model._decision(
+                    decision, hard, prefix, z, halt_only=True, detach_fine=detach_fine,
+                )
                 halts.append(next_halt)
                 targets.append(hard.issuperset(evidence))
             break
@@ -127,7 +132,11 @@ def coverage_qa_loss(
         finally:
             if replay:
                 restore_rng(after_decision, model.device)
-        answer_memory.expanded_kv = decision.expanded_kv
+        if loop_mode == model._answer_prefill_mode() == "independent":
+            answer_memory.expanded_kv = decision.expanded_kv.copy()
+            answer_memory.expanded_mode = decision.expanded_mode
+            answer_memory.expanded_chain = decision.expanded_chain
+            answer_memory.expanded_with_grad = decision.expanded_with_grad
     if probe_writer:
         # 只拆开进入答案的边，保留先前轮次经 latent 到门控/路由/停机的原图。
         edges["latent"] = (prefix, prefix.detach().requires_grad_())

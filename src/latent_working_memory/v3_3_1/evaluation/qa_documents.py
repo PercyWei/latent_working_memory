@@ -1,7 +1,5 @@
 """多题共享正文的 QA 评估。先按原文分块，再把标注映射到块。"""
 
-from collections import OrderedDict
-from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 
@@ -130,7 +128,7 @@ def document_batches(args, path, model, tokenizer, rank, world, indices=None, ke
         for _, row, _ in batch:
             key = row["document_id"]
             state = contexts[key]
-            prepared.append(state if model.config.stage == "stage0" else replace(state, expanded_kv=OrderedDict()))
+            prepared.append(state if model.config.stage == "stage0" else state.without_expanded())
         contexts = {key: contexts[key]}
         yield batch, prepared
         del prepared

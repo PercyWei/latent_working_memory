@@ -1,8 +1,10 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from latent_working_memory.v3_3_1 import FINE_PREFILL_MODES, TrainingEngine
 from latent_working_memory.v3_3_1.config import (
     STAGES,
     ExperimentConfig,
@@ -13,6 +15,8 @@ from latent_working_memory.v3_3_1.config import (
     config_to_dict,
     load_config,
 )
+from test_memory_coupled_latent_loop import tiny_model
+from test_stage_checkpoints import _check_initialization, _save_checkpoint
 
 _LATENT_SETTINGS = {
     "num_latent_tokens": 2,
@@ -32,6 +36,8 @@ def test_stage_model_defaults_and_json_round_trip(stage):
     assert config.model == ModelConfig.for_stage(stage)
     payload = json.loads(json.dumps(config_to_dict(config)))
     model = payload["model"]
+    assert model["fine_prefill_loop"] == (None if stage in ("stage0", "stage_a") else "independent")
+    assert model["fine_prefill_answer"] == (None if stage == "stage0" else "independent")
     assert model["wrapping"]["wrap_fine"] is (None if stage == "stage0" else True)
     assert model["wrapping"]["num_sink_tokens"] == (None if stage == "stage0" else 1)
     assert (model["lora"]["decoder"] is None) == (stage == "stage0")
@@ -52,6 +58,63 @@ def test_stage_model_defaults_and_json_round_trip(stage):
         assert config.model.expansion == ExpansionConfig()
 
     assert config_from_dict(payload) == config
+    del model["fine_prefill_loop"], model["fine_prefill_answer"]
+    legacy = config_from_dict(payload)
+    assert legacy == config
+    assert config_to_dict(legacy) == payload
+
+
+@pytest.mark.parametrize("stage", STAGES)
+@pytest.mark.parametrize("field", ["fine_prefill_loop", "fine_prefill_answer"])
+def test_fine_prefill_requires_stage_specific_nulls(stage, field):
+    payload = config_to_dict(ExperimentConfig(stage=stage))
+    model = payload["model"]
+    model[field] = "independent" if model[field] is None else None
+    with pytest.raises(ValueError, match=rf"{stage} requires model\.{field}"):
+        config_from_dict(payload)
+    model[field] = "bad_mode"
+    with pytest.raises(ValueError, match=field):
+        config_from_dict(payload)
+
+
+@pytest.mark.parametrize("stage,overrides,expected", [
+    ("stage_a", {"fine_prefill_answer": "s_chain"}, (None, "s_chain")),
+    ("stage_b", {"fine_prefill_loop": "s_independent"}, ("s_independent", "independent")),
+    ("stage_b_explicit", {"fine_prefill_loop": "s_chain", "fine_prefill_answer": "s_chain"},
+     ("s_chain", "s_chain")),
+    ("stage_c", {"fine_prefill_answer": "s_chain"}, ("independent", "s_chain")),
+])
+def test_explicit_fine_prefill_round_trip(stage, overrides, expected):
+    payload = config_to_dict(ExperimentConfig(stage=stage))
+    model = payload["model"]
+    del model["fine_prefill_loop"], model["fine_prefill_answer"]
+    model.update(overrides)
+    config = config_from_dict(payload)
+    assert (config.model.fine_prefill_loop, config.model.fine_prefill_answer) == expected
+    model["fine_prefill_loop"], model["fine_prefill_answer"] = expected
+    assert json.loads(json.dumps(config_to_dict(config))) == payload
+
+
+def test_explicit_stage_requires_same_fine_prefill_modes():
+    assert FINE_PREFILL_MODES == ("independent", "s_independent", "s_chain")
+    model = ModelConfig.for_stage("stage_b_explicit", fine_prefill_answer="s_chain")
+    with pytest.raises(ValueError, match="stage_b_explicit requires fine_prefill_loop == fine_prefill_answer"):
+        ExperimentConfig(stage="stage_b_explicit", model=model)
+
+
+def test_fine_prefill_can_change_only_for_cross_stage_initialization(tmp_path):
+    path, state = _save_checkpoint(TrainingEngine(tiny_model("stage_a")), tmp_path / "a")
+    model = tiny_model("stage_b")
+    settings = replace(model.config.model, fine_prefill_loop="s_chain", fine_prefill_answer="s_chain")
+    model.config = replace(model.config, model=settings)
+    target = TrainingEngine(model)
+    _check_initialization(target, path, state["model"])
+    checkpoint = target.save_checkpoint(tmp_path / "b")
+    for field in ("fine_prefill_loop", "fine_prefill_answer"):
+        resumed = tiny_model("stage_b")
+        resumed.config = replace(model.config, model=replace(settings, **{field: "independent"}))
+        with pytest.raises(ValueError, match="same experiment config"):
+            TrainingEngine(resumed).load_checkpoint(checkpoint, resume=True)
 
 
 @pytest.mark.parametrize("stage", ("stage_b", "stage_b_explicit", "stage_c"))

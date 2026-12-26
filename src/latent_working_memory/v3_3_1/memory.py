@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 from torch import Tensor
@@ -43,6 +43,20 @@ class ContextMemory:
     explicit: bool
     expanded_kv: OrderedDict[int, UnitKV] = field(default_factory=OrderedDict)
     activation_budget: ActivationBudget | None = None
+    expanded_mode: str | None = None
+    expanded_chain: tuple[int, ...] = ()
+    expanded_with_grad: bool = False
+
+    def clear_expanded(self):
+        self.expanded_kv.clear()
+        self.expanded_mode = None
+        self.expanded_chain = ()
+        self.expanded_with_grad = False
+
+    def without_expanded(self) -> "ContextMemory":
+        return replace(
+            self, expanded_kv=OrderedDict(), expanded_mode=None, expanded_chain=(), expanded_with_grad=False,
+        )
 
 
 @dataclass

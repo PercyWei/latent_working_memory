@@ -20,6 +20,7 @@ from .attention import (
     contextualized_encode,
     forward_decoder_layers,
     prefill_units,
+    prefill_units_with_context,
     prepare_context_kv,
     suffix_forward,
 )
@@ -395,30 +396,145 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
             activation_budget=budget,
         )
 
-    def _prefill_expanded(self, memory, indices):
-        """独立预填缺失的原文块，是否向当前轮暴露仍由 _view 的 expanded 决定。"""
-        self._activate("decoder")
+    def _loop_prefill_mode(self) -> str:
+        return self.config.model.fine_prefill_loop or "independent"
+
+    def _answer_prefill_mode(self) -> str:
+        return self.config.model.fine_prefill_answer or "independent"
+
+    def _chunk_view_positions(self, memory, expanded_set) -> dict[int, int]:
+        """原文块占据最终视图中的位置，未展开的粗块只贡献位置间隔。"""
+        pos = sum(u[0][0].size(2) for u in memory.system_kv)
+        starts = {}
+        for j, tokens in enumerate(memory.token_ids):
+            if j in expanded_set:
+                starts[j] = pos
+                pos += len(tokens) + 2 * int(self.m4.wrap_fine)
+            else:
+                pos += memory.coarse_kv[j][0][0].size(2)
+        return starts
+
+    @staticmethod
+    def _s_chain_lcp(memory, target: tuple[int, ...], require_grad: bool) -> int:
+        if memory.expanded_mode != "s_chain" or (require_grad and not memory.expanded_with_grad):
+            return 0
+        k = 0
+        for old, new in zip(memory.expanded_chain, target):
+            if old != new or new not in memory.expanded_kv:
+                break
+            k += 1
+        return k
+
+    def _plan_expanded(self, memory, indices, mode, need_grad):
+        """保留可复用的 KV，返回本次必须计算的块。链中任一块改变都会使右侧失效。"""
         if any(j < 0 or j >= len(memory.token_ids) for j in indices):
             raise ValueError("expanded chunk index out of range")
-        missing = [j for j in indices if j not in memory.expanded_kv]
-        if missing:
-            raw = self._fine_units([memory.token_ids[j] for j in missing])
-            use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
-            fine_kv = prefill_units(
-                self.decoder, raw, [self.m4.fine_drop_prefix] * len(missing),
+        if mode == "s_chain":
+            target = tuple(sorted(set(indices)))
+            k = self._s_chain_lcp(memory, target, need_grad)
+            memory.expanded_chain = target[:k]
+            for j in memory.expanded_kv.keys() - memory.expanded_chain:
+                del memory.expanded_kv[j]
+            missing = target[k:]
+        else:
+            if memory.expanded_mode not in (None, mode) or (need_grad and not memory.expanded_with_grad):
+                memory.clear_expanded()
+            missing = [j for j in indices if j not in memory.expanded_kv]
+        memory.expanded_mode = mode
+        return missing
+
+    def _prefill_fine_batch(self, batch, mode, budget=None):
+        """单条训练和批量推理共用分段布局。batch 的每项包含一条记忆及其待预填块。"""
+        raw = self._fine_units([m.token_ids[j] for m, indices in batch for j in indices])
+        drop = self.m4.fine_drop_prefix
+        use_ckpt = self.config.compute.checkpoint_decoder and torch.is_grad_enabled()
+        if mode == "independent":
+            caches = prefill_units(
+                self.decoder, raw, [drop] * len(raw),
                 use_checkpoint=use_ckpt,
                 step_context=partial(self._adapter_scope, "decoder"),
                 checkpoint_keep_layers=(
-                    self._checkpoint_keep_layers(
-                        len(raw) * max(map(len, raw)), memory.activation_budget, reserve_half=True,
-                    ) if use_ckpt else 0
+                    self._checkpoint_keep_layers(len(raw) * max(map(len, raw)), budget, reserve_half=True)
+                    if use_ckpt else 0
                 ),
             )
-            memory.expanded_kv.update(zip(missing, fine_kv, strict=True))
+        else:
+            caches = self._prefill_contextual_fine(batch, raw, mode, use_ckpt, budget)
+        results = iter(caches)
+        for memory, indices in batch:
+            memory.expanded_kv.update((j, next(results)) for j in indices)
+            if mode == "s_chain":
+                memory.expanded_chain += indices
+            # 需要梯度时，规划阶段已经丢弃了所有无梯度缓存。
+            memory.expanded_with_grad = torch.is_grad_enabled()
 
-    def _view(self, memory, expanded, gates=None):
+    def _prefill_contextual_fine(self, batch, raw, mode, use_ckpt, budget):
+        fixed, fixed_positions, systems = [], [], {}
+
+        def append_fixed(unit, pos):
+            start = len(fixed_positions)
+            fixed.append(unit)
+            fixed_positions.extend(range(pos, pos + unit[0][0].size(2)))
+            return torch.arange(start, len(fixed_positions))
+
+        # 固定列排在整批新 token 之前。共享文档的系统提示仅存一次。
+        contexts = []
+        for memory, indices in batch:
+            history, sys_len = [], 0
+            for unit in memory.system_kv:
+                if id(unit) not in systems:
+                    systems[id(unit)] = append_fixed(unit, sys_len)
+                history.append(systems[id(unit)])
+                sys_len += unit[0][0].size(2)
+            if mode == "s_chain":
+                prefix = memory.expanded_chain
+                starts = self._chunk_view_positions(memory, set(prefix + indices))
+                for j in prefix:
+                    history.append(append_fixed(memory.expanded_kv[j], starts[j]))
+            else:
+                starts = dict.fromkeys(indices, sys_len)
+            contexts.append((history, starts))
+
+        positions, q_lengths, key_rows = [], [], []
+        drop = self.m4.fine_drop_prefix
+        inputs = iter(raw)
+        for (_, indices), (history, starts) in zip(batch, contexts, strict=True):
+            for j in indices:
+                length = len(next(inputs))
+                start = len(fixed_positions) + len(positions)
+                row = torch.arange(start, start + length)
+                positions.extend(range(starts[j] - drop, starts[j] + length - drop))
+                if drop:
+                    # 临时 sink 仅在本块可见，既不读前文，也不进入后续块的历史。
+                    q_lengths.append(drop)
+                    key_rows.append(row[:drop])
+                q_lengths.append(length - drop)
+                key_rows.append(torch.cat([*history, row]) if history else row)
+                if mode == "s_chain":
+                    history.append(row[drop:])
+        return prefill_units_with_context(
+            self.decoder, raw, positions, key_rows, q_lengths, [drop] * len(raw),
+            fixed_units=fixed, fixed_positions=fixed_positions,
+            use_checkpoint=use_ckpt, step_context=partial(self._adapter_scope, "decoder"),
+            checkpoint_keep_layers=(
+                self._checkpoint_keep_layers(len(positions), budget, fixed, reserve_half=True) if use_ckpt else 0
+            ),
+        )
+
+    def _prefill_expanded(self, memory, indices, mode=None, *, detach_fine=False):
+        self._activate("decoder")
+        mode = mode or self._answer_prefill_mode()
+        need_grad = torch.is_grad_enabled() and not detach_fine
+        missing = self._plan_expanded(memory, indices, mode, need_grad)
+        if not missing:
+            return
+        with torch.no_grad() if detach_fine and torch.is_grad_enabled() else nullcontext():
+            self._prefill_fine_batch([(memory, missing)], mode, memory.activation_budget)
+
+    def _view(self, memory, expanded, gates=None, mode=None, *, detach_fine=False):
         """图内 KV 仅在当前样本复用；推理按访问顺序保留展开块。"""
-        self._prefill_expanded(memory, sorted(expanded))
+        mode = mode or self._answer_prefill_mode()
+        self._prefill_expanded(memory, sorted(expanded), mode=mode, detach_fine=detach_fine)
         units = list(memory.system_kv)
         offset = sum(u[0][0].size(2) for u in units)
         columns, remaining = [], []
@@ -439,8 +555,14 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                 biases.append(gates.get(j, zero).expand(length))
             units.append(kv)
             offset += length
-        while len(memory.expanded_kv) > self.config.compute.max_cached_expanded:
-            memory.expanded_kv.popitem(last=False)
+        cap = self.config.compute.max_cached_expanded
+        if mode == "s_chain":
+            for j in memory.expanded_chain[cap:]:
+                del memory.expanded_kv[j]
+            memory.expanded_chain = memory.expanded_chain[:cap]
+        else:
+            while len(memory.expanded_kv) > cap:
+                memory.expanded_kv.popitem(last=False)
         return MemoryView(units, remaining, columns, torch.cat(biases) if gates else None)
 
     def _question(self, ids):
@@ -457,19 +579,23 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
                 prefix = prefix[:-len(latent)]
         return torch.cat((prefix, latent))
 
-    def _decision(self, memory, expanded, prefix, previous, use_latent=True, halt_only=False):
+    def _decision(
+        self, memory, expanded, prefix, previous, use_latent=True, halt_only=False, mode=None, *, detach_fine=False,
+    ):
         if not self._has_latent_controller:
             raise RuntimeError("_decision requires a latent controller")
         if use_latent:
             prefix = self._latent_prefix(prefix, previous)
-        z, scores, _ = self._decision_states(memory, expanded, prefix, len(prefix), use_latent, halt_only)
+        z, scores, _ = self._decision_states(
+            memory, expanded, prefix, len(prefix), use_latent, halt_only, mode=mode, detach_fine=detach_fine,
+        )
         return prefix, z, scores, self.m9(z)[0]
 
-    def _decision_states(self, memory, expanded, suffix, end, use_latent, halt_only):
+    def _decision_states(self, memory, expanded, suffix, end, use_latent, halt_only, mode=None, *, detach_fine=False):
         """end 是决策前缀长度。在线训练后接答案时，路由行和跨轮状态仍在此前缀内。"""
         expansion = self.config.model.expansion
         k = expansion.num_latent_tokens
-        view = self._view(memory, expanded)
+        view = self._view(memory, expanded, mode=mode or self._loop_prefill_mode(), detach_fine=detach_fine)
         if not torch.is_grad_enabled() and view.rotated_kv is None:
             view.rotated_kv = prepare_context_kv(self.decoder, view.units)
         rows = k if use_latent and expansion.latent_readout != "last_token" else 1
@@ -584,8 +710,9 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
         )
         return self.lm_head(h[0, -len(targets) :])
 
-    def _answer_predictions(self, memory, expanded, prefix, targets, gates=None):
-        logits = self._predict(self._view(memory, expanded, gates), prefix, targets, memory.activation_budget)
+    def _answer_predictions(self, memory, expanded, prefix, targets, gates=None, mode=None, *, detach_fine=False):
+        view = self._view(memory, expanded, gates, mode=mode, detach_fine=detach_fine)
+        logits = self._predict(view, prefix, targets, memory.activation_budget)
         return logits, self._ids(targets)
 
     def _native_hidden(self, sample, use_ckpt):
