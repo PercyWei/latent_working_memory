@@ -2,7 +2,7 @@
 
 创建时间：20261221 16:42:37 Asia/Shanghai
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261226 11:16:26 Asia/Shanghai
 
 PISCO 先用 Qwen3-0.6B 把正文压缩为记忆槽，再由两层 MLP 投影到 Qwen3-4B-Instruct-2507 的嵌入空间。同一段正文的多个问题共用记忆，问题只进入解码器。[上游来源与训练差异](UPSTREAM.md) · [模型](modeling.py) · [训练](training.py) · [评估](evaluation/model.py)
 
@@ -45,7 +45,9 @@ hf download Qwen/Qwen3-4B-Instruct-2507 --local-dir "$decoder"
 | 预训练 | `EleutherAI/SmolLM2-135M-10B` → `pretrain_smollm2.jsonl` | `{"text":"Ed moved to Oslo in June."}` |
 | 微调 | `maxoul/pisco_finetuning_data` → `finetune_pisco_rag.jsonl` | `{"docs":["Ed moved to Oslo in June."],"query":"Where does Ed live?","mistral_label":"Oslo"}` |
 
-微调的 `docs` 接受单个字符串或字符串列表。问题字段可用 `query` 或 `question`，答案字段可用 `mistral_label` 或 `answer`。答案列表取首个非空字符串。示例沿用上游的前五篇文档，省略 `--topk-docs` 时使用全部文档。每篇各取至多 128 个压缩器 token。
+微调的 `docs` 接受单个字符串或字符串列表。示例沿用上游的前五篇文档，省略 `--topk-docs` 时使用全部文档。每篇各取至多 128 个压缩器 token。答案字段可用 `mistral_label` 或 `answer`，答案列表取首个非空字符串。
+
+微调优先读取 `query`，仅在该字段缺失时读取 `question`。构建内存索引时跳过问题缺失、为 `null`、为空串或仅含空白的记录，保留原始 JSONL。日志中的 `skipped_empty_queries` 表示跳过的条数。`--max-samples` 和每轮步数均按有效样本计算。
 
 ```bash
 train=(--model-path "$decoder" --compressor-max-length 128 --decoder-max-length 512

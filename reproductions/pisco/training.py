@@ -37,6 +37,13 @@ def _clean(text):
     return text.replace("<MEM>", "< MEM >").replace("<AE>", "< AE >")
 
 
+def _finetune_query(example):
+    query = example.get("query", example.get("question"))
+    if query is not None and not isinstance(query, str):
+        raise ValueError("expected a string for query or question")
+    return query if query and query.strip() else None
+
+
 def _pad(rows, pad_id):
     if pad_id is None:
         raise ValueError("PISCO training requires a PAD or BOS token")
@@ -149,7 +156,7 @@ class FineTuningCollator(_Collator):
         chunks = [self.compressor.encode(_clean(doc), add_special_tokens=False, truncation=True,
                                          max_length=self.compressor_max_length)
                   for doc in docs[:self.topk_docs]]
-        query = _clean(example.get("query", example.get("question")))
+        query = _clean(_finetune_query(example))
         answer = example.get("mistral_label", example.get("answer"))
         if isinstance(answer, list):
             if not all(isinstance(s, str) for s in answer):
@@ -231,6 +238,22 @@ def parse_args(argv=None):
         if path is not None:
             setattr(args, key, path.expanduser().resolve(strict=key != "output_dir"))
     return args
+
+
+def _build_offsets(stream, stage, max_samples):
+    """先排除空问题，再按有效样本数截取，供各进程分片采样。"""
+    offsets = []
+    skipped = 0
+    while len(offsets) != max_samples:
+        offset = stream.tell()
+        line = stream.readline()
+        if not line:
+            break
+        if stage == "finetune" and _finetune_query(json.loads(line)) is None:
+            skipped += 1
+            continue
+        offsets.append(offset)
+    return offsets, skipped
 
 
 class _JsonlBatchDataset(Dataset):
@@ -479,13 +502,9 @@ def _train(args, device, stream, rank, world_size):
         collate = FineTuningCollator(model, args.compressor_max_length, args.decoder_max_length,
                                      args.topk_docs)
 
-    # 只在内存保留 JSONL 偏移，每轮按各进程的打乱顺序读取当前批次。
-    offsets = []
-    while len(offsets) != args.max_samples:
-        offset = stream.tell()
-        if not stream.readline():
-            break
-        offsets.append(offset)
+    offsets, skipped = _build_offsets(stream, args.stage, args.max_samples)
+    if rank == 0 and skipped:
+        print(f"skipped_empty_queries={skipped}")
     if not offsets:
         raise ValueError(f"{args.train_file}: no training examples")
     sampler = DistributedSampler(offsets, num_replicas=world_size, rank=rank, seed=args.seed)
