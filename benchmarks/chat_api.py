@@ -1,6 +1,7 @@
 """Benchmark 共用的 Chat Completions 请求接口。"""
 
 from functools import cache
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ def resolve_credentials(provider=None):
 def _transient_error(error):
     if isinstance(error, HTTPError):
         return error.code in (408, 429) or 500 <= error.code < 600
-    return isinstance(error, (URLError, TimeoutError, ConnectionError))
+    return isinstance(error, (URLError, TimeoutError, ConnectionError, HTTPException))
 
 
 @retry(retry=retry_if_exception(_transient_error), wait=wait_random_exponential(min=1, max=30),

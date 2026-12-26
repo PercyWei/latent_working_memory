@@ -260,6 +260,62 @@ def test_judge_macro_accuracy_and_resume(tmp_path, monkeypatch):
     assert [g["score"] for g in scores["groups"]] == [None, 1, 0]
 
 
+def test_judge_answer_repairs_escapes_and_retries_invalid_json(monkeypatch):
+    row = {
+        "question_id": "multifieldqa_en:case1",
+        "dataset": "multifieldqa_en",
+        "question": "What is the scaling form?",
+        "references": ["f(x)"],
+        "predicted_answer": "f(x)",
+    }
+    prompt = answer_judge.judge_system_prompt("longbench_qa")
+
+    # 1. Single-call recovery for code fence, unescaped LaTeX backslash, and literal newline.
+    monkeypatch.setattr(
+        answer_judge, "chat_completion",
+        lambda model, messages, provider=None, **options: {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "```json\n{\"correct\": true, \"reason\": \"Matches \\Delta\nform.\"}\n```"},
+            }]
+        },
+    )
+    assert answer_judge.judge_answer("longbench_qa", row, prompt) == {
+        "correct": True, "reason": "Matches \\Delta\nform.",
+    }
+
+    # 2. Malformed/unterminated JSON retries with corrective prompt and expanded token cap.
+    calls = []
+
+    def flaky(model, messages, provider=None, **options):
+        calls.append((messages, options))
+        if len(calls) == 1:
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "{\"correct\": true, \"reason\": \"cut"}}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"correct": False, "reason": "Missing term."})}}]}
+
+    monkeypatch.setattr(answer_judge, "chat_completion", flaky)
+    assert answer_judge.judge_answer("longbench_qa", row, prompt) == {
+        "correct": False, "reason": "Missing term.",
+    }
+    assert len(calls) == 2
+    assert calls[0][1]["max_completion_tokens"] == answer_judge.JUDGE_OPTIONS["max_completion_tokens"]
+    assert calls[1][1]["max_completion_tokens"] == 256
+    assert calls[1][0][-1]["role"] == "user" and "valid JSON" in calls[1][0][-1]["content"]
+
+    # 3. Persistent invalid reply raises ValueError after 3 attempts.
+    attempts = 0
+
+    def always_bad(model, messages, provider=None, **options):
+        nonlocal attempts
+        attempts += 1
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "not json"}}]}
+
+    monkeypatch.setattr(answer_judge, "chat_completion", always_bad)
+    with pytest.raises(ValueError, match="multifieldqa_en:case1: invalid judge reply"):
+        answer_judge.judge_answer("longbench_qa", row, prompt)
+    assert attempts == 3
+
+
 @pytest.mark.parametrize("method", [
     "vanilla", "icae", "autocompressors", "sdcc", "lclm",
     "latentpress", "gmsa", "cocom", "pisco",

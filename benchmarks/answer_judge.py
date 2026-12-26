@@ -1,12 +1,19 @@
 """按各 benchmark 的人工参考答案判断最终答案的语义正确性。"""
 
 import json
+import re
 
 from benchmarks.chat_api import chat_completion
 from latent_working_memory.benchmark_defaults import JUDGE_MODEL
 
 
 JUDGE_OPTIONS = {"reasoning_effort": "none", "temperature": 0, "max_completion_tokens": 128}
+_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+_INVALID_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_RETRY_PROMPT = (
+    'Your previous reply was not valid JSON. Return only one compact valid JSON object '
+    'with boolean "correct" and a short plain-text "reason" without backslashes or quotes.'
+)
 
 _COMMON_PROMPT = """You are grading a prediction against human reference answers.
 
@@ -89,6 +96,28 @@ def judge_system_prompt(benchmark):
     return f"{_COMMON_PROMPT}\n\n{_BENCHMARK_RULES[benchmark]}"
 
 
+def _parse_judgment(content):
+    if not isinstance(content, str):
+        raise ValueError("judge reply content must be a string")
+    text = content.strip()
+    match = _FENCE_RE.match(text)
+    if match:
+        text = match.group(1).strip()
+    try:
+        judgment = json.loads(text)
+    except json.JSONDecodeError:
+        judgment = json.loads(_INVALID_ESCAPE_RE.sub(r"\\\\", text), strict=False)
+    if (
+        not isinstance(judgment, dict)
+        or judgment.keys() != {"correct", "reason"}
+        or type(judgment["correct"]) is not bool
+        or not isinstance(judgment["reason"], str)
+        or not judgment["reason"].strip()
+    ):
+        raise ValueError("judge reply must contain a boolean correct and a nonempty reason")
+    return judgment
+
+
 def judge_answer(benchmark, row, system_prompt, provider=None):
     """根据逐题产物请求裁判，返回可直接落盘的判定与理由。"""
     if benchmark == "locomo":
@@ -118,21 +147,37 @@ def judge_answer(benchmark, row, system_prompt, provider=None):
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(item, ensure_ascii=False)},
     ]
-    response = chat_completion(JUDGE_MODEL, messages, provider=provider, **JUDGE_OPTIONS)
-    try:
-        choice = response["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ValueError(f"{question_id}: incomplete judge reply (finish_reason={choice['finish_reason']!r})")
-        judgment = json.loads(choice["message"]["content"])
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
-        raise ValueError(f"{question_id}: invalid judge reply") from error
-
-    if (
-        not isinstance(judgment, dict)
-        or judgment.keys() != {"correct", "reason"}
-        or type(judgment["correct"]) is not bool
-        or not isinstance(judgment["reason"], str)
-        or not judgment["reason"].strip()
-    ):
-        raise ValueError(f"{question_id}: judge reply must contain a boolean correct and a nonempty reason")
-    return judgment
+    attempt_messages = messages
+    last_error = None
+    for attempt in range(3):
+        options = (
+            JUDGE_OPTIONS
+            if attempt == 0
+            else {**JUDGE_OPTIONS, "max_completion_tokens": max(JUDGE_OPTIONS["max_completion_tokens"], 256)}
+        )
+        response = chat_completion(JUDGE_MODEL, attempt_messages, provider=provider, **options)
+        raw_content = None
+        try:
+            choice = response["choices"][0]
+            raw_content = choice["message"]["content"]
+            if choice["finish_reason"] != "stop":
+                raise ValueError(
+                    f"{question_id}: incomplete judge reply (finish_reason={choice['finish_reason']!r})"
+                )
+            return _parse_judgment(raw_content)
+        except json.JSONDecodeError as error:
+            last_error = ValueError(f"{question_id}: invalid judge reply")
+            last_error.__cause__ = error
+        except (KeyError, IndexError, TypeError) as error:
+            last_error = ValueError(f"{question_id}: invalid judge reply")
+            last_error.__cause__ = error
+        except ValueError as error:
+            message = str(error)
+            last_error = error if message.startswith(f"{question_id}:") else ValueError(f"{question_id}: {message}")
+            last_error.__cause__ = error
+        retry_tail = []
+        if isinstance(raw_content, str) and raw_content.strip():
+            retry_tail.append({"role": "assistant", "content": raw_content})
+        retry_tail.append({"role": "user", "content": _RETRY_PROMPT})
+        attempt_messages = [*messages, *retry_tail]
+    raise last_error

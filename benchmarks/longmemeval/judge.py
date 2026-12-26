@@ -19,16 +19,19 @@ def judge_answer(sample, hypothesis, provider=None):
         sample.question_type, sample.input.question, sample.answer, hypothesis,
         abstention="_abs" in sample.id,
     )
-    response = chat_completion(
-        JUDGE_MODEL, [{"role": "user", "content": prompt}], provider=provider, **JUDGE_OPTIONS,
-    )
-    choice = response["choices"][0]
-    content = (choice["message"]["content"] or "").strip()
-    if choice["finish_reason"] != "stop" or not content:
-        raise ValueError(
+    last_error = None
+    for _ in range(3):
+        response = chat_completion(
+            JUDGE_MODEL, [{"role": "user", "content": prompt}], provider=provider, **JUDGE_OPTIONS,
+        )
+        choice = response["choices"][0]
+        content = (choice["message"]["content"] or "").strip()
+        if choice["finish_reason"] == "stop" and content:
+            return {"model": JUDGE_MODEL, "label": "yes" in content.lower()}
+        last_error = ValueError(
             f"{sample.id}: incomplete judge reply (finish_reason={choice['finish_reason']})"
         )
-    return {"model": JUDGE_MODEL, "label": "yes" in content.lower()}
+    raise last_error
 
 
 def summarize_scores(records):
