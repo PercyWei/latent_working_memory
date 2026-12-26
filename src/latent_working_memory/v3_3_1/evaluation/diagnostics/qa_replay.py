@@ -1,7 +1,7 @@
 """按原始题号重建 QA 输入和预填记忆，复用已保存的轨迹。"""
 
 import argparse
-from itertools import islice
+from itertools import chain, islice
 import json
 import math
 from pathlib import Path
@@ -12,10 +12,9 @@ import torch.distributed as dist
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.qa_extension import read_qa_rows
 
-from ..config import ComputeConfig, EncodingConfig, ExpansionConfig, WrappingConfig, config_from_dict
-from ._common import load_eval_model
-from .qa import musique_batches, with_fine_prefill, with_router_rel_threshold
-from .qa_documents import DOCUMENT_FILES, document_batches
+from ...config import ComputeConfig, EncodingConfig, ExpansionConfig, WrappingConfig, config_from_dict
+from .._common import load_eval_model, with_fine_prefill, with_router_rel_threshold
+from ..qa_documents import DOCUMENT_FILES, document_batches, musique_batches
 
 
 def checkpoint_config(summary):
@@ -119,49 +118,18 @@ def replay_batches(summary, details, indices, batch_size, device):
 
 def extend_stopped_batch(model, batch, memories, details):
     """保留原 M9 停机点及之前的轨迹，补算放宽阈值后可达的选择，不作答。"""
-    limit = model.config.model.expansion.max_rounds - 1
-    rows = []
-    for i, _, _ in batch:
+    samples, traces, halt_probs = [], [], []
+    for (i, _, sample), memory in zip(batch, memories, strict=True):
         detail = details[i]
-        rows.append({
-            "index": i, "expansions": list(detail["adaptive_expand_expansions"]),
-            "halt_probs": detail["adaptive_expand_halt_probs"].copy(),
-            "stop_reason": "m9", "extra_ecr": [],
-        })
-    prefixes, expanded = model._replay_prefixes(
-        memories, [sample for _, _, sample in batch], [row["expansions"] for row in rows],
-    )
-    active = list(range(len(rows)))
-    while active:
-        z, scores, probs, _ = model._decision_batch(
-            [memories[i] for i in active], [expanded[i] for i in active], [prefixes[i] for i in active],
-        )
-        continuing = []
-        for k, i in enumerate(active):
-            row, memory = rows[i], memories[i]
-            if row["extra_ecr"]:
-                row["halt_probs"].append(probs[k].item())
-            elif not math.isclose(model._ecr(memory, expanded[i]), details[row["index"]]["adaptive_expand_ecr"]):
-                raise ValueError(f"original ECR differs for question {row['index']}")
-            added = model._select(memory, expanded[i], scores[k])
-            if not added:
-                row["stop_reason"] = "no_selection"
-                continue
-            # 硬预算终止优先记 no_selection。有可选块时，p=1 对所有阈值都停机。
-            if row["halt_probs"][-1] == 1:
-                continue
-            expanded[i].update(added)
-            row["expansions"].append(added)
-            row["extra_ecr"].append(model._ecr(memory, expanded[i]))
-            if len(expanded[i]) == len(memory.token_ids):
-                row["stop_reason"] = "all_expanded"
-            elif len(row["expansions"]) == limit:
-                row["stop_reason"] = "round_limit"
-            else:
-                prefixes[i] = model._latent_prefix(prefixes[i], z[k:k + 1])
-                continuing.append(i)
-        active = continuing
-    return rows
+        trace = detail["adaptive_expand_expansions"]
+        expanded = set(chain.from_iterable(trace))
+        if not math.isclose(model._ecr(memory, expanded), detail["adaptive_expand_ecr"]):
+            raise ValueError(f"original ECR differs for question {i}")
+        samples.append(sample)
+        traces.append(trace)
+        halt_probs.append(detail["adaptive_expand_halt_probs"])
+    rows = model.extend_read_loop_batch(memories, samples, traces, halt_probs)
+    return [{"index": i, **row} for (i, _, _), row in zip(batch, rows, strict=True)]
 
 
 def paired_question(base, index):

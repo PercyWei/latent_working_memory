@@ -21,13 +21,13 @@ from benchmarks.io import write_json, write_jsonl
 from benchmarks.qa_extension import read_qa_rows
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..scoring import summarize_qa_groups
-from ._common import gather_ordered_rows, resolve_checkpoint, run_on_devices
+from ...scoring import summarize_qa_groups
+from .._common import gather_ordered_rows, resolve_checkpoint, run_on_devices
+from ..qa_documents import DOCUMENT_FILES, document_sample_batches
+from ..qa_metrics import add_expansion_metrics, qa_ecr, score_prediction, summarize_qa
+from ..qa_sources import ScoredRun
 from .equal_ecr_sources import attach_judgments, validate_pair
-from .qa import _qa_ecr, _score_prediction, _summarize_qa, add_expansion_metrics
-from .qa_documents import DOCUMENT_FILES, document_sample_batches
 from .qa_replay import check_sample, checkpoint_config, extend_stopped_batch, musique_replay_batches, replay_batches
-from .qa_sources import ScoredRun
 
 
 TOLERANCE = 0.005
@@ -65,10 +65,10 @@ def _prefix_events(candidate, config, baseline):
             for r, added in enumerate(trace):
                 if not 0 <= probs[r] < baseline or not added or selected.intersection(added):
                     raise ValueError(f"inconsistent original trace: {detail['id']} R{r}")
-                yield probs[r], i, r, _qa_ecr(sample, selected, config)
+                yield probs[r], i, r, qa_ecr(sample, selected, config)
                 selected.update(added)
-            if (i in seen or not math.isclose(_qa_ecr(sample, selected, config), detail["adaptive_expand_ecr"])
-                    or not math.isclose(_qa_ecr(sample, set(), config), detail["zero_expand_ecr"])):
+            if (i in seen or not math.isclose(qa_ecr(sample, selected, config), detail["adaptive_expand_ecr"])
+                    or not math.isclose(qa_ecr(sample, set(), config), detail["zero_expand_ecr"])):
                 raise ValueError(f"original ECR or question index mismatch: {detail['id']}")
             seen.add(i)
             if len(seen) % 500 == 0:
@@ -232,7 +232,7 @@ def _replay_shard(directory, plan, device):
         for (i, row, _), (answer, ecr) in zip(batch, answers, strict=True):
             if not math.isclose(ecr, changes[i]["ecr"]):
                 raise ValueError(f"{row['id']}: replayed KV width differs from plan")
-            scores = _score_prediction(
+            scores = score_prediction(
                 tokenizer, details[i]["references"], *answer, model._stop_token_ids(), "adaptive_expand",
                 source=row["source"], category=row.get("category"),
             )
@@ -260,7 +260,7 @@ def _merge(directory, plan, runs, config):
             row.update(update)
             add_expansion_metrics(row, "adaptive_expand", _trajectory(change, row))
     cache = attach_judgments(details, candidate, c, fc, extra, name)
-    summarize = partial(_summarize_qa, config=config, views=("adaptive_expand",))
+    summarize = partial(summarize_qa, config=config, views=("adaptive_expand",))
     groups = summarize_qa_groups(details, summarize)
     if not math.isclose(groups["overall"]["adaptive_expand_ecr"], plan["matched_ecr"]):
         raise ValueError("replayed ECR does not match plan")

@@ -18,7 +18,8 @@ from latent_working_memory.v3_3_1 import (
     load_config,
 )
 from latent_working_memory.v3_3_1.attention import suffix_forward
-from latent_working_memory.v3_3_1.evaluation import qa, qa_replay
+from latent_working_memory.v3_3_1.evaluation import qa
+from latent_working_memory.v3_3_1.evaluation.diagnostics import qa_replay
 from latent_working_memory.v3_3_1.losses import routing_kl, routing_loss, routing_or_nll
 from latent_working_memory.v3_3_1.modules import InnerAttentionRouter
 from latent_working_memory.v3_3_1.training import online_gain

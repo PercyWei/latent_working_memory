@@ -14,8 +14,9 @@ from benchmarks.judge_pool import DEFAULT_CONCURRENCY, score_pending
 from latent_working_memory.v3_1_1.io import write_json
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..scoring import ANSWER_VIEWS, summarize_answer_ablation, summarize_qa_groups
-from .dat_scoring import summarize_dat
+from ..scoring import summarize_qa_groups
+from .diagnostics.answer_ablation import ANSWER_VIEWS, summarize_answer_ablation
+from .diagnostics.dat_scoring import summarize_dat
 from .halting_grid import print_grid, round_views, summarize_grid
 from .qa_sources import (
     FIXED_VIEWS, ScoredRun, _load_judgments, _question_key, _question_views, attach_answer_judgments,
@@ -190,8 +191,8 @@ def score_qa_run(
             if dat and not ({"zero_expand", "replay"} <= row["expanded"].keys() <= set(summary["conditions"])
                             and ("gold_expand" in row["expanded"]) == bool(row["evidence_chunks"])):
                 raise ValueError(f"{directory}: invalid DAT conditions for {row['id']}")
-            if ablation and not all(v in row["cached_judgments"] for v in FIXED_VIEWS[views]):
-                raise ValueError(f"{directory}: missing saved reference judgments for {FIXED_VIEWS[views]}")
+            if ablation and not all(v in row["cached_judgments"] for v in FIXED_VIEWS):
+                raise ValueError(f"{directory}: missing saved reference judgments for {FIXED_VIEWS}")
             for view in _question_views(config, row):
                 if f"{view}_prediction" not in row:
                     raise ValueError(f"{directory}: details lack {view}_prediction for one or more questions")

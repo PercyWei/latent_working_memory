@@ -2,7 +2,7 @@
 
 创建时间：20261202 20:18:00 Asia/Shanghai
 
-最后修订时间：20261227 01:17:15 Asia/Shanghai
+最后修订时间：20261227 01:32:15 Asia/Shanghai
 
 计算协议与各阶段模块分工见[包说明](../README.md)，各阶段数据构造逻辑见[数据构造说明](../preparation/README.md)，正式配置模板位于 [`configs/v3_3_1/`](../../../../configs/v3_3_1/)。所有命令从项目根目录执行，环境配置见[主环境与开发](../../../../README.md#主环境与开发)；GPU 任务须显式设置 `CUDA_VISIBLE_DEVICES`（默认限制为物理卡 `0,1`，改用其他卡组时须同步设置 `LWM_ALLOWED_PHYSICAL_GPUS`）。
 
@@ -23,10 +23,10 @@ SwanLab 默认按 `<arch>_<stage>` 分组。Stage 0 使用 `shared_stage-0`，St
 | `train.sh` | `training.run` | 启动或恢复 Stage 0 → A → B → C 多卡分布式训练 |
 | `eval_lm.sh` | `evaluation.lm` | 对 Stage 0 checkpoint 独立评估 LM 指标并保存 AE 重构样例 |
 | `eval_qa.sh` | `evaluation.qa` | 独立评估 Stage 0、A、B、C 的 QA，按阶段生成零展开、真值展开和自主展开结果 |
-| `eval_equal_ecr.sh` | `evaluation.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
-| `eval_answer_ablation.sh` | `evaluation.answer_ablation` | 固定已收齐证据的轨迹，补评去掉 latent 或撤回额外原文块后的作答 |
-| `eval_dat.sh` | `evaluation.dat` | 联合评估 Baseline、DAT-Random、DAT-Mixed 的 Stage A，按条件做同题配对 |
-| `eval_halting_length.sh` | `evaluation.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
+| `eval_equal_ecr.sh` | `evaluation.diagnostics.equal_ecr` | 对齐第三版 B/C 的平均 ECR，重放提前停机的 B 轨迹并匹配已有 Judge 判定 |
+| `eval_answer_ablation.sh` | `evaluation.diagnostics.answer_ablation` | 固定已收齐证据的轨迹，补评去掉 latent 或撤回额外原文块后的作答 |
+| `eval_dat.sh` | `evaluation.diagnostics.dat` | 联合评估 Baseline、DAT-Random、DAT-Mixed 的 Stage A，按条件做同题配对 |
+| `eval_halting_length.sh` | `evaluation.diagnostics.halting_length` | 在五档正文长度下对照 Stage B 与 Stage C Dense Hard 的首轮停机表现 |
 | `eval_qa_judge.sh` | `evaluation.judge` | 对已保存的 QA 结果补评或恢复 Judge 评分 |
 | `dashboard.sh` | `evaluation.dashboard` | 合并比较 LM、AE 和各模式 QA 的汇总及逐题结果 |
 
@@ -615,7 +615,7 @@ uv run -m latent_working_memory.v3_3_1.evaluation.halting_grid \
 
 #### 生成计划
 
-`plan` 在 CPU 上读取配对两组和同预算 Vanilla 基线的正式评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。平均 ECR 的相对差距按 `abs(待匹配组 / C - 1)` 计算。差距已在 0.5% 内时沿用原阈值。其他情况按每个可达停机点的实际 token 长度计算 ECR，扫描停机概率断点，取平均 ECR 最接近 C 的阈值。同一概率同时生效。无法满足容差时直接报错。
+`plan` 在 CPU 上读取配对两组和同预算 Vanilla 基线的正式评估目录，核对 checkpoint 关系、题目、参考答案及 Judge 设置。配对两组的 `fine_prefill_loop` 和 `fine_prefill_answer` 必须分别一致，旧摘要缺失的字段按 `independent` 处理。平均 ECR 的相对差距按 `abs(待匹配组 / C - 1)` 计算。差距已在 0.5% 内时沿用原阈值。其他情况按每个可达停机点的实际 token 长度计算 ECR，扫描停机概率断点，取平均 ECR 最接近 C 的阈值。同一概率同时生效。无法满足容差时直接报错。
 
 - 待匹配组 ECR 偏低时，降低阈值让模型提前停机。按原始行号和种子在 CPU 上重建分块，利用保存的展开前缀完成匹配。
 - 待匹配组 ECR 偏高时，提高阈值让模型继续展开。`plan` 将 `threshold`、`matched_ecr`、`changes` 留空。`replay` 先在 GPU 上复原原停机前缀，用同一 checkpoint 继续运行 M8 和 M9，不生成答案。到达下一轮要求阈值严格大于此前所有停机概率的最大值，扫描这些断点后回写计划。
@@ -773,7 +773,7 @@ done
 
 ### 4.13 第三版 Stage A 的 DAT 对照
 
-[联合评估](../evaluation/dat.py)依次加载 Baseline、DAT-Random 和 DAT-Mixed 的 Stage A 最终 checkpoint。每套 benchmark 指定同一个已评分的连续收益 Stage B 正式 QA 目录。沿用原题号、排段与分块、系统提示、问题、原位展开、Block Prefill、每卡批量、生成上限和评分协议。编码批量和原文 KV 缓存上限读取 Stage B checkpoint，当前为 80 和 12。GPU 推理使用 BF16 和 FlashAttention 2。
+[联合评估](../evaluation/diagnostics/dat.py)依次加载 Baseline、DAT-Random 和 DAT-Mixed 的 Stage A 最终 checkpoint。每套 benchmark 指定同一个已评分的连续收益 Stage B 正式 QA 目录。各 Stage A checkpoint 的 `fine_prefill_answer` 必须与 Stage B 评估的实际设置一致，旧摘要缺失时按 `independent` 处理。沿用原题号、排段与分块、系统提示、问题、原位展开、Block Prefill、每卡批量、生成上限和评分协议。编码批量和原文 KV 缓存上限读取 Stage B checkpoint，当前为 80 和 12。GPU 推理使用 BF16 和 FlashAttention 2。
 
 | 对照 | 展开内容 | 纳入条件 |
 | --- | --- | --- |
@@ -809,7 +809,7 @@ done
 
 推理、Judge 分别支持在原命令上加 `--resume`。推理按模型和完整批次恢复。同题同模型的相同输入只生成一次。Judge 跨模型、跨条件合并同题相同预测，可从指定目录复用相同协议的判定，冲突时重新评分。
 
-[配对统计](../evaluation/dat_scoring.py)随推理和 Judge 分别写入 `summary.json` 和 `judge_summary.json`。
+[配对统计](../evaluation/diagnostics/dat_scoring.py)随推理和 Judge 分别写入 `summary.json` 和 `judge_summary.json`。
 
 - `overall.conditions` 按各条件有效题报告三模型的 F1、ECR、MuSiQue 的 EM 和评分后的 Judge 准确率。`paired` 按前者减后者比较 Random 与 Baseline、Mixed 与 Baseline、Mixed 与 Random。Judge 另报错转对和对转错题数。
 - `vs_zero_expand` 报告纯真值相对零展开的变化。`vs_gold_expand` 在同一批标注题上比较当前输入与纯真值。跨档曲线使用 `common_fixed` 的共同题集，同时查看绝对分和相对纯真值的变化。

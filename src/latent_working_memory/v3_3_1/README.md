@@ -2,7 +2,7 @@
 
 创建时间：20261202 16:58:32 Asia/Shanghai
 
-最后修订时间：20261227 01:19:43 Asia/Shanghai
+最后修订时间：20261227 01:32:15 Asia/Shanghai
 
 写入端通过 Qwen3 基座上的 encoder LoRA 把每个块编码为 `m` 个连续向量。Stage A 起在同一基座挂载 decoder LoRA，Stage B 起可在生成答案前按轮决定是否展开原文。模块编号、训练阶段和损失定义见[架构规范](../../../notes/v3-3/memory_coupled_latent_loop/20261201_02_architecture_and_modules.md)与[训练方案](../../../notes/v3-3/memory_coupled_latent_loop/20261201_03_training_plan.md)。各阶段数据构造逻辑见[数据构造说明](preparation/README.md)，独立入口脚本与命令行用法见[运行指南](scripts/README.md)。
 
@@ -29,7 +29,8 @@
 | [training/data.py](training/data.py) | `MixedSampleCursor` 管理任务配额、全局抽样顺序、各卡样本位置和断点恢复。各卡推进相同的采样随机流。 |
 | [training/sampling.py](training/sampling.py) | 按阶段选择采样组，控制 Stage 0 监督 token 比例、Stage A 超窗递延及 Stage B/C 的来源、长度与展开策略。 |
 | [training/samples.py](training/samples.py) | 将原始记录和选定的段落顺序转换为分块、输入 token、答案与证据标注。 |
-| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，`equal_ecr` 将 B 或 C-1 的平均有效压缩率对齐到 C，`answer_ablation` 在证据齐全时分开测量 latent 和额外原文块对作答的影响，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
+| `evaluation/` | `lm` 评估 Stage 0 的写入几何、交错续写和 AE 重构。`qa` 评估 Stage 0、A、B、C，`judge` 逐题判分，[qa_metrics.py](evaluation/qa_metrics.py) 提供预测评分、压缩率和展开统计，`dashboard` 合并展示各模式的分数、证据覆盖、停机和逐轮展开轨迹。 |
+| `evaluation/diagnostics/` | `equal_ecr` 将 B 或 C-1 的平均有效压缩率对齐到 C，`answer_ablation` 分离 latent 和额外原文块对作答的影响，`dat` 配对评估 Stage A 阅读器，`halting_length` 比较不同正文长度下的首轮停机概率。 |
 | `scripts/` | 数据准备使用 `prepare_corpus.sh`、`prepare_stage0.sh`、`prepare_qa_pool.sh` 和 `prepare_singlehop.sh`，训练使用 `train.sh`，独立评估使用 `eval_lm.sh` 与 `eval_qa.sh`，本地评估看板使用 `dashboard.sh`。 |
 
 ## 准备数据

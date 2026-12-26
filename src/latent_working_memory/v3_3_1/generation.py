@@ -368,6 +368,51 @@ class GenerationMixin:
             full_scores.append(full)
         return z, full_scores, self.m9(z).sigmoid().cpu(), decoded
 
+    def _m9_stop_reason(self, memory, expanded):
+        # 硬预算耗尽时，即使 M9 也预测停机，仍按被迫终止计。
+        possible = any(self._permitted(memory, expanded, j) for j in range(len(memory.token_ids)))
+        return "m9" if possible else "no_selection"
+
+    @torch.inference_mode()
+    def extend_read_loop_batch(self, memories, samples, traces, halt_probs):
+        """从已保存的 M9 停机点继续选块，记录阈值提高到 1 时可达的轨迹，不作答。"""
+        prefixes, expanded = self._replay_prefixes(memories, samples, traces)
+        rows = [
+            {"expansions": list(trace), "halt_probs": list(probs), "extra_ecr": []}
+            for trace, probs in zip(traces, halt_probs, strict=True)
+        ]
+        limit = self.config.model.expansion.max_rounds - 1
+        active = list(range(len(rows)))
+        while active:
+            z, scores, probs, _ = self._decision_batch(
+                [memories[i] for i in active], [expanded[i] for i in active], [prefixes[i] for i in active],
+            )
+            continuing = []
+            for k, i in enumerate(active):
+                row, memory = rows[i], memories[i]
+                # 首次决策沿用原停机概率，之后才追加新一轮的概率。
+                if row["extra_ecr"]:
+                    row["halt_probs"].append(probs[k].item())
+                if row["halt_probs"][-1] == 1:
+                    row["stop_reason"] = self._m9_stop_reason(memory, expanded[i])
+                    continue
+                added = self._select(memory, expanded[i], scores[k])
+                if not added:
+                    row["stop_reason"] = "no_selection"
+                    continue
+                expanded[i].update(added)
+                row["expansions"].append(added)
+                row["extra_ecr"].append(self._ecr(memory, expanded[i]))
+                if len(expanded[i]) == len(memory.token_ids):
+                    row["stop_reason"] = "all_expanded"
+                elif len(row["expansions"]) == limit:
+                    row["stop_reason"] = "round_limit"
+                else:
+                    prefixes[i] = self._latent_prefix(prefixes[i], z[k:k + 1])
+                    continuing.append(i)
+            active = continuing
+        return rows
+
     @torch.inference_mode()
     def read_loop_batch(self, memories, samples, max_new_tokens=32, ignore_halt_rounds=0, collect_rounds=False):
         """前 ignore_halt_rounds 轮忽略 M9。collect_rounds 沿完整轨迹在每个可达状态作答。"""
@@ -404,12 +449,7 @@ class GenerationMixin:
                 if collect_rounds:
                     answers[i].append((decoded[row], self._ecr(memories[i], expanded[i])))
                 elif r >= ignore_halt_rounds and stopped[row]:
-                    # 已受硬预算限制时没有真实选择，即使 M9 也预测停机，仍按被迫终止计。
-                    possible = any(
-                        self._permitted(memories[i], expanded[i], j)
-                        for j in range(len(memories[i].token_ids))
-                    )
-                    stop_reasons[i] = "m9" if possible else "no_selection"
+                    stop_reasons[i] = self._m9_stop_reason(memories[i], expanded[i])
                     continue
                 added = self._select(memories[i], expanded[i], scores[row])
                 if not added:

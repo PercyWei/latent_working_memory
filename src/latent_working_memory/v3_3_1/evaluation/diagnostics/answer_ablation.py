@@ -15,11 +15,53 @@ from benchmarks.io import write_jsonl
 from benchmarks.qa_extension import read_qa_rows
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..scoring import summarize_answer_ablation
-from ._common import run_on_devices
-from .qa import _qa_ecr, _score_prediction
+from ...scoring import summarize_qa_groups
+from .._common import run_on_devices
+from ..qa_metrics import qa_ecr, score_prediction
+from ..qa_sources import ScoredRun, _question_key, attach_answer_judgments
 from .qa_replay import collect_replay, copy_answer, paired_question, publish_replay, replay_batches
-from .qa_sources import ScoredRun, _question_key, attach_answer_judgments
+
+
+ANSWER_VIEWS = ("A", "B", "C", "D")
+
+
+def summarize_answer_ablation(rows, judged=False):
+    """同题配对比较，正值表示移除相应因素后得分提高。"""
+    def summarize(group):
+        metrics = {"f1": "f1"}
+        if "A_em" in group[0]:
+            metrics["em"] = "em"
+        if judged:
+            metrics["judge_acc"] = "judge_correct"
+        scores = {
+            v: {"ecr": sum(r[f"{v}_ecr"] for r in group) / len(group)}
+            for v in ANSWER_VIEWS
+        }
+        result = {"samples": len(group), "scores": scores, "effects": {}}
+        for name, suffix in metrics.items():
+            for v in ANSWER_VIEWS:
+                scores[v][name] = sum(r[f"{v}_{suffix}"] for r in group) / len(group)
+            a, b, c, d = (scores[v][name] for v in ANSWER_VIEWS)
+            result["effects"][name] = {
+                "B-A": b - a, "D-C": d - c, "C-A": c - a, "D-B": d - b,
+                "remove_latent": ((b - a) + (d - c)) / 2,
+                "remove_extra": ((c - a) + (d - b)) / 2,
+                "interaction": (d - c) - (b - a),
+            }
+        if judged:
+            result["paired"] = {}
+            for new, old in ("BA", "DC", "CA", "DB"):
+                delta = [r[f"{new}_judge_correct"] - r[f"{old}_judge_correct"] for r in group]
+                result["paired"][f"{new}-{old}"] = {"gains": delta.count(1), "losses": delta.count(-1)}
+        return result
+
+    result = summarize_qa_groups(rows, summarize)
+    result["by_expansion"] = {}
+    for label, extra in (("exact", False), ("with_extra", True)):
+        subset = [r for r in rows if bool(r["extra_chunks"]) == extra]
+        if subset:
+            result["by_expansion"][label] = summarize(subset)
+    return result
 
 
 def _sources(directory):
@@ -96,10 +138,10 @@ def _replay(directory, device):
         for (i, row, sample), (b, c) in zip(batch, answers, strict=True):
             base = details[i]
             expanded = {j for step in base["adaptive_expand_expansions"] for j in step}
-            if (not math.isclose(_qa_ecr(sample, expanded, model.config), base["adaptive_expand_ecr"])
-                    or not math.isclose(_qa_ecr(sample, set(sample["evidence"]), model.config), base["gold_expand_ecr"])):
+            if (not math.isclose(qa_ecr(sample, expanded, model.config), base["adaptive_expand_ecr"])
+                    or not math.isclose(qa_ecr(sample, set(sample["evidence"]), model.config), base["gold_expand_ecr"])):
                 raise ValueError(f"QA context width changed for {row['id']}")
-            score = partial(_score_prediction, tokenizer, base["references"],
+            score = partial(score_prediction, tokenizer, base["references"],
                             source=row["source"], category=row.get("category"))
             eos = model._stop_token_ids()
             results.append({"index": i, **score(*b, eos, "B"), **score(*c, eos, "C")})
@@ -179,7 +221,7 @@ def main(argv=None):
         plan["batch_size"] = args.batch_size or summary["inputs"]["batch_size"]
         saved = collect_replay(directory, plan, required, args.resume, replay, original.summary)
         details = _paired_rows(source, original, selected, saved)
-        cache = attach_answer_judgments(details, _judge_sources(source, original, extra_dirs))
+        cache = attach_answer_judgments(details, _judge_sources(source, original, extra_dirs), ANSWER_VIEWS)
         result = {
             "task": "qa_answer_ablation", **{k: v for k, v in plan.items() if k != "pending"},
             "judge_cache": cache,

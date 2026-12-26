@@ -9,12 +9,11 @@ from pathlib import Path
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
 from benchmarks.qa_extension import read_qa_rows
 
-from ..scoring import ANSWER_VIEWS
-from .dat_scoring import STRATEGIES
+from .diagnostics.dat_scoring import STRATEGIES
 from .halting_grid import round_views
 
 
-FIXED_VIEWS = {ANSWER_VIEWS: ("A", "D")}
+FIXED_VIEWS = ("A", "D")
 
 
 def dat_views(conditions):
@@ -157,9 +156,8 @@ def matching_judgments(pending, runs):
     return found, conflicts
 
 
-def attach_answer_judgments(details, runs, views=ANSWER_VIEWS):
+def attach_answer_judgments(details, runs, views):
     """固定原评估的判定。同题同答案优先沿用固定判定，其余从无冲突的同协议来源复用。"""
-    fixed = FIXED_VIEWS[views]
     pending = defaultdict(list)
     unresolved = set()
     for row in details:
@@ -171,7 +169,7 @@ def attach_answer_judgments(details, runs, views=ANSWER_VIEWS):
             if v in row.get("judge_conflicts", ()):
                 unresolved.add((_question_key(row), prediction))
                 continue
-            anchors = [cache[k] for k in fixed if prediction == row[f"{k}_prediction"]]
+            anchors = [cache[k] for k in FIXED_VIEWS if prediction == row[f"{k}_prediction"]]
             if anchors and len({a["correct"] for a in anchors}) == 1:
                 cache[v] = anchors[0]
             else:

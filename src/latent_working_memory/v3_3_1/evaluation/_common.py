@@ -173,6 +173,23 @@ def run_on_devices(device_name, module_name, argv, evaluate):
                 dist.destroy_process_group()
 
 
+def with_router_rel_threshold(config, threshold):
+    expansion = replace(config.model.expansion, router_rel_threshold=threshold)
+    return replace(config, model=replace(config.model, expansion=expansion))
+
+
+def with_fine_prefill(config, *, loop=None, answer=None):
+    if loop is None and answer is None:
+        return config
+    model = replace(
+        config.model,
+        fine_prefill_loop=config.model.fine_prefill_loop if loop is None else loop,
+        fine_prefill_answer=config.model.fine_prefill_answer if answer is None else answer,
+    )
+    # ExperimentConfig.__post_init__ 同时校验两处覆盖与 checkpoint 阶段的约束。
+    return replace(config, model=model)
+
+
 def load_eval_model(checkpoint, device, allowed_stages=("stage0",), compute=None, config_override=None):
     state = torch.load(checkpoint, weights_only=False, map_location="cpu")
     config = config_from_dict(state["config"])

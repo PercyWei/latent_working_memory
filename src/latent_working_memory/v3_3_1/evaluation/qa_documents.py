@@ -1,24 +1,87 @@
-"""多题共享正文的 QA 评估。先按原文分块，再把标注映射到块。"""
+"""构造 QA 评估和重放批次，按原文分块并映射证据标注。"""
 
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
 from benchmarks.data import load_locomo, locomo_history, locomo_question_prompt
 from benchmarks.documents import group_by_document, shard_groups
-from benchmarks.qa_extension import ContextBudgetError
+from benchmarks.musique.data import official_context
+from benchmarks.qa_extension import ContextBudgetError, extract_native_qa
+from benchmarks.qa_extension.pool import DISPERSION_RATIO
 from benchmarks.qasper.data import (
     QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, answerability_group, iter_qasper_papers,
 )
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_input_format
 
 from ..chunking import chunk_text
-from ..preparation.records import batches
+from ..preparation.records import batches, prefetch
+from ..training.samples import pack_qa, qa_sample_from_chunks
 
 
 DOCUMENT_FILES = {
     "locomo": Path("data/benchmarks/locomo/locomo10.json"),
     "qasper": Path("data/benchmarks/qasper") / SPLIT_FILES["test"],
 }
+
+
+def normalize_musique_row(row):
+    if "supporting_indices" in row:
+        return row
+    paragraphs = row.get("paragraphs")
+    if not (
+        isinstance(paragraphs, list)
+        and paragraphs
+        and all(isinstance(p, dict) and "paragraph_text" in p and "is_supporting" in p for p in paragraphs)
+    ):
+        raise ValueError(f"{row.get('id', '<unknown>')}: unsupported QA row format")
+    if row.get("answerable") is False:
+        raise ValueError(f"{row.get('id', '<unknown>')}: unanswerable MuSiQue question")
+    context = official_context(paragraphs)
+    _, supports, hops, _ = extract_native_qa(row, "musique")
+    return {
+        "id": str(row["id"]),
+        "source": str(row.get("source") or "musique"),
+        "question": row["question"],
+        "answer": row["answer"],
+        "answer_aliases": list(row.get("answer_aliases") or []),
+        "official_context": context,
+        "supporting_indices": supports,
+        "hop_order": hops,
+    }
+
+
+def _prepare_musique(item, tokenizer, config, max_tokens):
+    index, row = item
+    row = normalize_musique_row(row)
+    if "official_context" in row:
+        text, spans = row["official_context"]
+        enc = config.model.encoding
+        chunks = chunk_text(
+            text, tokenizer, max_chunk_tokens=enc.max_chunk_tokens, min_chunk_tokens=enc.min_chunk_tokens,
+        )
+        length = sum(len(chunk.token_ids) for chunk in chunks)
+        if length > max_tokens:
+            raise ContextBudgetError(
+                f"{row['id']}: official MuSiQue context ({length}) exceeds --max-tokens {max_tokens}"
+            )
+        sample = qa_sample_from_chunks(row, tokenizer, chunks, spans)
+    else:
+        sample = pack_qa(
+            row, tokenizer, config, max_tokens,
+            seed=config.seed + index, dispersion_ratio=DISPERSION_RATIO,
+        )
+    if "official_context" in row or row["source"] == "musique-dev-ext":
+        # 两种 MuSiQue 输入同一题均只有一组支撑段。
+        sample["evidence_sets"] = [sorted(sample["evidence"])] if sample["evidence"] else []
+    return index, row, sample
+
+
+def musique_batches(shard, args, tokenizer, config):
+    prepare = partial(_prepare_musique, tokenizer=tokenizer, config=config, max_tokens=args.max_tokens)
+    window = max(args.batch_size * 4, 16)
+    for packed in batches(prefetch(shard, prepare, window), window):
+        yield from batches(sorted(packed, key=lambda item: len(item[2]["chunks"])), args.batch_size)
 
 
 def _locomo_rows(path):

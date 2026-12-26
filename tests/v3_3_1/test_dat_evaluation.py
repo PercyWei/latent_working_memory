@@ -9,7 +9,8 @@ import torch
 import test_training_pipeline
 from test_training_pipeline import local_model_config, read_rows
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingEngine, load_config
-from latent_working_memory.v3_3_1.evaluation import dat, judge, qa
+from latent_working_memory.v3_3_1.evaluation import judge, qa
+from latent_working_memory.v3_3_1.evaluation.diagnostics import dat
 
 
 local_model = test_training_pipeline.local_model
@@ -72,6 +73,11 @@ def test_dat_preserves_qa_and_pairs_eligible_questions(tmp_path, local_model, mo
         args.extend([f"--{strategy}", str(path)])
     with pytest.raises(ValueError, match="final mixed Stage A"):
         dat.main([*args[:-1], str(paths["random"])])
+    mixed = torch.load(paths["mixed"], map_location="cpu", weights_only=False)
+    mixed["config"]["model"]["fine_prefill_answer"] = "s_chain"
+    torch.save(mixed, tmp_path / "state.pt")
+    with pytest.raises(ValueError, match="fine_prefill_answer"):
+        dat.main([*args[:-1], str(tmp_path / "state.pt")])
 
     def interrupt(*args):
         raise InterruptedError

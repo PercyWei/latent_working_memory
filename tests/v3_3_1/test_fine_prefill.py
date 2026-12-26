@@ -18,7 +18,8 @@ from latent_working_memory.v3_3_1 import (
     load_config,
 )
 from latent_working_memory.v3_3_1.attention import prepare_context_kv
-from latent_working_memory.v3_3_1.evaluation import qa, qa_replay
+from latent_working_memory.v3_3_1.evaluation import qa
+from latent_working_memory.v3_3_1.evaluation.diagnostics import qa_replay
 from test_memory_coupled_latent_loop import tiny_model, tiny_sample
 import test_p1_router
 import test_training_pipeline
@@ -247,6 +248,37 @@ def test_fine_batch_and_round_answers_match_single(loop):
     for (answer, ecr), result in zip(replay, results, strict=True):
         _check_generation(answer, (result["token_ids"], result["logps"], result["margins"]))
         assert ecr == result["ecr"]
+
+
+@pytest.mark.parametrize(("loop", "budget"), [("independent", None), ("s_chain", None), ("s_chain", 2), ("s_chain", 1)])
+@torch.inference_mode()
+def test_extend_stopped_batch_matches_full_trajectory(loop, budget):
+    model = tiny_model(expansion=ExpansionConfig(
+        max_rounds=4, max_expand_per_round=1, max_total_expanded=budget,
+    )).eval()
+    _set_modes(model, loop, "independent")
+    samples = [tiny_sample(n) for n in (2, 6, 4)]
+    batch = [(i, {}, sample) for i, sample in enumerate(samples)]
+    memories = model.prefill_memory_batch(samples, model.encode_chunks_batch([s["chunks"] for s in samples]))
+    full = model.read_loop_batch(memories, samples, max_new_tokens=1, collect_rounds=True)
+    # 在首次选块后截断，停机点的概率必须沿用已保存值。
+    details = [{
+        "adaptive_expand_expansions": list(row["expansions"][:1]),
+        "adaptive_expand_halt_probs": [row["halt_probs"][0], prob],
+        "adaptive_expand_ecr": row["answers"][1][1],
+    } for row, prob in zip(full, (0.9, 0.9, 1.0), strict=True)]
+    rows = qa_replay.extend_stopped_batch(model, batch, memories, details)
+    for i, (row, expected) in enumerate(zip(rows[:2], full[:2], strict=True)):
+        assert row["index"] == i
+        assert row["expansions"] == list(expected["expansions"])
+        assert row["halt_probs"] == pytest.approx([expected["halt_probs"][0], 0.9, *expected["halt_probs"][2:]])
+        assert row["extra_ecr"] == [ecr for _, ecr in expected["answers"][2:]]
+        assert row["stop_reason"] == expected["stop_reason"]
+    assert rows[2]["stop_reason"] == ("no_selection" if budget == 1 else "m9")
+    assert not rows[2]["extra_ecr"]
+    details[1]["adaptive_expand_ecr"] = 0.0
+    with pytest.raises(ValueError, match="original ECR differs for question 1"):
+        qa_replay.extend_stopped_batch(model, batch, memories, details)
 
 
 @pytest.mark.parametrize("mode", ("s_independent", "s_chain"))

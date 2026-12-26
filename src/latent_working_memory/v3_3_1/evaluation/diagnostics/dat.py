@@ -17,13 +17,13 @@ from benchmarks.io import write_jsonl
 from benchmarks.qa_extension import read_qa_rows
 from latent_working_memory.v4_1.execution import evaluation_lock
 
-from ..config import config_from_dict
-from ..training.sampling import dat_bm25_extras, dat_extra_limit
-from ._common import resolve_checkpoint, run_on_devices
+from ...config import config_from_dict
+from ...training.sampling import dat_bm25_extras, dat_extra_limit
+from .._common import resolve_checkpoint, run_on_devices
+from ..qa_metrics import qa_ecr, score_prediction
+from ..qa_sources import ScoredRun, dat_views
 from .dat_scoring import STRATEGIES, summarize_dat
-from .qa import _qa_ecr, _score_prediction
 from .qa_replay import checkpoint_config, collect_replay, copy_answer, paired_question, publish_replay, replay_batches
-from .qa_sources import ScoredRun, dat_views
 
 
 _BASE = ("zero_expand", "gold_expand", "replay")
@@ -64,6 +64,8 @@ def _plan(args, source):
                 or config.model.encoding != ref.model.encoding or config.model.wrapping != ref.model.wrapping
                 or config.model.lora != ref.model.lora):
             raise ValueError(f"Stage A and Stage B reader settings differ: {path}")
+        if config.model.fine_prefill_answer != ref.model.fine_prefill_answer:
+            raise ValueError(f"Stage A and Stage B fine_prefill_answer differ: {path}")
         checkpoints[strategy] = {"stage": config.stage, "path": str(path), "step": state["step"]}
     conditions = list(_BASE)
     if args.fixed_interference:
@@ -138,7 +140,7 @@ def _evaluate_batch(plan, strategy, offset, details, selections, model, tokenize
             if condition not in result["expanded"]:
                 continue
             blocks = tuple(result["expanded"][condition])
-            ecr = _qa_ecr(sample, set(blocks), model.config)
+            ecr = qa_ecr(sample, set(blocks), model.config)
             original = "adaptive_expand" if condition == "replay" else condition
             if condition in _BASE and ecr != details[i][f"{original}_ecr"]:
                 raise ValueError(f"{row['id']}: {condition} ECR differs from Stage B")
@@ -158,7 +160,7 @@ def _evaluate_batch(plan, strategy, offset, details, selections, model, tokenize
         )
         for k, answer in zip(active, answers, strict=True):
             i, row, _ = batch[k]
-            results[k].update(_score_prediction(
+            results[k].update(score_prediction(
                 tokenizer, details[i]["references"], *answer, eos, view,
                 source=row["source"], category=row.get("category"),
             ))

@@ -3,6 +3,7 @@
 from dataclasses import replace
 import hashlib
 from html import escape
+import inspect
 import json
 import math
 import os
@@ -14,7 +15,7 @@ import torch
 from transformers import DynamicCache
 
 from latent_working_memory.v3_3_1 import MemoryCoupledLatentLoopModel, TrainingConfig, TrainingEngine
-from latent_working_memory.v3_3_1 import generation
+from latent_working_memory.v3_3_1 import generation, scoring
 from latent_working_memory.v3_3_1.chunking import Chunk
 from latent_working_memory.v3_3_1.evaluation import _common, lm
 from latent_working_memory.v3_3_1.evaluation._common import (
@@ -36,7 +37,9 @@ from test_training_pipeline import local_model_config, read_rows, write_rows
 # pytest 的控制台入口需优先导入仓库中的 benchmarks，避免与 pysbd 的同名包冲突。
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt  # noqa: E402
-from latent_working_memory.v3_3_1.evaluation import judge, qa  # noqa: E402
+from latent_working_memory.v3_3_1.evaluation import judge, qa, qa_metrics  # noqa: E402
+from latent_working_memory.v3_3_1.evaluation.diagnostics.equal_ecr_sources import validate_pair  # noqa: E402
+from latent_working_memory.v3_3_1.evaluation.qa_sources import ScoredRun  # noqa: E402
 
 
 local_model = test_training_pipeline.local_model
@@ -211,11 +214,41 @@ def test_lm_main(tmp_path, stage0_checkpoint, lm_data, monkeypatch):
     assert_products(redirected, "lm", "# LM 生成样例")
 
 
+def test_scoring_public_api():
+    public = {name for name, _ in inspect.getmembers(scoring, inspect.isfunction) if not name.startswith("_")}
+    assert public == {"score_answer", "summarize_qa_groups"}
+    assert not hasattr(scoring, "ANSWER_VIEWS")
+
+
+@pytest.mark.parametrize("field", ["fine_prefill_loop", "fine_prefill_answer"])
+def test_equal_ecr_requires_matching_fine_prefill(field):
+    details = [{"index": 0, "id": "1", "source": "musique", "question": "Where?", "references": ["Cairo"]}]
+    config = {
+        "model_name_or_path": "model", "seed": 1, "encoding": {}, "wrapping": {}, "expansion": {},
+        "dtype": "bf16", "attention_implementation": "sdpa", "halt_supervision": "continuous_gain",
+    }
+    inputs = {"data": "qa.jsonl", "max_tokens": 512, "max_new_tokens": 32, "max_samples": 1, "read_mode": "block_prefill"}
+    summary = {"task": "qa", "benchmark": "musique", "inputs": inputs}
+    b = ScoredRun(Path("b"), dict(summary, checkpoint={"stage": "stage_b"}, config=config), {}, details, {})
+    c_config = dict(
+        config, attribution_control="dense_hard", fine_prefill_loop="independent", fine_prefill_answer="independent",
+    )
+    c = ScoredRun(Path("c"), dict(summary, checkpoint={"stage": "stage_c"}, config=c_config), {}, details, {})
+    fc = ScoredRun(Path("fc"), {
+        "method": "vanilla", "settings": {"model": {"model_name_or_path": "model"}, "seed": 1, "max_new_tokens": 32},
+    }, {}, details, {})
+
+    validate_pair(b, c, fc, "stage_b")
+    c_config[field] = "s_chain"
+    with pytest.raises(ValueError, match=field):
+        validate_pair(b, c, fc, "stage_b")
+
+
 def test_score_qa_prediction_excludes_trailing_stop_tokens(local_model):
     _, tokenizer, _ = local_model
     content = tokenizer.encode(" AB", add_special_tokens=False)
     stops = [tokenizer.convert_tokens_to_ids("X"), tokenizer.eos_token_id]
-    scored = qa._score_prediction(
+    scored = qa_metrics.score_prediction(
         tokenizer, ["AB"], [*content, *stops],
         [math.log(0.8), math.log(0.25), math.log(0.625), -10.0, -10.0],
         [0.3, 0.1, 0.9, 0.01, 0.01], set(stops), "gold_expand",
@@ -224,7 +257,7 @@ def test_score_qa_prediction_excludes_trailing_stop_tokens(local_model):
         "gold_expand_prediction": "AB", "gold_expand_f1": 1.0, "gold_expand_em": 1.0,
         "gold_expand_confidence": 0.5, "gold_expand_margin": 0.1,
     })
-    assert qa._score_prediction(
+    assert qa_metrics.score_prediction(
         tokenizer, ["AB"], stops, [-10.0, -10.0], [0.01, 0.01], set(stops), "zero_expand",
     ) == {
         "zero_expand_prediction": "", "zero_expand_f1": 0.0, "zero_expand_em": 0.0,

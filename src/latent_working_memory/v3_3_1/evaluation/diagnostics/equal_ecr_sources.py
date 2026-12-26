@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from ..config import ExpansionConfig
-from .qa_sources import _question_key, matching_judgments
+from ...config import ExpansionConfig
+from ..qa_sources import _question_key, matching_judgments
 
 
 def validate_pair(candidate, c, fc, name):
@@ -25,6 +25,9 @@ def validate_pair(candidate, c, fc, name):
         if key == "expansion":
             left, right = ExpansionConfig(**left), ExpansionConfig(**right)
         if left != right:
+            raise ValueError(f"{name} and stage_c disagree on {key}")
+    for key in ("fine_prefill_loop", "fine_prefill_answer"):
+        if cfg.get(key, "independent") != c.summary["config"].get(key, "independent"):
             raise ValueError(f"{name} and stage_c disagree on {key}")
     for key in ("data", "max_tokens", "max_new_tokens", "max_samples", "read_mode"):
         if candidate.summary["inputs"][key] != c.summary["inputs"][key]:
