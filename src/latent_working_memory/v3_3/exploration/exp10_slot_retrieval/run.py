@@ -1,0 +1,150 @@
+"""检索实验。各历史独立提交结果，汇总前检查与计划完全一致。"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from statistics import fmean
+import subprocess
+from time import perf_counter
+
+import torch
+import transformers
+from benchmarks.io import run_lock, write_json, write_jsonl
+from latent_working_memory.baselines.dense_rag.retriever import DenseRetriever
+
+from ..backends import load_backend
+from . import ROOT
+from .data import documents, evidence_blocks
+from .memory import encode_document, encode_queries
+from .retrieval import baselines, slot_ranks
+
+SDCC = (
+    "sdcc/semi-dynamic/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-"
+    "ratios=0.5_0.03125-enc=Qwen3-4B-Instruct-2507-lora-dec=Qwen3-4B-Instruct-2507-lora"
+)
+
+
+def summarize(rows):
+    eligible = [r for r in rows if r["centers"]]
+    metrics = {}
+    for name in rows[0]["rank"]:
+        m = {}
+        if eligible:
+            for k in (1, 2, 4, 8):
+                recalls = [fmean(i in r["rank"][name][:k] for i in r["centers"]) for r in eligible]
+                m[f"recall{k}"] = fmean(recalls)
+                m[f"all{k}"] = fmean(x == 1.0 for x in recalls)
+                m[f"hit{k}"] = fmean(x > 0 for x in recalls)
+        metrics[name] = m
+    return {"n": len(rows), "labeled": len(eligible), "retrieval": metrics}
+
+
+@torch.inference_mode()
+def evaluate(backend, dense, text, questions, args):
+    memory = encode_document(backend, text, args.factor, args.width, args.native)
+    texts = [text[a:b] for a, b in memory.spans]
+    queries = []
+    for start in range(0, len(questions), 64):
+        queries.extend(
+            encode_queries(backend, [q.query for q in questions[start : start + 64]], args.factor)
+        )
+    rankings = slot_ranks(memory.blocks, queries)
+    reference = baselines(texts, questions, dense)
+    rows = []
+    for q, ranks, controls in zip(questions, rankings, reference, strict=True):
+        hits, centers = evidence_blocks(memory.spans, q.evidence)
+        rows.append(
+            {
+                "id": q.qid,
+                "category": q.category,
+                "query": q.query,
+                "centers": centers,
+                "overlap": hits,
+                "n_blocks": len(texts),
+                "memory_slots": sum(map(len, memory.blocks)),
+                "tokens": memory.tokens,
+                "rank": {name: order[:8] for name, order in (ranks | controls).items()},
+            }
+        )
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--method", choices=("sdcc", "lclm"), required=True)
+    parser.add_argument("--factor", type=int, choices=(4, 8, 16), default=8)
+    parser.add_argument("--split", choices=("common", "heldout", "guards", "locomo"), required=True)
+    parser.add_argument("--native", action="store_true")
+    parser.add_argument("--width", type=int, choices=(128, 256, 512), default=256)
+    parser.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    if args.limit is not None and args.limit <= 0:
+        parser.error("limit must be positive")
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
+        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    targets = list(documents(args.split))[: args.limit]
+    models = Path.home() / "models"
+    checkpoint = (
+        models
+        / "reproductions"
+        / (SDCC if args.method == "sdcc" else f"lclm/0.6b-4b-LCLM-{args.factor}x")
+    )
+    base = models / "Qwen3-4B-Instruct-2507"
+    embedding = models / "Qwen3-Embedding-0.6B"
+    ids = [q.qid for _, _, questions in targets for q in questions]
+    plan = {
+        **vars(args),
+        "question_ids": ids,
+        "checkpoint": str(checkpoint),
+        "base": str(base) if args.method == "sdcc" else None,
+        "embedding": str(embedding),
+        "dtype": "bfloat16",
+        "attention": "flash_attention_2",
+        "device": torch.cuda.get_device_name(),
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    }
+    directory = ROOT / "eval" / args.run
+    parts = directory / "docs"
+    parts.mkdir(parents=True, exist_ok=True)
+    with run_lock(directory):
+        plan_path = directory / "plan.json"
+        if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
+            raise ValueError(f"run plan differs in {directory}")
+        write_json(plan_path, plan)
+        print(
+            f"{args.run} | {len(targets)} histories, {len(ids)} questions | {directory}", flush=True
+        )
+        start = perf_counter()
+        backend = load_backend(args.method, base, checkpoint)
+        dense = DenseRetriever(embedding, "cuda")
+        rows = []
+        for step, (key, text, questions) in enumerate(targets, 1):
+            path = parts / f"{key}.json"
+            if not path.exists():
+                t0 = perf_counter()
+                batch = evaluate(backend, dense, text, questions, args)
+                write_json(path, {"rows": batch, "seconds": perf_counter() - t0})
+            record = json.loads(path.read_text())
+            rows.extend(record["rows"])
+            print(
+                f"{step}/{len(targets)} {key} | {len(rows)} QA | {record['seconds']:.2f}s "
+                f"| total {perf_counter() - start:.1f}s | {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB",
+                flush=True,
+            )
+        if [r["id"] for r in rows] != ids or len(set(ids)) != len(ids):
+            raise ValueError("published questions do not match plan")
+        summary = summarize(rows)
+        write_jsonl(directory / "details.jsonl", rows)
+        write_json(directory / "summary.json", summary)
+        print(f"complete: {len(rows)} questions, {summary['labeled']} labeled")
+        for k, m in summary["retrieval"].items():
+            if m:
+                print(k, *(round(m[f"recall{n}"], 3) for n in (1, 2, 4, 8)))
+
+
+if __name__ == "__main__":
+    main()
