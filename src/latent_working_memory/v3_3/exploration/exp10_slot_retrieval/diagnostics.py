@@ -8,7 +8,7 @@ from benchmarks.io import write_json
 from benchmarks.qa_extension.bm25 import _STOPWORDS, normalized
 from benchmarks.vendor.locomo import normalize_answer
 
-from .analyze import LME, LOCOMO, ROOT, TRANSFER, paired, read_run, recall
+from .analyze import LME, LOCOMO, ROOT, TRANSFER, holm, paired, read_run, recall
 from .data import documents
 
 
@@ -82,7 +82,7 @@ def report(name, lexical):
     valid = [r for r in rows if r["centers"]]
     groups = defaultdict(list)
     groups["all"] = rows
-    methods = ("fine", "white", "mean", "pooled", "bm25", "dense", "random")
+    methods = ("fine", "white", "mean", "fine_mean", "pooled", "bm25", "dense", "random")
     for r in valid:
         if len(lexical[r["id"]]) != len(r["centers"]):
             raise ValueError(f"label count differs for {r['id']}")
@@ -119,6 +119,12 @@ def report(name, lexical):
     paired_checks["white_vs_fine"] = paired(
         [r["doc"] for r in valid], [recall(r, "white") - recall(r, "fine") for r in valid]
     )
+    # 保持查询端分辨率不变，比较块内 MaxSim 与两侧均值的余弦。
+    for treatment, control in (("pooled", "mean"), ("fine", "fine_mean")):
+        paired_checks[f"{treatment}_vs_{control}"] = paired(
+            [r["doc"] for r in valid],
+            [recall(r, treatment) - recall(r, control) for r in valid],
+        )
     return {
         "coverage": {m: coverage(valid, m) for m in methods},
         "duplicates": duplicate_answers(rows),
@@ -134,6 +140,13 @@ def main():
         for name in names:
             output[name] = report(name, lexical)
             print(name, output[name]["duplicates"])
+    holm(
+        [
+            result["exploratory"][contrast]
+            for result in output.values()
+            for contrast in ("pooled_vs_mean", "fine_vs_fine_mean")
+        ]
+    )
     write_json(ROOT / "report/diagnostics.json", output)
 
 

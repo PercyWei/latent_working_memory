@@ -1,7 +1,7 @@
 """为 LongMemEval 生成匿名卡片，运行本地辅助判分并核对历史一致度。"""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import batched
 import json
 import os
@@ -16,7 +16,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.vendor.locomo import normalize_answer
 from benchmarks.vendor.longmemeval import get_anscheck_prompt
-from .analyze import GUARDS, LME, ROOT, paired, read_run
+from .analyze import GUARDS, LME, ROOT, paired, read_run, recall
 from .data import documents
 
 OUT = ROOT / "review"
@@ -241,6 +241,49 @@ def agreement(pairs):
     }
 
 
+def unique_evidence():
+    """排除任何与其他可答题共用标注会话 ID 的问题。"""
+    path = Path("data/benchmarks/longmemeval/longmemeval_s_cleaned.json")
+    sources = {
+        r["question_id"]: set(r["answer_session_ids"])
+        for r in json.loads(path.read_text())
+        if not r["question_id"].endswith("_abs")
+    }
+    counts = Counter(s for sessions in sources.values() for s in sessions)
+    return {q for q, ids in sources.items() if all(counts[s] == 1 for s in ids)}
+
+
+def answer_groups(rows, questions, unique):
+    """按选中证据和题型拆分完整与稀疏读出的盲评结果。仅作事后诊断。"""
+    groups = defaultdict(list)
+    for row in rows:
+        item = questions[row["id"]]
+        groups[row["category"]].append(item)
+        if row["id"] in unique:
+            groups["unique_evidence"].append(item)
+        blocks = set(row["generation"]["fine"]["blocks"])
+        found = [blocks.intersection(indices) for indices in row["overlap"]]
+        if not any(found):
+            group = "untouched"
+        elif all(set(indices) <= blocks for indices in row["overlap"]):
+            group = "contained"
+        elif set(row["centers"]) <= blocks:
+            group = "centers_only"
+        else:
+            group = "partial"
+        groups[group].append(item)
+    return {
+        key: {
+            "n": len(items),
+            "full_correct": sum(r["blind_full"] for r in items),
+            "fine_correct": sum(r["blind_fine"] for r in items),
+            "gains": sum(r["blind_fine"] and not r["blind_full"] for r in items),
+            "losses": sum(r["blind_full"] and not r["blind_fine"] for r in items),
+        }
+        for key, items in groups.items()
+    }
+
+
 def summarize():
     inputs, local = records("inputs.jsonl"), records("local.jsonl")
     links = records("links.jsonl")
@@ -282,6 +325,7 @@ def summarize():
         ),
         "runs": {},
     }
+    unique = unique_evidence()
     for name, questions in study.items():
         metrics = {
             k: fmean(r[k] for r in questions.values()) for k in next(iter(questions.values()))
@@ -291,6 +335,28 @@ def summarize():
             delta = [r[label + "fine"] - r[label + "full"] for r in questions.values()]
             paired_results[label + "fine-full"] = paired(list(questions), delta)
         result["runs"][name] = {"rates": metrics, "exploratory": paired_results}
+        if name in LME:
+            report = result["runs"][name]
+            rows = read_run(name)[2]
+            report["blind_groups"] = answer_groups(rows, questions, unique)
+            subset = [r for r in rows if r["id"] in unique]
+            report["unique_evidence_recall4"] = {
+                k: fmean(recall(r, k) for r in subset) for k in ("mean", "pooled", "fine", "bm25")
+            }
+            # 只改变两次复核有分歧的判定。下界一律不利于稀疏读出，上界反之。
+            different = [
+                questions[r["id"]]
+                for r in rows
+                if r["generation"]["fine"]["prediction"] != r["generation"]["full"]["prediction"]
+            ]
+            report["disagreement_range"] = [
+                sum(
+                    select_a(r["fine"], r["blind_fine"]) - select_b(r["full"], r["blind_full"])
+                    for r in different
+                )
+                / len(rows)
+                for select_a, select_b in ((min, max), (max, min))
+            ]
         print(name, {k: round(v, 4) for k, v in metrics.items()})
     write_json(OUT / "summary.json", result)
 

@@ -188,19 +188,116 @@ def show_samples(rows, plan, metric, metric_label):
             )
 
 
+def show_budgets(name, metric, label):
+    summary_file = ROOT / "budget" / name / "summary.json"
+    if not summary_file.is_file():
+        return
+    summary = json.loads(summary_file.read_text())
+    path = ROOT / "budget/review/summary.json"
+    judged = json.loads(path.read_text())[name]["rates"] if name in LME and path.is_file() else {}
+    with dashboard_section(
+        "改变读入块数",
+        caption="固定前 4 块时，补背景会避开所有直接标注，补邻块按距离扩张。"
+        "标注优先和补背景均使用证据标注。完整覆盖要求读入每条证据相交的所有块。",
+    ):
+        st.dataframe(
+            [
+                {
+                    "条件": text,
+                    "平均槽数": f"{y['slots']:,.1f}",
+                    "中心召回": f"{y['recall']:.2%}",
+                    "完整覆盖": f"{y['all_contained']:.2%}",
+                    label: f"{y[metric]:.2%}",
+                    **({"本地语义复核": f"{judged[k]:.2%}"} if judged else {}),
+                    "模板拒答率": f"{y['refusal']:.2%}",
+                }
+                for k, text in (
+                    ("fine1", "逐 token · 1"),
+                    ("fine4", "逐 token · 4"),
+                    ("fine16", "逐 token · 16"),
+                    ("expanded16", "前 4 + 12 背景"),
+                    ("near16", "前 4 + 12 邻块"),
+                    ("pooled16", "同倍率 · 16"),
+                    ("white4", "白化 · 4"),
+                    ("white16", "白化 · 16"),
+                    ("fine_null4", "逐 token 校正 · 4"),
+                    ("white_null4", "白化校正 · 4"),
+                    ("white_null16", "白化校正 · 16"),
+                    ("bm25_16", "原文 BM25 · 16"),
+                    ("random16", "随机 · 16"),
+                    ("oracle16", "标注优先 · 16"),
+                )
+                if (y := summary["conditions"][k])
+            ],
+            hide_index=True,
+            width="stretch",
+            height="content",
+        )
+        st.caption(
+            f"重复生成前 4 块时，{summary['same_selection']:,}/{summary['n']:,} 题选块相同，"
+            f"其中 {summary['same_prediction_given_selection']:,} 题的回答逐字相同。"
+        )
+
+
+def show_support(name):
+    report = json.loads((ROOT / "eval" / name / "summary.json").read_text())
+    with dashboard_section(
+        "MuSiQue-Ans · 支撑段落选择",
+        caption="完整 dev 集，每题固定选 4 段。各列为支撑集合 F1，按题平均。"
+        "线性探针仅用 SQuAD 训练集段落拟合，静态嵌入对照直接访问原文。",
+    ):
+        st.dataframe(
+            [
+                {
+                    "方法": title,
+                    **{
+                        f"{'全部' if hop == 'all' else hop + ' 跳'} · {group['n']:,} 题": f"{group['methods'][key]['support_f1']:.2%}"
+                        for hop, group in report.items()
+                    },
+                    "全部支撑段落命中率": f"{report['all']['methods'][key]['all']:.2%}",
+                }
+                for key, title in (
+                    ("mean", "均值"),
+                    ("pooled", "同倍率"),
+                    ("fine", "逐 token"),
+                    ("white", "白化"),
+                    ("fine_null", "逐 token 校正"),
+                    ("white_null", "白化校正"),
+                    ("ridge", "线性探针"),
+                    ("shuffled", "打乱配对"),
+                    ("static", "原文静态嵌入"),
+                    ("bm25", "原文 BM25"),
+                    ("dense", "原文 Dense"),
+                    ("random", "随机"),
+                )
+            ],
+            hide_index=True,
+            width="stretch",
+            height="content",
+        )
+
+
 def main():
     st.set_page_config(page_title="软槽证据寻址", layout="wide")
     st.title("生成式软槽中的证据寻址与重放")
+    musique = ("musique-sdcc8", "musique-lclm8")
     complete = [
         name
-        for name in (*LME, *LOCOMO, *TRANSFER, *GUARDS, "pilot-lclm8")
+        for name in (*LME, *LOCOMO, *TRANSFER, *GUARDS, "pilot-lclm8", *musique)
         if (ROOT / "eval" / name / "summary.json").exists()
     ]
     if not complete:
-        st.info("没有已完成的生成运行。")
+        st.info("没有已完成的运行。")
         return
     name = st.selectbox("运行", complete)
+    if name in musique:
+        show_support(name)
+        return
     plan, summary, rows = read_run(name)
+    review_file = ROOT / "review/summary.json"
+    rates = {}
+    if name in LME + GUARDS and review_file.is_file():
+        rates = json.loads(review_file.read_text())["runs"][name]["rates"]
     if plan["split"] == "locomo":
         metric, label = "f1", "LoCoMo F1"
     elif plan["split"] == "guards":
@@ -212,6 +309,11 @@ def main():
     if plan["split"] != "locomo":
         st.caption(
             "LongMemEval 生成只作诊断，未使用官方裁判。模板拒答仅匹配规范化后的 No information available。"
+        )
+    if rates:
+        st.caption(
+            "本地语义复核使用 Qwen3-4B-Instruct-2507。匿名复核由 Codex 隐藏来源后评判完整和逐 token 两组。"
+            "不可答题统计正确识别信息不足的比例。"
         )
     if summary["labeled"]:
         show_ranking(summary)
@@ -225,6 +327,16 @@ def main():
                 {
                     "条件": label_key,
                     label: f"{y[metric]:.2%}",
+                    **(
+                        {
+                            "匿名复核": f"{rates['blind_' + key]:.2%}"
+                            if key in ("full", "fine")
+                            else "—",
+                            "本地语义复核": f"{rates[key]:.2%}",
+                        }
+                        if rates
+                        else {}
+                    ),
                     "平均槽数": f"{y['slots']:,.1f}",
                     "平均生成 token": f"{y['generated_tokens']:.1f}",
                     "模板拒答率": f"{y['template_refusal']:.2%}",
@@ -236,6 +348,7 @@ def main():
             hide_index=True,
             width="stretch",
         )
+    show_budgets(name, metric, label)
     show_samples(rows, plan, metric, label)
 
 
