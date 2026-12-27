@@ -91,6 +91,13 @@ def build_presets(num_layers):
                  v_recenter_layers=all_layers, v_mode="random"),
         ReadSpec("QV-amp2", v_recenter_layers=all_layers, v_lambda=-1.0),
         ReadSpec("QV-amp4", v_recenter_layers=all_layers, v_lambda=-3.0),
+        ReadSpec("QKV-s-top4-vrand", k_debias_layers=shallow, k_mode="proj_top4",
+                 v_recenter_layers=shallow, v_mode="random"),
+        ReadSpec("QKV-s-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter",
+                 v_recenter_layers=shallow),
+        ReadSpec("Donor-V", v_recenter_layers=all_layers, v_lambda=-1.0),
+        ReadSpec("Donor-V-rand", v_recenter_layers=all_layers, v_lambda=-1.0, v_mode="random"),
+        ReadSpec("Donor-Vs", v_recenter_layers=shallow, v_lambda=-1.0),
     )
     return {spec.name: spec for spec in specs}
 
@@ -117,6 +124,10 @@ def _debias_keys(keys, cos, sin, basis, index, spec):
         projection = ((pre - mean) @ u) @ u.transpose(1, 2)
         if spec.k_mode in ("proj_top4", "proj_top8"):
             edited = pre - spec.k_lambda * (mean + projection)
+        elif spec.k_mode == "proj_top4_recenter":
+            edited = pre - spec.k_lambda * (
+                mean + projection - basis["k_pre_mean_text"][index, :, None]
+            )
         elif spec.k_mode in ("contrast_norm_restore", "recenter_norm_restore"):
             residual = pre - mean - projection
             if spec.k_mode == "recenter_norm_restore":

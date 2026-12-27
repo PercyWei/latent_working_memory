@@ -374,6 +374,11 @@ def run(args):
         backend = load_backend("icae", args.model_path, args.checkpoint)
         tags = ["cr4"]
         settings.update(compression_factor=4)
+    elif args.method == "gmsa":
+        backend = load_backend("gmsa", args.model_path, args.checkpoint,
+                               merge_size=16, enc_window=0)
+        tags = [f"cr{backend.factor}"]
+        settings.update(compression_factor=backend.factor, enc_window=backend.adapter.enc_window)
     else:
         backend = load_backend("lclm", None, args.checkpoint, lclm_mode="compressed")
         ratio = backend.adapter.compression_ratio
@@ -381,6 +386,8 @@ def run(args):
         settings.update(compression_factor=ratio)
     if args.method != "sdcc" and args.stage == "decode":
         settings["include_guards"] = args.include_guards
+    if args.donor_basis is not None:
+        settings["donor_basis"] = str(args.donor_basis.expanduser().resolve())
     print(f"LongMemEval {args.source} | {args.pool} | {args.stage} | {len(ids)} 可答 + "
           f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
@@ -416,7 +423,8 @@ def run(args):
             bases = (None, None)
             selected = specs
             if need_basis:
-                path = args.cache_dir / tag / f"oos_basis_{subset_tag}.pt"
+                path = (args.donor_basis if args.donor_basis is not None
+                        else args.cache_dir / tag / f"oos_basis_{subset_tag}.pt")
                 bases = _load_basis(path, ids, folds, device)
                 # 旧 SDCC 基仅含 top4。默认快筛保留可用条件，显式请求 top8 时提示重新拟合。
                 if args.method == "sdcc" and "k_pre_top8_soft" not in bases[0]:
@@ -434,7 +442,7 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
-    parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm"),
+    parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm", "gmsa"),
                         default="sdcc")
     parser.add_argument("--model-path", type=Path, help="LCLM 外的方法必填")
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -448,6 +456,8 @@ def parse_args(argv=None):
                         help="按模型、checkpoint、source 和编码窗长分开存放，倍率和子集可复用同一目录")
     parser.add_argument("--subset-size", type=int)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
+    parser.add_argument("--donor-basis", type=Path,
+                        help="用外部供体的样本外基替换本模型基（用于健康模型偏移移植实验）")
     parser.add_argument("--conditions", nargs="+", choices=build_presets(0),
                         help="screen 默认全部预设（旧 SDCC 基除 top8），decode 默认 B")
     parser.add_argument("--soft-logit-bias", type=float, help="附加一个全软槽 logit 偏置条件")

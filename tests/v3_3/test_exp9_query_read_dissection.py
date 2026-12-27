@@ -524,3 +524,49 @@ def test_lclm_sufficiency_presets_and_multimethod_cli(tmp_path):
     assert icae.method == "icae" and icae.enc_window is None
     lp = parse_args([*base, "--method", "latentpress", "--model-path", str(tmp_path)])
     assert lp.method == "latentpress" and lp.enc_window is None
+    gmsa = parse_args([
+        *base, "--method", "gmsa", "--model-path", str(tmp_path),
+        "--donor-basis", str(tmp_path / "donor.pt"),
+    ])
+    assert gmsa.method == "gmsa" and gmsa.donor_basis == tmp_path / "donor.pt"
+
+    assert specs["QKV-s-top4-vrand"].v_mode == "random"
+    assert specs["QKV-s-top4-recenter"].k_mode == "proj_top4_recenter"
+    assert specs["Donor-V"].v_lambda == -1.0 and specs["Donor-V"].v_recenter_layers == all_layers
+    assert specs["Donor-V-rand"].v_mode == "random" and specs["Donor-V-rand"].v_lambda == -1.0
+    assert specs["Donor-Vs"].v_lambda == -1.0 and specs["Donor-Vs"].v_recenter_layers == shallow
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_proj_top4_recenter_matches_native_and_preserves_cache():
+    torch.manual_seed(721)
+    lm, prefix, suffix = _sample()
+    cache = prefill(lm, prefix, chunk_size=3)
+    original = [(layer.keys.clone(), layer.values.clone()) for layer in cache.layers]
+    rotary = prepare_rotary_prefix(lm, len(prefix), prefix.device, prefix.dtype)
+    basis = {f"{space}_mean_{kind}": torch.randn(2, 2, 8) * 0.3
+             for space in ("k_pre", "v") for kind in ("soft", "text")}
+    basis["k_pre_top4_soft"] = torch.linalg.qr(torch.randn(2, 2, 8, 4)).Q
+    spec = build_presets(2)["QKV-s-top4-recenter"]
+
+    # 独立计算原生 RoPE 前回正 K + V 回正，核对 logits。
+    out = lm.model(inputs_embeds=prefix[None], use_cache=True, output_hidden_states=True)
+    pos_rot = lm.model.rotary_emb(prefix, torch.arange(len(prefix))[None])
+    for i, layer in enumerate(out.past_key_values.layers):
+        shift = basis["v_mean_soft"][i] - basis["v_mean_text"][i]
+        layer.values[0, :, 2:] -= shift[:, None]
+        k = _pre_keys(lm.model.layers[i], out.hidden_states[i])
+        centered = k - basis["k_pre_mean_soft"][i, :, None]
+        u = basis["k_pre_top4_soft"][i]
+        residual = centered - torch.einsum("htd,hdc,hec->hte", centered, u, u)
+        changed = residual + basis["k_pre_mean_text"][i, :, None]
+        _, rotated = apply_rotary_pos_emb(changed[None], changed[None], *pos_rot)
+        layer.keys[:, :, 2:] = rotated[:, :, 2:]
+    ids = torch.tensor(GOLD)
+    inputs = torch.cat((suffix, lm.get_input_embeddings()(ids[:-1])))
+    expected = F.cross_entropy(_native_read(lm, out.past_key_values, inputs, len(prefix), 0)[-len(ids):], ids)
+    score = score_teacher_forced(lm, cache, suffix, GOLD, [], 63, REGIONS, spec, basis, rotary, chunk_size=3)
+    assert abs(score["gold_nll_mean"] - expected) < 1e-4
+    for layer, (keys, values) in zip(cache.layers, original, strict=True):
+        assert torch.equal(layer.keys, keys) and torch.equal(layer.values, values)
