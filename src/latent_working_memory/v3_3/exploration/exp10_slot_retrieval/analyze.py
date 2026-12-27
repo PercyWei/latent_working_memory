@@ -87,11 +87,15 @@ def main_tests(runs, names, controls, metric):
                     **paired([r["doc"] for r in rows], delta),
                 }
             )
+    holm(tests)
+    return tests
+
+
+def holm(tests):
     maximum = 0.0
     for i, row in enumerate(sorted(tests, key=lambda r: r["p"])):
         maximum = max(maximum, min(1.0, row["p"] * (len(tests) - i)))
         row["holm"] = maximum
-    return tests
 
 
 def audit(plan, summary, rows):

@@ -26,6 +26,21 @@ SDCC = (
 )
 
 
+def model_paths(method, factor):
+    root = Path.home() / "models"
+    if method == "sdcc":
+        checkpoint = root / "reproductions" / SDCC
+    elif method == "lclm":
+        checkpoint = root / "reproductions" / f"lclm/0.6b-4b-LCLM-{factor}x"
+    elif method == "latentpress":
+        checkpoint = Path(
+            "artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4"
+        )
+    else:
+        raise ValueError(f"unknown compressor {method}")
+    return root / "Qwen3-4B-Instruct-2507", checkpoint, root / "Qwen3-Embedding-0.6B"
+
+
 def summarize(rows):
     eligible = [r for r in rows if r["centers"]]
     metrics = {}
@@ -117,18 +132,7 @@ def main():
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
         parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
     targets = list(documents(args.split))[: args.limit]
-    models = Path.home() / "models"
-    checkpoint = (
-        models
-        / "reproductions"
-        / (SDCC if args.method == "sdcc" else f"lclm/0.6b-4b-LCLM-{args.factor}x")
-    )
-    if args.method == "latentpress":
-        checkpoint = Path(
-            "artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4"
-        )
-    base = models / "Qwen3-4B-Instruct-2507"
-    embedding = models / "Qwen3-Embedding-0.6B"
+    base, checkpoint, embedding = model_paths(args.method, args.factor)
     ids = [q.qid for _, _, questions in targets for q in questions]
     plan = {
         **vars(args),

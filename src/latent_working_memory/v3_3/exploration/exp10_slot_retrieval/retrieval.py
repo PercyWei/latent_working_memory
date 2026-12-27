@@ -8,9 +8,16 @@ import torch.nn.functional as F
 from benchmarks.qa_extension.bm25 import BM25Text
 
 
-def _maxsim(sim, block_ids, count):
+def maxima_by_block(sim, block_ids, count):
     maxima = sim.new_full((count, sim.size(1)), -torch.inf)
     return maxima.scatter_reduce_(0, block_ids[:, None].expand_as(sim), sim, "amax")
+
+
+def late_scores(sim, block_ids, count):
+    maxima = maxima_by_block(sim, block_ids, count)
+    std, mu = torch.std_mean(sim, dim=0, correction=0)
+    z = (maxima - mu) / std.clamp_min(1e-8)
+    return maxima.mean(1), (z - 2).relu().sum(1)
 
 
 def _whiten(x, y):
@@ -52,11 +59,7 @@ def slot_ranks(blocks, queries):
             "white": wx @ wq.T,
         }
         for name, sim in sims.items():
-            maxima = _maxsim(sim, index, len(blocks))
-            scores[name] = maxima.mean(1)
-            std, mu = torch.std_mean(sim, dim=0, correction=0)
-            z = (maxima - mu) / std.clamp_min(1e-8)
-            scores[name + "_tail"] = (z - 2).relu().sum(1)
+            scores[name], scores[name + "_tail"] = late_scores(sim, index, len(blocks))
         order = torch.stack(list(scores.values())).argsort(dim=1, descending=True, stable=True)
         yield dict(zip(scores, order.tolist(), strict=True))
 

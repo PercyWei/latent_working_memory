@@ -94,20 +94,22 @@ def encode_queries(backend, queries, factor):
             for row, x in zip(rows, hidden, strict=True)
         ]
     pooled = encode_blocks(backend, rows, factor)
+    return list(zip(pooled, fine_queries(backend, rows), strict=True))
+
+
+def fine_queries(backend, rows):
     if isinstance(backend, SDCCBackend):
-        fine = _sdcc(backend, rows, 1)
-    else:
-        model = backend.adapter.model
-        pieces = [torch.tensor(ids, device=backend.decoder.device) for ids in rows]
-        ids = pad_sequence(pieces, batch_first=True, padding_value=model.encoder.pad_token_id)
-        lengths = torch.tensor([len(row) for row in rows], device=ids.device)
-        mask = torch.arange(ids.size(1), device=ids.device) < lengths[:, None]
-        hidden = model.encoder.embed_model(
-            input_ids=ids,
-            attention_mask=mask.long(),
-            use_cache=False,
-        ).last_hidden_state
-        fine = model._project_latent_embeddings_synced(
-            [x[: len(r)] for x, r in zip(hidden, rows, strict=True)]
-        )
-    return list(zip(pooled, fine, strict=True))
+        return _sdcc(backend, rows, 1)
+    model = backend.adapter.model
+    pieces = [torch.tensor(ids, device=backend.decoder.device) for ids in rows]
+    ids = pad_sequence(pieces, batch_first=True, padding_value=model.encoder.pad_token_id)
+    lengths = torch.tensor([len(row) for row in rows], device=ids.device)
+    mask = torch.arange(ids.size(1), device=ids.device) < lengths[:, None]
+    hidden = model.encoder.embed_model(
+        input_ids=ids,
+        attention_mask=mask.long(),
+        use_cache=False,
+    ).last_hidden_state
+    return model._project_latent_embeddings_synced(
+        [x[: len(r)] for x, r in zip(hidden, rows, strict=True)]
+    )
