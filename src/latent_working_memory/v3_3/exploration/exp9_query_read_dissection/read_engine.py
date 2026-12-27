@@ -19,6 +19,7 @@ class ReadSpec:
     prefix_kind: str = "full"
     mask_layers: frozenset[int] = frozenset()
     v_recenter_layers: frozenset[int] = frozenset()
+    v_mode: str = "recenter"
     v_lambda: float = 1.0
     k_debias_layers: frozenset[int] = frozenset()
     k_mode: str = "none"
@@ -46,6 +47,10 @@ def build_presets(num_layers):
         ReadSpec("QC-d", k_debias_layers=deep, k_mode="contrast_norm_restore"),
         ReadSpec("QV-all", v_recenter_layers=all_layers),
         ReadSpec("QKV-all", k_debias_layers=shallow, k_mode="proj_mean", v_recenter_layers=all_layers),
+        ReadSpec("QV-s", v_recenter_layers=shallow),
+        ReadSpec("QV-all-zero", v_recenter_layers=all_layers, v_mode="zero"),
+        ReadSpec("QV-all-rand", v_recenter_layers=all_layers, v_mode="random"),
+        ReadSpec("QV-all-0.5", v_recenter_layers=all_layers, v_lambda=0.5),
     )
     return {spec.name: spec for spec in specs}
 
@@ -101,7 +106,19 @@ class _Reader:
                 raise ValueError(f"{spec.name} requires an out-of-sample basis")
             self.basis = {key: value.to(suffix.device) for key, value in basis.items()}
         if spec.v_recenter_layers:
-            shift = self.basis["v_mean_soft"] - self.basis["v_mean_text"]
+            if spec.v_mode == "recenter":
+                shift = self.basis["v_mean_soft"] - self.basis["v_mean_text"]
+            elif spec.v_mode == "zero":
+                shift = self.basis["v_mean_soft"]
+            elif spec.v_mode == "random":
+                ref = self.basis["v_mean_soft"] - self.basis["v_mean_text"]
+                noise = torch.randn(
+                    ref.shape, generator=torch.Generator().manual_seed(12345), dtype=torch.float32,
+                ).to(ref.device)
+                unit = noise / noise.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                shift = (unit * ref.norm(dim=-1, keepdim=True)).to(ref.dtype)
+            else:
+                raise ValueError(f"unknown v_mode: {spec.v_mode}")
             self.v_shift = spec.v_lambda * shift[:, :, None]
         if use_k:
             self.rotary = rotary or prepare_rotary_prefix(

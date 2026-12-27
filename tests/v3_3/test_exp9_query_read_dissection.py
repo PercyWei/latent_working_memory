@@ -23,7 +23,8 @@ from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.cache imp
     select_stratified_ids,
 )
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.read_engine import (
-    ReadSpec, build_presets, greedy_decode_with_spec, prepare_rotary_prefix, score_teacher_forced,
+    ReadSpec, _Reader, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
+    score_teacher_forced,
 )
 from latent_working_memory.v3_3.exploration.probe import eos_margin, prefill
 from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
@@ -151,6 +152,10 @@ def test_all_steps_match_physically_edited_kv_and_leave_shared_prefix_untouched(
     assert specs["QR-s"].k_debias_layers == specs["QR-s"].v_recenter_layers == {0, 1}
     assert specs["QR-s"].k_mode == "proj_top4"
     assert specs["QC-d"].k_mode == "contrast_norm_restore"
+    assert specs["QV-s"].v_recenter_layers == {0, 1}
+    assert specs["QV-all-zero"].v_mode == "zero"
+    assert specs["QV-all-rand"].v_mode == "random"
+    assert specs["QV-all-0.5"].v_lambda == 0.5
     # 微型模型没有第 7 层，显式把 QV-d 和 QC-d 映到末层以实际触发干预。
     deep = frozenset({1})
     conditions = [
@@ -194,6 +199,42 @@ def test_all_steps_match_physically_edited_kv_and_leave_shared_prefix_untouched(
         assert (torch.stack(actual) - torch.stack(expected)).abs().max() < 1e-4, spec
         for layer, (keys, values) in zip(cache.layers, original, strict=True):
             assert torch.equal(layer.keys, keys) and torch.equal(layer.values, values), spec
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_v_mode_zero_and_random_controls():
+    torch.manual_seed(911)
+    lm, prefix, suffix = _sample()
+    cache = prefill(lm, prefix, chunk_size=3)
+    original = [(layer.keys.clone(), layer.values.clone()) for layer in cache.layers]
+    basis = {f"{space}_mean_{kind}": torch.randn(2, 2, 8) * 0.3
+             for space in ("k_pre", "v") for kind in ("soft", "text")}
+    specs = build_presets(2)
+
+    r_rec = _Reader(lm, cache, suffix, REGIONS, specs["QV-all"], basis, None, 3)
+    r_zero = _Reader(lm, cache, suffix, REGIONS, specs["QV-all-zero"], basis, None, 3)
+    r_rand = _Reader(lm, cache, suffix, REGIONS, specs["QV-all-rand"], basis, None, 3)
+    r_half = _Reader(lm, cache, suffix, REGIONS, specs["QV-all-0.5"], basis, None, 3)
+
+    torch.testing.assert_close(r_zero.v_shift[:, :, 0], basis["v_mean_soft"])
+    torch.testing.assert_close(r_half.v_shift, 0.5 * r_rec.v_shift)
+    torch.testing.assert_close(r_rand.v_shift.norm(dim=-1), r_rec.v_shift.norm(dim=-1))
+    assert not torch.allclose(r_rand.v_shift, r_rec.v_shift)
+
+    # 验证实际打分/解码不修改 prefix_cache，并拒绝未知 v_mode。
+    for name in ("QV-all-zero", "QV-all-rand", "QV-all-0.5", "QV-s"):
+        score_teacher_forced(
+            lm, cache, suffix, GOLD, [], 63, REGIONS, specs[name], basis, None, chunk_size=3,
+        )
+    for layer, (keys, values) in zip(cache.layers, original, strict=True):
+        assert torch.equal(layer.keys, keys) and torch.equal(layer.values, values)
+    with pytest.raises(ValueError, match="unknown v_mode"):
+        _Reader(
+            lm, cache, suffix, REGIONS,
+            ReadSpec("bad", v_recenter_layers=frozenset({0}), v_mode="bogus"),
+            basis, None, 3,
+        )
 
 
 def test_stratified_selection_and_alternating_folds():
