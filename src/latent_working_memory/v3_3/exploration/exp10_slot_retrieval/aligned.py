@@ -67,14 +67,16 @@ def causal_windows(backend, native, text, widths):
     ) != (1024, 0, "mean", True, "mlp"):
         raise ValueError("unexpected native LCLM configuration")
     ids = backend.adapter.embed_tokenizer(text, add_special_tokens=False).input_ids
-    if len(ids) > encoder.embed_model.config.max_position_embeddings:
+    context = encoder.embed_model.config.max_position_embeddings
+    if len(ids) > context:
         raise ValueError("document exceeds the encoder context window")
     values = {}
-    for name, width in [("G", len(ids)), *[(f"w{w}", 256 * w) for w in widths]]:
+    for name, width in [("G", context), *[(f"w{w}", 256 * w) for w in widths]]:
         if name == "w4":
             values[name] = native
             continue
         encoder.encoder_window_size = width
+        encoder.chunks_per_window = width // encoder.compression_ratio
         slots = model._project_latent_embeddings_synced(encoder([ids]))[0]
         if len(slots) != sum(map(len, native.blocks)) or not torch.isfinite(slots).all():
             raise ValueError(f"invalid LCLM memory for {name}")
