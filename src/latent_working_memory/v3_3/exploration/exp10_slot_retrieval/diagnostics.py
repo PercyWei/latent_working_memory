@@ -88,6 +88,8 @@ def report(name, lexical):
             raise ValueError(f"label count differs for {r['id']}")
         groups["word_overlap" if any(lexical[r["id"]]) else "no_word_overlap"].append(r)
         groups["bm25_hit" if recall(r, "bm25") else "bm25_miss"].append(r)
+        if r["category"] == "multi-session":
+            groups["multi_session"].append(r)
         if len(set(r["centers"])) <= plan["k"]:
             groups["within_budget"].append(r)
         if not any(set(indices) & set(r["rank"]["fine"][:4]) for indices in r["overlap"]):
@@ -108,6 +110,10 @@ def report(name, lexical):
         details[group] = {
             "n": len(items),
             "labeled": len(labeled),
+            "can_contain": sum(len(set().union(*r["overlap"])) <= plan["k"] for r in labeled),
+            "did_contain": sum(
+                set().union(*r["overlap"]) <= set(r["rank"]["fine"][: plan["k"]]) for r in labeled
+            ),
             "recall4": {m: fmean(recall(r, m) for r in labeled) for m in methods},
             "answers": {m: behavior(items, m, metric) for m in summary["generation"]},
         }
@@ -133,6 +139,20 @@ def report(name, lexical):
     }
 
 
+def write_contrasts():
+    """原生整篇与带逐块 EOS 的独立写入比较。块边界可有差别。"""
+    original, chunks = (read_run(name)[2] for name in (LOCOMO[0], TRANSFER[0]))
+    docs = [r["doc"] for r in original]
+    gains = {key: [] for key in ("fine", "full", "bm25")}
+    for a, b in zip(original, chunks, strict=True):
+        if a["id"] != b["id"]:
+            raise ValueError("mismatched LoCoMo order")
+        for key in gains:
+            gains[key].append(b["generation"][key]["f1"] - a["generation"][key]["f1"])
+    gains["sparse_gain"] = [a - b for a, b in zip(gains["fine"], gains["full"], strict=True)]
+    return {key: paired(docs, delta) for key, delta in gains.items()}
+
+
 def main():
     output = {}
     for split, names in (("locomo", LOCOMO + TRANSFER), ("heldout", LME)):
@@ -147,6 +167,7 @@ def main():
             for contrast in ("pooled_vs_mean", "fine_vs_fine_mean")
         ]
     )
+    output[TRANSFER[0]]["versus_native_write"] = write_contrasts()
     write_json(ROOT / "report/diagnostics.json", output)
 
 

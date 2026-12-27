@@ -16,11 +16,14 @@ class Memory:
     tokens: int
 
 
-def _sdcc(backend, rows, factor):
-    """复用官方定长池化逻辑，左填充，各块独立附加 EOS。"""
+def _sdcc(backend, rows, factor, append_eos=True):
+    """复用官方定长池化逻辑，左填充。对齐原生分块时输入已含文末 EOS。"""
     bridge = backend.adapter.bridge
     eos = backend.adapter.writer_eos_id
-    pieces = [torch.tensor([*ids, eos], device=backend.decoder.device) for ids in rows]
+    pieces = [
+        torch.tensor([*ids, eos] if append_eos else ids, device=backend.decoder.device)
+        for ids in rows
+    ]
     ids = pad_sequence(pieces, batch_first=True, padding_value=eos, padding_side="left")
     lengths = torch.tensor([len(row) for row in pieces], device=ids.device)
     mask = torch.arange(ids.size(1), device=ids.device) >= ids.size(1) - lengths[:, None]

@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 03:40:48 Asia/Shanghai
+最后修订时间：20261228 04:08:40 Asia/Shanghai
 
 ## 研究对象
 
@@ -11,6 +11,7 @@
 - [主实验方案](20261228_slot_retrieval_plan.md) 定义探索池、独立样本、主要假设与统计检验。
 - [扩展方案](20261228_transfer_plan.md) 定义 MuSiQue、无标签校准、等证据背景干预和首 token 计时。
 - [位置干预与候选校正](20261228_position_plan.md) 记录 LoCoMo 观察后确定的交换实验和校正方法。
+- [对齐写入与交叉读出](20261228_aligned_write_plan.md) 控制 SDCC 的池化边界、EOS 与总槽数，分别改变检索和读出的槽。
 - 产物根目录为 `artifacts/v3-3/exploration/exp10_slot_retrieval/`。本次探索中的 ModelScope 仓库仅用作已有资源的只读来源。新增数据、权重与结果仅在本地和 zcy-memory4 保存。
 
 ## 检索与重放
@@ -74,6 +75,7 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.musique" lclm
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
 "$lclm" -u -m "$mod.position" locomo-lclm8-native
+"$sdcc" -u -m "$mod.aligned"
 "$lclm" -u -m "$mod.text_control"
 "$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
 "$lclm" -u -m "$mod.budget" locomo-lclm8-native
@@ -86,6 +88,8 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$sdcc" -u -m "$mod.timing" sdcc
 "$lclm" -u -m "$mod.timing" lclm
 ```
+
+`aligned/locomo-sdcc8-native/` 保留各个窗口的原始与白化排名、四种交叉读出及局部槽读满的回答。G 是整篇上下文，L 是每个原生块独立编码，顺序是检索、取值。`w1` 对应 L，其他 `w` 后数字为同窗可见候选块数。独立窗口内没有额外 EOS。
 
 LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locomo-lclm8-native` 的选块。原文输入同样按原始 token 顺序拼接，不插入分隔符。`bm25_1x128` 与 `bm25_4x32` 对齐 4 块软槽的读入长度，`bm25_4x128` 对齐 16 块。三个 `4x256` 条件直接重放同一排序选中的原文，比较读取方式时同时存在模型差异。记录中的 `blocks` 是每 32 个原文 token 为单位的编号，`slots` 表示实际文本 token 数。
 
