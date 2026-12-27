@@ -55,7 +55,7 @@ def local_memory(backend, native, ids, width):
     return Memory(list(blocks), native.spans, native.tokens)
 
 
-def causal_windows(backend, native, text):
+def causal_windows(backend, native, text, widths):
     model = backend.adapter.model
     encoder = copy(model.encoder)
     if (
@@ -70,7 +70,7 @@ def causal_windows(backend, native, text):
     if len(ids) > encoder.embed_model.config.max_position_embeddings:
         raise ValueError("document exceeds the encoder context window")
     values = {}
-    for name, width in [("G", len(ids)), *[(f"w{w}", 256 * w) for w in WINDOWS]]:
+    for name, width in [("G", len(ids)), *[(f"w{w}", 256 * w) for w in widths]]:
         if name == "w4":
             values[name] = native
             continue
@@ -100,17 +100,21 @@ def causal_tests(rows):
     return tests
 
 
+def write_windows(backend, text, widths):
+    native = encode_document(backend, text, 8, 256, True)
+    if isinstance(backend, LCLMBackend):
+        return causal_windows(backend, native, text, widths)
+    ids, _ = session_tokenization(backend.tokenizer, [text], backend.adapter.writer_eos_id)
+    if ids[:-1] != backend.tokenizer(text, add_special_tokens=False).input_ids:
+        raise ValueError("unexpected special tokens in native SDCC input")
+    return {"G": native, **{f"w{w}": local_memory(backend, native, ids, w) for w in widths}}
+
+
 @torch.inference_mode()
 def evaluate(backend, text, questions, source, batch_size):
-    native = encode_document(backend, text, 8, 256, True)
     causal = isinstance(backend, LCLMBackend)
-    if causal:
-        windows = causal_windows(backend, native, text)
-    else:
-        ids, _ = session_tokenization(backend.tokenizer, [text], backend.adapter.writer_eos_id)
-        if ids[:-1] != backend.tokenizer(text, add_special_tokens=False).input_ids:
-            raise ValueError("unexpected special tokens in native SDCC input")
-        windows = {"G": native, **{f"w{w}": local_memory(backend, native, ids, w) for w in WINDOWS}}
+    windows = write_windows(backend, text, WINDOWS)
+    native = windows["w4" if causal else "G"]
     queries = [
         pair
         for batch in batched(questions, 64)

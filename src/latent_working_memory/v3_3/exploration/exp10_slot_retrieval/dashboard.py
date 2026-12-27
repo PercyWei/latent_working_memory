@@ -437,19 +437,84 @@ def show_support(name):
         )
 
 
+def show_qasper(name):
+    _, summary, rows = read_run(name)
+    labels = {"G": "整篇", "L": "局部", "B": "原文 BM25"}
+    with dashboard_section(
+        "论文问答 · 固定选块后交换读入表示",
+        caption=f"QASPER test 含 {summary['papers']:,} 篇论文、{summary['n']:,} 题。回答按官方最高参考 F1 计分。中心 R@4 只统计可定位正文段落的 {summary['labeled']:,} 题。",
+    ):
+        st.dataframe(
+            [
+                {
+                    "选块": label,
+                    "段落中心 R@4": f"{summary['recall4'][k]:.2%}",
+                    "整篇槽 F1": f"{summary['f1'][k + 'G']:.2%}",
+                    "局部槽 F1": f"{summary['f1'][k + 'L']:.2%}",
+                }
+                for k, label in labels.items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            f"从整篇选块换到局部选块，读局部槽比读整篇槽多获得 {100 * summary['interaction']:+.2f} 个 F1 点。"
+        )
+    with dashboard_section("逐题读出"):
+        index = st.selectbox(
+            "问题", range(len(rows)), format_func=lambda i: f"{rows[i]['doc']} · {rows[i]['query']}"
+        )
+        r = rows[index]
+        st.text(r["query"])
+        st.text("参考答案  " + "  /  ".join(dict.fromkeys(x["answer"] for x in r["references"])))
+        evidence = "、".join(map(str, r["centers"])) or "无匹配"
+        st.caption(
+            f"全文 {r['n_blocks']} 块 · 匹配的证据中心块编号 {evidence} · 未定位 {r['unmatched']} 段"
+        )
+        st.dataframe(
+            [
+                {
+                    "选块": labels[k[0]],
+                    "读入": labels[k[1]],
+                    "F1": f"{v['f1']:.2%}",
+                    "回答": v["prediction"],
+                    "槽数": v["slots"],
+                    "选中块": "、".join(map(str, v["blocks"])),
+                }
+                for k, v in r["generation"].items()
+            ],
+            hide_index=True,
+            width="stretch",
+            height="content",
+        )
+
+
 def main():
     st.set_page_config(page_title="软槽证据寻址", layout="wide")
     st.title("生成式软槽中的证据寻址与重放")
     musique = ("musique-sdcc8", "musique-lclm8")
+    qasper = ("qasper-sdcc8", "qasper-lclm8")
     complete = [
         name
-        for name in (*LME, *LOCOMO, *TRANSFER, *GUARDS, "pilot-sdcc8", "pilot-lclm8", *musique)
+        for name in (
+            *LME,
+            *LOCOMO,
+            *TRANSFER,
+            *GUARDS,
+            "pilot-sdcc8",
+            "pilot-lclm8",
+            *musique,
+            *qasper,
+        )
         if (ROOT / "eval" / name / "summary.json").exists()
     ]
     if not complete:
         st.info("没有已完成的运行。")
         return
     name = st.selectbox("运行", complete)
+    if name in qasper:
+        show_qasper(name)
+        return
     if name in musique:
         show_support(name)
         return

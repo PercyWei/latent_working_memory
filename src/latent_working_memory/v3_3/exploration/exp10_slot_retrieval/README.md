@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 05:08:48 Asia/Shanghai
+最后修订时间：20261228 06:12:02 Asia/Shanghai
 
 ## 研究对象
 
@@ -69,9 +69,13 @@ LoCoMo 使用官方 F1 和 50 个生成 token。LongMemEval S 用共同池外 35
 
 ### 扩展实验
 
+QASPER 使用 `data/benchmarks/qasper/qasper-test-v0.3.json`。按[论文问答的复验计划](20261228_qasper_plan.md)生成 GG、GL、LG、LL 和固定原文 BM25 选块的 BG、BL 六组回答，结果在 `eval/qasper-sdcc8/` 和 `eval/qasper-lclm8/`。首字母表示选块，次字母表示实际读入的槽，G 为整篇，L 为局部。问答使用官方多参考答案评分，中心召回是诊断项。`qasper compare` 按论文配对，写入 `report/qasper_paired.json`。
+
 MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `data/raw/squad/train-v1.1.json`。无标签校准的线性映射在内存中求解，仅保留配置与检索结果。位置干预和预算实验也从 SQuAD 1.1 train 使用固定参考问题。位置交换结果保存在 `position/<主实验名>/`。重放预算实验读取同名主实验，记录在 `budget/<主实验名>/`。计时使用两次试跑的逐题记录进行选块核对，取共同池的第 25 题预热，前 24 题计时。每次都按单题同步，排除共同的问题模板准备和首 token 后续写。
 
 ```bash
+"$sdcc" -u -m "$mod.qasper" sdcc
+"$lclm" -u -m "$mod.qasper" lclm
 "$sdcc" -u -m "$mod.musique" sdcc
 "$lclm" -u -m "$mod.musique" lclm
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
@@ -116,6 +120,7 @@ uv run -m "$mod.figure"
 uv run -m "$mod.write_figure"
 uv run -m "$mod.read_unit" compare
 uv run -m "$mod.musique" compare
+uv run -m "$mod.qasper" compare
 uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
 uv run -m "$mod.budget_analysis"
