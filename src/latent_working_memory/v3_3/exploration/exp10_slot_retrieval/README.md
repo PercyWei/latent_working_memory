@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 01:09:11 Asia/Shanghai
+最后修订时间：20261228 01:26:49 Asia/Shanghai
 
 ## 研究对象
 
@@ -110,3 +110,5 @@ uv run -m "$mod.review" summarize
 ```
 
 准备步骤生成 `review/`。只将 `inputs.jsonl` 传给服务器上的本地判分程序，取回 `local.jsonl` 和 `judge_plan.json`。会话复核只看 `cards.jsonl`，逐卡将 `{"card": 0, "labels": "01"}` 形式的独立判定按原顺序写到 `labels.jsonl`，每个候选对应一位，1 表示满足评判规则。汇总时才连接 `mapping.jsonl` 和 `links.jsonl`。对相同问题与相同回答复用判分。模型和条件隐藏不等于独立双盲，详见[复核规则与限制](20261228_transfer_plan.md)。
+
+主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。

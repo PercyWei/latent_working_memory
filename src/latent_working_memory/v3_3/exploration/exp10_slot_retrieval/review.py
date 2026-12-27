@@ -113,7 +113,7 @@ def prepare(root):
 
 
 @torch.inference_mode()
-def judge():
+def judge(inputs, directory):
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
         raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
     model_path = Path.home() / "models/Qwen3-4B-Instruct-2507"
@@ -134,7 +134,7 @@ def judge():
         pad_token_id=tokenizer.pad_token_id,
     )
     prompts = []
-    for r in records("inputs.jsonl"):
+    for r in inputs:
         prompt = get_anscheck_prompt(
             r["category"], r["question"], r["reference"], r["response"], r["unanswerable"]
         )
@@ -144,7 +144,7 @@ def judge():
         prompts.append((r["item"], ids))
     prompts.sort(key=lambda pair: len(pair[1]))
     write_json(
-        OUT / "judge_plan.json",
+        directory / "judge_plan.json",
         {
             "model": model_path.name,
             "n": len(prompts),
@@ -168,8 +168,62 @@ def judge():
         if len(results) % 512 == 0:
             print(f"local judge {len(results)}/{len(prompts)}")
     results.sort(key=lambda r: r["item"])
-    write_jsonl(OUT / "local.jsonl", results)
+    write_jsonl(directory / "local.jsonl", results)
     print(f"local judge complete · {len(results)} decisions")
+    return results
+
+
+def judge_budget():
+    # 只补判新出现的题面、参考答案及回答组合，保持重复回答的判分相同。
+    directory = ROOT / "budget/review"
+    directory.mkdir(parents=True, exist_ok=False)
+    known = {}
+    for r, y in zip(records("inputs.jsonl"), records("local.jsonl"), strict=True):
+        if not r["unanswerable"]:
+            known[r["category"], r["question"], r["reference"], r["response"]] = y["label"]
+    new, index = {}, {}
+    for name in LME:
+        _, _, main = read_run(name)
+        with (ROOT / "budget" / name / "details.jsonl").open() as stream:
+            for r, b in zip(main, map(json.loads, stream), strict=True):
+                if r["id"] != b["id"]:
+                    raise ValueError(f"unmatched budget row {r['id']}")
+                for key, y in (b["generation"] | {"full": r["generation"]["full"]}).items():
+                    value = (r["category"], r["query"], r["reference"], y["prediction"])
+                    if value not in known and value not in new:
+                        new[value] = {
+                            "item": len(new),
+                            "unanswerable": False,
+                            "category": r["category"],
+                            "question": r["query"],
+                            "reference": r["reference"],
+                            "response": y["prediction"],
+                        }
+                    index[name, r["id"], key] = value
+    write_jsonl(directory / "inputs.jsonl", list(new.values()))
+    output = judge(new.values(), directory)
+    for value, r in new.items():
+        known[value] = output[r["item"]]["label"]
+    study = {name: defaultdict(dict) for name in LME}
+    for (name, qid, key), value in index.items():
+        study[name][qid][key] = known[value]
+    write_json(directory / "labels.json", study)
+    summary = {}
+    for name, questions in study.items():
+        rates = {k: fmean(r[k] for r in questions.values()) for k in next(iter(questions.values()))}
+        tests = {}
+        for a, b in (
+            ("fine16", "full"),
+            ("near16", "fine16"),
+            ("fine16", "expanded16"),
+            ("expanded16", "fine4"),
+            ("white_null16", "full"),
+            ("oracle16", "full"),
+        ):
+            tests[f"{a}-{b}"] = paired(list(questions), [r[a] - r[b] for r in questions.values()])
+        summary[name] = {"rates": rates, "exploratory": tests}
+        print(name, {k: round(v, 4) for k, v in rates.items()})
+    write_json(directory / "summary.json", summary)
 
 
 def agreement(pairs):
@@ -244,12 +298,15 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("prepare").add_argument("historical_root", type=Path)
     commands.add_parser("judge")
+    commands.add_parser("judge-budget")
     commands.add_parser("summarize")
     args = parser.parse_args()
     if args.action == "prepare":
         prepare(args.historical_root)
     elif args.action == "judge":
-        judge()
+        judge(records("inputs.jsonl"), OUT)
+    elif args.action == "judge-budget":
+        judge_budget()
     else:
         summarize()
 

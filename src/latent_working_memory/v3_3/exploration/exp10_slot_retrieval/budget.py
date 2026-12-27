@@ -29,7 +29,15 @@ def choose(row, ranks):
     background = [i for i in indices if i not in excluded][:12]
     if len(background) != 12:
         raise ValueError(f"not enough background for {row['id']}")
+    nearest = sorted(
+        range(n), key=lambda i: min((abs(i - anchor), j) for j, anchor in enumerate(fine[:4]))
+    )
+    oracle = list(
+        dict.fromkeys([*row["centers"], *(i for hit in row["overlap"] for i in hit), *indices])
+    )
     return {
+        "near16": sorted(nearest[:16]),
+        "oracle16": sorted(oracle[:16]),
         "fine1": fine[:1],
         "fine4": sorted(fine[:4]),
         "white4": sorted(ranks["white"][:4]),
@@ -78,6 +86,8 @@ def summarize(rows, base, locomo):
         expanded = set(y["expanded16"]["blocks"])
         if not four <= expanded or (expanded - four) & direct:
             raise ValueError(f"direct evidence coverage changed for {r['id']}")
+        if not four <= set(y["near16"]["blocks"]) or not four <= set(y["fine16"]["blocks"]):
+            raise ValueError(f"anchor blocks changed for {r['id']}")
         if four == set(old["blocks"]):
             matches += 1
             same_text += old["prediction"] == y["fine4"]["prediction"]
@@ -96,6 +106,13 @@ def summarize(rows, base, locomo):
             "slots": fmean(y["slots"] for y in scores),
             "recall": fmean(recall),
             "all": fmean(x == 1 for x in recall),
+            "all_contained": fmean(
+                all(
+                    set(hit) <= set(r["generation"][key]["blocks"])
+                    for hit in base[r["id"]]["overlap"]
+                )
+                for r in valid
+            ),
         }
 
     contrasts = {}
@@ -103,6 +120,9 @@ def summarize(rows, base, locomo):
         ("fine4", "fine1"),
         ("expanded16", "fine4"),
         ("fine16", "expanded16"),
+        ("near16", "expanded16"),
+        ("near16", "fine16"),
+        ("oracle16", "fine16"),
         ("fine16", "fine4"),
         ("fine16", "random16"),
         ("white4", "fine4"),
