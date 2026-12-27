@@ -52,6 +52,7 @@ def documents(split):
     pool = json.loads((DEFAULT_POOLS_DIR / "common-a120-g30.json").read_text())
     common = set(pool["answerable"])
     pairs = load_longmemeval_with_evidence("longmemeval_s_cleaned", root / "longmemeval")
+    pairs = list(pairs)
     random.Random(42).shuffle(pairs)
     for row, evidence in pairs:
         partition = (
