@@ -35,9 +35,46 @@ def inspect_run(name):
     return base, rows
 
 
+def agreement(rows, base, scores):
+    """按查询分辨率对排序的影响分配预算，对照为相同读入槽数下的随机分配。"""
+    decisions, by_cost, groups = [], defaultdict(list), defaultdict(list)
+    for r, short, long in zip(rows, scores["fine4"], scores["fine16"], strict=True):
+        rank = r["rank"]
+        expand = len(set(rank["fine"][:4]).intersection(rank["pooled"][:4])) <= 2
+        y = r["generation"]
+        extra = y["fine16"]["slots"] - y["fine4"]["slots"]
+        cost = y["fine4"]["slots"] + expand * extra
+        by_cost[extra].append(expand)
+        decisions.append((extra, expand, short, long, cost))
+        centers = base[r["id"]]["centers"]
+        group = "expand" if expand else "keep"
+        groups[group].append((short, long, centers, rank["fine"][:4]))
+
+    rate = {c: fmean(items) for c, items in by_cost.items()}
+    diff = [(d - rate[c]) * (long - short) for c, d, short, long, _ in decisions]
+    score = fmean(long if d else short for _, d, short, long, _ in decisions)
+    return {
+        "groups": {
+            name: {
+                "n": len(items),
+                "recall4": fmean(
+                    fmean(i in top for i in centers) for _, _, centers, top in items if centers
+                ),
+                "fine4": fmean(row[0] for row in items),
+                "fine16": fmean(row[1] for row in items),
+            }
+            for name, items in groups.items()
+        },
+        "slots": fmean(row[-1] for row in decisions),
+        "score": score,
+        "random": score - fmean(diff),
+        **paired([r["doc"] for r in rows], diff),
+    }
+
+
 def main():
     judgments = json.loads((ROOT / "budget/review/labels.json").read_text())
-    report, tests = {}, []
+    report, tests, allocation = {}, [], []
     for name in LOCOMO + LME:
         base, rows = inspect_run(name)
         scores = defaultdict(list)
@@ -66,6 +103,7 @@ def main():
             "rates": {k: fmean(values) for k, values in scores.items()},
             "fine16-expanded16": {k: {"n": len(v), "delta": fmean(v)} for k, v in detail.items()},
         }
+        allocation.append({"run": name, **agreement(rows, base, scores)})
         clusters = [r["doc"] for r in rows]
         for a, b in (
             ("expanded16", "fine4"),
@@ -76,7 +114,11 @@ def main():
             delta = [x - y for x, y in zip(scores[a], scores[b], strict=True)]
             tests.append({"run": name, "contrast": f"{a}-{b}", **paired(clusters, delta)})
     holm(tests)
-    write_json(ROOT / "report/budget_paired.json", {"runs": report, "tests": tests})
+    holm(allocation)
+    write_json(
+        ROOT / "report/budget_paired.json",
+        {"runs": report, "tests": tests, "agreement": allocation},
+    )
     for t in tests:
         print(t["run"], t["contrast"], t["delta"], t["holm"])
 

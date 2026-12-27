@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 06:12:02 Asia/Shanghai
+最后修订时间：20261228 06:14:52 Asia/Shanghai
 
 ## 研究对象
 
@@ -143,6 +143,6 @@ uv run -m "$mod.review" summarize
 
 准备步骤生成 `review/`。只将 `inputs.jsonl` 传给服务器上的本地判分程序，取回 `local.jsonl` 和 `judge_plan.json`。会话复核只看 `cards.jsonl`，逐卡将 `{"card": 0, "labels": "01"}` 形式的独立判定按原顺序写到 `labels.jsonl`，每个候选对应一位，1 表示满足评判规则。汇总时才连接 `mapping.jsonl` 和 `links.jsonl`。对相同问题与相同回答复用判分。模型和条件隐藏不等于独立双盲，详见[复核规则与限制](20261228_transfer_plan.md)。
 
-主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。在本地取回 `budget/` 后运行 `budget_analysis`，逐题核对全部重放、LoCoMo F1 和预定的 16 项配对比较，空回答在本地复核中一律按错计。原始判定单独保留。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
+主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。在本地取回 `budget/` 后运行 `budget_analysis`，逐题核对全部重放、LoCoMo F1 和预定的 16 项配对比较，空回答在本地复核中一律按错计。原始判定单独保留。另将两种问题表示的一致性用于分配 4 或 16 块，结果在 `report/budget_paired.json` 的 `agreement`，按相同总槽数和扩充题数做比较。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
 
 汇总中的 `calibration` 分列历史空回答、非空回答及排除拒答模板的一致性。`blind_groups` 按题型和四档证据覆盖分层，另列剔除与任何其他可答题共用标注会话 ID 的结果。`disagreement_range` 将两个裁判有分歧的回答分别按最不利和最有利于稀疏读取的方向处理。同一题两种读出逐字相同，则差值恒为零。这个范围只涉及观察到的分歧，未包含共同误判及统计误差。
