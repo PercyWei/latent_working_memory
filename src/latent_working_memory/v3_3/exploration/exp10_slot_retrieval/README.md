@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 00:40:48 Asia/Shanghai
+最后修订时间：20261228 00:46:55 Asia/Shanghai
 
 ## 研究对象
 
@@ -93,3 +93,15 @@ uv run -m "$mod.figure"
 uv run -m "$mod.musique" compare
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
+
+### LongMemEval 语义复核
+
+在八组主实验中，两个 LongMemEval 可答运行和两个拒答运行都完成后执行。历史目录应含 SDCC、LCLM、LatentPress 各三种倍率在 LongMemEval S 上的逐题判分。下列三条命令分属准备、服务器推理与本地汇总三个环节。
+
+```bash
+uv run -m "$mod.review" prepare ../latent_working_memory/artifacts/reproductions
+"$lclm" -u -m "$mod.review" judge
+uv run -m "$mod.review" summarize
+```
+
+准备步骤生成 `review/`。只将 `inputs.jsonl` 传给服务器上的本地判分程序，取回 `local.jsonl` 和 `judge_plan.json`。会话复核只看 `cards.jsonl`，逐卡将 `{"card": 0, "labels": "01"}` 形式的独立判定按原顺序写到 `labels.jsonl`，每个候选对应一位，1 表示满足评判规则。汇总时才连接 `mapping.jsonl` 和 `links.jsonl`。对相同问题与相同回答复用判分。模型和条件隐藏不等于独立双盲，详见[复核规则与限制](20261228_transfer_plan.md)。
