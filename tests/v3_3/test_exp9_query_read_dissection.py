@@ -27,6 +27,7 @@ from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.read_engi
     ReadSpec, _Reader, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
     score_teacher_forced,
 )
+from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.run import parse_args
 from latent_working_memory.v3_3.exploration.probe import eos_margin, prefill
 from reproductions.cocom.evaluation.locomo_adapter import COCOMLoCoMo
 from reproductions.cocom.modeling import COCOMModel
@@ -500,3 +501,26 @@ def test_fixed_cocom_histories_and_oos_basis(tmp_path):
     token = backend.tokenizer.convert_tokens_to_ids("a")
     expected = backend.decoder.get_input_embeddings().weight[token]
     torch.testing.assert_close(text[start:end], expected.expand(end - start, -1))
+
+
+def test_lclm_sufficiency_presets_and_multimethod_cli(tmp_path):
+    specs = build_presets(10)
+    shallow = frozenset(range(7))
+    all_layers = frozenset(range(10))
+    for bias in (2, 3):
+        assert specs[f"Bias+{bias}"].soft_logit_bias == float(bias)
+        assert specs[f"Bias+{bias}"].soft_logit_bias_layers == shallow
+        assert specs[f"Bias+{bias}"].v_recenter_layers == frozenset()
+        assert specs[f"Bias+{bias}-QV"].v_recenter_layers == all_layers
+        assert specs[f"Bias+{bias}-QV"].v_mode == "recenter"
+        assert specs[f"Bias+{bias}-QV-rand"].v_mode == "random"
+    assert specs["QV-amp2"].v_lambda == -1.0 and specs["QV-amp2"].v_recenter_layers == all_layers
+    assert specs["QV-amp4"].v_lambda == -3.0 and specs["QV-amp4"].v_recenter_layers == all_layers
+
+    base = ["--stage", "cache", "--checkpoint", str(tmp_path), "--cache-dir", str(tmp_path)]
+    lclm = parse_args([*base, "--method", "lclm"])
+    assert lclm.model_path == tmp_path / "decoder" and lclm.ratios is None
+    icae = parse_args([*base, "--method", "icae", "--model-path", str(tmp_path)])
+    assert icae.method == "icae" and icae.enc_window is None
+    lp = parse_args([*base, "--method", "latentpress", "--model-path", str(tmp_path)])
+    assert lp.method == "latentpress" and lp.enc_window is None

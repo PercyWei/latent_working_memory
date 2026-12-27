@@ -79,6 +79,18 @@ def build_presets(num_layers):
                  v_recenter_layers=all_layers, v_mode="zero"),
         ReadSpec("QKV-all-mean-rand", k_debias_layers=shallow, k_mode="proj_mean",
                  v_recenter_layers=all_layers, v_mode="random"),
+        ReadSpec("Bias+2", soft_logit_bias_layers=shallow, soft_logit_bias=2.0),
+        ReadSpec("Bias+2-QV", soft_logit_bias_layers=shallow, soft_logit_bias=2.0,
+                 v_recenter_layers=all_layers),
+        ReadSpec("Bias+2-QV-rand", soft_logit_bias_layers=shallow, soft_logit_bias=2.0,
+                 v_recenter_layers=all_layers, v_mode="random"),
+        ReadSpec("Bias+3", soft_logit_bias_layers=shallow, soft_logit_bias=3.0),
+        ReadSpec("Bias+3-QV", soft_logit_bias_layers=shallow, soft_logit_bias=3.0,
+                 v_recenter_layers=all_layers),
+        ReadSpec("Bias+3-QV-rand", soft_logit_bias_layers=shallow, soft_logit_bias=3.0,
+                 v_recenter_layers=all_layers, v_mode="random"),
+        ReadSpec("QV-amp2", v_recenter_layers=all_layers, v_lambda=-1.0),
+        ReadSpec("QV-amp4", v_recenter_layers=all_layers, v_lambda=-3.0),
     )
     return {spec.name: spec for spec in specs}
 

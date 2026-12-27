@@ -365,13 +365,22 @@ def run(args):
     if args.method == "sdcc":
         backend = load_backend(args.method, args.model_path, args.checkpoint)
         tags = [cache_tag(r) for r in args.ratios]
-    else:
+    elif args.method in ("cocom", "latentpress"):
         backend = load_backend(args.method, args.model_path, args.checkpoint,
                                enc_window=args.enc_window)
         tags = [f"cr{backend.factor}"]
-        settings.update(compression_factor=backend.factor, enc_window=args.enc_window)
-        if args.stage == "decode":
-            settings["include_guards"] = args.include_guards
+        settings.update(compression_factor=backend.factor, enc_window=backend.adapter.enc_window)
+    elif args.method == "icae":
+        backend = load_backend("icae", args.model_path, args.checkpoint)
+        tags = ["cr4"]
+        settings.update(compression_factor=4)
+    else:
+        backend = load_backend("lclm", None, args.checkpoint, lclm_mode="compressed")
+        ratio = backend.adapter.compression_ratio
+        tags = [f"cr{ratio}"]
+        settings.update(compression_factor=ratio)
+    if args.method != "sdcc" and args.stage == "decode":
+        settings["include_guards"] = args.include_guards
     print(f"LongMemEval {args.source} | {args.pool} | {args.stage} | {len(ids)} 可答 + "
           f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
@@ -425,11 +434,12 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
-    parser.add_argument("--method", choices=("sdcc", "cocom"), default="sdcc")
-    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm"),
+                        default="sdcc")
+    parser.add_argument("--model-path", type=Path, help="LCLM 外的方法必填")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--ratios", type=float, nargs="+", help="SDCC 保留比例，支持多个值")
-    parser.add_argument("--enc-window", type=int, default=128, help="COCOM 编码窗长，默认 128")
+    parser.add_argument("--enc-window", type=int, help="COCOM/LatentPress 编码窗长")
     add_longmemeval_pool_args(parser)
     parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
@@ -455,10 +465,17 @@ def parse_args(argv=None):
         unique_ratios = {cache_tag(r) for r in args.ratios}
         if not all(0 < r <= 1 for r in args.ratios) or len(unique_ratios) != len(args.ratios):
             parser.error("--ratios must be distinct retention fractions in (0, 1]")
-    elif args.ratios is not None:
-        parser.error("--ratios is not supported for cocom")
-    elif args.enc_window < 1:
-        parser.error("--enc-window must be positive for cocom")
+    else:
+        if args.ratios is not None:
+            parser.error(f"--ratios is not supported for {args.method}")
+        if (args.method in ("cocom", "latentpress") and args.enc_window is not None
+                and args.enc_window < 1):
+            parser.error(f"--enc-window must be positive for {args.method}")
+    if args.method == "lclm":
+        if args.model_path is None:
+            args.model_path = args.checkpoint / "decoder"
+    elif args.model_path is None:
+        parser.error(f"--model-path is required for {args.method}")
     if args.conditions and len(set(args.conditions)) != len(args.conditions):
         parser.error("--conditions must be distinct")
     if (args.chunk_size < 1 or args.max_new_tokens < 1
