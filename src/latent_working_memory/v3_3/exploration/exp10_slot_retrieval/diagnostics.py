@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 import json
 import re
-from statistics import fmean
+from statistics import fmean, median, quantiles
 
 from benchmarks.io import write_json
 from benchmarks.scoring import score_locomo
@@ -225,6 +225,78 @@ def aligned_readout(directory):
     }
 
 
+def text_readout(directory):
+    """与对应的软槽选择逐题匹配。"""
+    base = {r["id"]: r for r in read_run(LOCOMO[1])[2]}
+    with (directory / "details.jsonl").open() as stream:
+        rows = list(map(json.loads, stream))
+    if [r["id"] for r in rows] != list(base):
+        raise ValueError("unexpected raw text question order")
+    report = json.loads((directory / "summary.json").read_text())
+    differences = defaultdict(list)
+    for r in rows:
+        ref = base[r["id"]]
+        for key, y in r["generation"].items():
+            f1 = score_locomo(y["prediction"], ref["reference"], int(ref["category"]))
+            if abs(f1 - y["f1"]) > 1e-10:
+                raise ValueError(f"incorrect raw text F1 for {r['id']}/{key}")
+            if key.endswith("_4x256"):
+                method = key.split("_")[0]
+                selected = ref["generation"][method]
+                size = (ref["tokens"] + 31) // 32
+                expected = [
+                    j for i in selected["blocks"] for j in range(i * 8, min((i + 1) * 8, size))
+                ]
+                tokens = sum(min(256, ref["tokens"] - 256 * i) for i in selected["blocks"])
+                if y["blocks"] != expected or y["slots"] != tokens:
+                    raise ValueError(f"raw and compressed intervals differ for {r['id']}/{method}")
+                differences[method].append(f1 - selected["f1"])
+    for key, stats in report.items():
+        if fmean(r["generation"][key]["f1"] for r in rows) != stats["text_f1"]:
+            raise ValueError(f"raw text F1 summary differs for {key}")
+    return {k: paired([r["doc"] for r in rows], values) for k, values in differences.items()}
+
+
+def read_cost(directory):
+    with (directory / "details.jsonl").open() as stream:
+        rows = list(map(json.loads, stream))
+    result = json.loads((directory / "summary.json").read_text())
+    pilot = read_run(f"pilot-{directory.name}8")[2]
+    if [r["id"] for r in rows] != [r["id"] for r in pilot] or len(rows) != 24:
+        raise ValueError("timing and pilot questions differ")
+    matches = sum(r["order"] == p["rank"]["fine"][:4] for r, p in zip(rows, pilot, strict=True))
+    if matches != result["rank_matches"]:
+        raise ValueError("incorrect number of matching rankings")
+    for key, stats in result["stats"].items():
+        values = [r[key] for r in rows]
+        if (
+            median(values) != stats["median"]
+            or quantiles(values, n=10, method="inclusive")[-1] != stats["p90"]
+        ):
+            raise ValueError(f"timing summary differs for {key}")
+
+    # 首次预填的差额除以单次额外查询成本，给出相同成本下的简单外推。
+    crossover = []
+    for r in rows:
+        overhead = r["sparse_system_cached_ms"] - r["full_cached_ms"]
+        if overhead > 0:
+            crossover.append((r["full_prefill_ms"] - r["system_prefill_ms"]) / overhead)
+    return {
+        "cold_full_over_sparse": median(r["full_cold_ms"] / r["sparse_cold_ms"] for r in rows),
+        "with_write_full_over_sparse": median(
+            (r["write_ms"] + r["full_cold_ms"]) / (r["write_ms"] + r["sparse_cold_ms"])
+            for r in rows
+        ),
+        "cached_sparse_over_full": median(
+            r["sparse_system_cached_ms"] / r["full_cached_ms"] for r in rows
+        ),
+        "full_cache_faster": len(crossover),
+        "estimated_crossover": median(crossover) if crossover else None,
+        "slot_over_text": median(r["slot_bytes"] / r["text_bytes"] for r in rows),
+        "full_kv_over_slot": median(r["full_kv_bytes"] / r["slot_bytes"] for r in rows),
+    }
+
+
 def main():
     output = {}
     for split, names in (("locomo", LOCOMO + TRANSFER), ("heldout", LME)):
@@ -241,6 +313,14 @@ def main():
     )
     output[TRANSFER[0]]["versus_native_write"] = write_contrasts()
     write_json(ROOT / "report/diagnostics.json", output)
+    raw = ROOT / "text/locomo"
+    if (raw / "summary.json").is_file():
+        write_json(ROOT / "report/text_same_blocks.json", text_readout(raw))
+    methods = ("sdcc", "lclm")
+    if all((ROOT / "timing" / m / "summary.json").is_file() for m in methods):
+        write_json(
+            ROOT / "report/read_cost.json", {m: read_cost(ROOT / "timing" / m) for m in methods}
+        )
     for name, filename in zip(LOCOMO, ("aligned_readout.json", "aligned_lclm.json"), strict=True):
         directory = ROOT / "aligned" / name
         if (directory / "summary.json").is_file():
