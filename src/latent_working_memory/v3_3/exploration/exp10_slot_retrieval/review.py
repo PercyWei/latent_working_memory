@@ -214,6 +214,8 @@ def judge_budget():
         tests = {}
         for a, b in (
             ("fine16", "full"),
+            ("fine16", "bm25_16"),
+            ("pooled16", "fine16"),
             ("near16", "fine16"),
             ("fine16", "expanded16"),
             ("expanded16", "fine4"),

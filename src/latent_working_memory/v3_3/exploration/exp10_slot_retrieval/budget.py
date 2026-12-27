@@ -10,6 +10,7 @@ from time import perf_counter
 
 import torch
 from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.qa_extension.bm25 import BM25Text
 
 from ..backends import load_backend
 from .analyze import LME, LOCOMO, ROOT, paired, read_run
@@ -45,6 +46,8 @@ def choose(row, ranks):
         "white_null4": sorted(ranks["white_null"][:4]),
         "white_null16": sorted(ranks["white_null"][:16]),
         "fine16": sorted(fine[:16]),
+        "pooled16": sorted(ranks["pooled"][:16]),
+        "bm25_16": sorted(ranks["bm25"][:16]),
         "white16": sorted(ranks["white"][:16]),
         "random16": sorted(indices[:16]),
         "expanded16": sorted([*fixed, *background]),
@@ -54,6 +57,7 @@ def choose(row, ranks):
 @torch.inference_mode()
 def evaluate(backend, text, questions, base, plan, references):
     memory = encode_document(backend, text, 8, 256, plan["native"])
+    lexical = BM25Text([text[a:b] for a, b in memory.spans])
     queries = []
     for start in range(0, len(questions), 64):
         queries.extend(encode_queries(backend, [q.query for q in questions[start : start + 64]], 8))
@@ -62,15 +66,30 @@ def evaluate(backend, text, questions, base, plan, references):
         source = base[q.qid]
         if len(memory.blocks) != source["n_blocks"] or memory.tokens != source["tokens"]:
             raise ValueError(f"memory segmentation changed for {q.qid}")
+        ranks["bm25"] = list(dict.fromkeys([*lexical.rank(q.query), *range(source["n_blocks"])]))
+        if ranks["bm25"][:8] != source["rank"]["bm25"]:
+            raise ValueError(f"lexical index differs for {q.qid}")
         choices.append(choose(source, ranks))
         rows.append(
             {
                 "id": q.qid,
                 "doc": source["doc"],
-                "rank": {k: ranks[k][:16] for k in ("fine", "white", "fine_null", "white_null")},
+                "rank": {
+                    k: ranks[k][:16]
+                    for k in ("fine", "white", "fine_null", "white_null", "pooled", "bm25")
+                },
             }
         )
-    replay(backend, memory, questions, rows, choices, plan["split"] == "locomo", False)
+    replay(
+        backend,
+        memory,
+        questions,
+        rows,
+        choices,
+        plan["split"] == "locomo",
+        False,
+        sparse_batch_size=64,
+    )
     return rows
 
 
@@ -125,6 +144,8 @@ def summarize(rows, base, locomo):
         ("oracle16", "fine16"),
         ("fine16", "fine4"),
         ("fine16", "random16"),
+        ("fine16", "bm25_16"),
+        ("pooled16", "fine16"),
         ("white4", "fine4"),
         ("white16", "fine16"),
         ("fine_null4", "fine4"),
@@ -157,6 +178,7 @@ def main():
     parts.mkdir(parents=True, exist_ok=True)
     plan = {
         "source": args.source,
+        "sparse_batch_size": 64,
         "source_commit": source["commit"],
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "method": source["method"],

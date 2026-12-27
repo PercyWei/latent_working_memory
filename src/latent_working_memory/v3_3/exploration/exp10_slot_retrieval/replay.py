@@ -33,10 +33,10 @@ def selections(rankings, rows, conditions, primary, k):
         yield selected
 
 
-def _batch_read(backend, prefix, requests, budget, locomo):
+def _batch_read(backend, prefix, requests, budget, locomo, batch_size):
     decoder = backend.decoder
     cache = prefill(decoder, prefix)
-    for batch in batched(requests, 32):
+    for batch in batched(requests, batch_size):
 
         def complete(i, item):
             question, result, name, _, selected, slots = batch[i]
@@ -64,7 +64,7 @@ def _batch_read(backend, prefix, requests, budget, locomo):
         )
 
 
-def replay(backend, memory, questions, rows, chosen, locomo, include_full):
+def replay(backend, memory, questions, rows, chosen, locomo, include_full, sparse_batch_size):
     budget = 50 if locomo else 128
     slots = torch.cat(memory.blocks)
     history = SoftHistory(slots, {}, [], {})
@@ -82,6 +82,6 @@ def replay(backend, memory, questions, rows, chosen, locomo, include_full):
             inputs = torch.cat([*pieces, suffix])
             sparse.append((q, result, name, inputs, indices, len(inputs) - len(suffix)))
     if full:
-        _batch_read(backend, prefix, full, budget, locomo)
+        _batch_read(backend, prefix, full, budget, locomo, 32)
     if sparse:
-        _batch_read(backend, sink, sparse, budget, locomo)
+        _batch_read(backend, sink, sparse, budget, locomo, sparse_batch_size)

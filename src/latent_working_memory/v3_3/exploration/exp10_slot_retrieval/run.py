@@ -106,7 +106,14 @@ def evaluate(backend, dense, key, text, questions, args):
     if args.decode:
         chosen = selections(orders, rows, args.decode, args.primary, args.k)
         replay(
-            backend, memory, questions, rows, chosen, args.split == "locomo", "full" in args.decode
+            backend,
+            memory,
+            questions,
+            rows,
+            chosen,
+            args.split == "locomo",
+            "full" in args.decode,
+            sparse_batch_size=32,
         )
     return rows
 
