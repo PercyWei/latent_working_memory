@@ -84,4 +84,6 @@ def replay(backend, memory, questions, rows, chosen, locomo, include_full, spars
     if full:
         _batch_read(backend, prefix, full, budget, locomo, 32)
     if sparse:
+        # 混合预算按块数稳定分组，减少左侧填充。固定预算保留原顺序。
+        sparse.sort(key=lambda request: len(request[4]))
         _batch_read(backend, sink, sparse, budget, locomo, sparse_batch_size)

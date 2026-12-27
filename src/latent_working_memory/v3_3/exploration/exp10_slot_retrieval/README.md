@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 01:26:49 Asia/Shanghai
+最后修订时间：20261228 01:52:45 Asia/Shanghai
 
 ## 研究对象
 
@@ -73,6 +73,7 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.musique" lclm
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
 "$lclm" -u -m "$mod.position" locomo-lclm8-native
+"$lclm" -u -m "$mod.text_control"
 "$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
 "$lclm" -u -m "$mod.budget" locomo-lclm8-native
 "$lclm" -u -m "$mod.budget" lme-lclm8-native
@@ -84,6 +85,8 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$sdcc" -u -m "$mod.timing" sdcc
 "$lclm" -u -m "$mod.timing" lclm
 ```
+
+LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locomo-lclm8-native` 的选块。原文输入同样按原始 token 顺序拼接，不插入分隔符。`bm25_1x128` 与 `bm25_4x32` 对齐 4 块软槽的读入长度，`bm25_4x128` 对齐 16 块。三个 `4x256` 条件直接重放同一排序选中的原文，比较读取方式时同时存在模型差异。记录中的 `blocks` 是每 32 个原文 token 为单位的编号，`slots` 表示实际文本 token 数。
 
 ### 本地查看
 
