@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 06:14:52 Asia/Shanghai
+最后修订时间：20261228 06:17:51 Asia/Shanghai
 
 ## 研究对象
 
@@ -117,17 +117,17 @@ mod=latent_working_memory.v3_3.exploration.exp10_slot_retrieval
 uv run -m "$mod.analyze"
 uv run -m "$mod.diagnostics"
 uv run -m "$mod.figure"
-uv run -m "$mod.write_figure"
 uv run -m "$mod.read_unit" compare
 uv run -m "$mod.musique" compare
 uv run -m "$mod.qasper" compare
+uv run -m "$mod.write_figure"
 uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
 uv run -m "$mod.budget_analysis"
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
 
-仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。随后用 `write_figure` 生成交互效应图。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
+仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。两套写端和 `qasper compare` 均完成后，`write_figure` 会同时生成 SDCC 的窗口曲线与两任务的配对效应图 `report/replication.png`。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
 
 看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。逐题区可展开已完成的预算、对齐写入、等长重排及原文回答。预算表中的长历史语义复核来自本地 `budget_analysis`，空回答记为错误。
 

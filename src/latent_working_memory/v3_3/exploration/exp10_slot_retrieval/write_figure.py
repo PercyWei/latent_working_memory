@@ -3,7 +3,7 @@
 import json
 
 import matplotlib.pyplot as plt
-from matplotlib.ticker import PercentFormatter
+from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 from . import ROOT
 from .analyze import LOCOMO
@@ -36,6 +36,121 @@ def plot(ax, series, label, color, marker):
         markeredgecolor="white",
         clip_on=False,
     )
+
+
+def replication(qa):
+    """从各自预定的检验族中取出共用的三个量。"""
+    rows = []
+    for method, name in zip(("sdcc", "lclm"), LOCOMO, strict=True):
+        result = json.loads((ROOT / "aligned" / name / "summary.json").read_text())
+        lookup = {t["contrast"]: t for t in result["tests"]}
+        keys = (
+            ("recall_w1-G", "LL-GG", "interaction")
+            if method == "sdcc"
+            else ("recall_L-G", "LL-GG", "interaction_L-G")
+        )
+        rows.append([lookup[k] for k in keys])
+    for method in ("sdcc", "lclm"):
+        lookup = {t["contrast"]: t for t in qa["tests"] if t["method"] == method}
+        rows.append([lookup[k] for k in ("recall_L-G", "LL-GG", "interaction")])
+
+    fig, axes = plt.subplots(1, 3, figsize=(12.8, 5.2))
+    fig.subplots_adjust(left=0.20, right=0.913, wspace=0.58, top=0.705, bottom=0.26)
+    titles = ("证据中心 R@4", "回答 F1", "选块与读出的交互")
+    captions = ("L 选块 − G 选块", "LL − GG", "(LL − GL) − (LG − GG)")
+    levels = (3.45, 2.55, 1.15, 0.25)
+    for ax, tests, title, caption in zip(
+        axes, zip(*rows, strict=True), titles, captions, strict=True
+    ):
+        ax.text(0, 1.2, title, transform=ax.transAxes, fontsize=13, color=INK, fontweight="bold")
+        ax.text(0, 1.064, caption, transform=ax.transAxes, fontsize=10.5, color=MUTED)
+        ax.set_yticks([])
+        ax.set_ylim(-0.28, 3.98)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(axis="x", length=0, pad=8, colors=MUTED, labelsize=10)
+        ax.xaxis.set_major_locator(MaxNLocator(4))
+        ax.grid(axis="x", color="#DFE7EE", linewidth=0.8)
+        ax.axvline(0, color="#8492A4", linewidth=1.3)
+        ax.axhline(1.85, color="#D3DFE9", linewidth=0.8, linestyle=(0, (3, 4)))
+        for i, (t, y) in enumerate(zip(tests, levels, strict=True)):
+            color, symbol = (TEAL, "o") if i % 2 == 0 else (NAVY, "s")
+            point = 100 * t["delta"]
+            lo, hi = (100 * v for v in t["ci95"])
+            ax.plot([lo, hi], [y, y], color=color, linewidth=2.5, solid_capstyle="round")
+            ax.scatter(
+                point,
+                y,
+                marker=symbol,
+                s=66,
+                facecolor=color if t["holm"] < 0.05 else "white",
+                edgecolor=color,
+                linewidth=1.6,
+                zorder=3,
+            )
+            ax.text(
+                1.295,
+                y,
+                f"{point:+.2f}",
+                ha="right",
+                va="center",
+                transform=ax.get_yaxis_transform(),
+                fontsize=11.4,
+                fontweight="bold",
+                color=color,
+            )
+        ax.margins(x=0.11)
+    left = axes[0].get_yaxis_transform()
+    for i, y in enumerate(levels):
+        axes[0].text(
+            -0.14,
+            y,
+            "SDCC" if i % 2 == 0 else "LCLM",
+            transform=left,
+            va="center",
+            ha="right",
+            fontsize=11.7,
+            fontweight="bold",
+            color=TEAL if i % 2 == 0 else NAVY,
+        )
+    for y, label, size in ((3, "LoCoMo", "10 段对话"), (0.7, "QASPER", "416 篇论文")):
+        axes[0].text(
+            -0.84,
+            y + 0.12,
+            label,
+            transform=left,
+            va="center",
+            fontsize=12.2,
+            fontweight="bold",
+            color=INK,
+        )
+        axes[0].text(-0.84, y - 0.30, size, transform=left, va="center", fontsize=10.5, color=MUTED)
+    fig.text(
+        0.035, 0.935, "局部写入相对整篇写入的变化", fontsize=16.5, color=INK, fontweight="bold"
+    )
+    fig.text(
+        0.963,
+        0.935,
+        "8× 压缩   /   4 块读出   /   差值单位为百分点",
+        ha="right",
+        fontsize=10.5,
+        color=MUTED,
+    )
+    fig.text(
+        0.035,
+        0.102,
+        "G 表示整篇写入，L 表示每块单独写入。第一个字母指选块，第二个指实际读入的槽。交互为正，表示读 L 时，切换到 L 选块带来的收益更大。",
+        fontsize=10.3,
+        color=MUTED,
+    )
+    fig.text(
+        0.035,
+        0.047,
+        "横线为按对话或论文配对的 95% bootstrap 区间。实心表示在对应检验组内经 Holm 校正后 p < 0.05，空心表示未通过。各列横轴刻度独立。",
+        fontsize=10.3,
+        color=MUTED,
+    )
+    fig.savefig(ROOT / "report/replication.png", dpi=185, facecolor="white")
+    plt.close(fig)
 
 
 def main():
@@ -113,6 +228,9 @@ def main():
         )
         fig.savefig(ROOT / "report/write_window.png", dpi=185, facecolor="white")
         plt.close(fig)
+        qa = ROOT / "report/qasper_paired.json"
+        if qa.exists() and (ROOT / "aligned" / LOCOMO[1] / "summary.json").exists():
+            replication(json.loads(qa.read_text()))
 
 
 if __name__ == "__main__":
