@@ -36,10 +36,15 @@ def slot_ranks(blocks, queries):
     y = F.normalize(fine) - center
     wx, wy = _whiten(x, y)
     centered = F.normalize(x)
+    centered_means = torch.segment_reduce(x, "mean", lengths=sizes)
     for (pooled, query), cy, wq in zip(queries, y.split(lengths), wy.split(lengths), strict=True):
         pooled = pooled.float()
         q = F.normalize(query.float())
-        scores = {"mean": F.cosine_similarity(avg, pooled.mean(0), dim=1)}
+        scores = {
+            "mean": F.cosine_similarity(avg, pooled.mean(0), dim=1),
+            "fine_mean": F.cosine_similarity(avg, query.float().mean(0), dim=1),
+            "center_mean": F.cosine_similarity(centered_means, cy.mean(0), dim=1),
+        }
         sims = {
             "pooled": raw @ F.normalize(pooled).T,
             "fine": raw @ q.T,

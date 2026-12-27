@@ -18,6 +18,7 @@ from . import ROOT
 from .data import documents, evidence_blocks
 from .memory import encode_document, encode_queries
 from .retrieval import baselines, slot_ranks
+from .replay import replay
 
 SDCC = (
     "sdcc/semi-dynamic/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-"
@@ -37,12 +38,30 @@ def summarize(rows):
                 m[f"all{k}"] = fmean(x == 1.0 for x in recalls)
                 m[f"hit{k}"] = fmean(x > 0 for x in recalls)
         metrics[name] = m
-    return {"n": len(rows), "labeled": len(eligible), "retrieval": metrics}
+    answers = {}
+    for name in rows[0].get("generation", {}):
+        items = [r["generation"][name] for r in rows]
+        answers[name] = {
+            key: fmean(g[key] for g in items)
+            for key in (
+                "slots",
+                "template_refusal",
+                "token_f1",
+                "f1",
+                "generated_tokens",
+                "budget_repetition",
+                "first_eos",
+            )
+            if key in items[0]
+        }
+    return {"n": len(rows), "labeled": len(eligible), "retrieval": metrics, "generation": answers}
 
 
 @torch.inference_mode()
-def evaluate(backend, dense, text, questions, args):
+def evaluate(backend, dense, key, text, questions, args):
     memory = encode_document(backend, text, args.factor, args.width, args.native)
+    if not torch.isfinite(torch.cat(memory.blocks)).all():
+        raise ValueError("nonfinite projected memory")
     texts = [text[a:b] for a, b in memory.spans]
     queries = []
     for start in range(0, len(questions), 64):
@@ -51,12 +70,14 @@ def evaluate(backend, dense, text, questions, args):
         )
     rankings = slot_ranks(memory.blocks, queries)
     reference = baselines(texts, questions, dense)
-    rows = []
+    rows, orders = [], []
     for q, ranks, controls in zip(questions, rankings, reference, strict=True):
+        orders.append(ranks | controls)
         hits, centers = evidence_blocks(memory.spans, q.evidence)
         rows.append(
             {
                 "id": q.qid,
+                "doc": key,
                 "category": q.category,
                 "query": q.query,
                 "centers": centers,
@@ -67,6 +88,8 @@ def evaluate(backend, dense, text, questions, args):
                 "rank": {name: order[:8] for name, order in (ranks | controls).items()},
             }
         )
+    if args.decode:
+        replay(backend, memory, questions, orders, rows, args)
     return rows
 
 
@@ -79,7 +102,14 @@ def main():
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--width", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--decode", nargs="+", default=[])
+    parser.add_argument("--primary", default="fine_tail")
+    parser.add_argument("--k", type=int, choices=(1, 2, 4, 8), default=4)
     args = parser.parse_args()
+    if len(set(args.decode)) != len(args.decode):
+        parser.error("duplicate decode conditions")
+    if args.split == "guards" and set(args.decode) & {"oracle", "omit"}:
+        parser.error("no evidence supervision for guards")
     if args.limit is not None and args.limit <= 0:
         parser.error("limit must be positive")
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
@@ -103,6 +133,7 @@ def main():
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
         "device": torch.cuda.get_device_name(),
+        "generation_budget": 50 if args.split == "locomo" else 128,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -126,7 +157,7 @@ def main():
             path = parts / f"{key}.json"
             if not path.exists():
                 t0 = perf_counter()
-                batch = evaluate(backend, dense, text, questions, args)
+                batch = evaluate(backend, dense, key, text, questions, args)
                 write_json(path, {"rows": batch, "seconds": perf_counter() - t0})
             record = json.loads(path.read_text())
             rows.extend(record["rows"])
@@ -137,10 +168,14 @@ def main():
             )
         if [r["id"] for r in rows] != ids or len(set(ids)) != len(ids):
             raise ValueError("published questions do not match plan")
+        if any(set(row.get("generation", {})) != set(args.decode) for row in rows):
+            raise ValueError("missing predictions")
         summary = summarize(rows)
         write_jsonl(directory / "details.jsonl", rows)
         write_json(directory / "summary.json", summary)
         print(f"complete: {len(rows)} questions, {summary['labeled']} labeled")
+        for name, metrics in summary["generation"].items():
+            print(name, {key: round(x, 4) for key, x in metrics.items()})
         for k, m in summary["retrieval"].items():
             if m:
                 print(k, *(round(m[f"recall{n}"], 3) for n in (1, 2, 4, 8)))
