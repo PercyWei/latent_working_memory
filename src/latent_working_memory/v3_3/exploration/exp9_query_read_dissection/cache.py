@@ -1,14 +1,16 @@
-"""按题缓存 SDCC 多倍率历史，用对侧折的物理槽拟合分层 K/V 统计量。"""
+"""按题缓存 SDCC 或 COCOM 历史，用对侧折的物理槽拟合分层 K/V 统计量。"""
 
 from collections import defaultdict
 from dataclasses import replace
+from pathlib import Path
 from time import perf_counter
 
 import torch
+from transformers import DynamicCache
 from transformers.models.mistral.modeling_mistral import rotate_half
 
 from .. import REGIONS
-from ..exp1p_behavior_eval.benchmarks import get_benchmark
+from ..exp1p_behavior_eval.benchmarks import BehaviorItem, PreparedItem, get_benchmark
 from ..exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
     prepare_session_aligned_text_control,
@@ -63,11 +65,27 @@ def log_progress(stage, index, total, qid, device, started):
           f"| peak_mem={peak:.2f}GiB", flush=True)
 
 
+def cache_tag(ratio_or_tag: float | str) -> str:
+    return ratio_or_tag if isinstance(ratio_or_tag, str) else f"ratio{ratio_or_tag:g}"
+
+
+def _save_history(path: Path, history: SoftHistory, sample: PreparedItem, item: BehaviorItem) -> None:
+    save_state(path, {
+        "slots": history.slots.to("cpu", torch.bfloat16),
+        "evidence_spans": history.evidence_spans,
+        "distractor_ids": history.distractor_ids,
+        "metadata": history.metadata,
+        "order": list(sample.order), "core": sorted(sample.core), "texts": sample.texts,
+        "question_prompt": sample.question_prompt, "reference": item.reference,
+        "question_type": item.data["question_type"], "cohort": item.cohort,
+    })
+
+
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
 def cache_sdcc_histories(args, backend, items, ratios, cache_dir):
     started = perf_counter()
-    directories = {r: cache_dir / f"ratio{r:g}" for r in ratios}
+    directories = {r: cache_dir / cache_tag(r) for r in ratios}
     for directory in directories.values():
         directory.mkdir(parents=True, exist_ok=True)
     load = None
@@ -81,23 +99,36 @@ def cache_sdcc_histories(args, backend, items, ratios, cache_dir):
         sample = load(item, "all")
         histories = backend.encode_ratios(sample.texts, sample.order, sample.core, missing)
         for ratio, history in zip(missing, histories, strict=True):
-            save_state(directories[ratio] / f"{qid}.pt", {
-                "slots": history.slots.to("cpu", torch.bfloat16),
-                "evidence_spans": history.evidence_spans,
-                "distractor_ids": history.distractor_ids,
-                "metadata": history.metadata,
-                "order": list(sample.order), "core": sorted(sample.core), "texts": sample.texts,
-                "question_prompt": sample.question_prompt, "reference": item.reference,
-                "question_type": item.data["question_type"], "cohort": item.cohort,
-            })
+            _save_history(directories[ratio] / f"{qid}.pt", history, sample, item)
         ratios_label = ",".join(f"{r:g}" for r in missing)
         log_progress(f"cache ratio={ratios_label}", index, len(items), qid,
                      history.slots.device, started)
         del history, histories
 
 
-def load_cached_history(cache_dir, ratio, qid, device="cpu"):
-    path = cache_dir / f"ratio{ratio:g}" / f"{qid}.pt"
+@torch.inference_mode()
+@torch.autocast("cuda", enabled=False)
+def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, cache_dir: Path) -> None:
+    started = perf_counter()
+    directory = cache_dir / tag
+    directory.mkdir(parents=True, exist_ok=True)
+    load = None
+    for index, item in enumerate(items, 1):
+        qid = item.question_id
+        path = directory / f"{qid}.pt"
+        if path.exists():
+            continue
+        if load is None:
+            load = get_benchmark("longmemeval").build_loader({"args": vars(args), "items": items})
+        sample = load(item, "all")
+        history = backend.encode(sample.texts, sample.order, sample.core, {}, None)
+        _save_history(path, history, sample, item)
+        log_progress(f"cache {tag}", index, len(items), qid, history.slots.device, started)
+        del history
+
+
+def load_cached_history(cache_dir, ratio: float | str, qid, device="cpu"):
+    path = cache_dir / cache_tag(ratio) / f"{qid}.pt"
     payload = torch.load(path, map_location="cpu", weights_only=True)
     slots = payload["slots"]
     if slots.ndim != 2 or slots.dtype != torch.bfloat16:
@@ -117,8 +148,51 @@ def prepare_prefixes(backend, history, payload, max_new_tokens, need_text):
         text, _, _ = prepare_session_aligned_text_control(
             history, payload["texts"], order, core, backend.tokenizer, backend.special_ids,
             embed, full[:regions["sink_or_system"][0][1]], suffix, spans,
+            vocab_size=backend.vocab_size,
         )
     return full, text, suffix, regions
+
+
+def extract_d0_prefix(
+    full: torch.Tensor, suffix: torch.Tensor, regions: dict[str, list[tuple[int, int]]],
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, list[tuple[int, int]]]]:
+    """按原位置保留系统与证据，各段区间改用紧凑前缀的坐标。"""
+    if not regions["evidence_soft"]:
+        raise ValueError("D0 requires nonempty evidence_soft")
+    spans = sorted(
+        (start, end, name) for name in ("sink_or_system", "evidence_soft")
+        for start, end in regions[name]
+    )
+    indices: list[int] = []
+    d0_regions: dict[str, list[tuple[int, int]]] = {name: [] for name in REGIONS}
+    for start, end, name in spans:
+        offset = len(indices)
+        indices.extend(range(start, end))
+        d0_regions[name].append((offset, len(indices)))
+    positions = torch.tensor(indices, device=full.device, dtype=torch.long)
+    d0_regions["question_suffix"] = [(len(indices), len(indices) + len(suffix))]
+    return full.index_select(0, positions), positions, d0_regions
+
+
+@torch.inference_mode()
+@torch.autocast("cuda", enabled=False)
+def prefill_with_positions(decoder, prefix: torch.Tensor, position_ids: torch.Tensor) -> DynamicCache:
+    """D0-pos 用原始 RoPE 位置和紧凑缓存，避免 FA2 将位置跳跃视为分包。"""
+    lm = _lm(decoder)
+    original = lm.config._attn_implementation
+    switch = original not in ("sdpa", "eager")
+    try:
+        if switch:
+            lm.set_attn_implementation("sdpa")
+        return lm.model(
+            inputs_embeds=prefix[None], position_ids=position_ids[None],
+            attention_mask=torch.ones((1, len(prefix)), device=prefix.device, dtype=torch.long),
+            cache_position=torch.arange(len(prefix), device=prefix.device),
+            past_key_values=DynamicCache(), use_cache=True, return_dict=True,
+        ).past_key_values
+    finally:
+        if switch:
+            lm.set_attn_implementation(original)
 
 
 class _FoldMoments:
@@ -158,21 +232,24 @@ class _FoldMoments:
                 cov = self.gram / n - mu.unsqueeze(-1) * mu.unsqueeze(-2)
                 _, vectors = torch.linalg.eigh(cov.cpu())
                 result["k_pre_top4_soft"] = vectors[..., -4:].flip(-1).float()
+                result["k_pre_top8_soft"] = vectors[..., -8:].flip(-1).float()
         return result
 
 
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
-def fit_oos_basis(decoder, backend, cache_dir, ratio, question_ids, folds, subset_tag, chunk_size=8192):
+def fit_oos_basis(decoder, backend, cache_dir, ratio: float | str, question_ids, folds, subset_tag,
+                  chunk_size=8192):
     if set(question_ids) != folds.keys() or set(folds.values()) != {0, 1}:
         raise ValueError("expected two nonempty folds covering exactly the selected questions")
     started = perf_counter()
+    tag = cache_tag(ratio)
     lm = _lm(decoder)
     device = lm.get_input_embeddings().weight.device
     stats = [_FoldMoments(lm, device) for _ in range(2)]
     with backend.read_mode():
         for index, qid in enumerate(question_ids, 1):
-            history, payload = load_cached_history(cache_dir, ratio, qid, device)
+            history, payload = load_cached_history(cache_dir, tag, qid, device)
             full, text, suffix, regions = prepare_prefixes(backend, history, payload, 0, True)
             labels = _region_map(regions, len(full), len(suffix))[:len(full)]
             di = labels == REGIONS.index("distractor_soft")
@@ -184,11 +261,11 @@ def fit_oos_basis(decoder, backend, cache_dir, ratio, question_ids, folds, subse
                                          chunk_size)
                 del cache
             del history, full, text, prefix
-            log_progress(f"basis ratio={ratio:g}", index, len(question_ids), qid, device, started)
+            log_progress(f"basis {tag}", index, len(question_ids), qid, device, started)
 
     state = {
         "question_ids": list(question_ids), "folds": folds,
         "basis": {fold: stats[1 - fold].basis() for fold in (0, 1)},
     }
-    save_state(cache_dir / f"ratio{ratio:g}" / f"oos_basis_{subset_tag}.pt", state)
+    save_state(cache_dir / tag / f"oos_basis_{subset_tag}.pt", state)
     return state

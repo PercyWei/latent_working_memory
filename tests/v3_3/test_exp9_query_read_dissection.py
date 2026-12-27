@@ -15,20 +15,24 @@ from transformers import (
 )
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
-from latent_working_memory.v3_3.exploration.backends import SDCCBackend
+from latent_working_memory.prompts import qa_input_format
+from latent_working_memory.v3_3.exploration.backends import COCOMBackend, SDCCBackend
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import BehaviorItem
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import greedy_decode
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.cache import (
-    assign_stratified_folds, cache_sdcc_histories, fit_oos_basis, load_cached_history,
-    select_stratified_ids,
+    assign_stratified_folds, cache_fixed_histories, cache_sdcc_histories, extract_d0_prefix,
+    fit_oos_basis, load_cached_history, prefill_with_positions, prepare_prefixes, select_stratified_ids,
 )
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.read_engine import (
     ReadSpec, _Reader, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
     score_teacher_forced,
 )
 from latent_working_memory.v3_3.exploration.probe import eos_margin, prefill
+from reproductions.cocom.evaluation.locomo_adapter import COCOMLoCoMo
+from reproductions.cocom.modeling import COCOMModel
 from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
 from reproductions.sdcc.evaluation.model import SDCCForEvaluation
+from test_lclm_exploration import tiny_tokenizer
 from test_subset import row, write_rows
 
 
@@ -237,6 +241,114 @@ def test_v_mode_zero_and_random_controls():
         )
 
 
+@pytest.mark.parametrize("name,region", [
+    ("QV-di", "distractor_soft"), ("QV-ev", "evidence_soft"), ("QK-s-top8", None),
+])
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_scoped_v_and_top8_match_physical_cache_edits(name, region):
+    torch.manual_seed(453)
+    lm, prefix, suffix = _sample()
+    cache = prefill(lm, prefix, chunk_size=3)
+    original = deepcopy(cache)
+    native = deepcopy(cache)
+    basis = {key: torch.randn(2, 2, 8) for key in ("v_mean_soft", "v_mean_text", "k_pre_mean_soft")}
+    basis["k_pre_top8_soft"] = torch.linalg.qr(torch.randn(2, 2, 8, 8)).Q
+    for i, layer in enumerate(native.layers):
+        if region:
+            shift = basis["v_mean_soft"][i] - basis["v_mean_text"][i]
+            for start, end in REGIONS[region]:
+                layer.values[0, :, start:end] -= shift[:, None]
+        else:
+            # head_dim=8，去掉全部八个正交方向后软位置的 K 应为零。
+            layer.keys[:, :, 2:] = 0
+    expected = _native_read(lm, native, suffix, len(prefix), 0)
+    reader = _Reader(lm, cache, suffix, REGIONS, build_presets(2)[name], basis, None, 3)
+    actual = reader.advance(suffix, DynamicCache(), 0, None)
+    assert (actual - expected).abs().max() < 1e-4
+    for layer, old in zip(cache.layers, original.layers, strict=True):
+        assert torch.equal(layer.keys, old.keys) and torch.equal(layer.values, old.values)
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_d0_slice_and_pos_match_native_positions_and_greedy():
+    torch.manual_seed(831)
+    lm, full, suffix = _sample()
+    prefix, positions, regions = extract_d0_prefix(full, suffix, REGIONS)
+    assert positions.tolist() == [0, 1, 2, 7, 8, 9]
+    assert torch.equal(prefix, full[positions])
+    assert regions == {
+        "sink_or_system": [(0, 2)], "evidence_soft": [(2, 3), (3, 6)],
+        "distractor_soft": [], "question_suffix": [(6, 10)],
+    }
+    with pytest.raises(ValueError):
+        extract_d0_prefix(full, suffix, {**REGIONS, "evidence_soft": []})
+    first_logits = {}
+    for name in ("D0-slice", "D0-pos"):
+        spec = build_presets(2)[name]
+        if name == "D0-pos":
+            cache = prefill_with_positions(lm, prefix, positions)
+            prefix_ids, offset = positions, len(full)
+            options = dict(prefix_positions=positions, prefix_pos_offset=offset)
+        else:
+            cache = prefill(lm, prefix, chunk_size=3)
+            prefix_ids, offset = torch.arange(len(prefix)), len(prefix)
+            options = {}
+        inputs = torch.cat((prefix, suffix))
+        expected, tokens = [], []
+        for step in range(4):
+            pos = torch.cat((prefix_ids, torch.arange(offset, offset + len(suffix) + step)))
+            out = lm.model(inputs_embeds=inputs[None], position_ids=pos[None], use_cache=False,
+                           attention_mask=torch.ones_like(pos[None]))
+            logits = lm.lm_head(out.last_hidden_state[0, -1])
+            expected.append(logits)
+            tokens.append(logits.argmax().item())
+            inputs = torch.cat((inputs, lm.get_input_embeddings()(logits.argmax().view(1))))
+        eos = next(i for i in range(64) if i not in tokens)
+        actual = []
+        with lm.lm_head.register_forward_hook(lambda _, args, out: actual.append(out[-1])):
+            result = greedy_decode_with_spec(
+                lm, cache, suffix, eos, 4, regions, spec, chunk_size=3, **options,
+            )
+        assert result.token_ids == tokens
+        assert (torch.stack(actual) - torch.stack(expected)).abs().max() < 1e-4
+        first_logits[name] = actual[0]
+        score = score_teacher_forced(
+            lm, cache, suffix, tokens, [], eos, regions, spec, chunk_size=3, **options,
+        )
+        nll = F.cross_entropy(torch.stack(expected), torch.tensor(tokens))
+        assert abs(score["gold_nll_mean"] - nll) < 1e-4
+    assert (first_logits["D0-pos"] - first_logits["D0-slice"]).abs().max() > 1e-4
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_refban_only_affects_step_zero():
+    torch.manual_seed(831)
+    lm, prefix, suffix = _sample()
+    cache = prefill(lm, prefix, chunk_size=3)
+    original = deepcopy(cache)
+    native = deepcopy(cache)
+    logits = _native_read(lm, native, suffix, len(prefix), 0)[-1]
+    best, alternate = logits.topk(2).indices.tolist()
+    inputs = lm.get_input_embeddings()(torch.tensor([alternate]))
+    second = _native_read(lm, native, inputs, len(prefix) + len(suffix), 0)[-1].argmax().item()
+    # 连同下一步本应生成的 token 一起禁用，验证后续步骤恢复原词表。
+    banned = (best, second)
+    logits[list(banned)] = -torch.inf
+    first, eos = logits.topk(2).indices.tolist()
+    assert first == alternate
+    result = greedy_decode_with_spec(
+        lm, cache, suffix, eos, 2, REGIONS, build_presets(2)["RefBan"],
+        ban_first_token_ids=banned, chunk_size=3,
+    )
+    assert result.token_ids == [first, second]
+    assert abs(result.delta_eos - eos_margin(logits, eos)) < 1e-5
+    for layer, old in zip(cache.layers, original.layers, strict=True):
+        assert torch.equal(layer.keys, old.keys) and torch.equal(layer.values, old.values)
+
+
 def test_stratified_selection_and_alternating_folds():
     ids = [f"{kind}{i}" for i in range(9) for kind, count in zip("abc", (9, 6, 4)) if i < count]
     alignment = {"questions": {qid: {"question_type": qid[0]} for qid in ids}}
@@ -343,3 +455,48 @@ def test_shared_sdcc_encoder_and_oos_basis_against_opposite_fold_svd(tmp_path):
                 torch.testing.assert_close(
                     fitted @ fitted.mT, (u @ u.mT).float(), atol=1e-4, rtol=0,
                 )
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_fixed_cocom_histories_and_oos_basis(tmp_path):
+    torch.manual_seed(106)
+    base = tmp_path / "tiny-qwen3"
+    tokenizer = tiny_tokenizer()
+    tokenizer.save_pretrained(base)
+    lm, _, _ = _sample()
+    lm.resize_token_embeddings(len(tokenizer), mean_resizing=False)
+    lm.save_pretrained(base)
+    model = COCOMModel(base, torch.device("cpu"), compr_rate=4, lora_r=2).eval()
+    backend = COCOMBackend(COCOMLoCoMo(model, qa_input_format(tokenizer), enc_window=16))
+    ids, kind = ["a", "b"], "single-session-user"
+    items = [BehaviorItem(qid, "answerable", "detail",
+                          {"question_type": kind, "core": [0], "distractors": [1]}) for qid in ids]
+    core = ("core", "2023/04/02", "detail")
+    write_rows(tmp_path / "longmemeval_oracle.json", [row(q, kind, [core], ["core"]) for q in ids])
+    write_rows(tmp_path / "longmemeval_s_cleaned.json", [
+        row(q, kind, [core, ("noise", "2023/04/03", q * 64)], ["core"]) for q in ids
+    ])
+    args = SimpleNamespace(benchmark_data=tmp_path, source="s", position="chronological")
+    cache_fixed_histories(args, backend, items, "cr4", tmp_path)
+    history, payload = load_cached_history(tmp_path, "cr4", "a")
+    assert history.slots.dtype == torch.bfloat16 and history.metadata["compression_ratio"] == 4
+    assert payload["order"] == [0, 1] and payload["core"] == [0]
+    folds = {"a": 0, "b": 1}
+    fit_oos_basis(backend.decoder, backend, tmp_path, "cr4", ids, folds, "tiny", chunk_size=64)
+    state = torch.load(tmp_path / "cr4/oos_basis_tiny.pt", weights_only=True)
+    assert state["question_ids"] == ids and state["folds"] == folds
+    for fold in (0, 1):
+        basis = state["basis"][fold]
+        top8 = basis["k_pre_top8_soft"]
+        assert top8.shape == (2, 2, 8, 8)
+        torch.testing.assert_close(top8[..., :4], basis["k_pre_top4_soft"])
+
+    # 词表外的普通 token 不在 special_ids 中，对齐文本只能保留基座词表内的 a。
+    backend.tokenizer.add_tokens(["ψ"])
+    payload["texts"][1] = "ψa"
+    _, text, _, regions = prepare_prefixes(backend, history, payload, 0, True)
+    start, end = regions["distractor_soft"][0]
+    token = backend.tokenizer.convert_tokens_to_ids("a")
+    expected = backend.decoder.get_input_embeddings().weight[token]
+    torch.testing.assert_close(text[start:end], expected.expand(end - start, -1))

@@ -1,4 +1,4 @@
-"""LongMemEval 上缓存 SDCC、拟合跨折基、快筛读取干预并贪心解码。"""
+"""LongMemEval 上缓存 SDCC 或 COCOM 历史、拟合跨折基、快筛读取干预并贪心解码。"""
 
 import argparse
 import json
@@ -22,10 +22,14 @@ from ..runtime import backend_info
 from . import EXPERIMENT_ARTIFACT_ROOT
 from .cache import (
     assign_stratified_folds,
+    cache_fixed_histories,
     cache_sdcc_histories,
+    cache_tag,
+    extract_d0_prefix,
     fit_oos_basis,
     load_cached_history,
     log_progress,
+    prefill_with_positions,
     prepare_prefixes,
     select_stratified_ids,
 )
@@ -74,13 +78,23 @@ def _baseline_diff(a, b):
     return max(diffs)
 
 
-def _read_question(args, backend, ratio, item, specs, basis, check_b=False):
+def _ban_first_token_ids(tokenizer, texts: tuple[str, ...]) -> tuple[int, ...]:
+    ids = set()
+    for text in texts:
+        for variant in (text, " " + text):
+            tokens = tokenizer.encode(variant, add_special_tokens=False)
+            if tokens:
+                ids.add(tokens[0])
+    return tuple(sorted(ids))
+
+
+def _read_question(args, backend, tag, item, specs, basis, check_b=False):
     """同题同类前缀只预填一次，切换到明文对照前释放 full 的长 KV。"""
     decoder = backend.decoder
     lm = _lm(decoder)
     qid = item.question_id
     device = lm.get_input_embeddings().weight.device
-    history, payload = load_cached_history(args.cache_dir, ratio, qid, device)
+    history, payload = load_cached_history(args.cache_dir, tag, qid, device)
     budget = args.max_new_tokens
     if args.stage == "screen":
         encode = backend.tokenizer.encode
@@ -89,23 +103,44 @@ def _read_question(args, backend, ratio, item, specs, basis, check_b=False):
         budget = max(len(gold), len(refusal))
     need_text = any(s.prefix_kind == "text" for s in specs.values())
     full, text, suffix, regions = prepare_prefixes(backend, history, payload, budget, need_text)
+    modified = {}
+    for name, spec in specs.items():
+        if spec.prompt_suffix:
+            mod_prefix, mod_suffix, _ = backend.prepare(
+                history, payload["question_prompt"] + spec.prompt_suffix, budget,
+            )
+            if len(mod_prefix) != len(full):
+                raise ValueError(f"{qid}: {name} changed the prefix length")
+            modified[name] = mod_suffix, {
+                **regions, "question_suffix": [(len(full), len(full) + len(mod_suffix))],
+            }
+            del mod_prefix
     del history
-    rotary = None
-    if any(s.k_debias_layers for s in specs.values()):
-        rotary = prepare_rotary_prefix(lm, len(full), device, full.dtype)
-    options = dict(fold_basis=basis, rotary_prefix=rotary, vocab_size=backend.vocab_size,
-                   chunk_size=args.chunk_size)
+    prefixes = {"full": (full, regions, None), "text": (text, regions, None)}
+    if any(s.prefix_kind in ("d0", "d0_pos") for s in specs.values()):
+        d0, d0_positions, d0_regions = extract_d0_prefix(full, suffix, regions)
+        prefixes["d0"] = (d0, d0_regions, None)
+        prefixes["d0_pos"] = (d0, d0_regions, d0_positions)
+    check_b = check_b and args.stage == "screen"
     results, diff = {}, None
-    for kind, prefix in (("full", full), ("text", text)):
+    for kind, (prefix, prefix_regions, positions) in prefixes.items():
         group = {name: s for name, s in specs.items() if s.prefix_kind == kind}
         if kind == "full" and check_b:
             group.setdefault("B", ReadSpec("B"))
         if not group:
             continue
-        cache = prefill(decoder, prefix, chunk_size=args.chunk_size)
+        options = dict(fold_basis=basis, vocab_size=backend.vocab_size, chunk_size=args.chunk_size)
+        if any(s.k_debias_layers for s in group.values()):
+            options["rotary_prefix"] = prepare_rotary_prefix(lm, len(prefix), device, prefix.dtype)
+        if positions is not None:
+            cache = prefill_with_positions(decoder, prefix, positions)
+            options.update(prefix_positions=positions, prefix_pos_offset=len(full))
+        else:
+            cache = prefill(decoder, prefix, chunk_size=args.chunk_size)
         for name, spec in group.items():
+            query, query_regions = modified.get(name, (suffix, prefix_regions))
             if args.stage == "screen":
-                inputs = (decoder, cache, suffix, gold, refusal, backend.eos_id, regions, spec)
+                inputs = (decoder, cache, query, gold, refusal, backend.eos_id, query_regions, spec)
                 result = score_teacher_forced(*inputs, **options)
                 if check_b and name == "B":
                     diff = _baseline_diff(result, score_teacher_forced(*inputs, **options))
@@ -115,14 +150,16 @@ def _read_question(args, backend, ratio, item, specs, basis, check_b=False):
                     results[name] = result
                 del inputs
             else:
+                banned = _ban_first_token_ids(backend.tokenizer, spec.ban_first_tokens)
                 result = greedy_decode_with_spec(
-                    decoder, cache, suffix, backend.eos_id, budget, regions, spec, **options,
+                    decoder, cache, query, backend.eos_id, budget, query_regions, spec,
+                    ban_first_token_ids=banned, **options,
                 )
                 answer = backend.tokenizer.decode(result.token_ids, skip_special_tokens=True).strip()
                 results[name] = {
                     "question_id": qid, "question_type": payload["question_type"],
                     "cohort": item.cohort, "hypothesis": answer, "reference": item.reference,
-                    "session_order": payload["order"], "reader_tokens": len(prefix) + len(suffix),
+                    "session_order": payload["order"], "reader_tokens": len(prefix) + len(query),
                     "token_ids": result.token_ids, "delta_eos": result.delta_eos,
                     **generation_metrics(result.token_ids, result.stop_reason, answer, item.reference),
                 }
@@ -219,22 +256,24 @@ def _screen(args, backend, items, specs, bases, plan, directory):
         if [row["question_id"] for row in rows] != plan["question_ids"][:len(rows)]:
             raise ValueError(f"{path}: screen question order differs")
     device = backend.decoder.get_input_embeddings().weight.device
-    ratio = plan["ratio"]
+    tag = plan["compression"]
     for index, item in enumerate(items[len(rows):], len(rows) + 1):
         qid = item.question_id
         fold = plan["folds"][qid]
         results, diff = _read_question(
-            args, backend, ratio, item, specs, bases[fold], check_b=index <= 3,
+            args, backend, tag, item, specs, bases[fold], check_b=index <= 3,
         )
         rows.append({
             "question_id": qid, "question_type": item.data["question_type"], "fold": fold,
             "b_determinism_diff": diff, "conditions": {name: results[name] for name in specs},
         })
         write_jsonl(path, rows)
-        log_progress(f"screen ratio={ratio:g} × {len(specs)}", index, len(items), qid, device, started)
+        log_progress(f"screen {tag} × {len(specs)}", index, len(items), qid, device, started)
 
+    compression_key = "ratio" if args.method == "sdcc" else "compression_factor"
     summary = {
-        "ratio": ratio, "seed": args.seed, "bootstrap_samples": _BOOTSTRAP_SAMPLES,
+        compression_key: plan[compression_key],
+        "seed": args.seed, "bootstrap_samples": _BOOTSTRAP_SAMPLES,
         "max_b_determinism_diff": max(r["b_determinism_diff"] for r in rows[:3]),
         "all": _summarize(rows, args.seed),
         "non_pref": _summarize(
@@ -242,7 +281,7 @@ def _screen(args, backend, items, specs, bases, plan, directory):
         ),
     }
     write_json(summary_path, summary)
-    print(f"ratio={ratio:g} | max_b_determinism_diff={summary['max_b_determinism_diff']:.3g}")
+    print(f"{tag} | max_b_determinism_diff={summary['max_b_determinism_diff']:.3g}")
     for key in ("all", "non_pref"):
         _print_summary(key, summary[key])
 
@@ -250,7 +289,7 @@ def _screen(args, backend, items, specs, bases, plan, directory):
 def _decode(args, backend, items, specs, bases, plan, directory):
     started = perf_counter()
     predictions = _open_conditions(directory, plan, args.resume)
-    ratio = plan["ratio"]
+    tag = plan["compression"]
     device = backend.decoder.get_input_embeddings().weight.device
     for index, item in enumerate(items, 1):
         qid = item.question_id
@@ -258,21 +297,20 @@ def _decode(args, backend, items, specs, bases, plan, directory):
         if not pending:
             continue
         fold = plan["folds"][qid]
-        results, _ = _read_question(args, backend, ratio, item, pending, bases[fold])
+        results, _ = _read_question(args, backend, tag, item, pending, bases[fold])
         for name, row in results.items():
             row["fold"] = fold
             with (directory / name / "records.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             predictions[name][qid] = row["hypothesis"]
-        log_progress(f"decode ratio={ratio:g} × {len(pending)}", index, len(items), qid,
-                     device, started)
+        log_progress(f"decode {tag} × {len(pending)}", index, len(items), qid, device, started)
     for name, answers in predictions.items():
         write_jsonl(directory / name / "predictions.jsonl", (
             {"question_id": qid, "hypothesis": answers[qid]} for qid in plan["question_ids"]
         ))
 
 
-def _read_ratio(args, backend, items, specs, bases, folds, settings):
+def _read_compression(args, backend, items, specs, bases, folds, settings):
     compression = settings["compression"]
     if args.stage == "screen":
         directory = args.output_root / compression
@@ -284,6 +322,12 @@ def _read_ratio(args, backend, items, specs, bases, folds, settings):
     conditions = {}
     for name, spec in specs.items():
         fields = {k: sorted(v) if isinstance(v, frozenset) else v for k, v in vars(spec).items()}
+        # 新增选项只记录非默认值，已有 SDCC 计划可直接续跑。
+        for key in ("v_scope", "ban_first_tokens", "prompt_suffix"):
+            if fields[key] == getattr(ReadSpec, key):
+                del fields[key]
+        if spec.ban_first_tokens:
+            fields["ban_first_tokens"] = list(spec.ban_first_tokens)
         conditions[name] = {**settings, "condition": name, **fields}
     plan = {
         **settings, **backend_info(backend), "autocast": False,
@@ -318,21 +362,35 @@ def run(args):
     subset_tag = "all" if len(ids) == len(answerable) else f"n{len(ids)}"
     guards = [item for item in items if item.cohort == "guard"]
     items = [answerable[qid] for qid in ids] + guards
+    if args.method == "sdcc":
+        backend = load_backend(args.method, args.model_path, args.checkpoint)
+        tags = [cache_tag(r) for r in args.ratios]
+    else:
+        backend = load_backend(args.method, args.model_path, args.checkpoint,
+                               enc_window=args.enc_window)
+        tags = [f"cr{backend.factor}"]
+        settings.update(compression_factor=backend.factor, enc_window=args.enc_window)
+        if args.stage == "decode":
+            settings["include_guards"] = args.include_guards
     print(f"LongMemEval {args.source} | {args.pool} | {args.stage} | {len(ids)} 可答 + "
-          f"{len(guards)} 护栏 | ratios={args.ratios} | cache={args.cache_dir}", flush=True)
-    backend = load_backend(args.method, args.model_path, args.checkpoint)
+          f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
+    cache_items = items if args.stage == "cache" else guards
+    if cache_items:
+        if args.method == "sdcc":
+            cache_sdcc_histories(args, backend, cache_items, args.ratios, args.cache_dir)
+        else:
+            cache_fixed_histories(args, backend, cache_items, tags[0], args.cache_dir)
     outputs = []
     if args.stage == "cache":
-        cache_sdcc_histories(args, backend, items, args.ratios, args.cache_dir)
-        outputs = [args.cache_dir / f"ratio{r:g}" for r in args.ratios]
+        outputs = [args.cache_dir / tag for tag in tags]
     elif args.stage == "basis":
-        for ratio in args.ratios:
-            path = args.cache_dir / f"ratio{ratio:g}" / f"oos_basis_{subset_tag}.pt"
+        for tag in tags:
+            path = args.cache_dir / tag / f"oos_basis_{subset_tag}.pt"
             if args.resume and path.exists():
                 _load_basis(path, ids, folds, "cpu")
             else:
-                fit_oos_basis(backend.decoder, backend, args.cache_dir, ratio, ids, folds,
+                fit_oos_basis(backend.decoder, backend, args.cache_dir, tag, ids, folds,
                               subset_tag, args.chunk_size)
             outputs.append(path)
             print(f"basis | {path}", flush=True)
@@ -345,15 +403,21 @@ def run(args):
             guard_folds = assign_stratified_folds(alignment, [g.question_id for g in guards])
             for qid, fold in guard_folds.items():
                 read_folds[qid] = folds.get(qid.removesuffix("_abs"), fold)
-            cache_sdcc_histories(args, backend, guards, args.ratios, args.cache_dir)
-        for ratio in args.ratios:
-            compression = f"ratio{ratio:g}"
+        for index, tag in enumerate(tags):
             bases = (None, None)
+            selected = specs
             if need_basis:
-                path = args.cache_dir / compression / f"oos_basis_{subset_tag}.pt"
+                path = args.cache_dir / tag / f"oos_basis_{subset_tag}.pt"
                 bases = _load_basis(path, ids, folds, device)
-            base = {**settings, **pool, "ratio": ratio, "compression": compression}
-            outputs.append(_read_ratio(args, backend, items, specs, bases, read_folds, base))
+                # 旧 SDCC 基仅含 top4。默认快筛保留可用条件，显式请求 top8 时提示重新拟合。
+                if args.method == "sdcc" and "k_pre_top8_soft" not in bases[0]:
+                    selected = {n: s for n, s in specs.items() if s.k_mode != "proj_top8"}
+                    if args.conditions and len(selected) != len(specs):
+                        raise ValueError(f"{path}: proj_top8 requires --stage basis without --resume")
+            base = {**settings, **pool, "compression": tag}
+            if args.method == "sdcc":
+                base["ratio"] = args.ratios[index]
+            outputs.append(_read_compression(args, backend, items, selected, bases, read_folds, base))
     log_progress(args.stage, len(items), len(items), "完成", device, started)
     return outputs
 
@@ -361,20 +425,21 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
-    parser.add_argument("--method", choices=("sdcc",), default="sdcc")
+    parser.add_argument("--method", choices=("sdcc", "cocom"), default="sdcc")
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--ratios", type=float, nargs="+", required=True)
+    parser.add_argument("--ratios", type=float, nargs="+", help="SDCC 保留比例，支持多个值")
+    parser.add_argument("--enc-window", type=int, default=128, help="COCOM 编码窗长，默认 128")
     add_longmemeval_pool_args(parser)
     parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
     parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
     parser.add_argument("--cache-dir", type=Path, required=True,
-                        help="按模型、checkpoint 和 source 分开存放，倍率和子集可复用同一目录")
+                        help="按模型、checkpoint、source 和编码窗长分开存放，倍率和子集可复用同一目录")
     parser.add_argument("--subset-size", type=int)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--conditions", nargs="+", choices=build_presets(0),
-                        help="screen 默认全部预设，decode 默认 B")
+                        help="screen 默认全部预设（旧 SDCC 基除 top8），decode 默认 B")
     parser.add_argument("--soft-logit-bias", type=float, help="附加一个全软槽 logit 偏置条件")
     parser.add_argument("--soft-logit-bias-layers", help="偏置作用的闭区间，默认 0-6")
     parser.add_argument("--max-new-tokens", type=int, default=128)
@@ -384,9 +449,16 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     args.max_guards = None if args.stage == "decode" and args.include_guards else 0
-    unique_ratios = {f"{r:g}" for r in args.ratios}
-    if not all(0 < r <= 1 for r in args.ratios) or len(unique_ratios) != len(args.ratios):
-        parser.error("--ratios must be distinct retention fractions in (0, 1]")
+    if args.method == "sdcc":
+        if not args.ratios:
+            parser.error("--ratios is required for sdcc")
+        unique_ratios = {cache_tag(r) for r in args.ratios}
+        if not all(0 < r <= 1 for r in args.ratios) or len(unique_ratios) != len(args.ratios):
+            parser.error("--ratios must be distinct retention fractions in (0, 1]")
+    elif args.ratios is not None:
+        parser.error("--ratios is not supported for cocom")
+    elif args.enc_window < 1:
+        parser.error("--enc-window must be positive for cocom")
     if args.conditions and len(set(args.conditions)) != len(args.conditions):
         parser.error("--conditions must be distinct")
     if (args.chunk_size < 1 or args.max_new_tokens < 1
