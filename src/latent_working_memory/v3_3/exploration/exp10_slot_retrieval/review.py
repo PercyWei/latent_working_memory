@@ -149,6 +149,8 @@ def judge(inputs, directory):
             "model": model_path.name,
             "n": len(prompts),
             "max_new_tokens": 10,
+            "do_sample": False,
+            "use_model_defaults": False,
             "device": torch.cuda.get_device_name(),
             "dtype": "bfloat16",
             "attention": "flash_attention_2",
@@ -160,7 +162,10 @@ def judge(inputs, directory):
         padded = tokenizer.pad(
             {"input_ids": [ids for _, ids in batch]}, padding=True, return_tensors="pt"
         )
-        generated = model.generate(**padded.to(model.device), generation_config=config)
+        # 部分基座的默认采样参数会覆盖 GenerationConfig 中显式写出的 False。
+        generated = model.generate(
+            **padded.to(model.device), generation_config=config, use_model_defaults=False
+        )
         output = generated[:, padded.input_ids.shape[1] :]
         decoded = tokenizer.batch_decode(output, skip_special_tokens=True)
         for (item, _), text in zip(batch, decoded, strict=True):
