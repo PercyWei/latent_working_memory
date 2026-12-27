@@ -78,15 +78,19 @@ def sharing(runs):
         if used.isdisjoint(texts):
             used.update(texts)
             distinct.append(i)
-    checks = []
+    checks, calibration = [], []
     for name, ranks in runs.items():
-        for treatment, control in COMPARISONS:
+        for treatment, control in (*COMPARISONS, ("fine_null", "fine"), ("white_null", "white")):
             delta = []
             for qid, _, _, gold in items:
                 row = {"rank": ranks[qid], "support": gold}
                 delta.append(
                     support(row, treatment)["support_f1"] - support(row, control)["support_f1"]
                 )
+            if treatment.endswith("_null"):
+                subset = paired(distinct, [delta[i] for i in distinct])
+                calibration.append({"method": name, "base": control, **subset})
+                continue
             checks.append(
                 {
                     "model": name,
@@ -96,6 +100,8 @@ def sharing(runs):
                     "distinct": paired(distinct, [delta[i] for i in distinct]),
                 }
             )
+    holm(calibration)
+    write_json(ROOT / "report/calibration_distinct.json", calibration)
     return {"sharing": counts, "distinct_ids": [items[i][0] for i in distinct], "tests": checks}
 
 

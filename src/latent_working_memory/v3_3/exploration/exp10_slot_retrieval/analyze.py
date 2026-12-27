@@ -35,6 +35,27 @@ def recall(row, name, k=4):
     return fmean(i in selected for i in row["centers"])
 
 
+def recall_by_half(rows):
+    """交叉读出后的分层统计。同一题落在两半的标注分别先在题内平均。"""
+    result = {}
+    for half in (0, 1):
+        groups = []
+        for r in rows:
+            centers = [i for i in r["centers"] if (2 * i + 1 >= r["n_blocks"]) == half]
+            if centers:
+                groups.append((r["generation"], centers))
+        result[("early", "late")[half]] = {
+            "n": len(groups),
+            **{
+                method: fmean(
+                    fmean(i in y[method]["blocks"] for i in centers) for y, centers in groups
+                )
+                for method in ("GG", "LL")
+            },
+        }
+    return result
+
+
 def paired(documents, delta):
     """保留题目权重。一次抽中某段对话时纳入该对话的全部题目。"""
     _, index, counts = np.unique(documents, return_inverse=True, return_counts=True)

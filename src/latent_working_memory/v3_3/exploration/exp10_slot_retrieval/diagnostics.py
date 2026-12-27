@@ -11,7 +11,7 @@ from benchmarks.qa_extension.bm25 import _STOPWORDS, normalized
 from benchmarks.vendor.locomo import normalize_answer
 
 from .aligned import compare
-from .analyze import LME, LOCOMO, ROOT, TRANSFER, holm, paired, read_run, recall
+from .analyze import LME, LOCOMO, ROOT, TRANSFER, holm, paired, read_run, recall, recall_by_half
 from .data import documents
 
 
@@ -212,6 +212,7 @@ def aligned_readout(directory):
     }
     return {
         "sensitivity": sensitivity,
+        "recall_by_half": recall_by_half(rows),
         "full_coverage_by_selector": {
             label: {"n": len(v), "f1": {k: fmean(y[k]["f1"] for y in v) for k in v[0]}}
             for label, v in groups.items()

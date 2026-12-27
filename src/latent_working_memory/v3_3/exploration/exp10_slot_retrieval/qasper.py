@@ -30,7 +30,7 @@ from ..probe import prefill
 from ..soft_inputs import SoftHistory
 from . import ROOT
 from .aligned import write_windows
-from .analyze import holm, paired, read_run, recall
+from .analyze import holm, paired, read_run, recall, recall_by_half
 from .data import evidence_blocks
 from .memory import _tokenizer, fine_queries
 from .run import model_paths
@@ -216,6 +216,9 @@ def compare():
                 [r for r in rows if all(r["generation"][k]["slots"] == 128 for k in CONDITIONS[:4])]
             ),
             "matched": summarize([r for r in valid if not r["unmatched"]]),
+            "recall_by_half": recall_by_half(rows),
+            "short": summarize([r for r in rows if r["tokens"] <= 4096]),
+            "long": summarize([r for r in rows if r["tokens"] > 4096]),
         }
     holm(tests)
     write_json(ROOT / "report/qasper_paired.json", {"groups": groups, "tests": tests})

@@ -55,9 +55,16 @@ def local_memory(backend, native, ids, width):
     return Memory(list(blocks), native.spans, native.tokens)
 
 
+def causal_slots(model, ids, width):
+    encoder = copy(model.encoder)
+    encoder.encoder_window_size = width
+    encoder.chunks_per_window = width // encoder.compression_ratio
+    return model._project_latent_embeddings_synced(encoder([ids]))[0]
+
+
 def causal_windows(backend, native, text, widths):
     model = backend.adapter.model
-    encoder = copy(model.encoder)
+    encoder = model.encoder
     if (
         encoder.encoder_window_size,
         encoder.boundary_overlap,
@@ -75,9 +82,7 @@ def causal_windows(backend, native, text, widths):
         if name == "w4":
             values[name] = native
             continue
-        encoder.encoder_window_size = width
-        encoder.chunks_per_window = width // encoder.compression_ratio
-        slots = model._project_latent_embeddings_synced(encoder([ids]))[0]
+        slots = causal_slots(model, ids, width)
         if len(slots) != sum(map(len, native.blocks)) or not torch.isfinite(slots).all():
             raise ValueError(f"invalid LCLM memory for {name}")
         values[name] = Memory(list(slots.split(32)), native.spans, native.tokens)

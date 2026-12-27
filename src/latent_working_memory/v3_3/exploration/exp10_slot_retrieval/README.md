@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 06:17:51 Asia/Shanghai
+最后修订时间：20261228 07:54:36 Asia/Shanghai
 
 ## 研究对象
 
@@ -69,7 +69,7 @@ LoCoMo 使用官方 F1 和 50 个生成 token。LongMemEval S 用共同池外 35
 
 ### 扩展实验
 
-QASPER 使用 `data/benchmarks/qasper/qasper-test-v0.3.json`。按[论文问答的复验计划](20261228_qasper_plan.md)生成 GG、GL、LG、LL 和固定原文 BM25 选块的 BG、BL 六组回答，结果在 `eval/qasper-sdcc8/` 和 `eval/qasper-lclm8/`。首字母表示选块，次字母表示实际读入的槽，G 为整篇，L 为局部。问答使用官方多参考答案评分，中心召回是诊断项。`qasper compare` 按论文配对，写入 `report/qasper_paired.json`。
+QASPER 使用 `data/benchmarks/qasper/qasper-test-v0.3.json`。按[论文问答的复验计划](20261228_qasper_plan.md)生成 GG、GL、LG、LL 和固定原文 BM25 选块的 BG、BL 六组回答，结果在 `eval/qasper-sdcc8/` 和 `eval/qasper-lclm8/`。首字母表示选块，次字母表示实际读入的槽，G 为整篇，L 为局部。问答使用官方多参考答案评分，中心召回是诊断项。`qasper compare` 按论文配对，写入 `report/qasper_paired.json`。其中 `short` 和 `long` 按正文是否超过 4,096 个 token 分组。与 LoCoMo 交叉读出共用的 `recall_by_half` 按证据中心块位于文档前半或后半分别统计。
 
 MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `data/raw/squad/train-v1.1.json`。无标签校准的线性映射在内存中求解，仅保留配置与检索结果。位置干预和预算实验也从 SQuAD 1.1 train 使用固定参考问题。位置交换结果保存在 `position/<主实验名>/`。重放预算实验读取同名主实验，记录在 `budget/<主实验名>/`。计时使用两次试跑的逐题记录进行选块核对，取共同池的第 25 题预热，前 24 题计时。每次都按单题同步，排除共同的问题模板准备和首 token 后续写。
 
@@ -80,7 +80,8 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.musique" lclm
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
 "$lclm" -u -m "$mod.position" locomo-lclm8-native
-"$sdcc" -u -m "$mod.target_position"
+"$sdcc" -u -m "$mod.target_position" sdcc
+"$lclm" -u -m "$mod.target_position" lclm
 "$sdcc" -u -m "$mod.aligned" sdcc
 "$lclm" -u -m "$mod.aligned" lclm
 "$lclm" -u -m "$mod.read_unit" locomo-lclm8-native
@@ -98,7 +99,7 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.timing" lclm
 ```
 
-`position/target-sdcc/` 对共同池内其余 96 题构造受控的早、晚证据位置，只测检索。窗口来自实际历史，在内存中重排。记录窗口源 token 的起点，晚位置输入交换编号为 1 和 14 的两窗。LoCoMo 的 `position` 对照使用原始整篇对话，首选的事后配对检查由 `position compare` 写入 `report/position_top.json`。
+`position/target-sdcc/` 和 `position/target-lclm/` 对共同池内其余 96 题构造受控的早、晚证据位置，只测检索。窗口来自实际历史，在内存中重排。记录窗口源 token 的起点，晚位置输入交换编号为 1 和 14 的两窗。`target_position compare` 核对配对的窗口起点和证据块位置，对两种写端的移动效应及其差值一起校正。LoCoMo 的 `position` 对照使用原始整篇对话，首选的事后配对检查由 `position compare` 写入 `report/position_top.json`。
 
 `aligned/locomo-sdcc8-native/` 保留各个窗口的原始与白化排名、四种交叉读出及局部槽读满的回答。G 是整篇上下文，L 是每个原生块独立编码，顺序是检索、取值。`w1` 对应 L，其他 `w` 后数字为同窗可见候选块数。独立窗口内没有额外 EOS。
 
@@ -123,11 +124,12 @@ uv run -m "$mod.qasper" compare
 uv run -m "$mod.write_figure"
 uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
+uv run -m "$mod.target_position" compare
 uv run -m "$mod.budget_analysis"
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
 
-仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。两套写端和 `qasper compare` 均完成后，`write_figure` 会同时生成 SDCC 的窗口曲线与两任务的配对效应图 `report/replication.png`。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
+仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。两套写端和 `qasper compare` 均完成后，`write_figure` 会同时生成 SDCC 的窗口曲线与两任务的配对效应图 `report/replication.png`。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查，并写入该子集的 `report/calibration_distinct.json`。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
 
 看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。逐题区可展开已完成的预算、对齐写入、等长重排及原文回答。预算表中的长历史语义复核来自本地 `budget_analysis`，空回答记为错误。
 

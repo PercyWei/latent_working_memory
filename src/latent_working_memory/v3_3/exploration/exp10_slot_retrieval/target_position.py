@@ -1,5 +1,6 @@
 """在同一批 16 个窗口中交换标注证据所在窗口和远端背景窗口。"""
 
+import argparse
 from bisect import bisect_right
 from itertools import batched, islice
 import json
@@ -12,11 +13,12 @@ from time import perf_counter
 import torch
 from benchmarks.io import run_lock, write_json, write_jsonl
 
-from ..backends import load_backend
+from ..backends import LCLMBackend, load_backend
+from .aligned import causal_slots
 from .analyze import ROOT, holm, paired, read_run
 from .calibration import reference_queries
 from .data import documents
-from .memory import _sdcc, encode_queries
+from .memory import _sdcc, _tokenizer, encode_queries
 from .retrieval import slot_ranks
 from .run import model_paths
 
@@ -55,18 +57,29 @@ def measurements(order, block):
 
 @torch.inference_mode()
 def evaluate(backend, text, question, bank):
-    starts, chunks, offset = windows(backend.tokenizer, text, question)
+    tokenizer = _tokenizer(backend)
+    starts, chunks, offset = windows(tokenizer, text, question)
     query = encode_queries(backend, [question.query], 8)
     row = {"id": question.qid, "window_starts": starts, "block_offset": offset}
     for placement, position in (("early", 1), ("late", 14)):
         if placement == "late":
             chunks[1], chunks[14] = chunks[14], chunks[1]
         tokens = [x for piece in chunks for x in piece]
-        tokens[-1] = backend.adapter.writer_eos_id
-        global_slots = _sdcc(backend, [tokens], 8, append_eos=False)[0].split(32)
-        local_slots = _sdcc(backend, list(batched(tokens, 256)), 8, append_eos=False)
+        tokens[-1] = tokenizer.eos_token_id
+        if isinstance(backend, LCLMBackend):
+            model = backend.adapter.model
+            memories = {
+                "G": causal_slots(model, tokens, len(tokens)).split(32),
+                "L": causal_slots(model, tokens, 256).split(32),
+                "N": backend.adapter.encode_history_ids(tokens).split(32),
+            }
+        else:
+            memories = {
+                "G": _sdcc(backend, [tokens], 8, append_eos=False)[0].split(32),
+                "L": _sdcc(backend, list(batched(tokens, 256)), 8, append_eos=False),
+            }
         row[placement] = {}
-        for source, slots in (("G", global_slots), ("L", local_slots)):
+        for source, slots in memories.items():
             if len(slots) != 64 or any(len(chunk) != 32 for chunk in slots):
                 raise ValueError("expected 64 complete blocks")
             ranks = next(slot_ranks(slots, query, bank))
@@ -88,7 +101,7 @@ def summarize(rows):
                 }
                 for method in rows[0][placement][source]
             }
-            for source in ("G", "L")
+            for source in rows[0][placement]
         }
     ids = [r["id"] for r in rows]
     tests = []
@@ -111,10 +124,45 @@ def summarize(rows):
     }
 
 
+def compare():
+    tests, rows_by_method = [], []
+    for method in ("sdcc", "lclm"):
+        directory = ROOT / "position" / f"target-{method}"
+        rows = list(map(json.loads, (directory / "details.jsonl").read_text().splitlines()))
+        plan = json.loads((directory / "plan.json").read_text())
+        if [r["id"] for r in rows] != plan["question_ids"]:
+            raise ValueError("target positions do not cover planned histories")
+        summary = summarize(rows)
+        if summary != json.loads((directory / "summary.json").read_text()):
+            raise ValueError("cannot reproduce target position scores")
+        tests.extend({"method": method, **t} for t in summary["tests"])
+        rows_by_method.append(rows)
+    ids, delta = [], []
+    for a, b in zip(*rows_by_method, strict=True):
+        if any(a[k] != b[k] for k in ("id", "block_offset", "window_starts")):
+            raise ValueError("position intervention inputs differ")
+        ids.append(a["id"])
+        sdcc, lclm = [
+            r["late"]["G"]["fine"]["hit4"] - r["early"]["G"]["fine"]["hit4"] for r in (a, b)
+        ]
+        delta.append(sdcc - lclm)
+    tests.append({"method": "sdcc-lclm", "contrast": "late-early_hit4", **paired(ids, delta)})
+    holm(tests)
+    write_json(ROOT / "report/target_position_paired.json", tests)
+    for test in tests:
+        print(test["method"], test["contrast"], test["delta"], test["holm"])
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("method", choices=("sdcc", "lclm", "compare"), nargs="?", default="sdcc")
+    method = parser.parse_args().method
+    if method == "compare":
+        compare()
+        return
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
         raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
-    directory = ROOT / "position/target-sdcc"
+    directory = ROOT / "position" / f"target-{method}"
     parts = directory / "docs"
     parts.mkdir(parents=True, exist_ok=True)
     pool = json.loads((ROOT.parent / "pools/common-a120-g30.json").read_text())
@@ -123,11 +171,12 @@ def main():
     ids = [key for key, _, _ in samples]
     if len(ids) != 96 or set(ids) != set(pool["answerable"]) - set(pilot):
         raise ValueError("expected the 96 common questions outside the pilot")
-    base, checkpoint, _ = model_paths("sdcc", 8)
+    base, checkpoint, _ = model_paths(method, 8)
     protocol = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "checkpoint": str(checkpoint),
-        "base": str(base),
+        "method": method,
+        "base": str(base) if method == "sdcc" else None,
         "device": torch.cuda.get_device_name(),
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
@@ -144,7 +193,7 @@ def main():
             raise ValueError("position intervention plan changed")
         write_json(path, protocol)
         start = perf_counter()
-        backend = load_backend("sdcc", base, checkpoint)
+        backend = load_backend(method, base, checkpoint)
         with torch.inference_mode():
             bank = reference_queries(backend)
         rows = []
