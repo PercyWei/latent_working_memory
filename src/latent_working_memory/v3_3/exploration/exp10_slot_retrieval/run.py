@@ -96,16 +96,18 @@ def evaluate(backend, dense, key, text, questions, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True)
-    parser.add_argument("--method", choices=("sdcc", "lclm"), required=True)
+    parser.add_argument("--method", choices=("sdcc", "lclm", "latentpress"), required=True)
     parser.add_argument("--factor", type=int, choices=(4, 8, 16), default=8)
     parser.add_argument("--split", choices=("common", "heldout", "guards", "locomo"), required=True)
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--width", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--decode", nargs="+", default=[])
-    parser.add_argument("--primary", default="fine_tail")
+    parser.add_argument("--primary", default="fine")
     parser.add_argument("--k", type=int, choices=(1, 2, 4, 8), default=4)
     args = parser.parse_args()
+    if args.method == "latentpress" and (not args.native or args.factor != 4):
+        parser.error("LatentPress requires --native --factor 4")
     if len(set(args.decode)) != len(args.decode):
         parser.error("duplicate decode conditions")
     if args.split == "guards" and set(args.decode) & {"oracle", "omit"}:
@@ -121,6 +123,10 @@ def main():
         / "reproductions"
         / (SDCC if args.method == "sdcc" else f"lclm/0.6b-4b-LCLM-{args.factor}x")
     )
+    if args.method == "latentpress":
+        checkpoint = Path(
+            "artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4"
+        )
     base = models / "Qwen3-4B-Instruct-2507"
     embedding = models / "Qwen3-Embedding-0.6B"
     ids = [q.qid for _, _, questions in targets for q in questions]
@@ -128,7 +134,7 @@ def main():
         **vars(args),
         "question_ids": ids,
         "checkpoint": str(checkpoint),
-        "base": str(base) if args.method == "sdcc" else None,
+        "base": None if args.method == "lclm" else str(base),
         "embedding": str(embedding),
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
@@ -151,6 +157,8 @@ def main():
         )
         start = perf_counter()
         backend = load_backend(args.method, base, checkpoint)
+        if args.method == "lclm" and backend.adapter.compression_ratio != args.factor:
+            raise ValueError("LCLM compression factor differs from checkpoint")
         dense = DenseRetriever(embedding, "cuda")
         rows = []
         for step, (key, text, questions) in enumerate(targets, 1):

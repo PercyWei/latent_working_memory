@@ -1,11 +1,12 @@
 """固定写端和读端，检索仅接触投影后的解码器输入槽。"""
 
+from copy import copy
 from dataclasses import dataclass
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from ..backends import LCLMBackend, SDCCBackend
+from ..backends import LCLMBackend, LatentPressBackend, SDCCBackend
 
 
 @dataclass
@@ -81,6 +82,17 @@ def encode_document(backend, text, factor, width, native):
 
 def encode_queries(backend, queries, factor):
     rows = _tokenizer(backend)(queries, add_special_tokens=False).input_ids
+    if isinstance(backend, LatentPressBackend):
+        # 临时视图共享所有权重，仅在查询端跳过最后的均值池化。
+        unpooled = copy(backend.adapter.compressor)
+        unpooled.factor = 1
+        pieces = [torch.tensor(row, device=backend.decoder.device) for row in rows]
+        ids = pad_sequence(pieces, batch_first=True)
+        hidden = unpooled.encode(ids)
+        return [
+            (backend.adapter.encode_history_ids(row), x[: len(row)])
+            for row, x in zip(rows, hidden, strict=True)
+        ]
     pooled = encode_blocks(backend, rows, factor)
     if isinstance(backend, SDCCBackend):
         fine = _sdcc(backend, rows, 1)
