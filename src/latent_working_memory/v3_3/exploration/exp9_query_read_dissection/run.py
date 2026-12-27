@@ -1,0 +1,407 @@
+"""LongMemEval 上缓存 SDCC、拟合跨折基、快筛读取干预并贪心解码。"""
+
+import argparse
+import json
+import math
+from pathlib import Path
+from statistics import fmean
+from time import perf_counter
+
+import torch
+import torch.nn.functional as F
+
+from benchmarks.io import run_lock, write_json, write_jsonl
+
+from .. import add_longmemeval_pool_args, checkpoint_name, model_name
+from ..backends import load_backend
+from ..exp1p_behavior_eval.benchmarks import get_benchmark
+from ..exp4_causal_intervention.run import _open_conditions
+from ..probe import _lm, prefill
+from ..results import generation_metrics
+from ..runtime import backend_info
+from . import EXPERIMENT_ARTIFACT_ROOT
+from .cache import (
+    assign_stratified_folds,
+    cache_sdcc_histories,
+    fit_oos_basis,
+    load_cached_history,
+    log_progress,
+    prepare_prefixes,
+    select_stratified_ids,
+)
+from .read_engine import (
+    ReadSpec,
+    build_presets,
+    greedy_decode_with_spec,
+    prepare_rotary_prefix,
+    score_teacher_forced,
+)
+
+
+_METRICS = ("gold_nll_mean", "refusal_nll_mean", "first_eos_logprob", "delta_eos")
+_BOOTSTRAP_SAMPLES = 2000
+
+
+def _conditions(args, depth):
+    presets = build_presets(depth)
+    names = args.conditions
+    if names is None:
+        names = list(presets) if args.stage == "screen" else ["B"]
+    specs = {name: presets[name] for name in names}
+    if args.soft_logit_bias is not None:
+        layer_range = args.soft_logit_bias_layers or f"0-{min(6, depth - 1)}"
+        start, _, stop = layer_range.partition("-")
+        left, right = int(start), int(stop or start)
+        if not 0 <= left <= right < depth:
+            raise ValueError(f"invalid bias layer range for {depth} layers: {layer_range}")
+        name = f"bias-L{left}-{right}_{args.soft_logit_bias:g}"
+        specs[name] = ReadSpec(name, soft_logit_bias_layers=frozenset(range(left, right + 1)),
+                               soft_logit_bias=args.soft_logit_bias)
+    return specs
+
+
+def _load_basis(path, ids, folds, device):
+    state = torch.load(path, map_location=device, weights_only=True)
+    if state["question_ids"] != ids or state["folds"] != folds:
+        raise ValueError(f"{path}: OOS questions or fold assignments differ from this selection")
+    return state["basis"]
+
+
+def _baseline_diff(a, b):
+    diffs = [abs(a[key] - b[key]) for key in (*_METRICS, "gold_nll_sum")]
+    for layer, vector in a["q_hidden_probe"].items():
+        diffs.append((vector - b["q_hidden_probe"][layer]).abs().max().item())
+    return max(diffs)
+
+
+def _read_question(args, backend, ratio, item, specs, basis, check_b=False):
+    """同题同类前缀只预填一次，切换到明文对照前释放 full 的长 KV。"""
+    decoder = backend.decoder
+    lm = _lm(decoder)
+    qid = item.question_id
+    device = lm.get_input_embeddings().weight.device
+    history, payload = load_cached_history(args.cache_dir, ratio, qid, device)
+    budget = args.max_new_tokens
+    if args.stage == "screen":
+        encode = backend.tokenizer.encode
+        gold = encode(str(payload["reference"]), add_special_tokens=False) + [backend.eos_id]
+        refusal = encode("No information available.", add_special_tokens=False) + [backend.eos_id]
+        budget = max(len(gold), len(refusal))
+    need_text = any(s.prefix_kind == "text" for s in specs.values())
+    full, text, suffix, regions = prepare_prefixes(backend, history, payload, budget, need_text)
+    del history
+    rotary = None
+    if any(s.k_debias_layers for s in specs.values()):
+        rotary = prepare_rotary_prefix(lm, len(full), device, full.dtype)
+    options = dict(fold_basis=basis, rotary_prefix=rotary, vocab_size=backend.vocab_size,
+                   chunk_size=args.chunk_size)
+    results, diff = {}, None
+    for kind, prefix in (("full", full), ("text", text)):
+        group = {name: s for name, s in specs.items() if s.prefix_kind == kind}
+        if kind == "full" and check_b:
+            group.setdefault("B", ReadSpec("B"))
+        if not group:
+            continue
+        cache = prefill(decoder, prefix, chunk_size=args.chunk_size)
+        for name, spec in group.items():
+            if args.stage == "screen":
+                inputs = (decoder, cache, suffix, gold, refusal, backend.eos_id, regions, spec)
+                result = score_teacher_forced(*inputs, **options)
+                if check_b and name == "B":
+                    diff = _baseline_diff(result, score_teacher_forced(*inputs, **options))
+                    if diff > 1e-4:
+                        raise RuntimeError(f"{qid}: B determinism diff {diff:.6g} > 1e-4")
+                if name in specs:
+                    results[name] = result
+                del inputs
+            else:
+                result = greedy_decode_with_spec(
+                    decoder, cache, suffix, backend.eos_id, budget, regions, spec, **options,
+                )
+                answer = backend.tokenizer.decode(result.token_ids, skip_special_tokens=True).strip()
+                results[name] = {
+                    "question_id": qid, "question_type": payload["question_type"],
+                    "cohort": item.cohort, "hypothesis": answer, "reference": item.reference,
+                    "session_order": payload["order"], "reader_tokens": len(prefix) + len(suffix),
+                    "token_ids": result.token_ids, "delta_eos": result.delta_eos,
+                    **generation_metrics(result.token_ids, result.stop_reason, answer, item.reference),
+                }
+        del cache
+    if args.stage == "screen":
+        target = results["T"]["q_hidden_probe"] if "T" in results else {}
+        for result in results.values():
+            probes = result.pop("q_hidden_probe")
+            result["cos_vs_T"] = {
+                f"L{layer}": F.cosine_similarity(probes[layer], vector, dim=0).item()
+                for layer, vector in target.items()
+            }
+    return results, diff
+
+
+def _summarize(rows, seed):
+    """对题目做配对重采样。每次先对 NLL 差取均值，再计算恢复比例。"""
+    summary = {"n": len(rows), "conditions": {}}
+    if not rows:
+        return summary
+    scores = [r["conditions"] for r in rows]
+    nll = {}
+    for name in scores[0]:
+        values = [q[name] for q in scores]
+        nll[name] = torch.tensor([v["gold_nll_mean"] for v in values], dtype=torch.float64)
+        summary["conditions"][name] = {
+            **{key: fmean(v[key] for v in values) for key in _METRICS},
+            "cos_vs_T": {k: fmean(v["cos_vs_T"][k] for v in values) for k in values[0]["cos_vs_T"]},
+            "G": None, "G_ci95": None,
+        }
+    if not {"B", "T"} <= nll.keys():
+        return summary
+
+    gap = nll["B"] - nll["T"]
+    mean_gap = gap.mean().item()
+    summary["B_minus_T"] = mean_gap
+    if mean_gap:
+        draws = torch.randint(
+            len(rows), (_BOOTSTRAP_SAMPLES, len(rows)), generator=torch.Generator().manual_seed(seed),
+        )
+        sampled_gap = gap[draws].mean(dim=1)
+        valid = sampled_gap != 0
+        summary["valid_bootstrap_samples"] = valid.sum().item()
+        for name, metrics in summary["conditions"].items():
+            gain = nll["B"] - nll[name]
+            metrics["G"] = gain.mean().item() / mean_gap
+            ratios = gain[draws].mean(dim=1)[valid] / sampled_gap[valid]
+            if len(ratios):
+                metrics["G_ci95"] = torch.quantile(ratios, ratios.new_tensor([0.025, 0.975])).tolist()
+    for group in ("s", "d"):
+        qb, tqb = f"QB-{group}", f"TQB-{group}"
+        if qb in nll and tqb in nll:
+            did = ((nll["B"] - nll[qb]) - (nll["T"] - nll[tqb])).mean().item()
+            summary[f"DiD_{group}"] = did
+            summary[f"DiD_{group}_share"] = did / mean_gap if mean_gap else None
+    return summary
+
+
+def _print_summary(label, summary):
+    print(f"\n{label} (n={summary['n']})")
+    print(f"{'condition':<18} {'G [95% CI]':>25} {'NLL':>8} {'RefNLL':>8} {'ΔEOS':>8}  cos_vs_T")
+    for name, metrics in summary["conditions"].items():
+        gain = "-" if metrics["G"] is None else f"{metrics['G']:.3f}"
+        if metrics["G_ci95"]:
+            lo, hi = metrics["G_ci95"]
+            gain += f" [{lo:.3f}, {hi:.3f}]"
+        cos = " ".join(f"{k}={v:.4f}" for k, v in metrics["cos_vs_T"].items())
+        print(f"{name:<18} {gain:>25} {metrics['gold_nll_mean']:8.4f} "
+              f"{metrics['refusal_nll_mean']:8.4f} {metrics['delta_eos']:8.3f}  {cos or '-'}")
+    for key in ("DiD_s", "DiD_d"):
+        if key in summary:
+            share = summary[f"{key}_share"]
+            fraction = "-" if share is None else f"{share:.1%}"
+            print(f"{key}={summary[key]:.4f}  share={fraction}")
+
+
+def _screen(args, backend, items, specs, bases, plan, directory):
+    started = perf_counter()
+    path = directory / "screen_records.jsonl"
+    summary_path = directory / "screen_summary.json"
+    plan_path = directory / "screen_plan.json"
+    if plan_path.exists():
+        if not args.resume:
+            raise FileExistsError(f"{directory}: screen already exists, use --resume")
+        if json.loads(plan_path.read_text(encoding="utf-8")) != plan:
+            raise ValueError(f"{plan_path}: screen settings differ")
+    elif path.exists() or summary_path.exists():
+        raise FileExistsError(f"{directory}: missing screen plan for existing results")
+    else:
+        write_json(plan_path, plan)
+    rows = []
+    if path.exists():
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        if [row["question_id"] for row in rows] != plan["question_ids"][:len(rows)]:
+            raise ValueError(f"{path}: screen question order differs")
+    device = backend.decoder.get_input_embeddings().weight.device
+    ratio = plan["ratio"]
+    for index, item in enumerate(items[len(rows):], len(rows) + 1):
+        qid = item.question_id
+        fold = plan["folds"][qid]
+        results, diff = _read_question(
+            args, backend, ratio, item, specs, bases[fold], check_b=index <= 3,
+        )
+        rows.append({
+            "question_id": qid, "question_type": item.data["question_type"], "fold": fold,
+            "b_determinism_diff": diff, "conditions": {name: results[name] for name in specs},
+        })
+        write_jsonl(path, rows)
+        log_progress(f"screen ratio={ratio:g} × {len(specs)}", index, len(items), qid, device, started)
+
+    summary = {
+        "ratio": ratio, "seed": args.seed, "bootstrap_samples": _BOOTSTRAP_SAMPLES,
+        "max_b_determinism_diff": max(r["b_determinism_diff"] for r in rows[:3]),
+        "all": _summarize(rows, args.seed),
+        "non_pref": _summarize(
+            [r for r in rows if r["question_type"] != "single-session-preference"], args.seed,
+        ),
+    }
+    write_json(summary_path, summary)
+    print(f"ratio={ratio:g} | max_b_determinism_diff={summary['max_b_determinism_diff']:.3g}")
+    for key in ("all", "non_pref"):
+        _print_summary(key, summary[key])
+
+
+def _decode(args, backend, items, specs, bases, plan, directory):
+    started = perf_counter()
+    predictions = _open_conditions(directory, plan, args.resume)
+    ratio = plan["ratio"]
+    device = backend.decoder.get_input_embeddings().weight.device
+    for index, item in enumerate(items, 1):
+        qid = item.question_id
+        pending = {name: spec for name, spec in specs.items() if qid not in predictions[name]}
+        if not pending:
+            continue
+        fold = plan["folds"][qid]
+        results, _ = _read_question(args, backend, ratio, item, pending, bases[fold])
+        for name, row in results.items():
+            row["fold"] = fold
+            with (directory / name / "records.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            predictions[name][qid] = row["hypothesis"]
+        log_progress(f"decode ratio={ratio:g} × {len(pending)}", index, len(items), qid,
+                     device, started)
+    for name, answers in predictions.items():
+        write_jsonl(directory / name / "predictions.jsonl", (
+            {"question_id": qid, "hypothesis": answers[qid]} for qid in plan["question_ids"]
+        ))
+
+
+def _read_ratio(args, backend, items, specs, bases, folds, settings):
+    compression = settings["compression"]
+    if args.stage == "screen":
+        directory = args.output_root / compression
+        evaluate = _screen
+    else:
+        directory = (args.output_root / "decode" / settings["benchmark"] / args.pool / args.method
+                     / settings["checkpoint"] / f"{compression}_{args.source}")
+        evaluate = _decode
+    conditions = {}
+    for name, spec in specs.items():
+        fields = {k: sorted(v) if isinstance(v, frozenset) else v for k, v in vars(spec).items()}
+        conditions[name] = {**settings, "condition": name, **fields}
+    plan = {
+        **settings, **backend_info(backend), "autocast": False,
+        "model_path": str(args.model_path.expanduser().resolve()),
+        "checkpoint_path": str(args.checkpoint.expanduser().resolve()),
+        "cache_dir": str(args.cache_dir.resolve()),
+        "question_ids": [i.question_id for i in items], "folds": folds, "conditions": conditions,
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    print(f"{compression} | {', '.join(specs)} | {directory}", flush=True)
+    with run_lock(directory), backend.read_mode():
+        evaluate(args, backend, items, specs, bases, plan, directory)
+    return directory
+
+
+@torch.inference_mode()
+@torch.autocast("cuda", enabled=False)
+def run(args):
+    started = perf_counter()
+    benchmark = get_benchmark("longmemeval")
+    settings = {
+        "benchmark": benchmark.name, "method": args.method, "model": model_name(args.model_path),
+        "checkpoint": checkpoint_name(args.method, args.checkpoint), "pool": args.pool,
+        "source": args.source, "position": args.position, "distractors": "all",
+        "max_new_tokens": args.max_new_tokens, "chunk_size": args.chunk_size, "seed": args.seed,
+    }
+    items, pool = benchmark.plan_items(args, settings)
+    alignment = {"questions": {item.question_id: item.data for item in items}}
+    answerable = {item.question_id: item for item in items if item.cohort == "answerable"}
+    ids = select_stratified_ids(alignment, list(answerable), args.subset_size)
+    folds = assign_stratified_folds(alignment, ids)
+    subset_tag = "all" if len(ids) == len(answerable) else f"n{len(ids)}"
+    guards = [item for item in items if item.cohort == "guard"]
+    items = [answerable[qid] for qid in ids] + guards
+    print(f"LongMemEval {args.source} | {args.pool} | {args.stage} | {len(ids)} 可答 + "
+          f"{len(guards)} 护栏 | ratios={args.ratios} | cache={args.cache_dir}", flush=True)
+    backend = load_backend(args.method, args.model_path, args.checkpoint)
+    device = backend.decoder.get_input_embeddings().weight.device
+    outputs = []
+    if args.stage == "cache":
+        cache_sdcc_histories(args, backend, items, args.ratios, args.cache_dir)
+        outputs = [args.cache_dir / f"ratio{r:g}" for r in args.ratios]
+    elif args.stage == "basis":
+        for ratio in args.ratios:
+            path = args.cache_dir / f"ratio{ratio:g}" / f"oos_basis_{subset_tag}.pt"
+            if args.resume and path.exists():
+                _load_basis(path, ids, folds, "cpu")
+            else:
+                fit_oos_basis(backend.decoder, backend, args.cache_dir, ratio, ids, folds,
+                              subset_tag, args.chunk_size)
+            outputs.append(path)
+            print(f"basis | {path}", flush=True)
+    else:
+        specs = _conditions(args, len(_lm(backend.decoder).model.layers))
+        need_basis = any(s.k_debias_layers or s.v_recenter_layers for s in specs.values())
+        read_folds = folds.copy()
+        if guards:
+            # 同源护栏题沿用可答题的样本外基，不改变拟合题集和分折。
+            guard_folds = assign_stratified_folds(alignment, [g.question_id for g in guards])
+            for qid, fold in guard_folds.items():
+                read_folds[qid] = folds.get(qid.removesuffix("_abs"), fold)
+            cache_sdcc_histories(args, backend, guards, args.ratios, args.cache_dir)
+        for ratio in args.ratios:
+            compression = f"ratio{ratio:g}"
+            bases = (None, None)
+            if need_basis:
+                path = args.cache_dir / compression / f"oos_basis_{subset_tag}.pt"
+                bases = _load_basis(path, ids, folds, device)
+            base = {**settings, **pool, "ratio": ratio, "compression": compression}
+            outputs.append(_read_ratio(args, backend, items, specs, bases, read_folds, base))
+    log_progress(args.stage, len(items), len(items), "完成", device, started)
+    return outputs
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
+    parser.add_argument("--method", choices=("sdcc",), default="sdcc")
+    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--ratios", type=float, nargs="+", required=True)
+    add_longmemeval_pool_args(parser)
+    parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
+    parser.add_argument("--source", choices=("s", "oracle"), default="s")
+    parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
+    parser.add_argument("--cache-dir", type=Path, required=True,
+                        help="按模型、checkpoint 和 source 分开存放，倍率和子集可复用同一目录")
+    parser.add_argument("--subset-size", type=int)
+    parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
+    parser.add_argument("--conditions", nargs="+", choices=build_presets(0),
+                        help="screen 默认全部预设，decode 默认 B")
+    parser.add_argument("--soft-logit-bias", type=float, help="附加一个全软槽 logit 偏置条件")
+    parser.add_argument("--soft-logit-bias-layers", help="偏置作用的闭区间，默认 0-6")
+    parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--chunk-size", type=int, default=8192)
+    parser.add_argument("--include-guards", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+    args.max_guards = None if args.stage == "decode" and args.include_guards else 0
+    unique_ratios = {f"{r:g}" for r in args.ratios}
+    if not all(0 < r <= 1 for r in args.ratios) or len(unique_ratios) != len(args.ratios):
+        parser.error("--ratios must be distinct retention fractions in (0, 1]")
+    if args.conditions and len(set(args.conditions)) != len(args.conditions):
+        parser.error("--conditions must be distinct")
+    if (args.chunk_size < 1 or args.max_new_tokens < 1
+            or (args.subset_size is not None and args.subset_size < 1)):
+        parser.error("chunk size, generation budget and subset size must be positive")
+    if args.soft_logit_bias_layers and args.soft_logit_bias is None:
+        parser.error("--soft-logit-bias-layers requires --soft-logit-bias")
+    if args.soft_logit_bias is not None and not math.isfinite(args.soft_logit_bias):
+        parser.error("--soft-logit-bias must be finite")
+    return args
+
+
+def main(argv=None):
+    return run(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()
