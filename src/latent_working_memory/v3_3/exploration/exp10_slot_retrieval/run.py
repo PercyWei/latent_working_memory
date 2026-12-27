@@ -18,7 +18,7 @@ from . import ROOT
 from .data import documents, evidence_blocks
 from .memory import encode_document, encode_queries
 from .retrieval import baselines, slot_ranks
-from .replay import replay
+from .replay import replay, selections
 
 SDCC = (
     "sdcc/semi-dynamic/ctxcomp-semi-dynamic-mean_pooling-doclen=1200to64-"
@@ -104,7 +104,10 @@ def evaluate(backend, dense, key, text, questions, args):
             }
         )
     if args.decode:
-        replay(backend, memory, questions, orders, rows, args)
+        chosen = selections(orders, rows, args.decode, args.primary, args.k)
+        replay(
+            backend, memory, questions, rows, chosen, args.split == "locomo", "full" in args.decode
+        )
     return rows
 
 

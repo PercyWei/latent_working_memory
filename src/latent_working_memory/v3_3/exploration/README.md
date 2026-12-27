@@ -2,7 +2,7 @@
 
 创建时间：20261204 16:11:30 Asia/Shanghai
 
-最后修订时间：20261222 16:19:04 Asia/Shanghai
+最后修订时间：20261228 00:40:48 Asia/Shanghai
 
 根层保存跨实验共用的后端、输入构造、探针和题池管理代码。各实验按 `exp<编号>_<缩减名>` 建立独立子目录，编号可带 `p` 后缀。专属入口、汇总与说明放在目录内，产物放在 `artifacts/v3-3/exploration/<实验目录名>/`，新实验的测试放在 `tests/v3_3/test_<实验目录名>.py`。exp1 的测试按入口、汇总和看板分布在 `tests/v3_3/` 的对应文件中。
 
@@ -15,6 +15,7 @@
 | `exp4_causal_intervention` | 软压缩在线因果干预 | 用对侧折静态基干预 L0 输入与逐层 K/V，比较核心和完整软前缀的表征及生成 | [README](exp4_causal_intervention/README.md) | `artifacts/v3-3/exploration/exp4_causal_intervention/` |
 | `exp7_unified_xray_probe` | 软上下文统一诊断 | 分开统计可答题与不可答题，联合分析问题漂移、干扰注意力集中度、槽位相位和跨折 K/V 静态偏置 | [README](exp7_unified_xray_probe/README.md) | `artifacts/v3-3/exploration/exp7_unified_xray_probe/` |
 | `exp7p_unified_xray_probe` | 上游表示机理统一探针 | 分析四区 L0 输入、干扰区周期槽位与注意力注入、问题区 Attn / MLP 写入及全层 K/V 几何与文本对齐 | [README](exp7p_unified_xray_probe/README.md) | `artifacts/v3-3/exploration/exp7p_unified_xray_probe/` |
+| `exp10_slot_retrieval` | 生成式软槽中的证据寻址与重放 | 分开检验冻结软槽的证据定位与按需读出，比较检索预算、覆盖和背景干扰 | [README](exp10_slot_retrieval/README.md) | `artifacts/v3-3/exploration/exp10_slot_retrieval/` |
 
 ## 共用模块
 

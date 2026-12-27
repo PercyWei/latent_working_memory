@@ -1,0 +1,161 @@
+"""在同一份历史上改变重放长度，并固定直接证据覆盖以考察背景块的影响。"""
+
+import argparse
+import json
+import os
+import random
+from statistics import fmean
+import subprocess
+from time import perf_counter
+
+import torch
+from benchmarks.io import run_lock, write_json, write_jsonl
+
+from ..backends import load_backend
+from .analyze import LME, LOCOMO, ROOT, paired, read_run
+from .data import documents
+from .memory import encode_document, encode_queries
+from .replay import replay
+from .retrieval import slot_ranks
+
+
+def choose(row, ranks):
+    n = row["n_blocks"]
+    indices = random.Random(f"42/{row['id']}").sample(range(n), n)
+    fine = ranks["fine"]
+    fixed = set(fine[:4])
+    excluded = fixed | {i for span in row["overlap"] for i in span}
+    background = [i for i in indices if i not in excluded][:12]
+    if len(background) != 12:
+        raise ValueError(f"not enough background for {row['id']}")
+    return {
+        "fine1": fine[:1],
+        "fine4": sorted(fine[:4]),
+        "white4": sorted(ranks["white"][:4]),
+        "fine16": sorted(fine[:16]),
+        "white16": sorted(ranks["white"][:16]),
+        "random16": sorted(indices[:16]),
+        "expanded16": sorted([*fixed, *background]),
+    }
+
+
+@torch.inference_mode()
+def evaluate(backend, text, questions, base, plan):
+    memory = encode_document(backend, text, 8, 256, plan["native"])
+    queries = []
+    for start in range(0, len(questions), 64):
+        queries.extend(encode_queries(backend, [q.query for q in questions[start : start + 64]], 8))
+    choices, rows = [], []
+    for q, ranks in zip(questions, slot_ranks(memory.blocks, queries), strict=True):
+        source = base[q.qid]
+        if len(memory.blocks) != source["n_blocks"] or memory.tokens != source["tokens"]:
+            raise ValueError(f"memory segmentation changed for {q.qid}")
+        choices.append(choose(source, ranks))
+        rows.append({"id": q.qid, "doc": source["doc"]})
+    replay(backend, memory, questions, rows, choices, plan["split"] == "locomo", False)
+    return rows
+
+
+def summarize(rows, base, locomo):
+    valid = [r for r in rows if base[r["id"]]["centers"]]
+    metric = "f1" if locomo else "token_f1"
+    matches, same_text, changed_coverage = 0, 0, 0
+    for r in rows:
+        old = base[r["id"]]["generation"]["fine"]
+        y = r["generation"]
+        direct = {i for hit in base[r["id"]]["overlap"] for i in hit}
+        four = set(y["fine4"]["blocks"])
+        expanded = set(y["expanded16"]["blocks"])
+        if not four <= expanded or (expanded - four) & direct:
+            raise ValueError(f"direct evidence coverage changed for {r['id']}")
+        if four == set(old["blocks"]):
+            matches += 1
+            same_text += old["prediction"] == y["fine4"]["prediction"]
+        changed_coverage += bool((set(y["fine16"]["blocks"]) - four) & direct)
+
+    stats = {}
+    for key in rows[0]["generation"]:
+        scores = [r["generation"][key] for r in rows]
+        recall = [
+            fmean(i in r["generation"][key]["blocks"] for i in base[r["id"]]["centers"])
+            for r in valid
+        ]
+        stats[key] = {
+            metric: fmean(y[metric] for y in scores),
+            "refusal": fmean(y["template_refusal"] for y in scores),
+            "slots": fmean(y["slots"] for y in scores),
+            "recall": fmean(recall),
+            "all": fmean(x == 1 for x in recall),
+        }
+
+    contrasts = {}
+    for a, b in (
+        ("fine4", "fine1"),
+        ("expanded16", "fine4"),
+        ("fine16", "expanded16"),
+        ("fine16", "fine4"),
+        ("fine16", "random16"),
+        ("white4", "fine4"),
+        ("white16", "fine16"),
+    ):
+        deltas = [r["generation"][a][metric] - r["generation"][b][metric] for r in rows]
+        contrasts[f"{a}-{b}"] = paired([r["doc"] for r in rows], deltas)
+    return {
+        "n": len(rows),
+        "labeled": len(valid),
+        "same_selection": matches,
+        "same_prediction_given_selection": same_text,
+        "fine16_added_evidence_blocks": changed_coverage,
+        "conditions": stats,
+        "exploratory": contrasts,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", choices=(*LOCOMO, *LME))
+    args = parser.parse_args()
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
+        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    source, _, old = read_run(args.source)
+    base = {r["id"]: r for r in old}
+    directory = ROOT / "budget" / args.source
+    parts = directory / "docs"
+    parts.mkdir(parents=True, exist_ok=True)
+    plan = {
+        "source": args.source,
+        "source_commit": source["commit"],
+        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "method": source["method"],
+        "native": source["native"],
+        "split": source["split"],
+        "question_ids": list(base),
+        "device": torch.cuda.get_device_name(),
+        "torch": torch.__version__,
+    }
+    with run_lock(directory):
+        path = directory / "plan.json"
+        if path.exists() and json.loads(path.read_text()) != plan:
+            raise ValueError(f"run plan differs in {directory}")
+        write_json(path, plan)
+        start = perf_counter()
+        backend = load_backend(plan["method"], source["base"], source["checkpoint"])
+        rows = []
+        for key, text, questions in documents(plan["split"]):
+            path = parts / f"{key}.json"
+            if not path.exists():
+                batch = evaluate(backend, text, questions, base, plan)
+                write_json(path, batch)
+            rows.extend(json.loads(path.read_text()))
+            print(f"{len(rows)}/{len(base)} {key} · {perf_counter() - start:.1f}s")
+        if [r["id"] for r in rows] != list(base):
+            raise ValueError("question coverage differs from the main evaluation")
+        summary = summarize(rows, base, plan["split"] == "locomo")
+        write_jsonl(directory / "details.jsonl", rows)
+        write_json(directory / "summary.json", summary)
+        for key, values in summary["conditions"].items():
+            print(key, {m: round(x, 4) for m, x in values.items()})
+
+
+if __name__ == "__main__":
+    main()

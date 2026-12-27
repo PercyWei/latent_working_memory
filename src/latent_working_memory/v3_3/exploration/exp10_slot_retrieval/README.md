@@ -1,0 +1,95 @@
+# 20261228_生成式软槽中的证据寻址与重放
+
+创建时间：20261228 00:40:48 Asia/Shanghai
+
+最后修订时间：20261228 00:40:48 Asia/Shanghai
+
+## 研究对象
+
+检验已有生成式上下文压缩器的输出能否同时用于检索和生成。读写模型与压缩率固定。主方法只对问题做额外编码，无需训练检索器。对同一段历史，所有条件共享同一份软槽和同一个解码器。
+
+- [主实验方案](20261228_slot_retrieval_plan.md) 定义探索池、独立样本、主要假设与统计检验。
+- [扩展方案](20261228_transfer_plan.md) 定义 MuSiQue、无标签校准、等证据背景干预和首 token 计时。
+- 产物根目录为 `artifacts/v3-3/exploration/exp10_slot_retrieval/`。本次探索中的 ModelScope 仓库仅用作已有资源的只读来源。新增数据、权重与结果仅在本地和 zcy-memory4 保存。
+
+## 检索与重放
+
+候选块约为原始输入的 256 个 token。原生 SDCC 使用固定倍率、整篇双向编码和左补齐。独立写块的 SDCC 在每块末尾追加 EOS，标准整块在 8× 下有 33 个槽。原生 LCLM 以 1,024 个 token 为窗进行因果编码，每窗对应四个候选块。LatentPress 4× 保留 512-token 编码窗。
+
+问题进入写端时仅含自然语言问题。解码时另用完整的基准模板。给定问题向量序列 $q$ 与块 $b$ 的槽 $x_i$，按以下得分从高到低选块。重放时恢复原始顺序，不增加块间分隔符。
+
+$$
+s(b,q) = |q|^{-1} \sum_j \max_{i\in b} \cos(x_i,q_j).
+$$
+
+| 条件 | 含义 |
+|---|---|
+| `fine` | 问题沿用生成式写端和投影，跳过末端池化。主方法使用逐 token 的 MaxSim |
+| `pooled` / `mean` | 问题保留与文档相同的压缩率，依次使用 MaxSim 或问题与候选块均值的余弦 |
+| `center` / `white` | 在归一化后减去本文档的平均槽，后者再按正则化协方差白化。两者均重新归一化 |
+| `*_tail` | 对每个问题向量的全槽相似度做标准化，每块取最大值，再把超过 2 个标准差的正差求和 |
+| `bm25` / `dense` | 访问原文块的 BM25 和 Qwen3-Embedding-0.6B 排序。解码器也只读对应软槽 |
+| `full` / `random` | 读取全部槽或等块数随机抽样 |
+| `mismatch` | 同一对话内循环错配问题的选块结果，保持每组块出现的频数 |
+| `oracle` / `omit` | 标注中心块优先并以随机块补足，或排除所有与标注相交的块再按主排序补足。只用于诊断 |
+
+`fine` 对软槽做线性扫描。没有额外文档索引仍需保存高维 BF16 槽。读入解码器的槽比例、总存储量、首 token 延迟是三个不同量。原生写端的跨块上下文使排除直接命中块后仍可能保留相关信息。
+
+## 执行
+
+在服务器项目仓库根目录运行。GPU 使用复现方法自己的环境，遵循 [环境准备说明](../../../../../reproductions/README.md)。以下命令与产物中的 `plan/main.json` 对应。写入途中退出时，只在相同提交、配置和环境下复用同一运行名，已完成的历史会跳过。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=6
+export PYTHONPATH="$PWD:$PWD/src" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+mod=latent_working_memory.v3_3.exploration.exp10_slot_retrieval
+sdcc="$HOME/envs/sdcc/bin/python"
+lclm="$HOME/envs/lclm/bin/python"
+lp="$HOME/autodl-tmp/envs/latentpress/bin/python"
+locomo=(--split locomo --decode full random mismatch mean pooled fine bm25 dense oracle omit)
+heldout=(--split heldout --decode full random pooled fine bm25 dense oracle omit)
+guards=(--split guards --decode full random pooled fine bm25 dense)
+
+"$sdcc" -u -m "$mod.run" --run locomo-sdcc8-native --method sdcc --native "${locomo[@]}"
+"$lclm" -u -m "$mod.run" --run locomo-lclm8-native --method lclm --native "${locomo[@]}"
+"$lclm" -u -m "$mod.run" --run lme-lclm8-native --method lclm --native "${heldout[@]}"
+"$sdcc" -u -m "$mod.run" --run lme-sdcc8-block --method sdcc "${heldout[@]}"
+"$lclm" -u -m "$mod.run" --run guard-lclm8-native --method lclm --native "${guards[@]}"
+"$sdcc" -u -m "$mod.run" --run guard-sdcc8-block --method sdcc "${guards[@]}"
+"$sdcc" -u -m "$mod.run" --run locomo-sdcc8-block --method sdcc "${locomo[@]}"
+"$lp" -u -m "$mod.run" --run locomo-lp4-native --method latentpress --factor 4 --native "${locomo[@]}"
+```
+
+LoCoMo 使用官方 F1 和 50 个生成 token。LongMemEval S 用共同池外 350 题的标注发言中心召回率 R@4，另外 30 道拒答题只做风险诊断。问答预算为 128 个 token。词级 F1 沿用项目诊断的词干匹配，模板拒答仅识别规范化后的 `No information available`。两者均不能替代 LongMemEval 官方裁判。
+
+### 扩展实验
+
+MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `data/raw/squad/train-v1.1.json`。无标签校准的线性映射在内存中求解，仅保留配置与检索结果。重放预算实验读取同名主实验，记录在 `budget/<主实验名>/`。计时使用两次试跑的逐题记录进行选块核对，取共同池的第 25 题预热，前 24 题计时。每次都按单题同步，排除共同的问题模板准备和首 token 后续写。
+
+```bash
+"$sdcc" -u -m "$mod.musique" sdcc
+"$lclm" -u -m "$mod.musique" lclm
+"$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
+"$lclm" -u -m "$mod.budget" locomo-lclm8-native
+"$lclm" -u -m "$mod.budget" lme-lclm8-native
+"$sdcc" -u -m "$mod.budget" lme-sdcc8-block
+
+"$sdcc" -u -m "$mod.run" --run pilot-sdcc8 --method sdcc --split common --limit 24
+"$lclm" -u -m "$mod.run" --run pilot-lclm8 --method lclm --split common --limit 24 --native \
+    --primary pooled --decode full random pooled fine bm25 dense oracle omit
+"$sdcc" -u -m "$mod.timing" sdcc
+"$lclm" -u -m "$mod.timing" lclm
+```
+
+### 本地查看
+
+`eval/<运行名>/plan.json` 记录参数、软件环境、提交和题目顺序，`details.jsonl` 与 `summary.json` 只在整组完成后发布。`analyze` 核对八组主实验、复算 LoCoMo F1 和配对比较。`diagnostics` 输出边界、词项重叠和逐题行为统计。MuSiQue 的六项比较单独校正。每一步均在项目根目录运行。
+
+```bash
+mod=latent_working_memory.v3_3.exploration.exp10_slot_retrieval
+uv run -m "$mod.analyze"
+uv run -m "$mod.diagnostics"
+uv run -m "$mod.figure"
+uv run -m "$mod.musique" compare
+uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
+```

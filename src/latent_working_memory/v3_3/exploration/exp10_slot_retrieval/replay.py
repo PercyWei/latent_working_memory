@@ -64,20 +64,18 @@ def _batch_read(backend, prefix, requests, budget, locomo):
         )
 
 
-def replay(backend, memory, questions, rankings, rows, args):
-    locomo = args.split == "locomo"
+def replay(backend, memory, questions, rows, chosen, locomo, include_full):
     budget = 50 if locomo else 128
     slots = torch.cat(memory.blocks)
     history = SoftHistory(slots, {}, [], {})
     prefix, _, _ = backend.prepare(history, questions[0].prompt, budget)
     sink = prefix[: -len(slots)]
     full, sparse = [], []
-    chosen = selections(rankings, rows, args.decode, args.primary, args.k)
     for q, row, choices in zip(questions, rows, chosen, strict=True):
         _, suffix, _ = backend.prepare(history, q.prompt, budget)
         row["generation"] = result = {}
         row["reference"] = q.reference
-        if "full" in args.decode:
+        if include_full:
             full.append((q, result, "full", suffix, None, len(slots)))
         for name, indices in choices.items():
             pieces = [memory.blocks[j] for j in indices]
