@@ -109,7 +109,7 @@ def evaluate(backend, dense, items, directory):
                 "query": q,
                 "support": gold,
                 "slots": list(map(len, memory)),
-                "rank": {key: v[:8] for key, v in ranks.items()},
+                "rank": ranks,
             }
         )
         if len(rows) % 300 == 0:

@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 01:52:45 Asia/Shanghai
+最后修订时间：20261228 03:40:48 Asia/Shanghai
 
 ## 研究对象
 
@@ -27,6 +27,7 @@ $$
 |---|---|
 | `fine` | 问题沿用生成式写端和投影，跳过末端池化。主方法使用逐 token 的 MaxSim |
 | `pooled` / `mean` | 问题保留与文档相同的压缩率，依次使用 MaxSim 或问题与候选块均值的余弦 |
+| `fine_mean` | 对逐 token 问题向量和候选块各取均值再计算余弦，与 `fine` 使用相同输入 |
 | `center` / `white` | 在归一化后减去本文档的平均槽，后者再按正则化协方差白化。两者均重新归一化 |
 | `fine_null` / `white_null` | 扩展实验在原始或白化 MaxSim 中，减去每块对 64 个固定参考问题的平均分 |
 | `*_tail` | 对每个问题向量的全槽相似度做标准化，每块取最大值，再把超过 2 个标准差的正差求和 |
@@ -90,7 +91,7 @@ LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locom
 
 ### 本地查看
 
-`eval/<运行名>/plan.json` 记录参数、软件环境、提交和题目顺序，`details.jsonl` 与 `summary.json` 只在整组完成后发布。`analyze` 核对八组主实验、复算 LoCoMo F1 和配对比较。`diagnostics` 输出边界、词项重叠和逐题行为统计。MuSiQue 的六项比较单独校正。每一步均在项目根目录运行。
+`eval/<运行名>/plan.json` 记录参数、软件环境、提交和题目顺序，`details.jsonl` 与 `summary.json` 只在整组完成后发布。`analyze` 核对八组主实验、复算 LoCoMo F1 和配对比较。`diagnostics` 输出边界、词项重叠和逐题行为统计。诊断中的同查询分辨率 MaxSim 对均值比较按 6 个运行 × 2 项一起做 Holm 校正。MuSiQue 保留每题全部段落的排序。主支撑检索比较与控制问题词频、长度的 `lexical` 配对比较分别做六项校正。每一步均在项目根目录运行。
 
 ```bash
 mod=latent_working_memory.v3_3.exploration.exp10_slot_retrieval
@@ -98,9 +99,12 @@ uv run -m "$mod.analyze"
 uv run -m "$mod.diagnostics"
 uv run -m "$mod.figure"
 uv run -m "$mod.musique" compare
+uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
+
+看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。
 
 ### LongMemEval 语义复核
 
@@ -115,3 +119,5 @@ uv run -m "$mod.review" summarize
 准备步骤生成 `review/`。只将 `inputs.jsonl` 传给服务器上的本地判分程序，取回 `local.jsonl` 和 `judge_plan.json`。会话复核只看 `cards.jsonl`，逐卡将 `{"card": 0, "labels": "01"}` 形式的独立判定按原顺序写到 `labels.jsonl`，每个候选对应一位，1 表示满足评判规则。汇总时才连接 `mapping.jsonl` 和 `links.jsonl`。对相同问题与相同回答复用判分。模型和条件隐藏不等于独立双盲，详见[复核规则与限制](20261228_transfer_plan.md)。
 
 主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
+
+汇总中的 `blind_groups` 按题型和四档证据覆盖分层，另列剔除与任何其他可答题共用标注会话 ID 的结果。`disagreement_range` 将两个裁判有分歧的回答分别按最不利和最有利于稀疏读取的方向处理。同一题两种读出逐字相同，则差值恒为零。这个范围只涉及观察到的分歧，未包含共同误判及统计误差。
