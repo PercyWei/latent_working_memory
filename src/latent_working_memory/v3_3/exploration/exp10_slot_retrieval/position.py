@@ -142,9 +142,28 @@ def main():
         print(k, m["delta"], m["recall4"], m["top_tracks_content"])
 
 
+def first_choice(rows):
+    """事后追踪交换前较早的那批内容，比较移到后段前后成为内部首选的频率。"""
+    stats = {}
+    for name in METHODS:
+        items = [r[name] for r in rows]
+        before = [r["interior_top_before"] < 0.5 for r in items]
+        after = [r["interior_top_after"] > 0.5 for r in items]
+        diff = [a - b for a, b in zip(after, before, strict=True)]
+        stats[name] = {
+            "before": sum(before),
+            "after": sum(after),
+            "shared_top4_fraction": fmean(
+                len(set(r["original"]) & set(r["remapped"])) / 4 for r in items
+            ),
+            **paired([r["doc"] for r in rows], diff),
+        }
+    return stats
+
+
 def compare():
     """在原生对话、长历史和多跳支撑段落内各做四项成对比较。"""
-    results = {}
+    results, top = {}, {}
     for dataset, names, folder in (
         ("locomo", LOCOMO, "position"),
         ("heldout", LME, "budget"),
@@ -158,6 +177,7 @@ def compare():
                 clusters = [r["id"] for r in rows]
                 scores = {m: [support(r, m)["support_f1"] for r in rows] for m in METHODS}
             elif dataset == "locomo":
+                top[name] = first_choice(rows)
                 rows = [r for r in rows if r["fine"]["recall4"] is not None]
                 clusters = [r["doc"] for r in rows]
                 scores = {m: [r[m]["recall4"] for r in rows] for m in METHODS}
@@ -185,6 +205,7 @@ def compare():
         for t in tests:
             print(dataset, t["run"], t["control"], t["delta"], t["holm"])
     write_json(ROOT / "report/query_calibration.json", results)
+    write_json(ROOT / "report/position_top.json", top)
 
 
 if __name__ == "__main__":

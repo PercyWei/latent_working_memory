@@ -303,6 +303,12 @@ def summarize():
         if r["history"] is not None:
             target = r["history"]["label"]
             calibration["local_history"].append((current, target))
+            group = (
+                "local_history_nonempty"
+                if inputs[key]["response"].strip()
+                else "local_history_empty"
+            )
+            calibration[group].append((current, target))
             if normalize_answer(inputs[key]["response"]) != "no information available":
                 calibration["local_history_nontemplate"].append((current, target))
             if r["run"] in HISTORICAL and not qid.endswith("_abs"):
@@ -334,7 +340,13 @@ def summarize():
         for label in ("", "blind_"):
             delta = [r[label + "fine"] - r[label + "full"] for r in questions.values()]
             paired_results[label + "fine-full"] = paired(list(questions), delta)
-        result["runs"][name] = {"rates": metrics, "exploratory": paired_results}
+        result["runs"][name] = {
+            "rates": metrics,
+            "exploratory": paired_results,
+            "blank_responses": sum(
+                not inputs[r["item"]]["response"].strip() for r in links if r["run"] == name
+            ),
+        }
         if name in LME:
             report = result["runs"][name]
             rows = read_run(name)[2]

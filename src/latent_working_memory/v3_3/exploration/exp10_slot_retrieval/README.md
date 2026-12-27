@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 04:08:40 Asia/Shanghai
+最后修订时间：20261228 04:26:54 Asia/Shanghai
 
 ## 研究对象
 
@@ -75,6 +75,7 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.musique" lclm
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
 "$lclm" -u -m "$mod.position" locomo-lclm8-native
+"$sdcc" -u -m "$mod.target_position"
 "$sdcc" -u -m "$mod.aligned"
 "$lclm" -u -m "$mod.text_control"
 "$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
@@ -88,6 +89,8 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$sdcc" -u -m "$mod.timing" sdcc
 "$lclm" -u -m "$mod.timing" lclm
 ```
+
+`position/target-sdcc/` 对共同池内其余 96 题构造受控的早、晚证据位置，只测检索。窗口来自实际历史，在内存中重排。记录窗口源 token 的起点，晚位置输入交换编号为 1 和 14 的两窗。LoCoMo 的 `position` 对照使用原始整篇对话，首选的事后配对检查由 `position compare` 写入 `report/position_top.json`。
 
 `aligned/locomo-sdcc8-native/` 保留各个窗口的原始与白化排名、四种交叉读出及局部槽读满的回答。G 是整篇上下文，L 是每个原生块独立编码，顺序是检索、取值。`w1` 对应 L，其他 `w` 后数字为同窗可见候选块数。独立窗口内没有额外 EOS。
 
@@ -124,4 +127,4 @@ uv run -m "$mod.review" summarize
 
 主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
 
-汇总中的 `blind_groups` 按题型和四档证据覆盖分层，另列剔除与任何其他可答题共用标注会话 ID 的结果。`disagreement_range` 将两个裁判有分歧的回答分别按最不利和最有利于稀疏读取的方向处理。同一题两种读出逐字相同，则差值恒为零。这个范围只涉及观察到的分歧，未包含共同误判及统计误差。
+汇总中的 `calibration` 分列历史空回答、非空回答及排除拒答模板的一致性。`blind_groups` 按题型和四档证据覆盖分层，另列剔除与任何其他可答题共用标注会话 ID 的结果。`disagreement_range` 将两个裁判有分歧的回答分别按最不利和最有利于稀疏读取的方向处理。同一题两种读出逐字相同，则差值恒为零。这个范围只涉及观察到的分歧，未包含共同误判及统计误差。
