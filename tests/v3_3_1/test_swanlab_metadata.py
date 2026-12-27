@@ -40,16 +40,17 @@ def test_template_metadata(path):
 
     pooling = "pooling:gist" if "gist" in path.stem else "pooling:mean-pool"
     halt = "halt:cont-gain" if "continuous-gain" in path.stem else "halt:binary-gain"
+    prefill = "fine-prefill:s-chain" if "s-chain" in path.stem else "fine-prefill:indep"
     if config.stage == "stage0":
         expected = [pooling]
     elif config.stage == "stage_a":
-        expected = [pooling, "dat:none", "fine-prefill:indep"]
+        expected = [pooling, "dat:none", prefill]
     elif config.stage == "stage_b":
         router = "router:log-or" if "p1-router" in path.stem else "router:linear-kl"
-        expected = [pooling, "dat:none", halt, router, "fine-prefill:indep"]
+        expected = [pooling, "dat:none", halt, router, prefill]
     else:
         assert config.training.objective.attribution_control == "dense_hard"
-        expected = [halt, "router:linear-kl", "ans-view:hard", "fine-prefill:indep", "comp-grad:dense"]
+        expected = [halt, "router:linear-kl", "ans-view:hard", prefill, "comp-grad:dense"]
     assert resolve_swanlab_tags(config) == expected
 
 
