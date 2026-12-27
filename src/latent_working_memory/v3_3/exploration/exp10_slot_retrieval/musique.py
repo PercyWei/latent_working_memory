@@ -21,7 +21,7 @@ from latent_working_memory.baselines.dense_rag.retriever import DenseRetriever
 from ..backends import load_backend
 from . import ROOT
 from .analyze import holm, paired
-from .calibration import calibrate, probe_ranks, static_groups
+from .calibration import calibrate, probe_ranks, reference_queries, static_groups
 from .memory import _tokenizer, encode_blocks, encode_queries
 from .retrieval import slot_ranks
 from .run import model_paths
@@ -63,6 +63,7 @@ def evaluate(backend, dense, items, directory):
     start = perf_counter()
     vocab = _tokenizer(backend)
     weights, calibration = calibrate(backend)
+    references = reference_queries(backend)
     write_json(directory / "calibration.json", calibration)
     print(f"calibration {calibration} · {perf_counter() - start:.1f}s")
 
@@ -94,7 +95,7 @@ def evaluate(backend, dense, items, directory):
         items, indices, dense_results, features, query_ids, strict=True
     ):
         memory = [blocks[i] for i in ix]
-        ranks = next(slot_ranks(memory, [h]))
+        ranks = next(slot_ranks(memory, [h], references))
         ranks.update(probe_ranks(backend, memory, [static[i] for i in ix], tokens, weights))
         all_ids = list(range(len(ps)))
         ranks["random"] = random.Random(f"42/{qid}").sample(all_ids, len(ps))

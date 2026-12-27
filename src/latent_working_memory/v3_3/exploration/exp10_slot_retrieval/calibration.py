@@ -9,8 +9,16 @@ import torch
 import torch.nn.functional as F
 
 from ..backends import SDCCBackend
-from .memory import _tokenizer, encode_blocks
+from .memory import _tokenizer, encode_blocks, fine_queries
 from .retrieval import late_scores
+
+
+def reference_queries(backend):
+    train = json.loads(Path("data/raw/squad/train-v1.1.json").read_text())
+    texts = [q["question"] for a in train["data"] for p in a["paragraphs"] for q in p["qas"]]
+    bank = random.Random(42).sample(texts, 64)
+    ids = _tokenizer(backend)(bank, add_special_tokens=False).input_ids
+    return fine_queries(backend, ids)
 
 
 def _embedding(backend):

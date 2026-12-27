@@ -29,7 +29,7 @@ def _whiten(x, y):
     return F.normalize(z[: len(x)]), F.normalize(z[len(x) :])
 
 
-def slot_ranks(blocks, queries):
+def slot_ranks(blocks, queries, references=()):
     """queries 逐题传入两种分辨率的表示，文档统计量只看自身历史。"""
     x = torch.cat(blocks).float()
     sizes = torch.tensor([len(b) for b in blocks], device=x.device)
@@ -38,10 +38,19 @@ def slot_ranks(blocks, queries):
     raw = F.normalize(x)
     center = raw.mean(0)
     x = raw - center
-    fine = torch.cat([q for _, q in queries]).float()
+    fine = torch.cat([q for _, q in queries] + list(references)).float()
     lengths = [len(q) for _, q in queries]
-    y = F.normalize(fine) - center
+    unit = F.normalize(fine)
+    y = unit - center
     wx, wy = _whiten(x, y)
+    prior = {}
+    count = sum(lengths)
+    if references:
+        sizes_ref = list(map(len, references))
+        for name, corpus, probes in (("fine", raw, unit), ("white", wx, wy)):
+            maxima = maxima_by_block(corpus @ probes[count:].T, index, len(blocks))
+            prior[name] = torch.stack([v.mean(1) for v in maxima.split(sizes_ref, dim=1)]).mean(0)
+    y, wy = y[:count], wy[:count]
     centered = F.normalize(x)
     centered_means = torch.segment_reduce(x, "mean", lengths=sizes)
     for (pooled, query), cy, wq in zip(queries, y.split(lengths), wy.split(lengths), strict=True):
@@ -60,6 +69,8 @@ def slot_ranks(blocks, queries):
         }
         for name, sim in sims.items():
             scores[name], scores[name + "_tail"] = late_scores(sim, index, len(blocks))
+        for name, offset in prior.items():
+            scores[name + "_null"] = scores[name] - offset
         order = torch.stack(list(scores.values())).argsort(dim=1, descending=True, stable=True)
         yield dict(zip(scores, order.tolist(), strict=True))
 

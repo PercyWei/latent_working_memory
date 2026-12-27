@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 00:46:55 Asia/Shanghai
+最后修订时间：20261228 01:09:11 Asia/Shanghai
 
 ## 研究对象
 
@@ -10,6 +10,7 @@
 
 - [主实验方案](20261228_slot_retrieval_plan.md) 定义探索池、独立样本、主要假设与统计检验。
 - [扩展方案](20261228_transfer_plan.md) 定义 MuSiQue、无标签校准、等证据背景干预和首 token 计时。
+- [位置干预与候选校正](20261228_position_plan.md) 记录 LoCoMo 观察后确定的交换实验和校正方法。
 - 产物根目录为 `artifacts/v3-3/exploration/exp10_slot_retrieval/`。本次探索中的 ModelScope 仓库仅用作已有资源的只读来源。新增数据、权重与结果仅在本地和 zcy-memory4 保存。
 
 ## 检索与重放
@@ -27,6 +28,7 @@ $$
 | `fine` | 问题沿用生成式写端和投影，跳过末端池化。主方法使用逐 token 的 MaxSim |
 | `pooled` / `mean` | 问题保留与文档相同的压缩率，依次使用 MaxSim 或问题与候选块均值的余弦 |
 | `center` / `white` | 在归一化后减去本文档的平均槽，后者再按正则化协方差白化。两者均重新归一化 |
+| `fine_null` / `white_null` | 扩展实验在原始或白化 MaxSim 中，减去每块对 64 个固定参考问题的平均分 |
 | `*_tail` | 对每个问题向量的全槽相似度做标准化，每块取最大值，再把超过 2 个标准差的正差求和 |
 | `bm25` / `dense` | 访问原文块的 BM25 和 Qwen3-Embedding-0.6B 排序。解码器也只读对应软槽 |
 | `full` / `random` | 读取全部槽或等块数随机抽样 |
@@ -64,11 +66,13 @@ LoCoMo 使用官方 F1 和 50 个生成 token。LongMemEval S 用共同池外 35
 
 ### 扩展实验
 
-MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `data/raw/squad/train-v1.1.json`。无标签校准的线性映射在内存中求解，仅保留配置与检索结果。重放预算实验读取同名主实验，记录在 `budget/<主实验名>/`。计时使用两次试跑的逐题记录进行选块核对，取共同池的第 25 题预热，前 24 题计时。每次都按单题同步，排除共同的问题模板准备和首 token 后续写。
+MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `data/raw/squad/train-v1.1.json`。无标签校准的线性映射在内存中求解，仅保留配置与检索结果。位置干预和预算实验也从 SQuAD 1.1 train 使用固定参考问题。位置交换结果保存在 `position/<主实验名>/`。重放预算实验读取同名主实验，记录在 `budget/<主实验名>/`。计时使用两次试跑的逐题记录进行选块核对，取共同池的第 25 题预热，前 24 题计时。每次都按单题同步，排除共同的问题模板准备和首 token 后续写。
 
 ```bash
 "$sdcc" -u -m "$mod.musique" sdcc
 "$lclm" -u -m "$mod.musique" lclm
+"$sdcc" -u -m "$mod.position" locomo-sdcc8-native
+"$lclm" -u -m "$mod.position" locomo-lclm8-native
 "$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
 "$lclm" -u -m "$mod.budget" locomo-lclm8-native
 "$lclm" -u -m "$mod.budget" lme-lclm8-native
@@ -91,6 +95,7 @@ uv run -m "$mod.analyze"
 uv run -m "$mod.diagnostics"
 uv run -m "$mod.figure"
 uv run -m "$mod.musique" compare
+uv run -m "$mod.position" compare
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
 

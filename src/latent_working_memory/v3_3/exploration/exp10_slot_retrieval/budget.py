@@ -13,6 +13,7 @@ from benchmarks.io import run_lock, write_json, write_jsonl
 
 from ..backends import load_backend
 from .analyze import LME, LOCOMO, ROOT, paired, read_run
+from .calibration import reference_queries
 from .data import documents
 from .memory import encode_document, encode_queries
 from .replay import replay
@@ -32,6 +33,9 @@ def choose(row, ranks):
         "fine1": fine[:1],
         "fine4": sorted(fine[:4]),
         "white4": sorted(ranks["white"][:4]),
+        "fine_null4": sorted(ranks["fine_null"][:4]),
+        "white_null4": sorted(ranks["white_null"][:4]),
+        "white_null16": sorted(ranks["white_null"][:16]),
         "fine16": sorted(fine[:16]),
         "white16": sorted(ranks["white"][:16]),
         "random16": sorted(indices[:16]),
@@ -40,18 +44,24 @@ def choose(row, ranks):
 
 
 @torch.inference_mode()
-def evaluate(backend, text, questions, base, plan):
+def evaluate(backend, text, questions, base, plan, references):
     memory = encode_document(backend, text, 8, 256, plan["native"])
     queries = []
     for start in range(0, len(questions), 64):
         queries.extend(encode_queries(backend, [q.query for q in questions[start : start + 64]], 8))
     choices, rows = [], []
-    for q, ranks in zip(questions, slot_ranks(memory.blocks, queries), strict=True):
+    for q, ranks in zip(questions, slot_ranks(memory.blocks, queries, references), strict=True):
         source = base[q.qid]
         if len(memory.blocks) != source["n_blocks"] or memory.tokens != source["tokens"]:
             raise ValueError(f"memory segmentation changed for {q.qid}")
         choices.append(choose(source, ranks))
-        rows.append({"id": q.qid, "doc": source["doc"]})
+        rows.append(
+            {
+                "id": q.qid,
+                "doc": source["doc"],
+                "rank": {k: ranks[k][:16] for k in ("fine", "white", "fine_null", "white_null")},
+            }
+        )
     replay(backend, memory, questions, rows, choices, plan["split"] == "locomo", False)
     return rows
 
@@ -97,6 +107,9 @@ def summarize(rows, base, locomo):
         ("fine16", "random16"),
         ("white4", "fine4"),
         ("white16", "fine16"),
+        ("fine_null4", "fine4"),
+        ("white_null4", "white4"),
+        ("white_null16", "white16"),
     ):
         deltas = [r["generation"][a][metric] - r["generation"][b][metric] for r in rows]
         contrasts[f"{a}-{b}"] = paired([r["doc"] for r in rows], deltas)
@@ -140,11 +153,13 @@ def main():
         write_json(path, plan)
         start = perf_counter()
         backend = load_backend(plan["method"], source["base"], source["checkpoint"])
+        with torch.inference_mode():
+            references = reference_queries(backend)
         rows = []
         for key, text, questions in documents(plan["split"]):
             path = parts / f"{key}.json"
             if not path.exists():
-                batch = evaluate(backend, text, questions, base, plan)
+                batch = evaluate(backend, text, questions, base, plan, references)
                 write_json(path, batch)
             rows.extend(json.loads(path.read_text()))
             print(f"{len(rows)}/{len(base)} {key} · {perf_counter() - start:.1f}s")
