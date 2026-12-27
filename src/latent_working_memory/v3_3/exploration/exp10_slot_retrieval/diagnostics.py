@@ -1,13 +1,16 @@
 """区分标注中心、边界、表面词重合与读出偏好。仅用于主实验后的解释。"""
 
 from collections import Counter, defaultdict
+import json
 import re
 from statistics import fmean
 
 from benchmarks.io import write_json
+from benchmarks.scoring import score_locomo
 from benchmarks.qa_extension.bm25 import _STOPWORDS, normalized
 from benchmarks.vendor.locomo import normalize_answer
 
+from .aligned import compare
 from .analyze import LME, LOCOMO, ROOT, TRANSFER, holm, paired, read_run, recall
 from .data import documents
 
@@ -153,6 +156,75 @@ def write_contrasts():
     return {key: paired(docs, delta) for key, delta in gains.items()}
 
 
+def aligned_readout(directory):
+    """同题同选块交换读入值。按直接证据的完整覆盖事后分组。"""
+    plan, _, original = read_run(directory.name)
+    base = {r["id"]: r for r in original}
+    method = plan["method"]
+    native = "N" if method == "lclm" else "G"
+    with (directory / "details.jsonl").open() as stream:
+        rows = list(map(json.loads, stream))
+    if [r["id"] for r in rows] != list(base) or compare(rows, base, method) != json.loads(
+        (directory / "summary.json").read_text()
+    ):
+        raise ValueError("aligned readout does not reproduce the recorded summary")
+    groups = defaultdict(list)
+    for r in rows:
+        source = base[r["id"]]
+        y = r["generation"]
+        if r["centers"] != source["centers"] or r["reference"] != source["reference"]:
+            raise ValueError(f"gold annotation differs for {r['id']}")
+        for k, x in y.items():
+            if (
+                abs(
+                    score_locomo(x["prediction"], r["reference"], int(source["category"])) - x["f1"]
+                )
+                > 1e-10
+            ):
+                raise ValueError(f"incorrect F1 for {r['id']}/{k}")
+        if source["overlap"]:
+            evidence = set().union(*source["overlap"])
+            label = "".join(k for k in "GL" if evidence <= set(y[k + k]["blocks"]))
+            groups[label or "neither"].append(y)
+    docs = [r["doc"] for r in rows]
+    views = defaultdict(list)
+    for r in rows:
+        y = r["generation"]
+        delta = y["LL"]["f1"] - y["GL"]["f1"] - y["LG"]["f1"] + y["GG"]["f1"]
+        replay_diff = y[native + native]["f1"] - base[r["id"]]["generation"]["fine"]["f1"]
+        doc = r["doc"]
+        views[native + native + "_replay"].append((doc, replay_diff))
+        local_interaction = (
+            y["LL"]["f1"] - y[native + "L"]["f1"] - y["L" + native]["f1"] + y[native + native]["f1"]
+        )
+        views["interaction_main_" + native + native].append((doc, local_interaction - replay_diff))
+        views["interaction"].append((doc, delta))
+        if y["GG"]["slots"] == 128 == y["LL"]["slots"]:
+            views["interaction_128"].append((doc, delta))
+        if all(0 < i < r["n_blocks"] - 1 for k in ("GG", "LL") for i in y[k]["blocks"]):
+            views["interaction_interior"].append((doc, delta))
+    sensitivity = {k: paired(*zip(*items, strict=True)) for k, items in views.items()}
+    sensitivity["leave_one_out"] = {
+        doc: fmean(x for d, x in views["interaction"] if d != doc) for doc in sorted(set(docs))
+    }
+    sensitivity["by_conversation"] = {
+        doc: fmean(x for d, x in views["interaction"] if d == doc) for doc in sorted(set(docs))
+    }
+    return {
+        "sensitivity": sensitivity,
+        "full_coverage_by_selector": {
+            label: {"n": len(v), "f1": {k: fmean(y[k]["f1"] for y in v) for k in v[0]}}
+            for label, v in groups.items()
+        },
+        "exploratory": {
+            f"{a}-{b}": paired(
+                docs, [r["generation"][a]["f1"] - r["generation"][b]["f1"] for r in rows]
+            )
+            for a, b in (("GL", "GG"), ("LL", "LG"), ("LG", "GG"), ("LL", "GL"))
+        },
+    }
+
+
 def main():
     output = {}
     for split, names in (("locomo", LOCOMO + TRANSFER), ("heldout", LME)):
@@ -169,6 +241,10 @@ def main():
     )
     output[TRANSFER[0]]["versus_native_write"] = write_contrasts()
     write_json(ROOT / "report/diagnostics.json", output)
+    for name, filename in zip(LOCOMO, ("aligned_readout.json", "aligned_lclm.json"), strict=True):
+        directory = ROOT / "aligned" / name
+        if (directory / "summary.json").is_file():
+            write_json(ROOT / "report" / filename, aligned_readout(directory))
 
 
 if __name__ == "__main__":

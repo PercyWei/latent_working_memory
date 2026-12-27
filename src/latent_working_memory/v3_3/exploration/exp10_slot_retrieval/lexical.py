@@ -1,6 +1,8 @@
 """在同一题的 MuSiQue 候选中，配对问题词频与长度相近的正负段落。"""
 
+from collections import Counter
 import json
+import random
 from math import log
 from statistics import fmean
 
@@ -10,7 +12,7 @@ from benchmarks.io import write_json
 from benchmarks.qa_extension.bm25 import _STOPWORDS, normalized
 from . import ROOT
 from .analyze import holm, paired
-from .musique import candidates
+from .musique import COMPARISONS, candidates, support
 
 
 def matches():
@@ -51,6 +53,52 @@ def matches():
         yield key, pairs, clusters
 
 
+def sharing(runs):
+    """追加的敏感性检查。按支撑材料聚类，再只看没有候选段落复用的子集。"""
+    items = list(candidates())
+    counts = {}
+    for key in ("all", "support"):
+        connected = DisjointSet()
+        for qid, _, texts, gold in items:
+            connected.add(qid)
+            for i in gold if key == "support" else range(len(texts)):
+                connected.add(texts[i])
+                connected.merge(qid, texts[i])
+        clusters = [connected[qid] for qid, *_ in items]
+        if key == "support":
+            support_clusters = clusters
+        sizes = Counter(clusters)
+        counts[key] = {"clusters": len(sizes), "largest": max(sizes.values())}
+
+    order = list(range(len(items)))
+    random.Random(42).shuffle(order)
+    used, distinct = set(), []
+    for i in order:
+        texts = items[i][2]
+        if used.isdisjoint(texts):
+            used.update(texts)
+            distinct.append(i)
+    checks = []
+    for name, ranks in runs.items():
+        for treatment, control in COMPARISONS:
+            delta = []
+            for qid, _, _, gold in items:
+                row = {"rank": ranks[qid], "support": gold}
+                delta.append(
+                    support(row, treatment)["support_f1"] - support(row, control)["support_f1"]
+                )
+            checks.append(
+                {
+                    "model": name,
+                    "treatment": treatment,
+                    "control": control,
+                    "support": paired(support_clusters, delta),
+                    "distinct": paired(distinct, [delta[i] for i in distinct]),
+                }
+            )
+    return {"sharing": counts, "distinct_ids": [items[i][0] for i in distinct], "tests": checks}
+
+
 def main():
     report, tests = {}, []
     runs = {}
@@ -58,6 +106,7 @@ def main():
         path = ROOT / "eval" / f"musique-{name}8" / "details.jsonl"
         with path.open() as stream:
             runs[name] = {r["id"]: r["rank"] for r in map(json.loads, stream)}
+    write_json(ROOT / "report/musique_sharing.json", sharing(runs))
     for group, pairs, clusters in matches():
         result = {
             "n": len(pairs),

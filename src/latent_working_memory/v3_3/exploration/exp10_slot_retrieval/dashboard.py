@@ -44,6 +44,50 @@ COLORS = {
 }
 
 
+BUDGET = {
+    "fine1": "逐 token · 1",
+    "fine4": "逐 token · 4",
+    "fine16": "逐 token · 16",
+    "expanded16": "前 4 + 12 背景",
+    "near16": "前 4 + 12 邻块",
+    "pooled16": "同倍率 · 16",
+    "white4": "白化 · 4",
+    "white16": "白化 · 16",
+    "fine_null4": "逐 token 校正 · 4",
+    "white_null4": "白化校正 · 4",
+    "white_null16": "白化校正 · 16",
+    "bm25_16": "原文 BM25 · 16",
+    "random16": "随机 · 16",
+    "oracle16": "标注优先 · 16",
+}
+ALIGNED = {
+    "GG": "整篇选块 · 整篇槽",
+    "GL": "整篇选块 · 局部槽",
+    "LG": "局部选块 · 整篇槽",
+    "LL": "局部选块 · 局部槽",
+    "full_L": "局部槽全部读入",
+}
+WRITERS = {"G": "整篇", "N": "原生 1,024", "L": "局部 256"}
+CAUSAL = {x + y: f"{a} 选块 · {b} 读出" for x, a in WRITERS.items() for y, b in WRITERS.items()}
+UNITS = {
+    "decoder_single": "解码器词向量均值 · 单槽",
+    "decoder_group": "解码器词向量均值 · 整块",
+    "writer_single": "写端 · 单槽",
+    "writer_round": "写端 · 每个问题 token 轮流选槽",
+    "writer_group": "写端 · 整块",
+    "writer_reverse": "写端 · 整块倒序",
+    "writer_shuffle": "写端 · 块内打乱",
+}
+TEXT = {
+    "bm25_1x128": "BM25 · 1 × 128",
+    "bm25_4x32": "BM25 · 4 × 32",
+    "bm25_4x128": "BM25 · 4 × 128",
+    "bm25_4x256": "BM25 · 4 × 256",
+    "dense_4x256": "Dense · 4 × 256",
+    "fine_4x256": "逐 token · 4 × 256",
+}
+
+
 def show_ranking(summary):
     scores = summary["retrieval"]
     colors = {LABELS[key]: color for key, color in COLORS.items()}
@@ -187,14 +231,143 @@ def show_samples(rows, plan, metric, metric_label):
                 width="stretch",
             )
 
+        name = plan["run"]
+        show_replays(
+            ROOT / "budget" / name, row["id"], BUDGET, "读入块数与证据覆盖", metric, metric_label
+        )
+        if name in LOCOMO:
+            show_replays(
+                ROOT / "aligned" / name,
+                row["id"],
+                ALIGNED if name == LOCOMO[0] else CAUSAL,
+                "对齐写入后交叉读出",
+                metric,
+                metric_label,
+            )
+            show_replays(
+                ROOT / "read_unit" / name,
+                row["id"],
+                UNITS,
+                "固定 128 槽的选取与重排",
+                metric,
+                metric_label,
+            )
+        if name == LOCOMO[1]:
+            show_replays(ROOT / "text/locomo", row["id"], TEXT, "原文读出", metric, metric_label)
+
+
+def show_replays(directory, qid, labels, title, metric, metric_label):
+    if not (directory / "summary.json").exists():
+        return
+    with (directory / "details.jsonl").open() as stream:
+        outputs = next(r["generation"] for r in map(json.loads, stream) if r["id"] == qid)
+    with st.expander(title):
+        if labels is UNITS:
+            st.caption("区间编号为实际送入解码器的槽编号，按读入顺序列出。")
+        if labels is TEXT:
+            st.caption("Qwen3-4B-Instruct-2507 读取原文，块编号以 32 个原文 token 为单位。")
+        st.dataframe(
+            [
+                {
+                    "条件": label,
+                    metric_label: f"{y[metric]:.1%}",
+                    "回答": y["prediction"],
+                    "原文 token" if labels is TEXT else "读入槽": y["slots"],
+                    "区间编号": "全部" if y["blocks"] is None else "、".join(map(str, y["blocks"])),
+                }
+                for key, label in labels.items()
+                if (y := outputs[key])
+            ],
+            hide_index=True,
+            width="stretch",
+            height="content",
+        )
+
+
+def show_writing(name):
+    if name == LOCOMO[0]:
+        path = ROOT / "report/write_window.png"
+        if path.exists():
+            with dashboard_section("对齐后的写入窗口与交叉读出"):
+                st.image(str(path), width="stretch")
+    if name == LOCOMO[1]:
+        path = ROOT / "aligned" / name / "summary.json"
+        if path.exists():
+            aligned = json.loads(path.read_text())
+            with dashboard_section(
+                "LCLM 因果写入窗口与交叉读出",
+                caption="同一行读入完全相同的区间。每列给出不同写入窗口下的回答 F1，只有 1,024 是原生设置。",
+            ):
+                st.dataframe(
+                    [
+                        {
+                            "选块": WRITERS[k],
+                            "中心 R@4": f"{aligned['retrieval'][rank]['recall4']:.2%}",
+                            **{
+                                f"读 {label}": f"{aligned['generation'][k + v]['f1']:.2%}"
+                                for v, label in WRITERS.items()
+                            },
+                        }
+                        for k, rank in (("G", "G"), ("N", "w4"), ("L", "w1"))
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+        path = ROOT / "text/locomo/summary.json"
+        if path.exists():
+            report = json.loads(path.read_text())
+            with dashboard_section(
+                "原文读出参照",
+                caption="4 × 256 复用本次 LCLM 的选块结果。原文由 Qwen3-4B-Instruct-2507 读取，解码权重不同。",
+            ):
+                st.dataframe(
+                    [
+                        {
+                            "条件": label,
+                            "平均原文 token": f"{report[k]['tokens']:.1f}",
+                            "LoCoMo F1": f"{report[k]['text_f1']:.2%}",
+                            "相对逐 token 读 4 块软槽，百分点": f"{100 * report[k]['text_minus_lclm_fine']['delta']:+.2f}",
+                        }
+                        for k, label in TEXT.items()
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
+
+    path = ROOT / "read_unit" / name / "summary.json"
+    if path.is_file():
+        units = json.loads(path.read_text())["conditions"]
+        with dashboard_section(
+            "固定 128 槽的选取与重排",
+            caption="SDCC 采用局部对齐写入，LCLM 保持原生。只用完整候选块。标注按 8-token 池的名义范围定位。相邻指相邻两槽在原文中也正好前后相接。",
+        ):
+            st.dataframe(
+                [
+                    {
+                        "条件": title,
+                        "LoCoMo F1": f"{units[k]['f1']:.2%}",
+                        "中点池召回": f"{units[k]['recall']:.2%}",
+                        "完整覆盖": f"{units[k]['contained']:.2%}",
+                        "相邻比例": f"{units[k]['adjacent']:.2%}",
+                    }
+                    for k, title in UNITS.items()
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
 
 def show_budgets(name, metric, label):
     summary_file = ROOT / "budget" / name / "summary.json"
     if not summary_file.is_file():
         return
     summary = json.loads(summary_file.read_text())
-    path = ROOT / "budget/review/summary.json"
-    judged = json.loads(path.read_text())[name]["rates"] if name in LME and path.is_file() else {}
+    path = ROOT / "report/budget_paired.json"
+    judged = (
+        json.loads(path.read_text())["runs"][name]["rates"]
+        if name in LME and path.is_file()
+        else {}
+    )
     with dashboard_section(
         "改变读入块数",
         caption="固定前 4 块时，补背景会避开所有直接标注，补邻块按距离扩张。"
@@ -211,22 +384,7 @@ def show_budgets(name, metric, label):
                     **({"本地语义复核": f"{judged[k]:.2%}"} if judged else {}),
                     "模板拒答率": f"{y['refusal']:.2%}",
                 }
-                for k, text in (
-                    ("fine1", "逐 token · 1"),
-                    ("fine4", "逐 token · 4"),
-                    ("fine16", "逐 token · 16"),
-                    ("expanded16", "前 4 + 12 背景"),
-                    ("near16", "前 4 + 12 邻块"),
-                    ("pooled16", "同倍率 · 16"),
-                    ("white4", "白化 · 4"),
-                    ("white16", "白化 · 16"),
-                    ("fine_null4", "逐 token 校正 · 4"),
-                    ("white_null4", "白化校正 · 4"),
-                    ("white_null16", "白化校正 · 16"),
-                    ("bm25_16", "原文 BM25 · 16"),
-                    ("random16", "随机 · 16"),
-                    ("oracle16", "标注优先 · 16"),
-                )
+                for k, text in BUDGET.items()
                 if (y := summary["conditions"][k])
             ],
             hide_index=True,
@@ -261,6 +419,8 @@ def show_support(name):
                     ("pooled", "同倍率"),
                     ("fine", "逐 token"),
                     ("white", "白化"),
+                    ("fine_tail", "强匹配"),
+                    ("white_tail", "白化强匹配"),
                     ("fine_null", "逐 token 校正"),
                     ("white_null", "白化校正"),
                     ("ridge", "线性探针"),
@@ -283,7 +443,7 @@ def main():
     musique = ("musique-sdcc8", "musique-lclm8")
     complete = [
         name
-        for name in (*LME, *LOCOMO, *TRANSFER, *GUARDS, "pilot-lclm8", *musique)
+        for name in (*LME, *LOCOMO, *TRANSFER, *GUARDS, "pilot-sdcc8", "pilot-lclm8", *musique)
         if (ROOT / "eval" / name / "summary.json").exists()
     ]
     if not complete:
@@ -317,6 +477,8 @@ def main():
         )
     if summary["labeled"]:
         show_ranking(summary)
+    if name == "pilot-sdcc8":
+        return
     show_paired(name)
     with dashboard_section(
         f"同一解码器的回答 · {summary['n']:,} 题",
@@ -339,7 +501,11 @@ def main():
                     ),
                     "平均槽数": f"{y['slots']:,.1f}",
                     "平均生成 token": f"{y['generated_tokens']:.1f}",
-                    "模板拒答率": f"{y['template_refusal']:.2%}",
+                    **(
+                        {"模板拒答率": f"{y['template_refusal']:.2%}"}
+                        if metric != "template_refusal"
+                        else {}
+                    ),
                     "耗尽预算且复读": f"{y['budget_repetition']:.2%}",
                 }
                 for key, label_key in LABELS.items()
@@ -348,6 +514,7 @@ def main():
             hide_index=True,
             width="stretch",
         )
+    show_writing(name)
     show_budgets(name, metric, label)
     show_samples(rows, plan, metric, label)
 

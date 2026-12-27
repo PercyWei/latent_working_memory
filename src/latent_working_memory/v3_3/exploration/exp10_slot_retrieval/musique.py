@@ -27,6 +27,9 @@ from .retrieval import slot_ranks
 from .run import model_paths
 
 
+COMPARISONS = (("fine", "mean"), ("fine", "pooled"), ("white", "fine"))
+
+
 def candidates():
     for sample, raw, spans in _iter_samples("dev", Path("data/benchmarks/musique"), "official"):
         texts = [sample.history[a:b] for a, b in spans.values()]
@@ -132,7 +135,7 @@ def compare():
         baselines.append(
             [(r["rank"]["random"], r["rank"]["bm25"], r["rank"]["dense"]) for r in rows]
         )
-        for treatment, control in (("fine", "mean"), ("fine", "pooled"), ("white", "fine")):
+        for treatment, control in COMPARISONS:
             delta = [
                 support(r, treatment)["support_f1"] - support(r, control)["support_f1"]
                 for r in rows

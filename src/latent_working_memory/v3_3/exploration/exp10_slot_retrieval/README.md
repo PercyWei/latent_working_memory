@@ -2,16 +2,17 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 04:26:54 Asia/Shanghai
+最后修订时间：20261228 04:52:52 Asia/Shanghai
 
 ## 研究对象
 
-检验已有生成式上下文压缩器的输出能否同时用于检索和生成。读写模型与压缩率固定。主方法只对问题做额外编码，无需训练检索器。对同一段历史，所有条件共享同一份软槽和同一个解码器。
+检验已有生成式上下文压缩器的输出能否同时用于检索和生成。读写模型与压缩率固定。主方法只对问题做额外编码，无需训练检索器。对同一段历史，主实验中的选块方法共享同一份软槽和同一个解码器。
 
 - [主实验方案](20261228_slot_retrieval_plan.md) 定义探索池、独立样本、主要假设与统计检验。
 - [扩展方案](20261228_transfer_plan.md) 定义 MuSiQue、无标签校准、等证据背景干预和首 token 计时。
 - [位置干预与候选校正](20261228_position_plan.md) 记录 LoCoMo 观察后确定的交换实验和校正方法。
 - [对齐写入与交叉读出](20261228_aligned_write_plan.md) 控制 SDCC 的池化边界、EOS 与总槽数，分别改变检索和读出的槽。
+- [等长读出](20261228_read_unit_plan.md) 比较静态与上下文问题、单槽与整块选择，以及相同槽集合的顺序敏感性。
 - 产物根目录为 `artifacts/v3-3/exploration/exp10_slot_retrieval/`。本次探索中的 ModelScope 仓库仅用作已有资源的只读来源。新增数据、权重与结果仅在本地和 zcy-memory4 保存。
 
 ## 检索与重放
@@ -76,7 +77,10 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$sdcc" -u -m "$mod.position" locomo-sdcc8-native
 "$lclm" -u -m "$mod.position" locomo-lclm8-native
 "$sdcc" -u -m "$mod.target_position"
-"$sdcc" -u -m "$mod.aligned"
+"$sdcc" -u -m "$mod.aligned" sdcc
+"$lclm" -u -m "$mod.aligned" lclm
+"$lclm" -u -m "$mod.read_unit" locomo-lclm8-native
+"$sdcc" -u -m "$mod.read_unit" locomo-sdcc8-native
 "$lclm" -u -m "$mod.text_control"
 "$sdcc" -u -m "$mod.budget" locomo-sdcc8-native
 "$lclm" -u -m "$mod.budget" locomo-lclm8-native
@@ -94,6 +98,10 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 
 `aligned/locomo-sdcc8-native/` 保留各个窗口的原始与白化排名、四种交叉读出及局部槽读满的回答。G 是整篇上下文，L 是每个原生块独立编码，顺序是检索、取值。`w1` 对应 L，其他 `w` 后数字为同窗可见候选块数。独立窗口内没有额外 EOS。
 
+`aligned/locomo-lclm8-native/` 在相同的候选边界进行因果编码。G 是整篇因果写入，N 对应原生 1,024 个 token 的 `w4`，L 是 256 个 token 的 `w1`。三个窗口两两交叉，加上各自自选自读，共九种读出。G 和 L 均改变了发布时的原生窗口设置。
+
+`read_unit/<运行名>/` 中 `blocks` 记录 128 个实际槽编号，顺序即解码器的读入顺序。目录沿用主实验名，SDCC 的写入取对齐实验的局部编码 `w1`，LCLM 沿用原生写入。末尾不足 32 槽的候选全部排除，但所有题仍参与计分。
+
 LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locomo-lclm8-native` 的选块。原文输入同样按原始 token 顺序拼接，不插入分隔符。`bm25_1x128` 与 `bm25_4x32` 对齐 4 块软槽的读入长度，`bm25_4x128` 对齐 16 块。三个 `4x256` 条件直接重放同一排序选中的原文，比较读取方式时同时存在模型差异。记录中的 `blocks` 是每 32 个原文 token 为单位的编号，`slots` 表示实际文本 token 数。
 
 ### 本地查看
@@ -105,13 +113,18 @@ mod=latent_working_memory.v3_3.exploration.exp10_slot_retrieval
 uv run -m "$mod.analyze"
 uv run -m "$mod.diagnostics"
 uv run -m "$mod.figure"
+uv run -m "$mod.write_figure"
+uv run -m "$mod.read_unit" compare
 uv run -m "$mod.musique" compare
 uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
+uv run -m "$mod.budget_analysis"
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
 
-看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。
+仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。随后用 `write_figure` 生成交互效应图。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
+
+看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。逐题区可展开已完成的预算、对齐写入、等长重排及原文回答。预算表中的长历史语义复核来自本地 `budget_analysis`，空回答记为错误。
 
 ### LongMemEval 语义复核
 
@@ -125,6 +138,6 @@ uv run -m "$mod.review" summarize
 
 准备步骤生成 `review/`。只将 `inputs.jsonl` 传给服务器上的本地判分程序，取回 `local.jsonl` 和 `judge_plan.json`。会话复核只看 `cards.jsonl`，逐卡将 `{"card": 0, "labels": "01"}` 形式的独立判定按原顺序写到 `labels.jsonl`，每个候选对应一位，1 表示满足评判规则。汇总时才连接 `mapping.jsonl` 和 `links.jsonl`。对相同问题与相同回答复用判分。模型和条件隐藏不等于独立双盲，详见[复核规则与限制](20261228_transfer_plan.md)。
 
-主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
+主实验的本地判分与两套长历史预算实验均完成后，在服务器执行 `"$lclm" -u -m "$mod.review" judge-budget`，对新出现的题型、题目、参考答案和回答组合补判，汇总写入 `budget/review/`。在本地取回 `budget/` 后运行 `budget_analysis`，逐题核对全部重放、LoCoMo F1 和预定的 16 项配对比较，空回答在本地复核中一律按错计。原始判定单独保留。其中 `near16` 从前 4 块向相邻位置扩张，`oracle16` 优先纳入所有与标注相交的块。
 
 汇总中的 `calibration` 分列历史空回答、非空回答及排除拒答模板的一致性。`blind_groups` 按题型和四档证据覆盖分层，另列剔除与任何其他可答题共用标注会话 ID 的结果。`disagreement_range` 将两个裁判有分歧的回答分别按最不利和最有利于稀疏读取的方向处理。同一题两种读出逐字相同，则差值恒为零。这个范围只涉及观察到的分歧，未包含共同误判及统计误差。
