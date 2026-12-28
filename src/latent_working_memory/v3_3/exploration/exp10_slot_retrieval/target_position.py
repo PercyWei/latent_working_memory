@@ -124,6 +124,34 @@ def summarize(rows):
     }
 
 
+def same_position(rows):
+    """位置固定时交换标注块与对应的背景块。只对原始 MaxSim 做描述性检查。"""
+    result = {}
+    for source in rows[0]["early"]:
+        evidence, background = [], []
+        for r in rows:
+            early, late = (r[p][source]["fine"]["top4"] for p in ("early", "late"))
+            first, last = 4 + r["block_offset"], 56 + r["block_offset"]
+            evidence.append((first in early, last in late))
+            background.append((first in late, last in early))
+        diff = [
+            (e1 - b1) - (e0 - b0) for (e0, e1), (b0, b1) in zip(evidence, background, strict=True)
+        ]
+        stats = paired([r["id"] for r in rows], diff)
+        result[source] = {
+            "n": len(rows),
+            "target": list(map(sum, zip(*evidence, strict=True))),
+            "background": list(map(sum, zip(*background, strict=True))),
+            "same_rank": sum(
+                r["early"][source]["fine"]["rank"] == r["late"][source]["fine"]["rank"]
+                for r in rows
+            ),
+            "delta": stats["delta"],
+            "ci95": stats["ci95"],
+        }
+    return result
+
+
 def compare():
     tests, rows_by_method = [], []
     for method in ("sdcc", "lclm"):
@@ -149,6 +177,10 @@ def compare():
     tests.append({"method": "sdcc-lclm", "contrast": "late-early_hit4", **paired(ids, delta)})
     holm(tests)
     write_json(ROOT / "report/target_position_paired.json", tests)
+    controls = {
+        k: same_position(rows) for k, rows in zip(("sdcc", "lclm"), rows_by_method, strict=True)
+    }
+    write_json(ROOT / "report/position_background.json", controls)
     for test in tests:
         print(test["method"], test["contrast"], test["delta"], test["holm"])
 
