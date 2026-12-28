@@ -153,6 +153,92 @@ def replication(qa):
     plt.close(fig)
 
 
+def position_effects(counts):
+    """同一位置呈现标注块或随其交换的背景块，标签为前四命中的题数。"""
+    fig, ax = plt.subplots(figsize=(12.5, 5.6))
+    fig.subplots_adjust(left=0.072, right=0.972, bottom=0.27, top=0.73)
+    panels = [("sdcc", "G"), ("sdcc", "L"), ("lclm", "G"), ("lclm", "N"), ("lclm", "L")]
+    centers = [0, 2.2, 4.85, 7.05, 9.25]
+    titles = {"G": "整篇", "N": "原生 1,024", "L": "局部 256"}
+    ax.set(xlim=(-1.08, 10.33), ylim=(0, 108), yticks=[0, 24, 48, 72, 96])
+    ax.set_axisbelow(True)
+    ax.spines[:].set_visible(False)
+    ax.grid(axis="y", linewidth=0.85, color="#DCE5EB")
+    ax.tick_params(axis="both", length=0, pad=6, labelsize=10.5, colors=MUTED)
+    ax.axvline(
+        3.525, linestyle=(0, (3, 3)), color="#A6B5BF", lw=1.2, clip_on=False, ymin=-0.31, ymax=1.02
+    )
+    labels = []
+    for i, ((method, writer), x) in enumerate(zip(panels, centers, strict=True)):
+        row = counts[method][writer]
+        anchors = [x - 0.445, x + 0.445]
+        labels.extend(anchors)
+        for key, shift, color, legend in (
+            ("target", -0.16, TEAL, "标注块"),
+            ("background", 0.16, "#A6672D", "同位置背景块"),
+        ):
+            bars = ax.bar(
+                [t + shift for t in anchors],
+                row[key],
+                width=0.30,
+                color=color,
+                label=legend if i == 0 else None,
+            )
+            ax.bar_label(bars, padding=3, fontsize=10.6, color=color, fontweight="bold")
+        ax.text(
+            x,
+            -0.232,
+            method.upper() + " · " + titles[writer],
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="center",
+            fontsize=11.3,
+            color=INK,
+            fontweight="bold",
+        )
+    ax.set_xticks(labels, ["前", "后"] * 5)
+    ax.legend(
+        loc="lower right",
+        bbox_to_anchor=(1, 1.06),
+        fontsize=10.7,
+        frameon=False,
+        ncol=2,
+        labelcolor=MUTED,
+        handlelength=1.24,
+    )
+    fig.text(
+        0.038,
+        0.904,
+        "移动同一条证据，观察前四命中如何变化",
+        fontsize=16.3,
+        color=INK,
+        fontweight="bold",
+    )
+    fig.text(
+        0.038,
+        0.809,
+        "LongMemEval S 受控交换    /    96 题    /    每题选 4 个块    /    纵轴为命中题数",
+        fontsize=10.6,
+        color=MUTED,
+    )
+    fig.text(
+        0.038,
+        0.095,
+        "前、后分别指从 0 起的第 1 和第 14 窗。交换两窗后，在相同绝对块号比较标注发言的中点块与对应背景块。每个柱子的分母均为 96。",
+        fontsize=10.25,
+        color=MUTED,
+    )
+    fig.text(
+        0.038,
+        0.044,
+        "每窗 1,024 个 token，共 16 窗。LCLM 的整篇和局部写入均改动了原生窗口。标注用于构造交换和打分，本图只测定位。",
+        fontsize=10.25,
+        color=MUTED,
+    )
+    fig.savefig(ROOT / "report/position_effects.png", dpi=185, facecolor="white")
+    plt.close(fig)
+
+
 def main():
     r = json.loads((ROOT / "aligned" / LOCOMO[0] / "summary.json").read_text())
     with plt.rc_context({"font.family": ["DejaVu Sans", "PingFang SC"]}):
@@ -231,6 +317,9 @@ def main():
         qa = ROOT / "report/qasper_paired.json"
         if qa.exists() and (ROOT / "aligned" / LOCOMO[1] / "summary.json").exists():
             replication(json.loads(qa.read_text()))
+        positions = ROOT / "report/position_background.json"
+        if positions.exists():
+            position_effects(json.loads(positions.read_text()))
 
 
 if __name__ == "__main__":

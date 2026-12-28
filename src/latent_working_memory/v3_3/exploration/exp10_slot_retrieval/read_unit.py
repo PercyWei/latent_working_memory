@@ -9,6 +9,7 @@ from statistics import fmean
 import subprocess
 from time import perf_counter
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from benchmarks.io import run_lock, write_json, write_jsonl
@@ -142,8 +143,42 @@ def summarize(rows):
     return report
 
 
+def order_diagnostics(rows):
+    """按原序读入的 128 槽作参照，核对重排，描述位移和相对次序的变化。"""
+    y = [r["generation"] for r in rows]
+    original = np.array([g["writer_group"]["blocks"] for g in y])
+    chunks = original.reshape(-1, 4, 32)
+    if not np.all(np.diff(chunks, axis=2) == 1) or not np.all(chunks[:, :, 0] % 32 == 0):
+        raise ValueError("writer_group did not select whole blocks")
+    complete = [
+        g
+        for r, g in zip(rows, y, strict=True)
+        if r["centers"]
+        and all(set(span) <= set(g["writer_group"]["blocks"]) for span in r["overlap"])
+    ]
+    i, j = np.triu_indices(128, 1)
+    result = {"complete": len(complete), "conditions": {}}
+    for key in ("writer_group", "writer_reverse", "writer_shuffle"):
+        order = np.array([g[key]["blocks"] for g in y]).reshape(-1, 4, 32)
+        if key == "writer_reverse" and not np.array_equal(order, chunks[:, ::-1]):
+            raise ValueError("expected exactly reversed block order")
+        if key == "writer_shuffle" and not np.array_equal(np.sort(order, axis=2), chunks):
+            raise ValueError("shuffle moved a slot across block boundaries")
+        # 每行的槽标识唯一，转为原序中 0 至 127 的相对位置。
+        ranks = order.reshape(-1, 128).argsort(axis=1).argsort(axis=1)
+        result["conditions"][key] = {
+            "displacement": float(np.abs(ranks - np.arange(128)).mean()),
+            "inversions": float((ranks[:, i] > ranks[:, j]).mean()),
+            "complete_f1": fmean(g[key]["f1"] for g in complete),
+            "complete_refusal": fmean(g[key]["template_refusal"] for g in complete),
+        }
+    return result
+
+
 def compare():
     tests = []
+    ordering = {}
+    costs = {}
     for name in LOCOMO:
         directory = ROOT / "read_unit" / name
         base = {r["id"]: r for r in read_run(name)[2]}
@@ -164,13 +199,27 @@ def compare():
                     > 1e-10
                 ):
                     raise ValueError(f"incorrect F1 for {r['id']}")
+        ordering[name] = order_diagnostics(rows)
+        costs[name] = {}
         for a, b in PAIRS:
             diff = [r["generation"][a]["f1"] - r["generation"][b]["f1"] for r in rows]
+            if a == "writer_group" and b in ("writer_reverse", "writer_shuffle"):
+                costs[name][b] = {r["id"]: d for r, d in zip(rows, diff, strict=True)}
             tests.append(
                 {"name": name, "contrast": a + "-" + b, **paired([r["doc"] for r in rows], diff)}
             )
+    # 额外比较两种设置下同一题的次序扰动代价，不混入预定的 16 项比较。
+    sdcc, lclm = (costs[name] for name in LOCOMO)
+    ordering["lclm_minus_sdcc"] = {}
+    for k in sdcc:
+        delta = [lclm[k][r["id"]] - sdcc[k][r["id"]] for r in rows]
+        stats = paired([r["doc"] for r in rows], delta)
+        ordering["lclm_minus_sdcc"][k] = {
+            key: stats[key] for key in ("delta", "ci95", "clusters_won")
+        }
     holm(tests)
     write_json(ROOT / "report/read_unit.json", tests)
+    write_json(ROOT / "report/read_order.json", ordering)
     for t in tests:
         print(t["name"], t["contrast"], t["delta"], t["holm"])
 

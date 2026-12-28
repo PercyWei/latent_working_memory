@@ -458,7 +458,7 @@ def show_qasper(name):
             width="stretch",
         )
         st.caption(
-            f"从整篇选块换到局部选块，读局部槽比读整篇槽多获得 {100 * summary['interaction']:+.2f} 个 F1 点。"
+            f"选块从整篇改为局部时，读局部槽与读整篇槽的收益差为 {100 * summary['interaction']:+.2f} 个 F1 点。"
         )
     with dashboard_section("逐题读出"):
         index = st.selectbox(
@@ -489,6 +489,63 @@ def show_qasper(name):
         )
 
 
+def show_comparison():
+    with dashboard_section(
+        "选块依据与读入表示的交叉实验",
+        caption="LoCoMo 为 10 段对话，QASPER 为 416 篇论文。LCLM 的整篇与单块写入均改动了原生窗口。",
+    ):
+        st.image(str(ROOT / "report/replication.png"), width="stretch")
+    path = ROOT / "report/coverage_shift.json"
+    if path.is_file():
+        shifts = json.loads(path.read_text())
+        with dashboard_section(
+            "局部选块命中了更多证据时，读出是否改善",
+            caption="事后按命中标注中心数的增减分组。固定 G 或 L 的块号，只把读入表示从 G 换到 L。差值单位为 F1 点。",
+        ):
+            group = st.selectbox("局部选块相对整篇选块的命中数", ["增加", "不变", "减少"])
+            key = {"增加": "more", "不变": "same", "减少": "fewer"}[group]
+            table = []
+            for task, title in (("locomo", "LoCoMo"), ("qasper", "QASPER")):
+                for method, result in shifts.items():
+                    r = result[task][key]
+                    lo, hi = r["ci95"]
+                    table.append(
+                        {
+                            "任务": title,
+                            "写端": method.upper(),
+                            "题数": r["n"],
+                            "固定 G": f"{100 * r['read_at_G']:+.2f}",
+                            "固定 L": f"{100 * r['read_at_L']:+.2f}",
+                            "交互": f"{100 * r['interaction']:+.2f}",
+                            "95% 区间": f"[{100 * lo:+.2f}, {100 * hi:+.2f}]",
+                        }
+                    )
+            st.dataframe(table, hide_index=True, width="stretch")
+    path = ROOT / "report/position_effects.png"
+    if path.is_file():
+        with dashboard_section(
+            "同一证据在写入序列中的位置",
+            caption="仅使用 LongMemEval S 共同池中未参加试跑的 96 题。表格给出证据中点块的实际名次，1 为最优。只测检索。",
+        ):
+            st.image(str(path), width="stretch")
+            table = {}
+            for method in ("sdcc", "lclm"):
+                data = ROOT / "position" / f"target-{method}" / "details.jsonl"
+                for line in data.read_text().splitlines():
+                    r = json.loads(line)
+                    record = table.setdefault(r["id"], {"题号": r["id"]})
+                    for writer in WRITERS:
+                        if writer in r["early"]:
+                            for side, pos in (("early", "前"), ("late", "后")):
+                                record[f"{method.upper()} {writer} · {pos}"] = r[side][writer][
+                                    "fine"
+                                ]["rank"]
+            st.caption(
+                "G 为整篇，N 为原生 1,024 个 token，L 为局部 256 个 token。可按列排序或搜索题号。"
+            )
+            st.dataframe(list(table.values()), hide_index=True, width="stretch")
+
+
 def main():
     st.set_page_config(page_title="软槽证据寻址", layout="wide")
     st.title("生成式软槽中的证据寻址与重放")
@@ -511,7 +568,12 @@ def main():
     if not complete:
         st.info("没有已完成的运行。")
         return
-    name = st.selectbox("运行", complete)
+    if (ROOT / "report/replication.png").is_file():
+        complete.insert(0, "跨实验比较")
+    name = st.selectbox("运行与比较", complete)
+    if name == "跨实验比较":
+        show_comparison()
+        return
     if name in qasper:
         show_qasper(name)
         return

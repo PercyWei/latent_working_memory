@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 07:54:36 Asia/Shanghai
+最后修订时间：20261228 08:54:15 Asia/Shanghai
 
 ## 研究对象
 
@@ -99,13 +99,13 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 "$lclm" -u -m "$mod.timing" lclm
 ```
 
-`position/target-sdcc/` 和 `position/target-lclm/` 对共同池内其余 96 题构造受控的早、晚证据位置，只测检索。窗口来自实际历史，在内存中重排。记录窗口源 token 的起点，晚位置输入交换编号为 1 和 14 的两窗。`target_position compare` 核对配对的窗口起点和证据块位置，对两种写端的移动效应及其差值一起校正。LoCoMo 的 `position` 对照使用原始整篇对话，首选的事后配对检查由 `position compare` 写入 `report/position_top.json`。
+`position/target-sdcc/` 和 `position/target-lclm/` 对共同池内其余 96 题构造受控的早、晚证据位置，只测检索。窗口来自实际历史，在内存中重排。记录窗口源 token 的起点，晚位置输入交换编号为 1 和 14 的两窗。`target_position compare` 核对配对的窗口起点和证据块位置，对两种写端的移动效应及其差值一起校正。另从两次排名中提取标注窗和交换背景窗在同一绝对块号上的命中数，保存事后对照到 `report/position_background.json`，随后运行 `write_figure` 生成 `report/position_effects.png`。LoCoMo 的 `position` 对照使用原始整篇对话，首选的事后配对检查由 `position compare` 写入 `report/position_top.json`。
 
 `aligned/locomo-sdcc8-native/` 保留各个窗口的原始与白化排名、四种交叉读出及局部槽读满的回答。G 是整篇上下文，L 是每个原生块独立编码，顺序是检索、取值。`w1` 对应 L，其他 `w` 后数字为同窗可见候选块数。独立窗口内没有额外 EOS。
 
 `aligned/locomo-lclm8-native/` 在相同的候选边界进行因果编码。G 是整篇因果写入，N 对应原生 1,024 个 token 的 `w4`，L 是 256 个 token 的 `w1`。三个窗口两两交叉，加上各自自选自读，共九种读出。G 和 L 均改变了发布时的原生窗口设置。
 
-`read_unit/<运行名>/` 中 `blocks` 记录 128 个实际槽编号，顺序即解码器的读入顺序。目录沿用主实验名，SDCC 的写入取对齐实验的局部编码 `w1`，LCLM 沿用原生写入。末尾不足 32 槽的候选全部排除，但所有题仍参与计分。
+`read_unit/<运行名>/` 中 `blocks` 记录 128 个实际槽编号，顺序即解码器的读入顺序。目录沿用主实验名，SDCC 的写入取对齐实验的局部编码 `w1`，LCLM 沿用原生写入。末尾不足 32 槽的候选全部排除，但所有题仍参与计分。`read_unit compare` 核对同一组选中槽的两种重排，输出预定比较 `report/read_unit.json`。位移幅度、逆序对比例、跨写端的扰动代价差与完整覆盖标注的题目子集属于事后诊断，写入 `report/read_order.json`。
 
 LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locomo-lclm8-native` 的选块。原文输入同样按原始 token 顺序拼接，不插入分隔符。`bm25_1x128` 与 `bm25_4x32` 对齐 4 块软槽的读入长度，`bm25_4x128` 对齐 16 块。三个 `4x256` 条件直接重放同一排序选中的原文，比较读取方式时同时存在模型差异。记录中的 `blocks` 是每 32 个原文 token 为单位的编号，`slots` 表示实际文本 token 数。
 
@@ -121,17 +121,18 @@ uv run -m "$mod.figure"
 uv run -m "$mod.read_unit" compare
 uv run -m "$mod.musique" compare
 uv run -m "$mod.qasper" compare
-uv run -m "$mod.write_figure"
+uv run -m "$mod.coverage_shift"
 uv run -m "$mod.lexical"
 uv run -m "$mod.position" compare
 uv run -m "$mod.target_position" compare
+uv run -m "$mod.write_figure"
 uv run -m "$mod.budget_analysis"
 uv run streamlit run src/latent_working_memory/v3_3/exploration/exp10_slot_retrieval/dashboard.py
 ```
 
-仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。两套写端和 `qasper compare` 均完成后，`write_figure` 会同时生成 SDCC 的窗口曲线与两任务的配对效应图 `report/replication.png`。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查，并写入该子集的 `report/calibration_distinct.json`。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
+仅有主实验时可运行 `analyze`、`diagnostics` 和 `figure`。对齐写入完成后重跑 `diagnostics`，核对全部选块和 F1，写入 `report/aligned_readout.json` 和 `report/aligned_lclm.json`。`diagnostics` 还会在原文与计时对照完成后生成 `report/text_same_blocks.json` 和 `report/read_cost.json`，分别核对原文区间及单题的延迟、缓存开销。两套写端和 `qasper compare` 均完成后，`write_figure` 会同时生成 SDCC 的窗口曲线与两任务的配对效应图 `report/replication.png`。`coverage_shift` 用相同的四种交叉读出，在两项任务上分别按证据中心命中的增减和是否输出固定模板分组，同时检查答案长度、完全匹配与完整参考串。三组题重加权和回答行为的事后统计保存在 `report/coverage_shift.json`。等长重放和两种 MuSiQue 写入均分别完成后，运行各自的 `compare`。`lexical` 另报按共享支撑段落聚类、在互不复用段落的题集上重算的敏感性检查，并写入该子集的 `report/calibration_distinct.json`。`position compare` 需要两种位置交换、两组长历史预算和两组 MuSiQue 的完整结果。
 
-看板读取本地汇总与逐题结果。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。逐题区可展开已完成的预算、对齐写入、等长重排及原文回答。预算表中的长历史语义复核来自本地 `budget_analysis`，空回答记为错误。
+看板读取本地汇总与逐题结果。生成跨任务图后可在“跨实验比较”里切换证据命中数变化的分组。位置图生成后还可查两种写端对同一证据的早晚排名。已完成的 MuSiQue 运行按跳数拆分，LoCoMo 与 LongMemEval 的各运行在相应扩展完成后显示重放预算比较。主实验的 `fine` 和扩展的 `fine4` 分属不同批次，保留各自的原始输出。逐题区可展开已完成的预算、对齐写入、等长重排及原文回答。预算表中的长历史语义复核来自本地 `budget_analysis`，空回答记为错误。
 
 ### LongMemEval 语义复核
 
