@@ -221,6 +221,7 @@ class ComputeConfig:
     gradient_checkpointing: bool | str = True
     encode_batch_size: int = 4
     max_cached_expanded: int = 12
+    activation_budget: int | None = None
     use_liger_rmsnorm: bool = False
     use_liger_swiglu: bool = False
 
@@ -240,6 +241,8 @@ class ComputeConfig:
             raise ValueError("gradient_checkpointing must be a boolean, 'encoder', or 'decoder'")
         _integer("encode_batch_size", self.encode_batch_size)
         _integer("max_cached_expanded", self.max_cached_expanded, 0)
+        if self.activation_budget is not None:
+            _integer("activation_budget", self.activation_budget, 0)
         for name in ("use_liger_rmsnorm", "use_liger_swiglu"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"compute.{name} must be a boolean")

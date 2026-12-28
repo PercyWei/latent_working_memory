@@ -719,6 +719,7 @@ def test_stage_a_variant_templates_round_trip():
         "cr8_gist_r64_bs64_s1500",
         "cr8_gist_r64_s4000",
         "cr8_mean-pool_r64_bs64_s1500",
+        "cr8_mean-pool_r64_bs64_s1500_s-chain",
         "cr8_mean-pool_r64_s4000",
     }
     for path in paths:
@@ -731,7 +732,11 @@ def test_stage_a_variant_templates_round_trip():
         assert config.compute.gradient_checkpointing is True
         assert config.training.data.max_dev_samples == 150
         _assert_training_data_paths(config.training.data, "multihop-gold-qa")
-        base_stem = path.stem.removesuffix("_bs64_s1500").removesuffix("_s4000")
+        base_stem = (
+            path.stem.removesuffix("_s-chain")
+            .removesuffix("_bs64_s1500")
+            .removesuffix("_s4000")
+        )
         for suffix in ("s5000", "bs64_s1250"):
             stage0_path = Path("configs/v3_3_1/stage0") / f"{base_stem}_{suffix}.json"
             stage0_config = load_config(stage0_path)
@@ -741,9 +746,11 @@ def test_stage_a_variant_templates_round_trip():
             assert stage0_model.wrapping.wrap_memory == config.model.wrapping.wrap_memory
             assert stage0_model.lora.encoder == config.model.lora.encoder
             assert stage0_model.lora.target_modules == config.model.lora.target_modules
-        if path.stem.endswith("_bs64_s1500"):
+        if "_bs64_s1500" in path.stem:
             assert config.compute.encode_batch_size == 32
-            assert config.training.loop.gradient_accumulation_steps == 32
+            assert config.training.loop.gradient_accumulation_steps == (
+                16 if path.stem.endswith("_s-chain") else 32
+            )
             assert config.training.loop.total_steps == 1500
             assert config.training.loop.dev_every == 150
             assert config.training.loop.save_every == 300
