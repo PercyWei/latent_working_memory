@@ -29,6 +29,7 @@ class ReadSpec:
     v_scope: str = "soft"
     ban_first_tokens: tuple[str, ...] = ()
     prompt_suffix: str = ""
+    use_cross_basis: bool = False
 
 
 def build_presets(num_layers):
@@ -95,6 +96,8 @@ def build_presets(num_layers):
                  v_recenter_layers=shallow, v_mode="random"),
         ReadSpec("QKV-s-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter",
                  v_recenter_layers=shallow),
+        ReadSpec("QKV-s-top4-recenter-cross", k_debias_layers=shallow, k_mode="proj_top4_recenter",
+                 v_recenter_layers=shallow, use_cross_basis=True),
         ReadSpec("Donor-V", v_recenter_layers=all_layers, v_lambda=-1.0),
         ReadSpec("Donor-V-rand", v_recenter_layers=all_layers, v_lambda=-1.0, v_mode="random"),
         ReadSpec("Donor-Vs", v_recenter_layers=shallow, v_lambda=-1.0),

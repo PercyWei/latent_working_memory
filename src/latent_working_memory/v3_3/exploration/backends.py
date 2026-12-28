@@ -18,8 +18,9 @@ from .soft_inputs import SoftHistory, assemble_input, session_slot_spans, sessio
 
 
 class ICAEBackend:
-    def __init__(self, adapter):
+    def __init__(self, adapter, whole_document: bool = False):
         self.adapter = adapter
+        self.whole_document = whole_document
         self.model = adapter.model
         self.decoder = adapter.decoder
         self.tokenizer = self.model.tokenizer
@@ -30,15 +31,19 @@ class ICAEBackend:
     def read_mode(self):
         return self.model.icae.disable_adapter()
 
-    def _session_pieces(self, text):
-        body = self.tokenizer.encode(text, add_special_tokens=False, truncation=False)
-        ids = self.tokenizer.build_inputs_with_special_tokens(body)
+    def _writer_pieces(self, ids):
         count = self.model.compute_num_segments(len(ids))
         width = (len(ids) + count - 1) // count
         pieces = [
             torch.cat((piece, self.model.append_sequence[0]))
             for piece in self.adapter.token_tensor(ids)[0].split(width)
         ]
+        return pieces, width
+
+    def _session_pieces(self, text):
+        body = self.tokenizer.encode(text, add_special_tokens=False, truncation=False)
+        ids = self.tokenizer.build_inputs_with_special_tokens(body)
+        pieces, _ = self._writer_pieces(ids)
         return pieces, [i for i in body if i not in self.special_ids], len(ids)
 
     def _encode_session(self, text):
@@ -64,9 +69,16 @@ class ICAEBackend:
         pending, chunks = {}, []
         for key, text in sessions.items():
             pieces, tokens, length = self._session_pieces(text)
-            pending[key] = ([None] * len(pieces), tokens, length)
-            chunks.extend((key, i, piece) for i, piece in enumerate(pieces))
+            blocks = [None] * len(pieces)
+            pending[key] = blocks, tokens, length
+            chunks.extend((blocks, i, piece) for i, piece in enumerate(pieces))
+        self._encode_chunks(chunks)
+        for key, (blocks, tokens, length) in pending.items():
+            slots = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+            cache[key] = slots, tokens, length
+            blocks.clear()
 
+    def _encode_chunks(self, chunks):
         # 降序后首块决定整批宽度。记忆槽紧跟正文，右侧填充不改变有效位置。
         chunks.sort(key=lambda row: len(row[2]), reverse=True)
         start = 0
@@ -92,21 +104,79 @@ class ICAEBackend:
                 inputs_embeds=self.model.tokens_to_embeddings(ids),
                 **mask_args, use_cache=False, return_dict=True,
             ).last_hidden_state
-            for row, (key, i, piece) in enumerate(rows):
+            for row, (blocks, i, piece) in enumerate(rows):
                 end = len(piece)
-                blocks, _, _ = pending[key]
                 blocks[i] = hidden[row, end - self.model.mem_size:end].clone()
             del hidden
             start += len(rows)
-        for key, (blocks, tokens, length) in pending.items():
-            slots = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
-            cache[key] = slots, tokens, length
-            blocks.clear()
+
+    def _tokenize_document(self, texts):
+        if getattr(self.tokenizer, "is_fast", False):
+            return session_tokenization(self.tokenizer, texts)
+
+        # 慢分词器没有 offset_mapping。用整篇前缀定位，避免每段重复计入句首标记。
+        full_text = "\n\n".join(texts)
+        body = self.tokenizer.encode(full_text, add_special_tokens=False, truncation=False)
+
+        def boundary(offset, right):
+            if offset == 0 or offset == len(full_text):
+                return 0 if offset == 0 else len(body)
+            prefix = self.tokenizer.encode(full_text[:offset], add_special_tokens=False,
+                                           truncation=False)
+            # 若最后一个 token 跨过边界，正文起点和终点都要包含它。
+            if prefix == body[:len(prefix)]:
+                return len(prefix)
+            for i, (a, b) in enumerate(zip(prefix, body)):
+                if a != b:
+                    return i + int(right)
+            return len(body)
+
+        cursor, bodies = 0, []
+        for text in texts:
+            end = cursor + len(text)
+            a, b = boundary(cursor, False), boundary(end, True)
+            if not 0 <= a < b <= len(body):
+                raise ValueError("each session must contain at least one body token")
+            bodies.append((a, b))
+            cursor = end + 2
+        return body, bodies
+
+    def _encode_whole_document(self, sessions, order, core):
+        body, bodies = self._tokenize_document([sessions[k] for k in order])
+        ids = self.tokenizer.build_inputs_with_special_tokens(body)
+        for bos_shift in range(len(ids) - len(body) + 1):
+            if ids[bos_shift:bos_shift + len(body)] == body:
+                break
+        else:
+            raise ValueError("ICAE special tokens must preserve the contiguous document body")
+        shifted_bodies = [(a + bos_shift, b + bos_shift) for a, b in bodies]
+
+        pieces, width = self._writer_pieces(ids)
+        blocks = [None] * len(pieces)
+        self._encode_chunks([(blocks, i, piece) for i, piece in enumerate(pieces)])
+        slots = torch.cat(blocks)
+        ranges = session_slot_spans(shifted_bodies, len(ids), width, left_padded=False)
+        size = self.model.mem_size
+        spans = {k: (a * size, b * size) for k, (a, b) in zip(order, ranges, strict=True)}
+        if spans[order[-1]][1] != len(slots):
+            raise ValueError("ICAE slot count disagrees with the document segments")
+        token_spans = dict(zip(order, bodies, strict=True))
+        distractor_ids = [i for k, (a, b) in token_spans.items() if k not in core
+                          for i in body[a:b] if i not in self.special_ids]
+        metadata = {
+            "memory_tokens": len(slots), "encoder_tokens": len(ids),
+            "compression_ratio": 4, "mode": "icae_whole_doc",
+            "session_token_spans": token_spans, "session_slot_spans": spans,
+        }
+        return SoftHistory(slots, {k: spans[k] for k in order if k in core},
+                           distractor_ids, metadata)
 
     @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
         if ratio is not None:
             raise ValueError("ICAE-ft uses mem=128, cr=4")
+        if self.whole_document:
+            return self._encode_whole_document(sessions, order, core)
         missing = {key: sessions[key] for key in order if key not in cache}
         if missing:
             self._encode_sessions(missing, cache)
@@ -490,7 +560,8 @@ def backend_kwargs(settings):
 
 
 def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None, *,
-                 merge_size=None, lora_alpha=None):
+                 merge_size=None, lora_alpha=None, system_prompt: str | None = None,
+                 whole_document: bool = False):
     if method not in METHOD_ORDER:
         raise ValueError(f"unknown diagnostic method: {method}")
     if method == "full_context":
@@ -506,31 +577,39 @@ def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_win
     checkpoint = Path(checkpoint).expanduser()
     # 各方法使用独立的 GPU 复现环境，按所选方法加载原生模型。
     model = import_module(f"reproductions.{method}.evaluation.model")
+
+    def load_adapter(settings):
+        if system_prompt is not None:
+            settings["system_prompt"] = system_prompt
+        return model.load_adapter(settings)
+
     if method == "lclm":
         settings = model.checkpoint_settings(checkpoint, lclm_mode)
-        return LCLMBackend(model.load_adapter(settings))
+        return LCLMBackend(load_adapter(settings))
     model_path = Path(model_path).expanduser()
     if method == "latentpress":
         window = 512 if enc_window is None else enc_window
         settings = model.checkpoint_settings(model_path, checkpoint, window)
-        return LatentPressBackend(model.load_adapter(settings))
+        return LatentPressBackend(load_adapter(settings))
     if method == "gmsa":
         settings = model.checkpoint_settings(
             model_path, checkpoint, merge_size=16 if merge_size is None else merge_size,
             enc_window=0 if enc_window is None else enc_window, lora_alpha=lora_alpha,
         )
-        return GMSABackend(model.load_adapter(settings))
+        return GMSABackend(load_adapter(settings))
     if method in {"cocom", "pisco"}:
         window = 128 if enc_window is None else enc_window
         settings = model.checkpoint_settings(model_path, checkpoint, enc_window=window)
         backend = PISCOBackend if method == "pisco" else COCOMBackend
-        return backend(model.load_adapter(settings))
+        return backend(load_adapter(settings))
     if method == "icae":
-        return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", 4, 128))
+        prompt = {} if system_prompt is None else {"system_prompt": system_prompt}
+        adapter = model.load_adapter(model_path, checkpoint, "finetuned", 4, 128, **prompt)
+        return ICAEBackend(adapter, whole_document=whole_document)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     settings = {
         "model_path": str(model_path), "checkpoint": str(checkpoint), "compress_ratio_scale": 0.0,
         "input_format": sdcc_input_format(tokenizer, config["placeholder_token_id"]),
     }
-    return SDCCBackend(model.load_adapter(settings))
+    return SDCCBackend(load_adapter(settings))

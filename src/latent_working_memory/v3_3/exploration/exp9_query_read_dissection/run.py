@@ -1,6 +1,7 @@
-"""LongMemEval 上缓存 SDCC 或 COCOM 历史、拟合跨折基、快筛读取干预并贪心解码。"""
+"""在 LongMemEval 或 MuSiQue-Ext 上缓存历史、拟合跨折基、快筛读取干预并贪心解码。"""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -10,7 +11,10 @@ from time import perf_counter
 import torch
 import torch.nn.functional as F
 
+from benchmarks.documents import mean_score
 from benchmarks.io import run_lock, write_json, write_jsonl
+from benchmarks.musique.data import SYSTEM_PROMPT as MUSIQUE_SYSTEM_PROMPT
+from benchmarks.vendor.musique import score_answer
 
 from .. import add_longmemeval_pool_args, checkpoint_name, model_name
 from ..backends import load_backend
@@ -50,8 +54,13 @@ def _conditions(args, depth):
     presets = build_presets(depth)
     names = args.conditions
     if names is None:
-        names = list(presets) if args.stage == "screen" else ["B"]
+        names = ["B"]
+        if args.stage == "screen":
+            names = [name for name, spec in presets.items()
+                     if not spec.use_cross_basis or args.cross_basis is not None]
     specs = {name: presets[name] for name in names}
+    if args.cross_basis is None and any(s.use_cross_basis for s in specs.values()):
+        raise ValueError("cross-domain conditions require --cross-basis")
     if args.soft_logit_bias is not None:
         layer_range = args.soft_logit_bias_layers or f"0-{min(6, depth - 1)}"
         start, _, stop = layer_range.partition("-")
@@ -71,6 +80,30 @@ def _load_basis(path, ids, folds, device):
     return state["basis"]
 
 
+def _load_cross_basis(path, decoder, device):
+    """供体与目标题集独立，只校验两折统计量和当前解码器的 KV 维度。"""
+    state = torch.load(path, map_location=device, weights_only=True)
+    bases = state.get("basis")
+    if (not isinstance(bases, dict) or bases.keys() != {0, 1}
+            or any(type(fold) is not int for fold in bases)):
+        raise ValueError(f"{path}: expected cross basis folds 0 and 1")
+    lm = _lm(decoder)
+    layers = lm.model.layers
+    shape = (len(layers), lm.config.num_key_value_heads, layers[0].self_attn.head_dim)
+    shapes = {
+        "k_pre_mean_soft": shape, "k_pre_mean_text": shape,
+        "v_mean_soft": shape, "v_mean_text": shape, "k_pre_top4_soft": (*shape, 4),
+    }
+    for fold, basis in bases.items():
+        if not isinstance(basis, dict):
+            raise ValueError(f"{path}: expected a tensor dictionary for fold {fold}")
+        for key, expected in shapes.items():
+            value = basis.get(key)
+            if not isinstance(value, torch.Tensor) or value.shape != expected:
+                raise ValueError(f"{path}: fold {fold} expected {key} with shape {expected}")
+    return bases
+
+
 def _baseline_diff(a, b):
     diffs = [abs(a[key] - b[key]) for key in (*_METRICS, "gold_nll_sum")]
     for layer, vector in a["q_hidden_probe"].items():
@@ -88,7 +121,7 @@ def _ban_first_token_ids(tokenizer, texts: tuple[str, ...]) -> tuple[int, ...]:
     return tuple(sorted(ids))
 
 
-def _read_question(args, backend, tag, item, specs, basis, check_b=False):
+def _read_question(args, backend, tag, item, specs, basis, check_b=False, cross_basis=None):
     """同题同类前缀只预填一次，切换到明文对照前释放 full 的长 KV。"""
     decoder = backend.decoder
     lm = _lm(decoder)
@@ -129,7 +162,7 @@ def _read_question(args, backend, tag, item, specs, basis, check_b=False):
             group.setdefault("B", ReadSpec("B"))
         if not group:
             continue
-        options = dict(fold_basis=basis, vocab_size=backend.vocab_size, chunk_size=args.chunk_size)
+        options = dict(vocab_size=backend.vocab_size, chunk_size=args.chunk_size)
         if any(s.k_debias_layers for s in group.values()):
             options["rotary_prefix"] = prepare_rotary_prefix(lm, len(prefix), device, prefix.dtype)
         if positions is not None:
@@ -138,6 +171,7 @@ def _read_question(args, backend, tag, item, specs, basis, check_b=False):
         else:
             cache = prefill(decoder, prefix, chunk_size=args.chunk_size)
         for name, spec in group.items():
+            options["fold_basis"] = cross_basis if spec.use_cross_basis else basis
             query, query_regions = modified.get(name, (suffix, prefix_regions))
             if args.stage == "screen":
                 inputs = (decoder, cache, query, gold, refusal, backend.eos_id, query_regions, spec)
@@ -236,7 +270,7 @@ def _print_summary(label, summary):
             print(f"{key}={summary[key]:.4f}  share={fraction}")
 
 
-def _screen(args, backend, items, specs, bases, plan, directory):
+def _screen(args, backend, items, specs, bases, plan, directory, cross_bases=(None, None)):
     started = perf_counter()
     path = directory / "screen_records.jsonl"
     summary_path = directory / "screen_summary.json"
@@ -262,6 +296,7 @@ def _screen(args, backend, items, specs, bases, plan, directory):
         fold = plan["folds"][qid]
         results, diff = _read_question(
             args, backend, tag, item, specs, bases[fold], check_b=index <= 3,
+            cross_basis=cross_bases[fold],
         )
         rows.append({
             "question_id": qid, "question_type": item.data["question_type"], "fold": fold,
@@ -276,17 +311,52 @@ def _screen(args, backend, items, specs, bases, plan, directory):
         "seed": args.seed, "bootstrap_samples": _BOOTSTRAP_SAMPLES,
         "max_b_determinism_diff": max(r["b_determinism_diff"] for r in rows[:3]),
         "all": _summarize(rows, args.seed),
-        "non_pref": _summarize(
-            [r for r in rows if r["question_type"] != "single-session-preference"], args.seed,
-        ),
     }
+    if plan["benchmark"] == "longmemeval":
+        summary["non_pref"] = _summarize(
+            [r for r in rows if r["question_type"] != "single-session-preference"], args.seed,
+        )
     write_json(summary_path, summary)
     print(f"{tag} | max_b_determinism_diff={summary['max_b_determinism_diff']:.3g}")
-    for key in ("all", "non_pref"):
-        _print_summary(key, summary[key])
+    _print_summary("all", summary["all"])
+    if "non_pref" in summary:
+        _print_summary("non_pref", summary["non_pref"])
 
 
-def _decode(args, backend, items, specs, bases, plan, directory):
+def _export_musique(directory, question_ids):
+    """从已完成的记录按计划顺序导出，续跑时包含先前作答的题目。"""
+    details = {}
+    with (directory / "records.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            qid = row["question_id"]
+            details[qid] = {
+                "question_id": qid, "question": row["question"], "hops": row["hops"],
+                "references": row["references"], "predicted_answer": row["hypothesis"],
+                "score": row["musique_f1"], "exact_match": row["musique_em"],
+            }
+    rows = [details[qid] for qid in question_ids]
+
+    def metrics(group):
+        return {
+            "samples": len(group), "answered_samples": len(group),
+            "skipped_samples": 0, "coverage": 1.0,
+            "score": mean_score(group), "exact_match": mean_score(group, "exact_match"),
+        }
+
+    groups = [
+        {"hops": h, **metrics([row for row in rows if row["hops"] == h])} for h in (2, 3, 4)
+    ]
+    fingerprint = hashlib.sha256("\n".join(question_ids).encode()).hexdigest()
+    write_jsonl(directory / "details.jsonl", rows)
+    write_json(directory / "summary.json", {
+        "benchmark": "musique", "split": "dev",
+        "data": {"samples": len(rows), "fingerprint": fingerprint},
+        "metrics": {"metric": "answer_f1", **metrics(rows), "groups": groups},
+    })
+
+
+def _decode(args, backend, items, specs, bases, plan, directory, cross_bases=(None, None)):
     started = perf_counter()
     predictions = _open_conditions(directory, plan, args.resume)
     tag = plan["compression"]
@@ -297,9 +367,16 @@ def _decode(args, backend, items, specs, bases, plan, directory):
         if not pending:
             continue
         fold = plan["folds"][qid]
-        results, _ = _read_question(args, backend, tag, item, pending, bases[fold])
+        results, _ = _read_question(
+            args, backend, tag, item, pending, bases[fold], cross_basis=cross_bases[fold],
+        )
         for name, row in results.items():
             row["fold"] = fold
+            if plan["benchmark"] == "musique_ext":
+                references = item.data["references"]
+                f1, em = score_answer(row["hypothesis"], references)
+                row.update(question=item.data["question"], hops=item.data["hops"],
+                           references=references, musique_f1=f1, musique_em=em)
             with (directory / name / "records.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             predictions[name][qid] = row["hypothesis"]
@@ -308,22 +385,24 @@ def _decode(args, backend, items, specs, bases, plan, directory):
         write_jsonl(directory / name / "predictions.jsonl", (
             {"question_id": qid, "hypothesis": answers[qid]} for qid in plan["question_ids"]
         ))
+        if plan["benchmark"] == "musique_ext":
+            _export_musique(directory / name, plan["question_ids"])
 
 
-def _read_compression(args, backend, items, specs, bases, folds, settings):
+def _read_compression(args, backend, items, specs, bases, folds, settings, cross_bases=(None, None)):
     compression = settings["compression"]
     if args.stage == "screen":
         directory = args.output_root / compression
         evaluate = _screen
     else:
-        directory = (args.output_root / "decode" / settings["benchmark"] / args.pool / args.method
-                     / settings["checkpoint"] / f"{compression}_{args.source}")
+        directory = (args.output_root / "decode" / settings["benchmark"] / settings["pool"]
+                     / args.method / settings["checkpoint"] / f"{compression}_{settings['source']}")
         evaluate = _decode
     conditions = {}
     for name, spec in specs.items():
         fields = {k: sorted(v) if isinstance(v, frozenset) else v for k, v in vars(spec).items()}
         # 新增选项只记录非默认值，已有 SDCC 计划可直接续跑。
-        for key in ("v_scope", "ban_first_tokens", "prompt_suffix"):
+        for key in ("v_scope", "ban_first_tokens", "prompt_suffix", "use_cross_basis"):
             if fields[key] == getattr(ReadSpec, key):
                 del fields[key]
         if spec.ban_first_tokens:
@@ -336,10 +415,12 @@ def _read_compression(args, backend, items, specs, bases, folds, settings):
         "cache_dir": str(args.cache_dir.resolve()),
         "question_ids": [i.question_id for i in items], "folds": folds, "conditions": conditions,
     }
+    if args.cross_basis is not None:
+        plan["cross_basis"] = str(args.cross_basis.expanduser().resolve())
     directory.mkdir(parents=True, exist_ok=True)
     print(f"{compression} | {', '.join(specs)} | {directory}", flush=True)
     with run_lock(directory), backend.read_mode():
-        evaluate(args, backend, items, specs, bases, plan, directory)
+        evaluate(args, backend, items, specs, bases, plan, directory, cross_bases)
     return directory
 
 
@@ -347,11 +428,19 @@ def _read_compression(args, backend, items, specs, bases, folds, settings):
 @torch.autocast("cuda", enabled=False)
 def run(args):
     started = perf_counter()
-    benchmark = get_benchmark("longmemeval")
+    benchmark = get_benchmark(args.benchmark)
+    args.benchmark_data = args.benchmark_data or benchmark.default_data_dir
+    musique = benchmark.name == "musique_ext"
+    backend_options = {}
+    if musique:
+        args.max_guards = 0
+        backend_options["system_prompt"] = MUSIQUE_SYSTEM_PROMPT
+        if args.method == "icae":
+            backend_options["whole_document"] = True
     settings = {
         "benchmark": benchmark.name, "method": args.method, "model": model_name(args.model_path),
         "checkpoint": checkpoint_name(args.method, args.checkpoint), "pool": args.pool,
-        "source": args.source, "position": args.position, "distractors": "all",
+        "source": "ext" if musique else args.source, "position": args.position, "distractors": "all",
         "max_new_tokens": args.max_new_tokens, "chunk_size": args.chunk_size, "seed": args.seed,
     }
     items, pool = benchmark.plan_items(args, settings)
@@ -363,40 +452,43 @@ def run(args):
     guards = [item for item in items if item.cohort == "guard"]
     items = [answerable[qid] for qid in ids] + guards
     if args.method == "sdcc":
-        backend = load_backend(args.method, args.model_path, args.checkpoint)
+        backend = load_backend(args.method, args.model_path, args.checkpoint, **backend_options)
         tags = [cache_tag(r) for r in args.ratios]
     elif args.method in ("cocom", "latentpress"):
         backend = load_backend(args.method, args.model_path, args.checkpoint,
-                               enc_window=args.enc_window)
+                               enc_window=args.enc_window, **backend_options)
         tags = [f"cr{backend.factor}"]
         settings.update(compression_factor=backend.factor, enc_window=backend.adapter.enc_window)
     elif args.method == "icae":
-        backend = load_backend("icae", args.model_path, args.checkpoint)
+        backend = load_backend("icae", args.model_path, args.checkpoint, **backend_options)
         tags = ["cr4"]
         settings.update(compression_factor=4)
     elif args.method == "gmsa":
         backend = load_backend("gmsa", args.model_path, args.checkpoint,
-                               merge_size=16, enc_window=0)
+                               merge_size=16, enc_window=0, **backend_options)
         tags = [f"cr{backend.factor}"]
         settings.update(compression_factor=backend.factor, enc_window=backend.adapter.enc_window)
     else:
-        backend = load_backend("lclm", None, args.checkpoint, lclm_mode="compressed")
+        backend = load_backend("lclm", None, args.checkpoint, lclm_mode="compressed", **backend_options)
         ratio = backend.adapter.compression_ratio
         tags = [f"cr{ratio}"]
         settings.update(compression_factor=ratio)
-    if args.method != "sdcc" and args.stage == "decode":
+    if not musique and args.method != "sdcc" and args.stage == "decode":
         settings["include_guards"] = args.include_guards
     if args.donor_basis is not None:
         settings["donor_basis"] = str(args.donor_basis.expanduser().resolve())
-    print(f"LongMemEval {args.source} | {args.pool} | {args.stage} | {len(ids)} 可答 + "
+    label = "MuSiQue-Ext" if musique else "LongMemEval"
+    print(f"{label} {settings['source']} | {pool['pool']} | {args.stage} | {len(ids)} 可答 + "
           f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
     cache_items = items if args.stage == "cache" else guards
     if cache_items:
         if args.method == "sdcc":
-            cache_sdcc_histories(args, backend, cache_items, args.ratios, args.cache_dir)
+            cache_sdcc_histories(args, backend, cache_items, args.ratios, args.cache_dir,
+                                 benchmark_name=benchmark.name)
         else:
-            cache_fixed_histories(args, backend, cache_items, tags[0], args.cache_dir)
+            cache_fixed_histories(args, backend, cache_items, tags[0], args.cache_dir,
+                                  benchmark_name=benchmark.name)
     outputs = []
     if args.stage == "cache":
         outputs = [args.cache_dir / tag for tag in tags]
@@ -412,7 +504,11 @@ def run(args):
             print(f"basis | {path}", flush=True)
     else:
         specs = _conditions(args, len(_lm(backend.decoder).model.layers))
-        need_basis = any(s.k_debias_layers or s.v_recenter_layers for s in specs.values())
+        need_basis = any((s.k_debias_layers or s.v_recenter_layers) and not s.use_cross_basis
+                         for s in specs.values())
+        cross_bases = (None, None)
+        if args.cross_basis is not None:
+            cross_bases = _load_cross_basis(args.cross_basis.expanduser(), backend.decoder, device)
         read_folds = folds.copy()
         if guards:
             # 同源护栏题沿用可答题的样本外基，不改变拟合题集和分折。
@@ -434,7 +530,9 @@ def run(args):
             base = {**settings, **pool, "compression": tag}
             if args.method == "sdcc":
                 base["ratio"] = args.ratios[index]
-            outputs.append(_read_compression(args, backend, items, selected, bases, read_folds, base))
+            outputs.append(_read_compression(
+                args, backend, items, selected, bases, read_folds, base, cross_bases,
+            ))
     log_progress(args.stage, len(items), len(items), "完成", device, started)
     return outputs
 
@@ -442,6 +540,7 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
+    parser.add_argument("--benchmark", choices=("longmemeval", "musique_ext"), default="longmemeval")
     parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm", "gmsa"),
                         default="sdcc")
     parser.add_argument("--model-path", type=Path, help="LCLM 外的方法必填")
@@ -451,15 +550,16 @@ def parse_args(argv=None):
     add_longmemeval_pool_args(parser)
     parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
-    parser.add_argument("--benchmark-data", type=Path, default=Path("data/benchmarks/longmemeval"))
+    parser.add_argument("--benchmark-data", type=Path)
     parser.add_argument("--cache-dir", type=Path, required=True,
                         help="按模型、checkpoint、source 和编码窗长分开存放，倍率和子集可复用同一目录")
     parser.add_argument("--subset-size", type=int)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--donor-basis", type=Path,
                         help="用外部供体的样本外基替换本模型基（用于健康模型偏移移植实验）")
+    parser.add_argument("--cross-basis", type=Path, help="跨域条件使用的外部两折样本外基")
     parser.add_argument("--conditions", nargs="+", choices=build_presets(0),
-                        help="screen 默认全部预设（旧 SDCC 基除 top8），decode 默认 B")
+                        help="screen 默认全部可用预设（跨域条件需 --cross-basis），decode 默认 B")
     parser.add_argument("--soft-logit-bias", type=float, help="附加一个全软槽 logit 偏置条件")
     parser.add_argument("--soft-logit-bias-layers", help="偏置作用的闭区间，默认 0-6")
     parser.add_argument("--max-new-tokens", type=int, default=128)

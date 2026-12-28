@@ -70,6 +70,10 @@ def cache_tag(ratio_or_tag: float | str) -> str:
 
 
 def _save_history(path: Path, history: SoftHistory, sample: PreparedItem, item: BehaviorItem) -> None:
+    # LongMemEval 也有 question，只有多参考答案的样本需要附带这组判分字段。
+    scoring = {}
+    if "references" in sample.metadata:
+        scoring = {key: sample.metadata[key] for key in ("question", "references", "hops")}
     save_state(path, {
         "slots": history.slots.to("cpu", torch.bfloat16),
         "evidence_spans": history.evidence_spans,
@@ -78,12 +82,13 @@ def _save_history(path: Path, history: SoftHistory, sample: PreparedItem, item: 
         "order": list(sample.order), "core": sorted(sample.core), "texts": sample.texts,
         "question_prompt": sample.question_prompt, "reference": item.reference,
         "question_type": item.data["question_type"], "cohort": item.cohort,
+        **scoring,
     })
 
 
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
-def cache_sdcc_histories(args, backend, items, ratios, cache_dir):
+def cache_sdcc_histories(args, backend, items, ratios, cache_dir, benchmark_name: str = "longmemeval"):
     started = perf_counter()
     directories = {r: cache_dir / cache_tag(r) for r in ratios}
     for directory in directories.values():
@@ -95,7 +100,7 @@ def cache_sdcc_histories(args, backend, items, ratios, cache_dir):
         if not missing:
             continue
         if load is None:
-            load = get_benchmark("longmemeval").build_loader({"args": vars(args), "items": items})
+            load = get_benchmark(benchmark_name).build_loader({"args": vars(args), "items": items})
         sample = load(item, "all")
         histories = backend.encode_ratios(sample.texts, sample.order, sample.core, missing)
         for ratio, history in zip(missing, histories, strict=True):
@@ -108,7 +113,8 @@ def cache_sdcc_histories(args, backend, items, ratios, cache_dir):
 
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
-def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, cache_dir: Path) -> None:
+def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, cache_dir: Path,
+                          benchmark_name: str = "longmemeval") -> None:
     started = perf_counter()
     directory = cache_dir / tag
     directory.mkdir(parents=True, exist_ok=True)
@@ -119,7 +125,7 @@ def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, ca
         if path.exists():
             continue
         if load is None:
-            load = get_benchmark("longmemeval").build_loader({"args": vars(args), "items": items})
+            load = get_benchmark(benchmark_name).build_loader({"args": vars(args), "items": items})
         sample = load(item, "all")
         history = backend.encode(sample.texts, sample.order, sample.core, {}, None)
         _save_history(path, history, sample, item)

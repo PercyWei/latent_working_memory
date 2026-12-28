@@ -3,6 +3,8 @@
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -11,14 +13,24 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from tokenizers import Tokenizer, models
 from transformers import (
+    AutoModelForCausalLM, AutoTokenizer, GPT2Tokenizer,
     DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3Model,
 )
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
+from benchmarks import answer_judge, judge_score
+from benchmarks.io import write_json, write_jsonl
+from benchmarks.musique.data import QUESTION_FORMAT, SYSTEM_PROMPT
+from benchmarks.vendor.musique import score_answer
 from latent_working_memory.prompts import qa_input_format
-from latent_working_memory.v3_3.exploration.backends import COCOMBackend, SDCCBackend
-from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import BehaviorItem
+from latent_working_memory.v3_3.exploration.backends import COCOMBackend, ICAEBackend, SDCCBackend
+from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import (
+    BehaviorItem, get_benchmark,
+)
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import greedy_decode
+from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe import (
+    assign_disjoint_session_spans,
+)
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.cache import (
     assign_stratified_folds, cache_fixed_histories, cache_sdcc_histories, extract_d0_prefix,
     fit_oos_basis, load_cached_history, prefill_with_positions, prepare_prefixes, select_stratified_ids,
@@ -27,10 +39,13 @@ from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.read_engi
     ReadSpec, _Reader, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
     score_teacher_forced,
 )
-from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.run import parse_args
+from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.run import (
+    _load_cross_basis, _read_question, main, parse_args,
+)
 from latent_working_memory.v3_3.exploration.probe import eos_margin, prefill
 from reproductions.cocom.evaluation.locomo_adapter import COCOMLoCoMo
 from reproductions.cocom.modeling import COCOMModel
+from reproductions.icae.evaluation import model as icae_model
 from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
 from reproductions.sdcc.evaluation.model import SDCCForEvaluation
 from test_lclm_exploration import tiny_tokenizer
@@ -570,3 +585,233 @@ def test_proj_top4_recenter_matches_native_and_preserves_cache():
     assert abs(score["gold_nll_mean"] - expected) < 1e-4
     for layer, (keys, values) in zip(cache.layers, original, strict=True):
         assert torch.equal(layer.keys, keys) and torch.equal(layer.values, values)
+
+
+def _musique_row(hops, index):
+    evidence = [char * 150 for char in "bcde"[:hops]]
+    blocks = ["x" * 397, evidence[0], "y" * 80, *evidence[1:], "z" * 414]
+    context = "\n\n".join(blocks) + "\n"
+    return {
+        "id": f"{hops}hop_{index}", "source": "musique-dev-ext", "split": "dev",
+        "question": f"Which city {index}?", "answer": "NYC", "answer_aliases": ["New York"],
+        "context": context,
+        "supporting_spans": [[context.index(s), context.index(s) + len(s)] for s in evidence],
+    }
+
+
+def test_musique_ext_loader_stratification_and_official_score(tmp_path):
+    rows = [_musique_row(h, i) for h in (2, 3, 4) for i in range(4)]
+    path = tmp_path / "musique_dev_ext.jsonl"
+    write_jsonl(path, rows)
+    benchmark = get_benchmark("musique_ext")
+    args = SimpleNamespace(benchmark_data=tmp_path, max_questions=None)
+    items, pool = benchmark.plan_items(args, {})
+    assert pool == {"pool": "musique-dev-ext", "pool_kind": "musique_ext"}
+    job = {"args": vars(args), "items": items}
+    load = benchmark.build_loader(job)
+    for item, raw in zip(items, rows, strict=True):
+        sample = load(item, "all")
+        assert item.question_id == raw["id"] and item.cohort == "answerable"
+        assert item.reference == raw["answer"] and item.data["references"] == ["NYC", "New York"]
+        assert item.data["question_type"] == f"{item.data['hops']}hop" == raw["id"][:4]
+        assert item.data["supporting_spans"] == raw["supporting_spans"]
+        assert sample.question_prompt == QUESTION_FORMAT.format(question=raw["question"])
+        assert "\n\n".join(sample.texts[i] for i in sample.order) == raw["context"].rstrip("\n")
+        assert [sample.texts[i] for i in sorted(sample.core)] == [
+            raw["context"][a:b] for a, b in raw["supporting_spans"]
+        ]
+    assert benchmark.extra_score(items[0], "the York!") == pytest.approx(2 / 3)
+    alignment = {"questions": {item.question_id: item.data for item in items}}
+    ids = select_stratified_ids(alignment, list(alignment["questions"]), 6)
+    folds = assign_stratified_folds(alignment, ids)
+    assert Counter((qid[:4], folds[qid]) for qid in ids) == {
+        (f"{hop}hop", fold): 1 for hop in (2, 3, 4) for fold in (0, 1)
+    }
+    args.max_questions = 1
+    assert benchmark.plan_items(args, {})[0] == items[:1]
+    args.max_questions = 0
+    with pytest.raises(ValueError, match="max-questions"):
+        benchmark.plan_items(args, {})
+
+    rows[0]["context"] = rows[0]["context"].replace("\n\n", "\n", 1)
+    rows[0]["supporting_spans"] = [[s - 1, e - 1] for s, e in rows[0]["supporting_spans"]]
+    write_jsonl(path, rows)
+    with pytest.raises(ValueError, match=items[0].question_id):
+        benchmark.build_loader(job)(items[0], "all")
+
+
+def _tiny_icae(tmp_path, monkeypatch, slow=False):
+    tokenizer = tiny_tokenizer()
+    if slow:
+        # 本地 GPT-2 词表按字节切分，额外的 BOS 使首个证据恰好落在第二块开头。
+        vocab = tokenizer.get_vocab()
+        vocab["Ċ"], vocab["Ġ"] = vocab.pop("\n"), vocab.pop(" ")
+        write_json(tmp_path / "vocab.json", vocab)
+        (tmp_path / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+        tokenizer = GPT2Tokenizer(
+            str(tmp_path / "vocab.json"), str(tmp_path / "merges.txt"), add_bos_token=True,
+            bos_token="<pad>", eos_token="<eos>", unk_token="<pad>",
+            chat_template=tokenizer.chat_template,
+        )
+    lm, _, _ = _sample()
+    lm.resize_token_embeddings(len(tokenizer), mean_resizing=False)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: lm)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: tokenizer)
+    return icae_model.ICAE(
+        icae_model.ModelArguments(train=False),
+        icae_model.TrainingArguments(output_dir=str(tmp_path), use_cpu=True, report_to=[]),
+        LoraConfig(r=2, task_type="CAUSAL_LM"), mean_resizing=False,
+    ).eval()
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_musique_icae_whole_document_matches_native_compression(tmp_path, monkeypatch, slow):
+    torch.manual_seed(812)
+    model = _tiny_icae(tmp_path, monkeypatch, slow)
+    adapter = icae_model.ICAELoCoMo(model, "finetuned", SYSTEM_PROMPT)
+    backend = ICAEBackend(adapter, whole_document=True)
+    row = _musique_row(2, 0)
+    context = row["context"].rstrip("\n")
+    texts = dict(enumerate(context.split("\n\n")))
+    order, core = tuple(texts), {1, 3}
+    history = backend.encode(texts, order, core, {})
+    plan = adapter.plan_history(context)
+    ids = [token for segment in plan.segments for token in segment]
+    assert len(history.slots) == plan.stats["memory_tokens"] == 3 * 128
+    assert history.metadata["encoder_tokens"] == len(ids)
+    assert history.metadata["mode"] == "icae_whole_doc"
+    torch.testing.assert_close(history.slots, model._compress(adapter.token_tensor(ids)),
+                               atol=1e-5, rtol=1e-5)
+    assert history.metadata["session_token_spans"][1] == ((399, 549) if slow else (398, 548))
+    assert history.evidence_spans == {1: (128 if slow else 0, 256), 3: (128, 256)}
+    assert history.metadata["session_slot_spans"][4][1] == len(history.slots)
+    assert history.distractor_ids == [
+        token for i in order if i not in core
+        for token in backend.tokenizer.encode(texts[i], add_special_tokens=False)
+    ]
+    payload = dict(texts=texts, order=order, core=core, question_prompt="Which city?")
+    full, text, _, regions = prepare_prefixes(backend, history, payload, 2, True)
+    spans = assign_disjoint_session_spans(history, order, core, regions)
+    assert all(span.pos_idx is None for span in spans.values())
+    assert sum(len(span.positions) for span in spans.values()) == len(history.slots)
+    for start, end in regions["evidence_soft"]:
+        torch.testing.assert_close(text[start:end], full[start:end])
+    z = backend.tokenizer.convert_tokens_to_ids("z")
+    expected = backend.decoder.get_input_embeddings().weight[z]
+    torch.testing.assert_close(text[-128:], expected.expand(128, -1))
+
+
+@torch.random.fork_rng(devices=[])
+def test_cross_basis_checks_both_folds_and_geometry(tmp_path):
+    lm, _, _ = _sample()
+    basis = {f"{space}_mean_{kind}": torch.zeros(2, 2, 8)
+             for space in ("k_pre", "v") for kind in ("soft", "text")}
+    basis["k_pre_top4_soft"] = torch.zeros(2, 2, 8, 4)
+    path = tmp_path / "external.pt"
+    torch.save({"basis": {0: basis, 1: basis}}, path)
+    assert set(_load_cross_basis(path, lm, "cpu")) == {0, 1}
+    torch.save({"basis": {0: basis, 2: basis}}, path)
+    with pytest.raises(ValueError, match="fold"):
+        _load_cross_basis(path, lm, "cpu")
+    for key in basis:
+        invalid = {**basis, key: basis[key][..., :-1]}
+        torch.save({"basis": {0: basis, 1: invalid}}, path)
+        with pytest.raises(ValueError, match="shape"):
+            _load_cross_basis(path, lm, "cpu")
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_musique_ext_stages_share_prefill_and_export_judge_inputs(tmp_path, monkeypatch):
+    torch.manual_seed(812)
+    model = _tiny_icae(tmp_path, monkeypatch)
+    adapter = icae_model.ICAELoCoMo(model, "finetuned", SYSTEM_PROMPT)
+
+    def load_adapter(path, checkpoint, stage, rate, size, system_prompt):
+        assert (stage, rate, size, system_prompt) == ("finetuned", 4, 128, SYSTEM_PROMPT)
+        return adapter
+
+    monkeypatch.setattr(icae_model, "load_adapter", load_adapter)
+    rows = [_musique_row(2, i) for i in (1, 0)]
+    write_jsonl(tmp_path / "musique_dev_ext.jsonl", rows)
+    argv = [
+        "--benchmark", "musique_ext", "--benchmark-data", str(tmp_path),
+        "--method", "icae", "--model-path", str(tmp_path), "--checkpoint", str(tmp_path),
+        "--cache-dir", str(tmp_path / "cache"), "--output-root", str(tmp_path / "out"),
+        "--max-new-tokens", "2",
+    ]
+    [cache] = main([*argv, "--stage", "cache"])
+    [path] = main([*argv, "--stage", "basis"])
+    local = torch.load(path, weights_only=True)
+    qids = [row["id"] for row in rows]
+    assert local["question_ids"] == qids
+    history, payload = load_cached_history(cache.parent, "cr4", qids[0])
+    assert history.metadata["mode"] == "icae_whole_doc"
+    assert payload["question"] == rows[0]["question"] and payload["hops"] == 2
+    assert payload["references"] == ["NYC", "New York"]
+
+    original, cross = "QKV-s-top4-recenter", "QKV-s-top4-recenter-cross"
+    argv.extend(["--conditions", original, cross])
+    with pytest.raises(ValueError, match="--cross-basis"):
+        main([*argv, "--stage", "screen"])
+    external = tmp_path / "external.pt"
+    bases = deepcopy(local["basis"])
+    for fold, basis in bases.items():
+        basis["v_mean_text"] += 1 + fold
+    torch.save({"question_ids": ["other"], "folds": {"other": 0}, "basis": bases}, external)
+    argv.extend(["--cross-basis", str(external)])
+    calls = []
+    with adapter.decoder.model.register_forward_hook(lambda *_: calls.append(1)):
+        [screen] = main([*argv, "--stage", "screen"])
+        [decode] = main([*argv, "--stage", "decode"])
+        main([*argv, "--stage", "decode", "--resume"])
+    assert len(calls) == len(rows) * 2
+    plan = json.loads((decode / "plan.json").read_text())
+    assert plan["source"] == "ext" and plan["cross_basis"] == str(external.resolve())
+    assert "use_cross_basis" not in plan["conditions"][original]
+    assert plan["conditions"][cross]["use_cross_basis"] is True
+
+    # 分别以两套基运行同一个普通条件，对照共享预填时的快筛与解码。
+    backend = ICAEBackend(adapter, whole_document=True)
+    args = parse_args([*argv, "--stage", "screen"])
+    items, _ = get_benchmark(args.benchmark).plan_items(args, {})
+    spec = build_presets(2)[original]
+    screened = [json.loads(s) for s in (screen / "screen_records.jsonl").read_text().splitlines()]
+    assert screened[0]["conditions"][original]["delta_eos"] != screened[0]["conditions"][cross]["delta_eos"]
+    for name, bank in ((original, local["basis"]), (cross, bases)):
+        folder = decode / name
+        records = [json.loads(s) for s in (folder / "records.jsonl").read_text().splitlines()]
+        details = [json.loads(s) for s in (folder / "details.jsonl").read_text().splitlines()]
+        assert [row["question_id"] for row in details] == qids
+        for item, scores, record, detail in zip(items, screened, records, details, strict=True):
+            with backend.read_mode():
+                expected, _ = _read_question(args, backend, "cr4", item, {original: spec},
+                                             bank[local["folds"][item.question_id]])
+            expected = expected[original]
+            assert scores["conditions"][name]["gold_nll_mean"] == pytest.approx(expected["gold_nll_mean"])
+            assert record["delta_eos"] == pytest.approx(expected["delta_eos"], abs=1e-5)
+            refs = item.data["references"]
+            f1, em = score_answer(record["hypothesis"], refs)
+            assert (record["musique_f1"], record["musique_em"]) == (f1, em)
+            assert detail == {
+                "question_id": item.question_id, "question": item.data["question"], "hops": 2,
+                "references": refs, "predicted_answer": record["hypothesis"],
+                "score": f1, "exact_match": em,
+            }
+        summary = json.loads((folder / "summary.json").read_text())
+        assert summary["benchmark"] == "musique" and summary["split"] == "dev"
+        assert summary["data"]["fingerprint"] == hashlib.sha256("\n".join(qids).encode()).hexdigest()
+        metrics = summary["metrics"]
+        assert metrics["metric"] == "answer_f1" and metrics["coverage"] == 1
+        assert [(g["hops"], g["samples"]) for g in metrics["groups"]] == [(2, 2), (3, 0), (4, 0)]
+        for key in ("score", "exact_match"):
+            assert metrics[key] == sum(row[key] for row in details) / len(details)
+            assert metrics["groups"][0][key] == metrics[key]
+            assert all(g[key] is None for g in metrics["groups"][1:])
+
+    # 仅替代外部裁判服务，直接走 judge_score 的完整产物校验。
+    reply = {"finish_reason": "stop", "message": {"content": '{"correct":false,"reason":"No."}'}}
+    monkeypatch.setattr(answer_judge, "chat_completion", lambda *a, **kw: {"choices": [reply]})
+    assert judge_score.score_run(decode / cross)["metrics"]["samples"] == len(rows)

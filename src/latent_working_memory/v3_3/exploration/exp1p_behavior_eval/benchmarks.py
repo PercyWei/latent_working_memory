@@ -1,4 +1,4 @@
-"""行为评测的题目、输入与判分协议，以及 LongMemEval 适配。"""
+"""行为评测的题目、输入与判分协议，以及 LongMemEval 和 MuSiQue-Ext 适配。"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -8,6 +8,8 @@ from typing import Protocol
 
 from benchmarks.judge_pool import load_judgments
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
+from benchmarks.musique.data import QUESTION_FORMAT, load_musique_with_evidence
+from benchmarks.vendor.musique import score_answer
 
 from .. import diagnostic_variants, load_question_pool, longmemeval_run_dir
 from ..build_subset import SINGLE_SESSION_TYPES
@@ -181,7 +183,83 @@ class LongMemEvalBenchmark:
         return None
 
 
-BENCHMARKS: dict[str, BehaviorBenchmark] = {LongMemEvalBenchmark.name: LongMemEvalBenchmark()}
+def _musique_metadata(sample):
+    return {
+        "question_type": f"{sample.hops}hop", "hops": sample.hops,
+        "question": sample.question, "references": list(sample.references),
+    }
+
+
+class MuSiQueExtBenchmark:
+    name = "musique_ext"
+    default_max_new_tokens = 128
+    default_data_dir = Path("data/benchmarks/musique")
+
+    def add_arguments(self, parser):
+        parser.add_argument("--max-questions", type=int, help="仅取前 N 道题")
+
+    def plan_items(self, args, settings):
+        if args.max_questions is not None and args.max_questions < 1:
+            raise ValueError("--max-questions must be positive")
+        samples = load_musique_with_evidence("dev", args.benchmark_data, input_variant="ext")
+        items = [
+            BehaviorItem(sample.id, "answerable", sample.references[0], {
+                **_musique_metadata(sample), "supporting_spans": [list(s) for s in spans],
+            })
+            for sample, spans in samples[:args.max_questions]
+        ]
+        return items, {"pool": "musique-dev-ext", "pool_kind": self.name}
+
+    def conditions(self, args, settings):
+        return {}
+
+    def run_directory(self, output_root, args, settings):
+        return output_root / self.name / settings.get("compression", "ext")
+
+    def build_loader(self, job):
+        args = job["args"]
+        pairs = load_musique_with_evidence("dev", args["benchmark_data"], input_variant="ext")
+        samples = {sample.id: (sample, spans) for sample, spans in pairs}
+
+        def load(item, distractors):
+            sample, spans = samples[item.question_id]
+            history = sample.history.rstrip("\n")
+            if not spans:
+                raise ValueError(f"{sample.id}: empty supporting_spans")
+            segments = []
+            cursor = 0
+            for start, end in spans:
+                if not cursor <= start < end <= len(history):
+                    raise ValueError(f"{sample.id}: invalid or unordered supporting_spans")
+                gap = sample.history[cursor:start].strip("\n")
+                if gap:
+                    segments.append((gap, False))
+                segments.append((sample.history[start:end], True))
+                cursor = end
+            gap = sample.history[cursor:].strip("\n")
+            if gap:
+                segments.append((gap, False))
+            if "\n\n".join(text for text, _ in segments) != history:
+                raise ValueError(f"{sample.id}: expected exactly two newlines between segments")
+            texts = {i: text for i, (text, _) in enumerate(segments)}
+            order = tuple(range(len(segments)))
+            core = {i for i, (_, is_core) in enumerate(segments) if is_core}
+            prompt = QUESTION_FORMAT.format(question=sample.question)
+            return PreparedItem(texts, order, core, prompt, _musique_metadata(sample))
+
+        return load
+
+    def load_judgments(self, cond_dir, predictions):
+        raise NotImplementedError("use benchmarks.judge_score for musique_ext")
+
+    def extra_score(self, item, hypothesis):
+        return float(score_answer(hypothesis, item.data["references"])[0])
+
+
+BENCHMARKS: dict[str, BehaviorBenchmark] = {
+    LongMemEvalBenchmark.name: LongMemEvalBenchmark(),
+    MuSiQueExtBenchmark.name: MuSiQueExtBenchmark(),
+}
 
 
 def get_benchmark(name: str) -> BehaviorBenchmark:
