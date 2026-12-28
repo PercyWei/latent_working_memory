@@ -1,4 +1,4 @@
-"""行为评测的题目、输入与判分协议，以及 LongMemEval 和 MuSiQue-Ext 适配。"""
+"""行为评测的题目、输入与判分协议，以及 LongMemEval、MuSiQue-Ext 和 SQuAD-Ext 适配。"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -9,6 +9,7 @@ from typing import Protocol
 from benchmarks.judge_pool import load_judgments
 from benchmarks.longmemeval.data import format_history, format_question, load_longmemeval
 from benchmarks.musique.data import QUESTION_FORMAT, load_musique_with_evidence
+from benchmarks.qa_extension import paragraph_text, read_qa_rows
 from benchmarks.vendor.musique import score_answer
 
 from .. import diagnostic_variants, load_question_pool, longmemeval_run_dir
@@ -256,9 +257,114 @@ class MuSiQueExtBenchmark:
         return float(score_answer(hypothesis, item.data["references"])[0])
 
 
+def _squad_metadata(row):
+    return {
+        "question": row["question"], "references": [row["answer"], *row["answer_aliases"]],
+        "article_title": row["article_title"], "fold": row["fold"],
+    }
+
+
+class SQuADExtBenchmark:
+    name = "squad_ext"
+    default_max_new_tokens = 128
+    default_data_dir = Path("data/v3-3/exploration/squad-ext-100k")
+
+    def add_arguments(self, parser):
+        parser.add_argument("--max-questions", type=int, help="仅取前 N 道可答题")
+        parser.add_argument("--max-guards", type=int, help="仅取前 N 道不可答题，0 表示不取")
+        parser.add_argument("--target-tokens", type=int, help="上下文预算，默认 100000")
+        parser.add_argument("--position", choices=["chronological", "front", "middle", "back"],
+                            default="chronological")
+
+    def plan_items(self, args, settings):
+        remaining = {"answerable": args.max_questions, "guard": args.max_guards}
+        if any(n is not None and n < 0 for n in remaining.values()):
+            raise ValueError("--max-questions and --max-guards must be nonnegative")
+        items = []
+        for row in read_qa_rows(Path(args.benchmark_data) / "pool.jsonl"):
+            cohort = row["cohort"]
+            if remaining[cohort] == 0:
+                continue
+            if remaining[cohort] is not None:
+                remaining[cohort] -= 1
+            data = {"question_type": "squad_singlehop", **_squad_metadata(row)}
+            if cohort == "guard":
+                data.update(removed_answer=row["removed_answer"],
+                            removed_aliases=row["removed_aliases"])
+            items.append(BehaviorItem(row["id"], cohort, row["answer"], data))
+        return items, {"pool": "squad-ext-100k", "pool_kind": self.name}
+
+    def conditions(self, args, settings):
+        return {}
+
+    def run_directory(self, output_root, args, settings):
+        return output_root / self.name / settings.get("compression", "ext")
+
+    def build_loader(self, job):
+        args = job["args"]
+        target_tokens = args.get("target_tokens")
+        if target_tokens is None:
+            target_tokens = 100000
+        if target_tokens < 0:
+            raise ValueError("--target-tokens must be nonnegative")
+        position = args.get("position", "chronological")
+        pos_map = {"front": 0.0, "middle": 0.5, "back": 1.0}
+        rows = {row["id"]: row for row in read_qa_rows(Path(args["benchmark_data"]) / "pool.jsonl")}
+
+        def load(item, distractors):
+            row = rows[item.question_id]
+            gold = row["gold_paragraph"]
+            used = gold["tokens"] if row["cohort"] == "answerable" else 0
+            selected = []
+            if distractors == 0 or target_tokens == 0:
+                if row["cohort"] == "guard":
+                    raise ValueError(f"{item.question_id}: guard requires distractors")
+            else:
+                # 非零预算至少取首段。遇到首个超预算段就停止，保证各档严格按前缀嵌套。
+                for p in row["distractor_paragraphs"]:
+                    if selected and used + p["tokens"] > target_tokens:
+                        break
+                    selected.append(p)
+                    used += p["tokens"]
+
+            rendered = [paragraph_text(p).removesuffix("\n\n") for p in selected]
+            if row["cohort"] == "answerable":
+                depth = row["evidence_depth"] if position == "chronological" else pos_map[position]
+                insert_at = round(depth * len(selected))
+                segments = []
+                if insert_at:
+                    segments.append("\n\n".join(rendered[:insert_at]))
+                core = {len(segments)}
+                gold_text = paragraph_text(gold).removesuffix("\n\n")
+                segments.append(gold_text)
+                if insert_at < len(selected):
+                    segments.append("\n\n".join(rendered[insert_at:]))
+                rendered.insert(insert_at, gold_text)
+                if "\n\n".join(segments) != "\n\n".join(rendered):
+                    raise ValueError(f"{item.question_id}: evidence segmentation changed the history")
+            else:
+                segments = ["\n\n".join(rendered)]
+                core = set()
+            texts = dict(enumerate(segments))
+            prompt = f"\n\nQuestion: {row['question']}"
+            return PreparedItem(texts, tuple(texts), core, prompt, {
+                **_squad_metadata(row), "cohort": row["cohort"], "target_tokens": target_tokens,
+                "selected_distractors": len(selected), "approx_tokens": used,
+            })
+
+        return load
+
+    def load_judgments(self, cond_dir, predictions):
+        raise NotImplementedError("squad_ext uses reference-based scoring")
+
+    def extra_score(self, item, hypothesis):
+        return float(score_answer(hypothesis, item.data["references"])[0])
+
+
 BENCHMARKS: dict[str, BehaviorBenchmark] = {
     LongMemEvalBenchmark.name: LongMemEvalBenchmark(),
     MuSiQueExtBenchmark.name: MuSiQueExtBenchmark(),
+    SQuADExtBenchmark.name: SQuADExtBenchmark(),
 }
 
 

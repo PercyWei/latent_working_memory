@@ -73,7 +73,10 @@ def _save_history(path: Path, history: SoftHistory, sample: PreparedItem, item: 
     # LongMemEval 也有 question，只有多参考答案的样本需要附带这组判分字段。
     scoring = {}
     if "references" in sample.metadata:
-        scoring = {key: sample.metadata[key] for key in ("question", "references", "hops")}
+        scoring = {key: sample.metadata[key] for key in ("question", "references")}
+        for key in ("hops", "article_title"):
+            if key in sample.metadata:
+                scoring[key] = sample.metadata[key]
     save_state(path, {
         "slots": history.slots.to("cpu", torch.bfloat16),
         "evidence_spans": history.evidence_spans,

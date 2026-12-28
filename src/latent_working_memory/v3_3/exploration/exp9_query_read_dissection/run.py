@@ -1,4 +1,4 @@
-"""在 LongMemEval 或 MuSiQue-Ext 上缓存历史、拟合跨折基、快筛读取干预并贪心解码。"""
+"""在 LongMemEval、MuSiQue-Ext 或 SQuAD-Ext 上缓存历史、拟合跨折基、快筛读取干预并贪心解码。"""
 
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from benchmarks.documents import mean_score
 from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.musique.data import SYSTEM_PROMPT as MUSIQUE_SYSTEM_PROMPT
+from benchmarks.qa_extension import normalized
 from benchmarks.vendor.musique import score_answer
 
 from .. import add_longmemeval_pool_args, checkpoint_name, model_name
@@ -377,6 +378,18 @@ def _decode(args, backend, items, specs, bases, plan, directory, cross_bases=(No
                 f1, em = score_answer(row["hypothesis"], references)
                 row.update(question=item.data["question"], hops=item.data["hops"],
                            references=references, musique_f1=f1, musique_em=em)
+            elif plan["benchmark"] == "squad_ext":
+                references = item.data["references"]
+                f1, em = score_answer(row["hypothesis"], references)
+                contains_answer = None
+                if item.cohort == "answerable":
+                    hypothesis = f" {normalized(row['hypothesis'])} "
+                    contains_answer = any(
+                        f" {phrase} " in hypothesis for phrase in map(normalized, references) if phrase
+                    )
+                row.update(question=item.data["question"], references=references,
+                           article_title=item.data["article_title"], squad_f1=f1, squad_em=em,
+                           contains_answer=contains_answer)
             with (directory / name / "records.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             predictions[name][qid] = row["hypothesis"]
@@ -431,23 +444,37 @@ def run(args):
     benchmark = get_benchmark(args.benchmark)
     args.benchmark_data = args.benchmark_data or benchmark.default_data_dir
     musique = benchmark.name == "musique_ext"
+    squad = benchmark.name == "squad_ext"
     backend_options = {}
     if musique:
+        label = "MuSiQue-Ext"
         args.max_guards = 0
+        source = "ext"
         backend_options["system_prompt"] = MUSIQUE_SYSTEM_PROMPT
-        if args.method == "icae":
-            backend_options["whole_document"] = True
+    elif squad:
+        label = "SQuAD-Ext"
+        target = 100000 if args.target_tokens is None else args.target_tokens
+        args.target_tokens = target
+        source = f"t{target // 1000}k" if target >= 1000 and target % 1000 == 0 else f"t{target}"
+    else:
+        label = "LongMemEval"
+        source = args.source
+    if (musique or squad) and args.method == "icae":
+        backend_options["whole_document"] = True
     settings = {
         "benchmark": benchmark.name, "method": args.method, "model": model_name(args.model_path),
         "checkpoint": checkpoint_name(args.method, args.checkpoint), "pool": args.pool,
-        "source": "ext" if musique else args.source, "position": args.position, "distractors": "all",
+        "source": source, "position": args.position, "distractors": "all",
         "max_new_tokens": args.max_new_tokens, "chunk_size": args.chunk_size, "seed": args.seed,
     }
     items, pool = benchmark.plan_items(args, settings)
     alignment = {"questions": {item.question_id: item.data for item in items}}
     answerable = {item.question_id: item for item in items if item.cohort == "answerable"}
     ids = select_stratified_ids(alignment, list(answerable), args.subset_size)
-    folds = assign_stratified_folds(alignment, ids)
+    if all("fold" in item.data for item in answerable.values()):
+        folds = {qid: answerable[qid].data["fold"] for qid in ids}
+    else:
+        folds = assign_stratified_folds(alignment, ids)
     subset_tag = "all" if len(ids) == len(answerable) else f"n{len(ids)}"
     guards = [item for item in items if item.cohort == "guard"]
     items = [answerable[qid] for qid in ids] + guards
@@ -477,7 +504,6 @@ def run(args):
         settings["include_guards"] = args.include_guards
     if args.donor_basis is not None:
         settings["donor_basis"] = str(args.donor_basis.expanduser().resolve())
-    label = "MuSiQue-Ext" if musique else "LongMemEval"
     print(f"{label} {settings['source']} | {pool['pool']} | {args.stage} | {len(ids)} 可答 + "
           f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
@@ -510,9 +536,15 @@ def run(args):
         if args.cross_basis is not None:
             cross_bases = _load_cross_basis(args.cross_basis.expanduser(), backend.decoder, device)
         read_folds = folds.copy()
-        if guards:
+        unassigned = []
+        for guard in guards:
+            if "fold" in guard.data:
+                read_folds[guard.question_id] = guard.data["fold"]
+            else:
+                unassigned.append(guard.question_id)
+        if unassigned:
             # 同源护栏题沿用可答题的样本外基，不改变拟合题集和分折。
-            guard_folds = assign_stratified_folds(alignment, [g.question_id for g in guards])
+            guard_folds = assign_stratified_folds(alignment, unassigned)
             for qid, fold in guard_folds.items():
                 read_folds[qid] = folds.get(qid.removesuffix("_abs"), fold)
         for index, tag in enumerate(tags):
@@ -540,7 +572,8 @@ def run(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
-    parser.add_argument("--benchmark", choices=("longmemeval", "musique_ext"), default="longmemeval")
+    parser.add_argument("--benchmark", choices=("longmemeval", "musique_ext", "squad_ext"),
+                        default="longmemeval")
     parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm", "gmsa"),
                         default="sdcc")
     parser.add_argument("--model-path", type=Path, help="LCLM 外的方法必填")
@@ -550,6 +583,7 @@ def parse_args(argv=None):
     add_longmemeval_pool_args(parser)
     parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
+    parser.add_argument("--target-tokens", type=int, help="SQuAD-Ext 上下文 token 预算，默认 100000")
     parser.add_argument("--benchmark-data", type=Path)
     parser.add_argument("--cache-dir", type=Path, required=True,
                         help="按模型、checkpoint、source 和编码窗长分开存放，倍率和子集可复用同一目录")
@@ -569,6 +603,8 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     args.max_guards = None if args.stage == "decode" and args.include_guards else 0
+    if args.target_tokens is not None and args.target_tokens < 0:
+        parser.error("--target-tokens must be nonnegative")
     if args.method == "sdcc":
         if not args.ratios:
             parser.error("--ratios is required for sdcc")
