@@ -3,12 +3,13 @@
 import argparse
 import ast
 from importlib import import_module
+from itertools import zip_longest
 import json
 from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 from safetensors.torch import save_file
@@ -28,6 +29,10 @@ from benchmarks.longbench_pro.data import SYSTEM_PROMPT as LONGBENCH_PRO_SYSTEM_
 from benchmarks.output import evaluation_directory
 from latent_working_memory.prompts import qa_input_format
 from reproductions.lclm.evaluation import dashboard, locomo_adapter, model
+from reproductions.lclm.evaluation.agent_adapter import (
+    DEFAULT_MAX_CALLS, DEFAULT_TURN_MAX_TOKENS, EXPAND_TOOL, FINAL_NOTICE, SEGMENT_TOKENS, STOP_RULES,
+    LCLMAgentLoCoMo, execute_expand, ordinal, parse_tool_calls, segment_text,
+)
 from reproductions.lclm.evaluation.locomo_adapter import (
     MEMORY_END, MEMORY_PLACEHOLDER, MEMORY_START, LCLMLoCoMo, LCLMFullContextLoCoMo,
     base_vocab_size, lclm_input_format, summarize_metrics,
@@ -46,6 +51,15 @@ TASKS = ("locomo", "longmemeval", "qasper", "musique", "longbench_qa", "babilong
 MODES = ("compressed", "full_context")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def isolate_benchmark_entry_points():
+    # 后续 benchmark 测试用 runpy 按脚本执行入口，回收本模块为测试 main() 导入的模块。
+    entries = {f"reproductions.lclm.evaluation.eval_{task}" for task in TASKS} - sys.modules.keys()
+    yield
+    for name in entries:
+        sys.modules.pop(name, None)
+
+
 def test_upstream_inference_sources():
     source = LCLM_ROOT / "source"
     assert (source / "revision").read_text().strip() == REVISION
@@ -53,6 +67,8 @@ def test_upstream_inference_sources():
         "README.md", "inference/__init__.py", "inference/hf.py", "utils/__init__.py",
         "utils/checkpointing.py", "latent_context/__init__.py", "latent_context/adapter.py",
         "latent_context/encoder.py", "latent_context/model.py", "latent_context/processor.py",
+        "agent/__init__.py", "agent/README.md", "agent/ruler_tools.py", "agent/tool_eval.py",
+        "agent/tool_tasks.py", "docs/agent.md",
     ):
         assert (source / "lclm" / path).is_file(), path
     for path in source.rglob("*.py"):
@@ -516,3 +532,429 @@ def test_no_bare_expressions_for_streamlit_magic(module):
     assert not [node.lineno for node in ast.walk(tree)
                 if isinstance(node, ast.Expr) and node not in docstrings
                 and not isinstance(node.value, (ast.Call, ast.Yield, ast.YieldFrom))]
+
+
+@pytest.fixture(scope="module")
+def upstream_agent():
+    # 仅在加载原版 Python 模块时提供其依赖的顶层包名。
+    package = import_module("reproductions.lclm.source.lclm.agent")
+    with patch.dict(sys.modules, {"agent": package}):
+        return import_module("agent.ruler_tools")
+
+
+def test_agent_protocol_matches_upstream(upstream_agent):
+    ref = upstream_agent
+    assert SEGMENT_TOKENS == ref.SEGMENT_TOKENS == 1024
+    assert DEFAULT_MAX_CALLS == ref.MAX_CALLS[4096] == 16 and DEFAULT_TURN_MAX_TOKENS == 512
+    assert STOP_RULES == ref.STOP_RULES and FINAL_NOTICE == ref.FINAL_NOTICE
+    assert EXPAND_TOOL == ref.TOOLS["expand"]
+    for n in range(1, 125):
+        assert ordinal(n) == ref.ordinal(n)
+    for text in ("answer", expand_call(1), "let me check\n" + expand_call(1) + " " + expand_call(99)):
+        assert parse_tool_calls(text) == ref.parse_tool_calls(text)
+    for text in (
+        "<think>", "</think>", MEMORY_START, MEMORY_END, MEMORY_PLACEHOLDER, "<|im_start|>",
+        "<tool_call>", "</tool_call>", "<tool_call x>", "<tool_call>broken</tool_call>",
+        "<tool_call>[]</tool_call>", '<tool_call>{"name":"expand"}</tool_call>',
+        '<tool_call>{"name":"expand","arguments":{},"extra":0}</tool_call>',
+        '<tool_call>{"name":"","arguments":{}}</tool_call>',
+        '<tool_call>{"name":"expand","arguments":{"k":0,"k":1}}</tool_call>',
+        *(f'<tool_call>{{"name":"expand","arguments":{v}}}</tool_call>' for v in ("NaN", "Infinity", "-Infinity")),
+    ):
+        with pytest.raises(ValueError) as expected:
+            ref.parse_tool_calls(text)
+        with pytest.raises(type(expected.value)) as actual:
+            parse_tool_calls(text)
+        assert str(actual.value) == str(expected.value)
+    segments = {"seg_1": "exact text\n"}
+    for name, args in (
+        ("expand", {"segment_id": "seg_1"}), ("expand", {"segment_id": "seg_2"}),
+        ("other", {"segment_id": "seg_1"}), ("expand", {"segment_id": "seg_01"}),
+        ("expand", {"segment_id": 1}), ("expand", {"segment_id": "seg_1", "extra": 1}),
+        ("expand", None), ("expand", []),
+    ):
+        tool_call = dict(name=name, arguments=args)
+        for enabled in (True, False):
+            assert execute_expand(tool_call, segments, enabled) == ref.execute_expand(tool_call, segments, enabled)
+
+
+def test_agent_segmentation_matches_upstream(tokenizer, upstream_agent):
+    for text, size in (
+        ("\nabab🙂汉字\n\n1234", 2), ("ab" * 8, 8), ("a\nb" + "x" * 870, 300),
+        ("ab\na ba\n" * 240, 47), ("ab" * 5000, SEGMENT_TOKENS),
+    ):
+        bounded = Mock(wraps=tokenizer)
+        actual = segment_text(text, bounded, size)
+        assert actual == upstream_agent.segment_text(text, tokenizer, size)
+        if size == SEGMENT_TOKENS:
+            assert max(len(call.args[0]) for call in bounded.call_args_list) < len(text)
+    for text, size in (("", 2), ("x", 1)):
+        with pytest.raises(ValueError, match="nonempty"):
+            segment_text(text, tokenizer, size)
+
+
+def make_agent_reader(checkpoint, tokenizer, monkeypatch, system_prompt="QA"):
+    # 与真实词表同序，工具和思考标签是普通 token，聊天控制符和记忆标记是特殊 token。
+    raw = Tokenizer(tokenizer.backend_tokenizer.model)
+    raw.decoder = decoders.Fuse()
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw, pad_token="<pad>", eos_token="<|im_end|>",
+                                 unk_token="<unk>", additional_special_tokens=["<|im_start|>"])
+    tok.add_tokens(["<tool_call>", "</tool_call>", "<think>", "</think>",
+                    '{"name":"expand","arguments":{"segment_id":"seg_', '"}}',
+                    STOP_RULES.format(max_calls=2, ordinal=ordinal(2)), FINAL_NOTICE])
+    tok.add_special_tokens({"additional_special_tokens": [MEMORY_END, MEMORY_START, MEMORY_PLACEHOLDER]},
+                           replace_additional_special_tokens=False)
+    tok.chat_template = (
+        "{% if tools %}{{ tools[0].function.name + '\\n' }}{% endif %}"
+        "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' + m.content }}"
+        "{% for c in m.tool_calls %}{{ '<tool_call>' + (c.function | tojson) + '</tool_call>' }}{% endfor %}"
+        "{{ eos_token }}{% endfor %}{% if add_generation_prompt %}assistant|{% endif %}"
+    )
+    tok.save_pretrained(checkpoint / "decoder")
+    settings = configure(checkpoint, "--mode", "agent", "--agent-max-calls", "2",
+                         "--agent-segment-tokens", "6", "--agent-turn-max-tokens", "24")
+    decoder = Qwen3ForCausalLM(tiny_config(tok))
+    decoder.config.max_position_embeddings = 4096
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: True)
+        patch.setattr(model.AutoModelForCausalLM, "from_pretrained", Mock(return_value=decoder))
+        patch.setattr(model.AutoModel, "from_pretrained", Mock(return_value=Qwen3Model(tiny_config(tokenizer))))
+        reader = model.load_adapter({**settings, "system_prompt": system_prompt})
+    assert isinstance(reader, LCLMAgentLoCoMo) and reader.mode == "agent"
+    assert reader.prompt.system_prompt == system_prompt
+    assert reader.vocab_size == base_vocab_size(tok)
+    return reader
+
+
+def expand_call(n):
+    return '<tool_call>{"name":"expand","arguments":{"segment_id":"seg_%d"}}</tool_call>' % n
+
+
+def agent_answers(reader, contexts, *turns):
+    # 仅自定义 LM head 的胜出 token。每轮仍使用真实 Qwen3、KV 分支和批量贪心解码。
+    tok = reader.decoder_tokenizer
+    steps = []
+    for replies in turns:
+        ids = [(tok.encode(reply, add_special_tokens=False) + [tok.eos_token_id])[:reader.turn_max_tokens]
+               for reply in replies]
+        steps.extend(zip_longest(*ids, fillvalue=tok.eos_token_id))
+    steps = iter(steps)
+
+    def logits(_module, _inputs, output):
+        chosen = next(steps)
+        assert len(output) == len(chosen)
+        output.fill_(-1)
+        output[:, reader.vocab_size:] = 10
+        output[torch.arange(len(output)), list(chosen)] = 1
+
+    states, questions = zip(*((ctx.state, q) for ctx in contexts for q in ctx.questions), strict=True)
+    answers = {}
+
+    def complete(q, row):
+        assert q.sample.id not in answers
+        answers[q.sample.id] = row
+
+    with reader.decoder.get_output_embeddings().register_forward_hook(logits):
+        reader.answer_batch(states, questions, complete)
+    assert next(steps, None) is None and len(answers) == len(questions)
+    return answers
+
+
+def observe_agent(reader, monkeypatch):
+    encoded, prefills = [], []
+    reader.model.encoder.register_forward_pre_hook(lambda _, args: encoded.append(args[0]))
+
+    def prefill(_module, _args, kwargs):
+        if "attention_mask" not in kwargs:
+            prefills.append(kwargs["inputs_embeds"])
+
+    reader.decoder.base_model.register_forward_pre_hook(prefill, with_kwargs=True)
+    prompts = []
+    tok = reader.decoder_tokenizer
+    render = tok.apply_chat_template
+
+    def trace(messages, **kwargs):
+        text = render(messages, **kwargs)
+        if len(messages) > 2:
+            prompts.append((messages.copy(), kwargs["tools"], tok.encode(text, add_special_tokens=False)))
+        return text
+
+    monkeypatch.setattr(tok, "apply_chat_template", trace)
+    return encoded, prefills, prompts
+
+
+def test_agent_batch_prefix_budget_and_recovery(checkpoint, tokenizer, monkeypatch, upstream_agent):
+    reader = make_agent_reader(checkpoint, tokenizer, monkeypatch)
+    tok = reader.decoder_tokenizer
+    history = "123456xy"
+    docs = [
+        (history, [QuestionInput("direct", history + "?", 3), QuestionInput("expand", history + " how?", 1)]),
+        ("foo", [QuestionInput("recover", "foo where?", 1)]),
+    ]
+    encoded, prefills, prompts = observe_agent(reader, monkeypatch)
+    contexts = reader.prepare_contexts(docs)
+    state = contexts[0].state
+    assert encoded == [[tokenizer.encode(s, add_special_tokens=False) for s in ("123456", "xy", "foo")]]
+    assert contexts[0].statistics == {
+        "context_tokens": 8, "encoder_tokens": 8, "memory_tokens": 3, "compression_factor": 4, "num_segments": 2,
+    }
+    assert state.segments == {"seg_1": "123456", "seg_2": "xy"}
+    assert state.seg_tokens == {"seg_1": 6, "seg_2": 2} and state.seg_memory_tokens == [2, 1]
+    assert all(x.device.type == "cpu" and x.dtype == torch.bfloat16 and not x.requires_grad
+               for x in state.seg_latents)
+    segments = [{"segment_id": sid, "text": MEMORY_PLACEHOLDER * n}
+                for sid, n in zip(state.segments, state.seg_memory_tokens, strict=True)]
+    task = dict(system="QA", prefix="", question=" how?", segments=segments)
+    messages, tools = upstream_agent.agent_messages(task, 2)
+    assert tools == [EXPAND_TOOL] and messages[0]["content"] == state.system_text
+    assert messages[1]["content"] == state.blocks_placeholder_str + " how?"
+    ids = tok.apply_chat_template(messages, tools=tools, add_generation_prompt=True)
+    assert list(state.prefix_ids) == ids[:state.prefix_len]
+    assert state.prefix_ids[-1] == tok.convert_tokens_to_ids(MEMORY_END)
+    assert prefills[0].size(0) == 2
+    prefix = torch.cat([batch[0] for batch in prefills])
+    slots = torch.tensor(state.prefix_ids) == tok.convert_tokens_to_ids(MEMORY_PLACEHOLDER)
+    torch.testing.assert_close(prefix[slots].bfloat16(), torch.cat(state.seg_latents))
+
+    reply = "check " + expand_call(2)
+    rows = agent_answers(reader, contexts, [" yes ", reply, expand_call(9)], ["xy", expand_call(1)], ["foo"])
+    direct, expanded, recovered = (rows[key] for key in ("direct", "expand", "recover"))
+    assert all(row["decode_batch_size"] == 3 and row["agent_stop_reason"] == "final" for row in rows.values())
+    assert direct["prediction"] == "yes" and direct["agent_turns"] == 1 and not direct["tool_calls"]
+    assert direct["prompt_tokens"] == direct["total_prompt_positions"]
+    assert expanded["prediction"] == "xy" and expanded["agent_turns"] == 2
+    assert expanded["generated_tokens"] == len(tok.encode(reply)) + len(tok.encode("xy")) + 2
+    assert expanded["prompt_tokens"] == expanded["first_prompt_positions"] == len(ids)
+    assert expanded["total_prompt_positions"] == len(ids) + len(prompts[0][2])
+    assert expanded["expanded_segments"] == ["seg_2"] and expanded["expanded_tokens"] == 2
+    assert not expanded["forced_final"] and expanded["finalization_trigger"] is None
+    assert expanded["tool_events"] == [{
+        "name": "expand", "arguments": {"segment_id": "seg_2"}, "schema_valid": True, "success": True,
+        "error": None,
+    }]
+    assert recovered["prediction"] == "foo" and recovered["expanded_segments"] == ["seg_1"]
+    assert recovered["agent_turns"] == 3 and recovered["finalization_trigger"] == "budget_exhausted"
+    assert recovered["tool_calls"] == recovered["schema_valid_calls"] == 2
+    assert recovered["successful_tool_calls"] == recovered["invalid_tool_calls"] == 1
+    assert recovered["tool_events"][0]["error"] == "unknown_segment_id"
+    assert len(prompts) == 3 and prompts[-1][1] is None
+    results = ("xy", '{"error": "unknown_segment_id"}')
+    for (dialogue, supplied, _), result in zip(prompts[:2], results, strict=True):
+        assert supplied == tools
+        assert dialogue[-2] == dict(role="tool", name="expand", tool_call_id="call_0_0", content=result)
+        assert dialogue[-1] == dict(role="user", content=(
+            "Expansion budget remaining: 1 of 2. Answer the original question now if you have enough evidence. "
+            "Otherwise select only the next needed segment."
+        ))
+    assert prompts[0][0][-3] == dict(role="assistant", content="check", tool_calls=[
+        dict(id="call_0_0", type="function", function=dict(name="expand", arguments={"segment_id": "seg_2"}))
+    ])
+    assert len(encoded) == 1 and len(prefills) == 3
+    assert all(ctx.state.prefix_cache.get_seq_length() == ctx.state.prefix_len for ctx in contexts)
+
+
+def test_agent_forced_final_reuses_latents(checkpoint, tokenizer, monkeypatch):
+    reader = make_agent_reader(checkpoint, tokenizer, monkeypatch, LONGBENCH_PRO_SYSTEM_PROMPT)
+    tok = reader.decoder_tokenizer
+    history = "12345" + MEMORY_PLACEHOLDER + "xy"
+    questions = [QuestionInput(k, history + "?", 1) for k in ("duplicate", "reject", "unavailable", "normal")]
+    ctx, = reader.prepare_contexts([(history, questions)])
+    assert ctx.state.system_text.startswith("The context below is split into numbered segments")
+    encoded, prefills, prompts = observe_agent(reader, monkeypatch)
+    one = expand_call(1)
+    rows = agent_answers(reader, [ctx], [one * 2, one * 3, expand_call(0) + one, one], ["xy", "no", one, "ok"])
+    assert all(row["agent_turns"] == 2 and row["forced_final"] == (key != "normal")
+               for key, row in rows.items())
+    assert rows["normal"]["prediction"] == "ok" and prompts[-1][1] == [EXPAND_TOOL]
+    finals = prompts[:-1]
+    assert len(finals) == 3 and not encoded
+    for messages, tools, _ in finals:
+        assert tools is None and messages[-1] == {"role": "user", "content": FINAL_NOTICE}
+    assert len(finals[1][0]) == 3  # 整批超额，助手调用及结果均不进入对话。
+    assert finals[2][0][-3]["content"] == '{"error": "invalid_tool_or_arguments"}'
+    duplicate, rejected, unavailable = (rows[key] for key in ("duplicate", "reject", "unavailable"))
+    assert duplicate["finalization_trigger"] == "budget_exhausted" and duplicate["prediction"] == "xy"
+    assert duplicate["tool_calls"] == duplicate["schema_valid_calls"] == duplicate["successful_tool_calls"] == 2
+    assert duplicate["duplicate_expand_calls"] == 1 and duplicate["expanded_segments"] == ["seg_1"]
+    assert duplicate["expanded_tokens"] == 6 and duplicate["invalid_tool_calls"] == 0
+    assert rejected["finalization_trigger"] == "over_budget_batch_rejected" and rejected["prediction"] == "no"
+    assert rejected["tool_events"] == [] and rejected["tool_calls"] == rejected["expanded_tokens"] == 0
+    assert unavailable["schema_valid_calls"] == unavailable["invalid_tool_calls"] == 1
+    assert unavailable["agent_stop_reason"] == "tool_unavailable" and unavailable["prediction"] == ""
+    # 首次用户消息中只有前三个占位符代表记忆。工具原文中的同名 token 应按普通输入嵌入。
+    assert prefills[0].size(0) == 3
+    longest = max((ids for _, _, ids in finals), key=len)
+    prefix = torch.cat([batch[0] for batch in prefills])
+    expected = reader.decoder.get_input_embeddings()(torch.tensor(longest[:-1]))
+    slots = [i for i, token in enumerate(longest) if token == tok.convert_tokens_to_ids(MEMORY_PLACEHOLDER)]
+    assert len(slots) >= 4
+    expected[slots[:3]] = torch.cat(ctx.state.seg_latents).to(expected)
+    torch.testing.assert_close(prefix, expected)
+
+
+def test_agent_skip_mid_episode_window_and_failures(checkpoint, tokenizer, monkeypatch):
+    reader = make_agent_reader(checkpoint, tokenizer, monkeypatch)
+    tok = reader.decoder_tokenizer
+    with pytest.raises(ValueError, match="nonempty"):
+        reader.prepare_contexts([("", [QuestionInput("empty", "?", 2)])])
+    history = "foo"
+    q = QuestionInput("skip", history + "?", 25)
+    prepared, = reader.prepare_contexts([(history, [q])])
+    state = prepared.state
+    messages = [dict(role="system", content=state.system_text),
+                dict(role="user", content=state.blocks_placeholder_str + "?")]
+    ids = tok.apply_chat_template(messages, tools=[EXPAND_TOOL], add_generation_prompt=True)
+    reader.decoder.config.max_position_embeddings = len(ids) + 24
+    forwards = []
+    for module in (reader.model.encoder, reader.decoder.base_model):
+        module.register_forward_pre_hook(lambda *_: forwards.append(True))
+    skipped, = reader.prepare_contexts([(history, [q])])
+    assert skipped.state is None and not forwards
+    assert agent_answers(reader, [skipped])["skip"]["skip_reason"] == "model_window_exceeded"
+    assert not forwards
+    questions = [QuestionInput(key, q.prompt, 1) for key in ("window", "forced", "cap", "think", "control")]
+    ctx, = reader.prepare_contexts([(history, [q, *questions])])
+    rows = agent_answers(reader, [ctx], [expand_call(1), expand_call(1) * 2, "x" * 24, "<think>", "<|im_start|>"])
+    assert rows["skip"]["prediction"] is None and rows["skip"]["skip_reason"] == "model_window_exceeded"
+    for key, reason in [
+        ("window", "context_window_exceeded"), ("forced", "context_window_exceeded"), ("cap", "output_cap"),
+        ("think", "protocol_error:unexpected_thinking_tags"), ("control", "protocol_error:unexpected_control_tokens"),
+    ]:
+        row = rows[key]
+        assert row["agent_stop_reason"] == reason and row["prediction"] == ""
+        assert row["stop_reason"] == ("max_new_tokens" if key == "cap" else "eos")
+        assert row["agent_turns"] == 1 and row["decode_batch_size"] == 5
+        assert row["prompt_tokens"] == row["total_prompt_positions"] == len(ids)
+    assert rows["cap"]["generated_tokens"] == 24
+    assert rows["forced"]["forced_final"] and not rows["window"]["forced_final"]
+
+
+def test_agent_config_defaults(checkpoint):
+    compressed = configure(checkpoint)
+    settings = configure(checkpoint, "--mode", "agent")
+    assert settings == {
+        **compressed, "mode": "agent", "agent_max_calls": 16,
+        "agent_segment_tokens": 1024, "agent_turn_max_tokens": 512,
+    }
+    for mode in MODES:
+        legacy = configure(checkpoint, "--mode", mode)
+        assert not any(k.startswith("agent_") for k in legacy)
+        assert configure(checkpoint, "--mode", mode, "--agent-max-calls", "0") == legacy
+
+
+@pytest.mark.parametrize("calls,segment,turn,suffix", [
+    (16, 1024, 512, ""), (8, 1024, 512, "_c8"), (16, 256, 512, "_s256"),
+    (16, 1024, 64, "_t64"), (1, 2, 1, "_c1_s2_t1"),
+])
+def test_agent_run_identity(checkpoint, calls, segment, turn, suffix):
+    settings = configure(checkpoint, "--mode", "agent", "--agent-max-calls", str(calls),
+                         "--agent-segment-tokens", str(segment), "--agent-turn-max-tokens", str(turn))
+    assert model.output_name(settings) == "cr4_agent" + suffix
+    assert comparison_runs.run_identity({"method": "lclm", "settings": settings}) == (
+        str(checkpoint), checkpoint.name, (0, 4, 1, calls, segment, turn), "cr4_agent" + suffix,
+    )
+
+
+def test_agent_loading(checkpoint, tokenizer, monkeypatch):
+    settings = configure(checkpoint, "--mode", "agent", "--agent-max-calls", "1",
+                         "--agent-segment-tokens", "2", "--agent-turn-max-tokens", "1")
+
+    monkeypatch.setattr(model.AutoModelForCausalLM, "from_pretrained",
+                        Mock(return_value=Qwen3ForCausalLM(tiny_config(tokenizer))))
+    monkeypatch.setattr(model.AutoModel, "from_pretrained",
+                        Mock(return_value=Qwen3Model(tiny_config(tokenizer))))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    reader = model.load_adapter({**settings, "system_prompt": LONGBENCH_PRO_SYSTEM_PROMPT})
+    assert isinstance(reader, LCLMAgentLoCoMo) and reader.mode == "agent"
+    assert reader.prompt.system_prompt is None and reader.vocab_size == base_vocab_size(tokenizer)
+    assert (reader.max_calls, reader.segment_tokens, reader.turn_max_tokens) == (1, 2, 1)
+
+
+def test_invalid_agent_arguments_and_missing_weights(checkpoint, capsys):
+    for flag, value in [("--agent-max-calls", "0"), ("--agent-segment-tokens", "1"),
+                        ("--agent-turn-max-tokens", "0")]:
+        with pytest.raises(SystemExit):
+            configure(checkpoint, "--mode", "agent", flag, value)
+        assert flag in capsys.readouterr().err
+    for component in ("encoder", "adapter/adapter.safetensors"):
+        path = checkpoint / component
+        moved = path.rename(path.with_suffix(".missing"))
+        with pytest.raises(SystemExit):
+            configure(checkpoint, "--mode", "agent")
+        assert component in capsys.readouterr().err
+        moved.rename(path)
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_agent_benchmark_entry_points(checkpoint, task, monkeypatch):
+    entry = import_module(f"reproductions.lclm.evaluation.eval_{task}")
+    run = Mock()
+    monkeypatch.setattr(entry, "run_evaluation", run)
+    entry.main(["--checkpoint", str(checkpoint), "--mode", "agent", "--agent-max-calls", "8"])
+    run.assert_called_once()
+    _, method, settings, factory = run.call_args.args
+    assert method == "lclm" and settings["mode"] == "agent" and settings["agent_max_calls"] == 8
+    assert factory is (model.load_longmemeval_adapter if task == "longmemeval" else model.load_adapter)
+    assert run.call_args.kwargs["summarize_method"] is summarize_metrics
+    assert run.call_args.kwargs["output_name"] == "cr4_agent_c8"
+
+
+@pytest.fixture
+def agent_answer():
+    return {
+        "agent_stop_reason": "final", "agent_turns": 4, "tool_calls": 3, "successful_tool_calls": 2,
+        "invalid_tool_calls": 1, "expanded_segments": ["seg_1"], "expanded_tokens": 4,
+        "total_prompt_positions": 900, "forced_final": False,
+    }
+
+
+def test_agent_summary(agent_answer):
+    first = {**agent_answer, "context": {"context_tokens": 8, "memory_tokens": 2}}
+    second = {
+        **first, "agent_stop_reason": "output_cap", "agent_turns": 2, "tool_calls": 1,
+        "successful_tool_calls": 1, "invalid_tool_calls": 0, "expanded_tokens": 12,
+        "total_prompt_positions": 500, "forced_final": True,
+        "context": {"context_tokens": 16, "memory_tokens": 4},
+    }
+    direct = {
+        **agent_answer, "agent_turns": 1, "tool_calls": 0, "successful_tool_calls": 0,
+        "invalid_tool_calls": 0, "expanded_segments": [], "expanded_tokens": 0, "total_prompt_positions": 100,
+    }
+    assert summarize_metrics([direct], {})["invalid_tool_call_rate"] is None
+    rows = [first, second, direct, skipped_answer("model_window_exceeded", **first)]
+    metrics = summarize_metrics(rows, {"a": first["context"], "b": second["context"]})
+    assert metrics["agent_stop_reasons"] == {"final": 2, "output_cap": 1}
+    expected = {
+        "mean_agent_turns": 7 / 3, "mean_tool_calls": 4 / 3, "mean_successful_tool_calls": 1,
+        "mean_invalid_tool_calls": 1 / 3, "invalid_tool_call_rate": 1 / 4,
+        "mean_expanded_segments": 2 / 3, "mean_expanded_tokens": 16 / 3, "mean_effective_memory_tokens": 11,
+        "mean_effective_retention_ratio": 0.875, "mean_total_prompt_positions": 500,
+        "completion_rate": 2 / 3, "incomplete_rate": 1 / 3, "forced_final_rate": 1 / 3,
+    }
+    assert {key: metrics[key] for key in expected} == pytest.approx(expected)
+
+
+def test_mixed_agent_dashboard(tmp_path, checkpoint, monkeypatch, agent_answer):
+    for mode in ("agent", "full_context", "compressed"):
+        settings = configure(checkpoint, "--mode", mode)
+        directory = tmp_path / model.output_name(settings)
+        directory.mkdir()
+        record = {
+            "id": "q", "metadata": {"category": 1, "conversation_id": "c", "question": "Where?"},
+            "references": ["Oslo"], "prediction": "Oslo", "score": 1,
+            "context": {"context_tokens": 8, "memory_tokens": 8 // settings["compression_ratio"]},
+        }
+        if mode == "agent":
+            record.update(agent_answer, agent_stop_reason="output_cap", prediction="", score=0)
+        plan = {"method": "lclm", "benchmark": "locomo", "settings": settings,
+                "data": {"source_commit": LOCOMO_COMMIT, "samples": 1, "fingerprint": "tiny"}}
+        (directory / "summary.json").write_text(json.dumps(summarize(plan, [record], summarize_metrics)))
+        (directory / "details.jsonl").write_text(json.dumps(record) + "\n")
+    monkeypatch.setattr(sys, "argv", [dashboard.__file__, "--output-dir", str(tmp_path)])
+    app = AppTest.from_file(dashboard.__file__).run()
+    assert not app.exception and not app.error
+    overview = app.dataframe[-2].value.set_index("模式")
+    assert overview.index.tolist() == ["compressed", "agent", "full_context"]
+    columns = ["平均调用次数", "平均展开段数", "有效保留比例 (%)", "未完成率 (%)"]
+    assert overview.loc["agent", columns].tolist() == [3, 1, 75, 100]
+    assert overview.loc[list(MODES), columns].isna().all().all()
