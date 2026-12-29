@@ -6,6 +6,7 @@ import math
 
 from benchmarks.qasper.evaluate import answer_type_groups
 from benchmarks.scoring import score_locomo
+from benchmarks.vendor.longbench import score_answer as score_longbench
 from benchmarks.vendor.qasper import score_answer as score_qasper
 
 from ..chunking import honest_ecr
@@ -24,6 +25,8 @@ def score_prediction(tokenizer, references, generated, logps, margins, eos_ids, 
     elif source == "qasper":
         f1, kind = score_qasper(prediction, references)
         scores = {f"{prefix}_f1": f1, f"{prefix}_answer_type": kind}
+    elif source == "longbench_qa":
+        scores = {f"{prefix}_f1": score_longbench(prediction, references)}
     else:
         f1, em = score_answer(prediction, references)
         scores = {f"{prefix}_f1": f1, f"{prefix}_em": em}
@@ -70,6 +73,19 @@ def add_expansion_metrics(detail, view, result):
     detail[f"{view}_all_evidence_recall"] = int(hits == len(best)) if best else None
     detail[f"{view}_halt_probs"] = result["halt_probs"]
     detail[f"{view}_stop_reason"] = result["stop_reason"]
+
+
+def macro_qa_summary(by_group, views, *, judge=False):
+    """各非空子集等权，只汇总所有子集均有值的指标。"""
+    groups = [group for group in by_group.values() if group["samples"]]
+    metrics = ("judge_acc",) if judge else ("f1", "ecr", "avg_rounds", "avg_expanded_chunks")
+    summary = {"subsets": list(by_group)}
+    for view in views:
+        for metric in metrics:
+            key = f"{view}_{metric}"
+            if groups and all(group.get(key) is not None for group in groups):
+                summary[key] = mean(groups, key)
+    return summary
 
 
 def summarize_qa(rows, config, views, ignore_rounds=None):

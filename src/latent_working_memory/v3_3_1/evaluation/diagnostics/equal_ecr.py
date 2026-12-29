@@ -37,6 +37,8 @@ def _inputs(args):
     name = "stage_c1" if hasattr(args, "stage_c1") else "stage_b"
     source = Path(getattr(args, name))
     benchmark = json.loads((source / "summary.json").read_text())["benchmark"]
+    if benchmark == "longbench_qa":
+        raise ValueError("equal ECR replay does not support LongBench-QA")
     runs = [
         ScoredRun.load(path, benchmark)
         for path in (source, args.stage_c, args.full_context, *args.reuse_judge_from)

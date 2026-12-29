@@ -91,6 +91,8 @@ def ensure_safe_output(output: Path, inputs: Sequence[Path], overwrite: bool) ->
         input_path = path.resolve()
         if resolved == input_path or resolved in input_path.parents:
             raise ValueError(f"evaluation output contains an input: {output} -> {path}")
+        if input_path.is_dir() and input_path in resolved.parents:
+            raise ValueError(f"evaluation output is inside an input directory: {output} -> {path}")
     for filename in ("summary.json", "details.jsonl", "qualitative.md"):
         separate_output(output / filename, inputs)
     if output.exists():
@@ -129,8 +131,13 @@ def add_common_arguments(parser):
     parser.add_argument("--device", default="cuda")
 
 
-def run_distributed_evaluation(args, module_name, argv, checkpoint, data_path, output_id, evaluate_fn) -> Path:
-    if not data_path.is_file():
+def run_distributed_evaluation(
+    args, module_name, argv, checkpoint, data_path, output_id, evaluate_fn, allow_directory=False,
+) -> Path:
+    if allow_directory:
+        if not data_path.is_dir():
+            raise FileNotFoundError(f"evaluation data directory not found: {data_path}")
+    elif not data_path.is_file():
         raise FileNotFoundError(f"evaluation data file not found: {data_path}")
     target = resolve_output_target(checkpoint, output_id, args.output_root)
     inputs = [checkpoint, data_path]
