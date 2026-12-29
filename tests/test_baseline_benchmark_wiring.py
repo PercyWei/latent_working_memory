@@ -14,11 +14,12 @@ from transformers import (
     AutoModelForCausalLM, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM,
 )
 
-from benchmarks.documents import QuestionInput, evaluate_documents, skipped_answer
-from benchmarks.io import write_json
+from benchmarks.documents import QuestionInput, evaluate_documents, finish_qa_results, skipped_answer
+from benchmarks.io import write_json, write_jsonl
 from benchmarks.longbench_pro import evaluate as pro, worker
 from benchmarks.longbench_pro.data import DATASET_FILE
 from benchmarks.vendor.longbench_pro import PRIMARY_TASKS
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics
 from latent_working_memory.baselines.vanilla import locomo as vanilla
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.icae.evaluation import locomo_adapter as icae
@@ -270,7 +271,7 @@ def test_baseline_summary_excludes_skipped_generations():
         "mean_generated_tokens": 3, "max_new_tokens_samples": 1, "max_new_tokens_rate": 0.5,
     }
     assert vanilla.summarize_metrics(rows, {}) == {
-        **generated, "mean_prompt_tokens": 9, "mean_generation_seconds": 1.5,
+        **generated, "mean_prompt_tokens": 9, "mean_generation_seconds": 1.5, "mean_ecr": 1.0,
     }
     assert vanilla.summarize_metrics([skipped], {}) == {}
     contexts = {"a": {"memory_tokens": 2, "context_tokens": 4},
@@ -280,3 +281,55 @@ def test_baseline_summary_excludes_skipped_generations():
         **generated, "mean_memory_tokens": 3, "mean_retention_ratio": 0.375,
     }
     assert icae.summarize_metrics([skipped], {}) == {}
+
+
+@pytest.mark.parametrize("invalid", [None, True, False, 0, -1, "8"])
+def test_context_ecr_requires_positive_token_counts(invalid):
+    assert context_ecr({"context": {"context_tokens": invalid}}, 2) is None
+    assert context_ecr({"context": {"context_tokens": 8}}, invalid) is None
+
+
+def test_ecr_metrics_ignores_missing_counts_and_non_dict_records():
+    def ratio(row):
+        return context_ecr(row, row["view_tokens"])
+
+    invalid = ["a", None, {"view_tokens": 2}, {"context": [], "view_tokens": 2},
+               {"dataset": "qasper", "context": {}, "view_tokens": 2},
+               {"dataset": "hotpotqa", "status": "skipped"}]
+    assert ecr_metrics([], ratio) == ecr_metrics(invalid, ratio) == {}
+    rows = [
+        {"dataset": "", "context": {"context_tokens": 8}, "view_tokens": 2.0},
+        {"dataset": 1, "context": {"context_tokens": 5.0}, "view_tokens": 2},
+    ]
+    assert ecr_metrics(rows, ratio) == {"mean_ecr": 3.25}
+    metrics = ecr_metrics(invalid + rows, ratio)
+    assert metrics == {"mean_ecr": 3.25, "ecr_by_dataset": {"qasper": None, "hotpotqa": None}}
+    assert list(metrics["ecr_by_dataset"]) == ["qasper", "hotpotqa"]
+
+
+def test_vanilla_ecr_by_dataset():
+    rows = [
+        skipped_answer("model_window_exceeded", dataset="qasper"),
+        {"dataset": "hotpotqa"}, {"dataset": "musique"},
+    ]
+    assert vanilla.summarize_metrics(rows, {}) == {
+        "mean_ecr": 1.0, "ecr_by_dataset": {"qasper": None, "hotpotqa": 1.0, "musique": 1.0},
+    }
+
+
+def test_icae_resume_backfills_per_question_ecr(tmp_path):
+    a = {"context_tokens": 8, "memory_tokens": 2}
+    b = {"context_tokens": 12, "memory_tokens": 6}
+    rows = [
+        {"dataset": "qasper", "context": a}, {"dataset": "qasper", "context": a},
+        {"dataset": "hotpotqa", "context": b},
+        skipped_answer("model_window_exceeded", dataset="hotpotqa", context=b),
+    ]
+    path = tmp_path / "summary.json"
+    write_json(path, {"method_metrics": {"mean_retention_ratio": 0.375}})
+    write_jsonl(tmp_path / "details.jsonl", rows)
+    finish_qa_results(tmp_path, {}, None, None, ["a", "a", "b", "b"], icae.summarize_metrics)
+    metrics = json.loads(path.read_text())["method_metrics"]
+    assert metrics["mean_retention_ratio"] == 0.375
+    assert metrics["mean_ecr"] == pytest.approx((4 + 4 + 2) / 3)
+    assert metrics["ecr_by_dataset"] == {"qasper": 4, "hotpotqa": 2}

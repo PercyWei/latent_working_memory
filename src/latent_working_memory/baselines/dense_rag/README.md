@@ -2,7 +2,7 @@
 
 创建时间：20261224 17:48:19 Asia/Shanghai
 
-最后修订时间：20261224 17:49:33 Asia/Shanghai
+最后修订时间：20261229 10:43:05 Asia/Shanghai
 
 Dense-RAG 将同一篇文档的全部原文块编码一次，按问题检索相似块，再由[共用阅读器](../reader.py)按原序阅读并贪心作答。文档索引只保存在 CPU 内存中。同一批问题一起编码，分别与所属文档的块向量做点积，按得分降序排列，同分取原文靠前者。
 
@@ -44,6 +44,8 @@ CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_musique.sh" \
 默认目录为 `artifacts/baselines/dense_rag/eval/<模型名>[+<LoRA名>]/<预算标记>_<任务名>/`，上述两例的运行名分别为 `k8_qasper_test` 和 `r12p5_m8_musique-dev-ext`。若分块上限改为 256，预算标记追加 `_c256`。对比不同检索模型或查询指令时，用不同的 `--output-id` 区分运行。续评在原命令后追加 `--resume`。
 
 `details.jsonl` 逐题记录选块下标、保留比例、耗时与跳过原因。`summary.json` 的 `method_metrics` 汇总预算不足题数与比例、检索和阅读等耗时，比较得分时同时查看 `metrics.coverage`。
+
+`mean_ecr` 是已答题的平均有效压缩比，逐题计算 `context_tokens / selected_context_tokens` 后等权平均。LongBench-QA 另用 `ecr_by_dataset` 记录各子集均值。
 
 ```bash
 bash src/latent_working_memory/baselines/dense_rag/scripts/dashboard.sh \

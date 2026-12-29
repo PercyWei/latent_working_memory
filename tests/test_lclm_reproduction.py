@@ -336,6 +336,49 @@ def test_summary_weights_conversations_equally():
     )
 
 
+def test_compressed_summary_weights_ecr_by_question():
+    a = {"context_tokens": 8, "memory_tokens": 2}
+    b = {"context_tokens": 6, "memory_tokens": 2}
+    rows = [
+        {"dataset": "qasper", "context": a},
+        {"dataset": "qasper", "context": a},
+        {"dataset": "hotpotqa", "context": b},
+        skipped_answer("model_window_exceeded", dataset="hotpotqa", context=b),
+    ]
+    metrics = summarize_metrics(rows, {"a": a, "b": b})
+    assert metrics["mean_retention_ratio"] == pytest.approx((1 / 4 + 1 / 3) / 2)
+    assert metrics["mean_ecr"] == pytest.approx((4 + 4 + 3) / 3)
+    assert metrics["ecr_by_dataset"] == {"qasper": 4, "hotpotqa": 3}
+
+
+def test_full_context_summary_ecr():
+    context = {"context_tokens": 8, "memory_tokens": 8}
+    rows = [
+        {"dataset": "qasper", "context": context},
+        skipped_answer("model_window_exceeded", dataset="hotpotqa"),
+    ]
+    metrics = summarize_metrics(rows, {"a": context})
+    assert metrics["mean_ecr"] == 1.0
+    assert metrics["ecr_by_dataset"] == {"qasper": 1.0, "hotpotqa": None}
+
+
+@pytest.mark.parametrize("invalid", [True, -1, "1", None])
+def test_agent_ecr_rejects_invalid_counts(invalid):
+    row = {"context": {"context_tokens": 8, "memory_tokens": 2}, "agent_stop_reason": "final"}
+    assert locomo_adapter._row_ecr({**row, "expanded_tokens": invalid}) is None
+    row["context"]["memory_tokens"] = invalid
+    assert locomo_adapter._row_ecr({**row, "expanded_tokens": 4}) is None
+
+
+def test_agent_ecr_allows_zero_counts_only_with_positive_total():
+    row = {"context": {"context_tokens": 8, "memory_tokens": 2}, "agent_stop_reason": "final"}
+    assert locomo_adapter._row_ecr(row) is None
+    assert locomo_adapter._row_ecr({**row, "expanded_tokens": 0}) == 4
+    row["context"]["memory_tokens"] = 0
+    assert locomo_adapter._row_ecr({**row, "expanded_tokens": 0}) is None
+    assert locomo_adapter._row_ecr({**row, "expanded_tokens": 4}) == 2
+
+
 def test_summary_excludes_skipped_answers_and_empty_contexts():
     skipped = skipped_answer("model_window_exceeded", generated_tokens=99, stop_reason="eos")
     assert summarize_metrics([skipped], {}) == {}
@@ -909,9 +952,9 @@ def agent_answer():
 
 
 def test_agent_summary(agent_answer):
-    first = {**agent_answer, "context": {"context_tokens": 8, "memory_tokens": 2}}
+    first = {**agent_answer, "dataset": "qasper", "context": {"context_tokens": 8, "memory_tokens": 2}}
     second = {
-        **first, "agent_stop_reason": "output_cap", "agent_turns": 2, "tool_calls": 1,
+        **first, "dataset": "hotpotqa", "agent_stop_reason": "output_cap", "agent_turns": 2, "tool_calls": 1,
         "successful_tool_calls": 1, "invalid_tool_calls": 0, "expanded_tokens": 12,
         "total_prompt_positions": 500, "forced_final": True,
         "context": {"context_tokens": 16, "memory_tokens": 4},
@@ -923,6 +966,8 @@ def test_agent_summary(agent_answer):
     assert summarize_metrics([direct], {})["invalid_tool_call_rate"] is None
     rows = [first, second, direct, skipped_answer("model_window_exceeded", **first)]
     metrics = summarize_metrics(rows, {"a": first["context"], "b": second["context"]})
+    assert metrics["mean_ecr"] == pytest.approx(7 / 6)
+    assert metrics["ecr_by_dataset"] == pytest.approx({"qasper": 4 / 3, "hotpotqa": 1.0})
     assert metrics["agent_stop_reasons"] == {"final": 2, "output_cap": 1}
     expected = {
         "mean_agent_turns": 7 / 3, "mean_tool_calls": 4 / 3, "mean_successful_tool_calls": 1,

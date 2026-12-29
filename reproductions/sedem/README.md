@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:05:55 Asia/Shanghai
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261229 10:41:36 Asia/Shanghai
 
 SeDeM 将正文编码为可共享的隐状态记忆。每个问题可以读出全部记忆，也可以先选择相关块再解压。当前复现从本地基座开始训练，没有配套的公开 SeDeM checkpoint。[来源与实现差异](UPSTREAM.md) · [训练](training.py) · [评估](evaluation/adapter.py)
 
@@ -111,3 +111,5 @@ select=(--selector-checkpoint "$out/selector" --top-k 8)
 `--selector-checkpoint` 接受目录或同目录有 `selector_config.json` 的权重文件。提供时默认 `--selection-mode learned`，至多选 `--top-k` 块，默认 8。省略时默认 `off`，读出全部块。`--prefill-chunk-size` 默认 4096，限制两段解码器预填每次处理的位置数。每篇正文一次编码，各题按原文顺序解压选中块，独立贪心生成。读入位置与生成预算之和超过模型窗口时，记录 `model_window_exceeded` 并跳过该题。
 
 结果位于 `artifacts/reproductions/sedem/eval/<checkpoint 名>/<设置>_<任务>/`。默认设置名为 `k8_m32_c4` 或 `all_m32_c4`。比较不同选择器权重时可用 `--output-id` 区分目录，原命令追加 `--resume` 续评。逐题记录保留正文统计、选块数量、展开位置数和生成信息。`summary.json` 中 `method_metrics` 按文档去重统计记忆槽数和保留率，按已作答题目统计选块数、解压长度、生成长度及用尽预算的数量和比例。
+
+`mean_ecr` 为已作答题目的平均有效压缩比，逐题计算 `context_tokens / decompressed_positions` 后取算术平均，全量读出时为 1。LongBench-QA 等多数据集评估还通过 `ecr_by_dataset` 给出各子集的均值。

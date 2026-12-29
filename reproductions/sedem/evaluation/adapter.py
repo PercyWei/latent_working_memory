@@ -7,7 +7,7 @@ import time
 import torch
 
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder
 from reproductions.sedem.windowing import window_document
 
@@ -137,7 +137,8 @@ def summarize_metrics(records, conversations):
         "mean_retention_ratio": (
             fmean(s["memory_tokens"] / s["context_tokens"] for s in stats) if stats else None
         ),
-        "mean_selected_blocks": None, "mean_decompressed_positions": None,
+        "mean_selected_blocks": None, "mean_decompressed_positions": None, "mean_ecr": None,
         "mean_generated_tokens": None, "max_new_tokens_samples": 0, "max_new_tokens_rate": None,
         **generation_metrics(records, extra_means=("selected_blocks", "decompressed_positions")),
+        **ecr_metrics(records, lambda row: context_ecr(row, row.get("decompressed_positions"))),
     }

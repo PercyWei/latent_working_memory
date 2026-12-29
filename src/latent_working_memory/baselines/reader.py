@@ -161,3 +161,45 @@ def generation_metrics(records, extra_means=()):
         metrics["max_new_tokens_samples"] = count
         metrics["max_new_tokens_rate"] = count / len(reasons)
     return metrics
+
+
+def _positive_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def context_ecr(row, view_tokens) -> float | None:
+    context = row.get("context")
+    if (isinstance(context, dict) and _positive_number(context.get("context_tokens"))
+            and _positive_number(view_tokens)):
+        return context["context_tokens"] / view_tokens
+    return None
+
+
+def ecr_metrics(records, ecr_of) -> dict:
+    """逐题计算已答题的有效压缩比，在总体和各数据集内等权平均。"""
+    values = []
+    grouped = {}
+    has_dataset = False
+    for row in records:
+        if not isinstance(row, dict):
+            continue
+        dataset = row.get("dataset")
+        group = None
+        if isinstance(dataset, str) and dataset:
+            has_dataset = True
+            group = grouped.setdefault(dataset, [])
+        if row.get("status") == "skipped":
+            continue
+        value = ecr_of(row)
+        if value is not None:
+            values.append(value)
+            if group is not None:
+                group.append(value)
+    if not values:
+        return {}
+    metrics = {"mean_ecr": fmean(values)}
+    if has_dataset:
+        metrics["ecr_by_dataset"] = {
+            dataset: fmean(items) if items else None for dataset, items in grouped.items()
+        }
+    return metrics

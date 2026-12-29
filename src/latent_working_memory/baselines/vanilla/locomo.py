@@ -7,7 +7,7 @@ import torch
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
 from benchmarks.protocol import encode_document_prompt
-from latent_working_memory.baselines.reader import generation_metrics, load_model
+from latent_working_memory.baselines.reader import ecr_metrics, generation_metrics, load_model
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_input_format
 
 
@@ -123,4 +123,6 @@ def load_adapter(settings, prefill_chunk_size=None, encode_document=_encode_docu
 
 
 def summarize_metrics(records, contexts):
-    return generation_metrics(records, extra_means=("prompt_tokens", "generation_seconds"))
+    metrics = generation_metrics(records, extra_means=("prompt_tokens", "generation_seconds"))
+    metrics.update(ecr_metrics(records, lambda _: 1.0))
+    return metrics

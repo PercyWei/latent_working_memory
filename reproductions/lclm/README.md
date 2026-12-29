@@ -2,7 +2,7 @@
 
 创建时间：20261213 16:00:21 Asia/Shanghai
 
-最后修订时间：20261228 12:14:04 Asia/Shanghai
+最后修订时间：20261229 10:41:45 Asia/Shanghai
 
 Latent Context Language Models（LCLM）将正文压缩为连续向量，供解码器回答问题。本项目提供两层评估。第一层在七个公共 benchmark 上比较回答质量与记忆用量。第二层在 v3.3 exploration 的 exp1–3 和 exp7 中，用相同题池分析生成、注意力和记忆几何。[论文与源码来源](UPSTREAM.md) · [公共评估](#公共评估) · [统一诊断](#统一诊断)
 
@@ -66,6 +66,8 @@ done
 同一正文的各题复用只读前缀 KV 缓存。纯文本评估对完整聊天输入分词，把跨过正文末尾的 BPE token 留给逐题后缀。压缩模式按记忆槽数和控制标记计算前缀长度。若首轮前缀、问题后缀与生成预算合计超出解码器窗口，该题记为 `skipped`，原因为 `model_window_exceeded`。整篇跳过时保留正文统计，省去编码和预填。评分只统计已答题，另报覆盖率。
 
 七项评估均在 `summary.json` 的 `method_metrics` 中按正文等权汇总平均记忆位置数 `mean_memory_tokens` 和保留比例 `mean_retention_ratio`（记忆位置数除以正文 token 数）。按已答题统计平均生成长度 `mean_generated_tokens`、因达到生成上限而停止的题数 `max_new_tokens_samples` 及其占比 `max_new_tokens_rate`。
+
+`mean_ecr` 是已答题的逐题有效压缩比均值。每题用正文 token 数除以记忆位置数，`agent` 的分母还包括去重后的展开 token 数，`full_context` 的压缩比为 1。LongBench-QA 另用 `ecr_by_dataset` 记录各子集均值。
 
 | 公共参数 | 用途 |
 |---|---|

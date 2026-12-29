@@ -8,7 +8,7 @@ import torch
 
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
 
@@ -234,8 +234,26 @@ class LCLMFullContextLoCoMo(_LCLMReader):
         return contexts
 
 
+def _row_ecr(row):
+    context = row.get("context")
+    if not isinstance(context, dict):
+        return None
+    memory = context.get("memory_tokens")
+    if not isinstance(memory, (int, float)) or isinstance(memory, bool) or memory < 0:
+        return None
+    if "agent_stop_reason" in row:
+        expanded = row.get("expanded_tokens")
+        if not isinstance(expanded, (int, float)) or isinstance(expanded, bool) or expanded < 0:
+            return None
+        view = memory + expanded
+    else:
+        view = memory
+    return context_ecr(row, view)
+
+
 def summarize_metrics(records, conversations):
     metrics = generation_metrics(records)
+    metrics.update(ecr_metrics(records, _row_ecr))
     stats = [s for s in conversations.values() if s.get("context_tokens", 0) > 0]
     if stats:
         metrics["mean_memory_tokens"] = fmean(s["memory_tokens"] for s in stats)
