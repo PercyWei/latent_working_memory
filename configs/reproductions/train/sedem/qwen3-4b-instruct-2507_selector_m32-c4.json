@@ -19,10 +19,16 @@
     "max-length": 4096,
     "lr": 0.001,
     "seed": 42,
-    "save-steps": 0,
+    "save-steps": 250,
+    "save-total-limit": 2,
     "swanlab-mode": "online"
   },
   "ddp_2gpu_override": null,
-  "resume": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
   "notes": "冻结 Stage 2 模型，用 HotpotQA、2WikiMultiHopQA 和 MuSiQue 训练选择器 1 轮。仅做全量读出时可跳过。"
 }

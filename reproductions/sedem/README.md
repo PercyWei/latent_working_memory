@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:05:55 Asia/Shanghai
 
-最后修订时间：20261229 10:41:36 Asia/Shanghai
+最后修订时间：20261229 22:29:33 Asia/Shanghai
 
 SeDeM 将正文编码为可共享的隐状态记忆。每个问题可以读出全部记忆，也可以先选择相关块再解压。当前复现从本地基座开始训练，没有配套的公开 SeDeM checkpoint。[来源与实现差异](UPSTREAM.md) · [训练](training.py) · [评估](evaluation/adapter.py)
 
@@ -50,7 +50,7 @@ Stage 2 和 Selector 可用 `--max-per-source N` 限制每个来源的有效样�
 ## 训练顺序
 
 ```bash
-common=(--model-path "$model" --epochs 1 --seed 42)
+common=(--model-path "$model" --epochs 1 --seed 42 --save-steps 250 --save-total-limit 2)
 "$scripts/train_stage1.sh" "${common[@]}" --train-file "$data/stage1/train.jsonl" \
   --output-dir "$out/stage1" --memory-slots 32 --compression-factor 4
 "$scripts/train_stage2.sh" "${common[@]}" --train-file "$data/stage2/train.jsonl" \
@@ -76,13 +76,26 @@ common=(--model-path "$model" --epochs 1 --seed 42)
 
 各阶段的总损失为对应分项的加权和。权重设为 0 时跳过该项计算，分项记为 0。Stage 2 和 Selector 的蒸馏权重只能为 0。每步的 `metrics.jsonl` 记录总损失和加权前的各分项，按本步所有微批、所有 rank 的样本取均值。
 
-各阶段按 `--warmup-ratio 0.03` 线性预热至 `--lr` 峰值，再按余弦衰减。AdamW 权重衰减和梯度范数上限分别由 `--weight-decay 0.01`、`--grad-clip 1.0` 控制。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。训练结束时保存最终可训练权重、配置和含采样与损失参数的 `training_summary.json`。`--save-steps N` 另存中间的 `checkpoint-<step>/`，默认 0。
+各阶段按 `--warmup-ratio 0.03` 线性预热至 `--lr` 峰值，再按余弦衰减。AdamW 权重衰减和梯度范数上限分别由 `--weight-decay 0.01`、`--grad-clip 1.0` 控制。`--steps N` 可替换 `--epochs 1`，按优化器更新次数计。训练结束时，输出目录根层保存最终可训练权重、配置和含采样与损失参数的 `training_summary.json`。
+
+### 断点续训
+
+[正式配置](../../configs/reproductions/train/sedem/)和上面的示例在训练期间每完成 250 次优化器更新保存一次断点，保留最近 2 个。最后一步只保存最终产物。中间断点 `checkpoint-<step>/` 包含 FP32 可训练权重、模型配置及 `training_state.pt`，可恢复 AdamW 状态、采样进度和每个 rank 的随机数状态。
+
+同阶段中断后，在原命令末尾追加 `--resume`。保持训练参数、卡数、数据和输出目录一致。程序加载输出目录下最新的完整断点，从下一步继续训练。找不到可恢复的断点时会报错。Stage 2 和 Selector 仍须用 `--checkpoint` 指定上一阶段的权重。首次训练请使用新的输出目录。
+
+例如，使用正式配置启动的 Stage 1 中断后，在项目根目录执行以下命令。
+
+```bash
+python -m reproductions.run_train_config \
+  configs/reproductions/train/sedem/qwen3-4b-instruct-2507_stage1_m32-c4.json --resume
+```
 
 ### SwanLab 训练记录
 
 默认 `--swanlab-mode online`，项目为 `sedem-reproduction`。项目根目录有 `.env` 时只从中读取 `SWANLAB_API_KEY`，否则从环境变量读取，不使用已保存的登录凭据。`--swanlab-mode offline` 仅在本地记录，`--swanlab-mode disabled` 关闭追踪，两者均无需密钥。
 
-rank 0 按优化器步数追加 `train/*` 和 `resources/*`，记录单步与累计耗时，CUDA 另记各卡峰值显存的最大值。各阶段单独保存 `swanlab.json`。`--checkpoint` 只加载上一阶段的权重，训练不支持断点续跑。
+rank 0 按优化器步数追加 `train/*` 和 `resources/*`，记录单步与累计耗时，CUDA 另记各卡峰值显存的最大值。各阶段单独保存 `swanlab.json`，在线续训时保留该文件以沿用原 run。
 
 已完成的训练可从 `metrics.jsonl` 补传，配置取自已有的 `training_summary.json`。补传会新建 run 并更新 `swanlab.json`。其他阶段将目录末级和 `--stage` 一起改为 `stage2` 或 `selector`。
 

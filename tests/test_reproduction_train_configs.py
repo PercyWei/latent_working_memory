@@ -136,7 +136,7 @@ def test_config_contract(name):
         }
     else:
         assert override is None
-    if method in ("cocom", "pisco", "activation_beacon", "ssa"):
+    if method in ("cocom", "pisco", "activation_beacon", "sedem", "ssa"):
         assert cfg["resume"] == {"mode": "flag", "args": ["--resume"]}
     elif method == "icae":
         assert cfg["resume"] == {"mode": "rerun"}
@@ -208,7 +208,7 @@ def test_trainer_and_cli(name, local_paths, monkeypatch, capsys):
 @pytest.mark.parametrize(
     "name,flag",
     [(n, "--ddp-2gpu") for n in CASES if not n.startswith(("cocom/", "pisco/"))]
-    + [(n, "--resume") for n in CASES if n.startswith(("sedem/", "latentpress/", "gmsa/"))],
+    + [(n, "--resume") for n in CASES if n.startswith(("latentpress/", "gmsa/"))],
 )
 def test_unsupported_options(name, flag, capsys):
     with pytest.raises(SystemExit) as exc:

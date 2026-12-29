@@ -203,13 +203,8 @@ def build_model(model_path, config, device):
 
 
 @torch.no_grad()
-def load_model(model_path, checkpoint, device, expected_stage="stage2"):
-    config = read_config(checkpoint)
-    if config["stage"] != expected_stage:
-        raise ValueError(f"expected a {expected_stage} checkpoint")
-    model = build_model(model_path, config, device)
-    weights = load_file(Path(checkpoint) / "model.safetensors")
-    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+def load_trainable_weights(path, trainable):
+    weights = load_file(path)
     if weights.keys() != trainable.keys():
         raise ValueError(f"SeDeM checkpoint key mismatch: {weights.keys() ^ trainable.keys()}")
     for name, p in trainable.items():
@@ -217,6 +212,16 @@ def load_model(model_path, checkpoint, device, expected_stage="stage2"):
         if weight.shape != p.shape or weight.dtype != torch.float32:
             raise ValueError(f"SeDeM checkpoint shape/dtype mismatch for {name}")
         p.copy_(weight)
+
+
+@torch.no_grad()
+def load_model(model_path, checkpoint, device, expected_stage="stage2"):
+    config = read_config(checkpoint)
+    if config["stage"] != expected_stage:
+        raise ValueError(f"expected a {expected_stage} checkpoint")
+    model = build_model(model_path, config, device)
+    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    load_trainable_weights(Path(checkpoint) / "model.safetensors", trainable)
     return model
 
 

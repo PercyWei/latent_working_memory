@@ -17,12 +17,13 @@ from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import BatchSampler, DistributedSampler
 
-from benchmarks.io import write_json
+from benchmarks.io import run_lock, write_json
 from latent_working_memory.prompts import QAInputBuilder
 from reproductions.tracking import (
     add_swanlab_args, default_swanlab_run_name, format_train_metrics, step_peak_memory_gib,
     swanlab_run, training_config, validate_swanlab_credentials,
 )
+from .checkpoint import open_metrics, restore_checkpoint, save_checkpoint
 from .modeling import add_decoder_lora, build_model, load_model, make_config
 from .source.sedem.sedem.selector import (
     LateInteractionSelector, selection_infonce_loss, selection_margin_loss,
@@ -66,6 +67,8 @@ def parse_args(argv=None):
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-steps", type=int, default=0)
+    parser.add_argument("--save-total-limit", type=int, default=2)
+    parser.add_argument("--resume", action="store_true", help="从输出目录内最新的同阶段断点恢复")
     add_swanlab_args(parser, "sedem")
     args = parser.parse_args(argv)
     if args.stage == "stage1" and args.checkpoint:
@@ -86,7 +89,7 @@ def parse_args(argv=None):
         parser.error("--distill-loss-weight can only be positive in stage1")
     for name in ("epochs", "steps", "batch_size", "grad_accum", "max_length", "lr", "grad_clip",
                  "pretrain_window_size", "distill_temperature", "selector_temperature",
-                 "lora_r", "lora_alpha", "memory_slots", "compression_factor"):
+                 "lora_r", "lora_alpha", "memory_slots", "compression_factor", "save_total_limit"):
         value = getattr(args, name)
         if value is not None and (value <= 0 or not math.isfinite(value)):
             parser.error(f"--{name.replace('_', '-')} must be positive and finite")
@@ -273,17 +276,18 @@ class TrainingObjective(torch.nn.Module):
         return parts
 
 
-def _batches(stream, offsets, sampler):
-    epoch = 0
+def _batches(stream, offsets, sampler, consumed):
+    epoch, skip = divmod(consumed, len(sampler))
     while True:
         sampler.sampler.set_epoch(epoch)
-        for indices in sampler:
+        for indices in islice(sampler, skip, None):
             rows = []
             for index in indices:
                 stream.seek(offsets[index])
                 rows.append(json.loads(stream.readline()))
             yield rows
         epoch += 1
+        skip = 0
 
 
 def _learning_rate(step, steps, warmup_steps, peak_lr):
@@ -298,6 +302,10 @@ def _learning_rate(step, steps, warmup_steps, peak_lr):
 def _train(args, device, stream, rank, world_size):
     if rank == 0:
         validate_swanlab_credentials(args.swanlab_mode)
+        if (args.output_dir / "training_summary.json").exists():
+            raise FileExistsError(f"training already completed: {args.output_dir}")
+        if not args.resume and (args.output_dir / "metrics.jsonl").exists():
+            raise FileExistsError(f"existing training output, use --resume: {args.output_dir}")
     started = perf_counter()
     torch.manual_seed(args.seed)
     random.seed(args.seed + rank)
@@ -312,12 +320,10 @@ def _train(args, device, stream, rank, world_size):
         raise ValueError(f"{args.train_file}: no training examples")
     indices = DistributedSampler(offsets, num_replicas=world_size, rank=rank, seed=args.seed)
     sampler = BatchSampler(indices, args.batch_size, drop_last=False)
-    batches = _batches(stream, offsets, sampler)
     steps_per_epoch = math.ceil(len(sampler) / args.grad_accum)
     steps = args.steps or args.epochs * steps_per_epoch
     warmup_steps = math.ceil(steps * args.warmup_ratio)
     if rank == 0:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
         print(f"SeDeM {args.stage} | model={args.model_path} | checkpoint={args.checkpoint} "
               f"| train={args.train_file} | output={args.output_dir}")
 
@@ -341,11 +347,25 @@ def _train(args, device, stream, rank, world_size):
         weights = {k: p.detach().float() for k, p in trainable.items()}
     optimizer = torch.optim.AdamW(weights.values(), lr=args.lr, weight_decay=args.weight_decay)
     settings = training_config(args, world_size)
+    del settings["resume"]
     settings.update(
         objective.settings, steps=steps, num_samples=len(offsets),
         warmup_steps=warmup_steps,
         trainable_parameters=sum(p.numel() for p in trainable.values()),
     )
+    start_step, elapsed_offset = 0, 0.0
+    if args.resume:
+        start_step, elapsed_offset = restore_checkpoint(
+            objective, trainable, weights, optimizer, settings, rank, device,
+        )
+        if rank == 0:
+            print(f"resumed={args.output_dir} | step={start_step}/{steps}")
+    # 按轮训练时，每轮末步只消耗剩余微批；固定步数模式下梯度累积跨轮继续。
+    consumed = start_step * args.grad_accum
+    if args.epochs:
+        epochs, within = divmod(start_step, steps_per_epoch)
+        consumed = epochs * len(sampler) + within * args.grad_accum
+    batches = _batches(stream, offsets, sampler, consumed)
     if rank == 0:
         print(f"samples={len(offsets)} | ranks={world_size} | steps={steps} "
               f"| batch={args.batch_size} | grad_accum={args.grad_accum} "
@@ -356,13 +376,13 @@ def _train(args, device, stream, rank, world_size):
         run_name=args.swanlab_run_name or default_swanlab_run_name(args.output_dir),
         group=args.swanlab_group or f"sedem_{args.stage}",
         tags=("scope:reproduction", "method:sedem", f"stage:{args.stage}", *args.swanlab_tags),
-        config=settings.copy(), device=device, resume=False,
+        config=settings.copy(), device=device, resume=args.resume,
     ) if rank == 0 else nullcontext(lambda step, values: None)
     with (
         tracking as log_swanlab,
-        metrics.open("w", encoding="utf-8") if rank == 0 else nullcontext() as log,
+        open_metrics(metrics, start_step) if rank == 0 else nullcontext() as log,
     ):
-        for step in range(1, steps + 1):
+        for step in range(start_step + 1, steps + 1):
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             step_started = perf_counter()
@@ -398,12 +418,13 @@ def _train(args, device, stream, rank, world_size):
             if world_size > 1:
                 dist.all_reduce(total)
             peak_memory_gib = step_peak_memory_gib(device, world_size)
+            now = perf_counter()
+            elapsed = elapsed_offset + (now - started)
             if rank == 0:
                 means = (total / (size * world_size)).tolist()
                 losses = dict(zip(("loss", *components), means, strict=True))
-                now = perf_counter()
                 record = {"step": step, **losses, "grad_norm": norm.item(),
-                          "lr": lr, "elapsed_seconds": now - started,
+                          "lr": lr, "elapsed_seconds": elapsed,
                           "step_seconds": now - step_started}
                 if peak_memory_gib is not None:
                     record["peak_memory_gib"] = peak_memory_gib
@@ -413,8 +434,8 @@ def _train(args, device, stream, rank, world_size):
                 if step == 1 or step % 50 == 0 or step == steps:
                     print(f"step={step}/{steps} | loss={record['loss']:.5g} | lr={lr:.4g} "
                           f"| elapsed={record['elapsed_seconds']:.1f}s")
-                if args.save_steps and step % args.save_steps == 0 and step < steps:
-                    objective.save(args.output_dir / f"checkpoint-{step}", weights)
+            if args.save_steps and step % args.save_steps == 0 and step < steps:
+                save_checkpoint(objective, weights, optimizer, settings, step, elapsed, rank, device)
     if args.stage == "selector":
         count = torch.tensor(objective.all_positive_samples, device=device)
         if world_size > 1:
@@ -424,7 +445,7 @@ def _train(args, device, stream, rank, world_size):
             print(f"selector: {count.item()} samples with no negative blocks (zero InfoNCE loss)")
     if rank == 0:
         objective.save(args.output_dir, weights)
-        settings["elapsed_seconds"] = perf_counter() - started
+        settings["elapsed_seconds"] = elapsed_offset + (perf_counter() - started)
         write_json(args.output_dir / "training_summary.json", settings)
         print(f"saved={args.output_dir} | elapsed={settings['elapsed_seconds']:.1f}s")
 
@@ -440,8 +461,12 @@ def main(argv=None):
     if world_size > 1:
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
     try:
-        with args.train_file.open("rb") as stream:
-            _train(args, device, stream, int(os.environ.get("RANK", "0")), world_size)
+        rank = int(os.environ.get("RANK", "0"))
+        if rank == 0:
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+        lock = run_lock(args.output_dir) if rank == 0 else nullcontext()
+        with lock, args.train_file.open("rb") as stream:
+            _train(args, device, stream, rank, world_size)
     finally:
         if world_size > 1:
             dist.destroy_process_group()
