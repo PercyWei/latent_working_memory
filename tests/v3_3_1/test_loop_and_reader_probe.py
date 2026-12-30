@@ -13,6 +13,7 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longbench_qa.data import SYSTEM_PROMPT as LONG_SYSTEM
+from benchmarks.musique.data import SYSTEM_PROMPT as MUSIQUE_SYSTEM
 from benchmarks.qa_extension.pool import DISPERSION_RATIO
 from benchmarks.qasper.data import SYSTEM_PROMPT as QASPER_SYSTEM
 from benchmarks.vendor.longbench import SUBSET_MAX_NEW_TOKENS
@@ -168,7 +169,7 @@ def test_r0_topk_ties_zero_all_dedup_and_fresh_kv(changed):
 
 
 @pytest.mark.parametrize(("benchmark", "system"), [
-    ("musique", QA_SYSTEM_PROMPT), ("qasper", QASPER_SYSTEM),
+    ("musique", MUSIQUE_SYSTEM), ("qasper", QASPER_SYSTEM),
     ("locomo", QA_SYSTEM_PROMPT), ("longbench_qa", LONG_SYSTEM),
 ])
 def test_raw_prompt_matches_rag_including_boundary_merge_and_empty(monkeypatch, benchmark, system):
@@ -189,6 +190,11 @@ def test_raw_prompt_matches_rag_including_boundary_merge_and_empty(monkeypatch, 
     expected_prefix, expected_suffix, stats = adapter._select(doc, row["suffix"], [2, 0])
     prefix, suffix, result = reader_replay.raw_prompt(tokenizer, benchmark, row, sample, [0, 2])
     assert prefix == expected_prefix and suffix == expected_suffix
+    rendered = tokenizer.decode(prefix + suffix)
+    if benchmark == "musique":
+        assert "No information available." not in rendered
+    elif benchmark == "locomo":
+        assert "No information available." in rendered
     assert result["prompt_tokens"] == stats["prompt_tokens"]
     assert result["selected_context_tokens"] == stats["selected_context_tokens"] == 6
     assert (ord("§") in suffix) == (benchmark != "musique")
@@ -565,3 +571,44 @@ def test_cli_help(module, capsys):
     with pytest.raises(SystemExit) as error:
         module.main(["--help"])
     assert error.value.code == 0 and "usage:" in capsys.readouterr().out
+
+
+def test_run_probe_distributed_fail_fast(tmp_path, monkeypatch, capsys):
+    """多卡模式下抛出异常时应立即打印堆栈并调用 os._exit(1)，避免进入 destroy_process_group 死锁。"""
+    source = tmp_path / "source"
+    config = ExperimentConfig(stage="stage_b")
+    ckpt = tmp_path / "state.pt"
+    torch.save({"config": config_to_dict(config), "step": 1}, ckpt)
+    rows = [{"index": 0, "id": "q0", "source": "musique", "question": "Q?", "references": ["a"],
+             "num_chunks": 1, "evidence_chunks": [0], "evidence_sets": [[0]],
+             "adaptive_expand_expansions": [[0]], "adaptive_expand_ecr": 1.0}]
+    write_run(source, {
+        "task": "qa", "checkpoint": {"stage": "stage_b", "path": str(ckpt), "step": 1},
+        "inputs": {"data": str(tmp_path / "data.jsonl"), "dataset_id": "musique_dev", "max_new_tokens": 32},
+        "config": {**asdict(config.model), "seed": config.seed, "model_name_or_path": config.model_name_or_path},
+    }, rows)
+    exits = []
+
+    def fake_run_on_devices(device, module_name, argv, evaluate):
+        evaluate(torch.device("cpu"))
+
+    def failing_pass(*args, **kwargs):
+        raise RuntimeError("boom oom")
+
+    def fake_exit(code):
+        exits.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(_common, "run_on_devices", fake_run_on_devices)
+    monkeypatch.setattr(_common.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_common.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(_common.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(_common.os, "_exit", fake_exit)
+    args = SimpleNamespace(
+        source=source, run_dir=tmp_path / "out", batch_size=1, base_batch_size=1,
+        device="cpu", resume=False,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _common.run_probe(args, TOPK, "test_mod", [], {"batches": failing_pass})
+    assert exc.value.code == 1 and exits == [1]
+    assert "RuntimeError: boom oom" in capsys.readouterr().err

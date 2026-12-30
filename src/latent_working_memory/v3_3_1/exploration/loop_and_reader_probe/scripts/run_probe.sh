@@ -5,6 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../../../.."
 export PATH="$HOME/.local/bin:$PATH"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
+export TOKENIZERS_PARALLELISM=false
 export PYTHONDONTWRITEBYTECODE=1
 
 package=latent_working_memory.v3_3_1.exploration.loop_and_reader_probe
@@ -102,9 +103,9 @@ exp1_batch_size() {
 
 exp2_batch_size() {
     case "$1" in
-        musique_dev) echo 24 ;;
-        musique-dev-ext) echo 10 ;;
-        qasper_test) echo 16 ;;
+        musique_dev) echo 14 ;;
+        musique-dev-ext) echo 9 ;;
+        qasper_test) echo 14 ;;
         locomo) echo 12 ;;
         longbench_qa) echo 3 ;;
     esac
@@ -112,11 +113,11 @@ exp2_batch_size() {
 
 exp2_base_batch_size() {
     case "$1" in
-        musique_dev) echo 32 ;;
-        musique-dev-ext) echo 16 ;;
-        qasper_test) echo 24 ;;
-        locomo) echo 16 ;;
-        longbench_qa) echo 12 ;;
+        musique_dev) echo 16 ;;
+        musique-dev-ext) echo 8 ;;
+        qasper_test) echo 14 ;;
+        locomo) echo 12 ;;
+        longbench_qa) echo 8 ;;
     esac
 }
 

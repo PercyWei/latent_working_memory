@@ -9,6 +9,7 @@ import torch
 
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
 from benchmarks.longbench_qa.data import SYSTEM_PROMPT as LONGBENCH_SYSTEM_PROMPT
+from benchmarks.musique.data import SYSTEM_PROMPT as MUSIQUE_SYSTEM_PROMPT
 from benchmarks.qasper.data import SYSTEM_PROMPT as QASPER_SYSTEM_PROMPT
 from latent_working_memory.baselines.rag import assemble_context
 from latent_working_memory.baselines.reader import load_model, resolve_eos_token_ids
@@ -49,7 +50,11 @@ def raw_prompt(tokenizer, benchmark, row, sample, selected):
     """复用 RAG 的原文拼接和提示分词边界，零展开时只保留模板与问题。"""
     chunks = sample["chunks"]
     context = assemble_context(row["history"], chunks, selected) if selected else ""
-    system = {"qasper": QASPER_SYSTEM_PROMPT, "longbench_qa": LONGBENCH_SYSTEM_PROMPT}
+    system = {
+        "musique": MUSIQUE_SYSTEM_PROMPT,
+        "qasper": QASPER_SYSTEM_PROMPT,
+        "longbench_qa": LONGBENCH_SYSTEM_PROMPT,
+    }
     parts = QAInputBuilder(
         tokenizer, qa_input_format(tokenizer), system.get(benchmark, QA_SYSTEM_PROMPT),
     ).parts()
@@ -93,6 +98,7 @@ def _raw_batch(model, tokenizer, batch, details, benchmark, eos_ids, device):
     answers = [None] * len(batch)
     read_prefixes(model, caches, [len(p) for p in prefixes], suffixes, budgets, eos_ids,
                   answers.__setitem__, native_logits=True)
+    del caches, prefixes, suffixes
     stops = (eos_ids,) if isinstance(eos_ids, int) else eos_ids
     view = "base_qwen3_raw"
     results = []
@@ -126,6 +132,9 @@ def base_batches(args, summary, details, indices, device):
     )
     for _, _, batch, _ in work:
         yield _raw_batch(model, tokenizer, batch, details, benchmark, eos_ids, device)
+    del model, work
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def validate_exp1(summary, details, digest, exp1_summary, exp1_details):

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import time
+import traceback
 
 import torch
 import torch.distributed as dist
@@ -171,10 +172,13 @@ def iter_probe_batches(summary, details, indices, batch_size, device, checkpoint
         args.max_new_tokens = None
 
     model = None
+    raw_tokenizer = None
     if not load_v331_model:
         # 选块坐标属于 #23。拼好原文后再由基座阅读器按自己的模板分词。
+        # 主线程 raw_history 与 prefetch 后台线程分开持有 tokenizer 实例，避免 Rust fast tokenizer 争锁。
         config = checkpoint_config(summary)
         tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, local_files_only=True)
+        raw_tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, local_files_only=True)
     elif checkpoint_override is not None:
         config = checkpoint_config(summary)
         model, tokenizer, stage_a, _ = load_eval_model(checkpoint_override, device, ("stage_a",))
@@ -216,7 +220,7 @@ def iter_probe_batches(summary, details, indices, batch_size, device, checkpoint
             else:
                 sample["max_new_tokens"] = budgets
             if model is None:
-                row["history"] = raw_history(i, row, sample, tokenizer, config, args.max_tokens)
+                row["history"] = raw_history(i, row, sample, raw_tokenizer, config, args.max_tokens)
         if len({s["max_new_tokens"] for _, _, s in batch}) != 1:
             raise ValueError("mixed generation budgets in one batch")
         if model is not None and memories is None:
@@ -350,7 +354,7 @@ def run_probe(args, task, module_name, argv, passes, extra=None, validate=None, 
     # 单次重放直接使用 batches/。双阅读器各有独立的 collect_replay 计划和批次目录。
     paths = {name: directory if name == "batches" else directory / name for name in passes}
 
-    def evaluate(device):
+    def _evaluate_body(device):
         distributed = dist.is_initialized() and dist.get_world_size() > 1
         primary = not distributed or dist.get_rank() == 0
 
@@ -432,6 +436,17 @@ def run_probe(args, task, module_name, argv, passes, extra=None, validate=None, 
                     (path / "plan.json").unlink()
                     path.rmdir()
             print(f"[{task}] samples={len(rows)} elapsed={time.monotonic()-started:.1f}s", flush=True)
+
+    def evaluate(device):
+        try:
+            _evaluate_body(device)
+        except BaseException:
+            if dist.is_initialized():
+                # 绕开 run_on_devices 的 finally: destroy_process_group()，避免与对端 barrier 互锁。
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                os._exit(1)
+            raise
 
     forward = sys.argv[1:] if argv is None else list(argv)
     if torch.device(args.device).type == "cuda" and "WORLD_SIZE" not in os.environ:
