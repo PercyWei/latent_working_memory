@@ -4,6 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../../../.."
 export PATH="$HOME/.local/bin:$PATH"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
 export PYTHONDONTWRITEBYTECODE=1
 
 package=latent_working_memory.v3_3_1.exploration.loop_and_reader_probe
@@ -89,27 +90,102 @@ run_step() {
     printf '[%s] 完成 %ds\n' "$name" "$((SECONDS - start))"
 }
 
+exp1_batch_size() {
+    case "$1" in
+        musique_dev) echo 32 ;;
+        musique-dev-ext) echo 12 ;;
+        qasper_test) echo 20 ;;
+        locomo) echo 14 ;;
+        longbench_qa) echo 4 ;;
+    esac
+}
+
+exp2_batch_size() {
+    case "$1" in
+        musique_dev) echo 36 ;;
+        musique-dev-ext) echo 14 ;;
+        qasper_test) echo 24 ;;
+        locomo) echo 16 ;;
+        longbench_qa) echo 5 ;;
+    esac
+}
+
+exp2_base_batch_size() {
+    case "$1" in
+        musique_dev) echo 48 ;;
+        musique-dev-ext) echo 24 ;;
+        qasper_test) echo 32 ;;
+        locomo) echo 24 ;;
+        longbench_qa) echo 16 ;;
+    esac
+}
+
+judge_args_for() {
+    local out=$1 ds=$2 vanilla
+    judge=(--run-dir "$out" --concurrency "$concurrency")
+    if [[ -n $provider ]]; then judge+=(--judge-provider "$provider"); fi
+    vanilla=$vanilla_eval_root/$ds
+    if [[ $ds == musique* ]]; then vanilla+=_gen128; fi
+    if [[ -d $vanilla ]]; then judge+=(--reuse-judge-from "$vanilla"); fi
+    if [[ $ds != longbench_qa && -d $stage_a_eval_root/$ds ]]; then
+        judge+=(--reuse-judge-from "$stage_a_eval_root/$ds")
+    fi
+}
+
+judge_pids=()
 for experiment in exp1_r0_topk exp2_reader_replay; do
     for ds in "${datasets[@]}"; do
         out=$probe_root/$experiment/$ds
         args=(--source "$source_root/$ds" --run-dir "$out")
         if $resume; then args+=(--resume); fi
-        if [[ $experiment == exp2_reader_replay ]]; then
-            args+=(--exp1-dir "$probe_root/exp1_r0_topk/$ds" --stage-a-checkpoint "$stage_a_ckpt"
+        if [[ $experiment == exp1_r0_topk ]]; then
+            args+=(--batch-size "$(exp1_batch_size "$ds")")
+        else
+            args+=(--batch-size "$(exp2_batch_size "$ds")"
+                   --base-batch-size "$(exp2_base_batch_size "$ds")"
+                   --exp1-dir "$probe_root/exp1_r0_topk/$ds" --stage-a-checkpoint "$stage_a_ckpt"
                    --base-model-path "$base_model")
         fi
         run_step "${experiment}_$ds" "${experiment#*_}" "${args[@]}"
 
-        judge=(--run-dir "$out" --concurrency "$concurrency")
-        if [[ -n $provider ]]; then judge+=(--judge-provider "$provider"); fi
-        vanilla=$vanilla_eval_root/$ds
-        if [[ $ds == musique* ]]; then vanilla+=_gen128; fi
-        if [[ -d $vanilla ]]; then judge+=(--reuse-judge-from "$vanilla"); fi
-        if [[ $ds != longbench_qa && -d $stage_a_eval_root/$ds ]]; then
-            judge+=(--reuse-judge-from "$stage_a_eval_root/$ds")
+        judge_args_for "$out" "$ds"
+        if [[ $experiment == exp1_r0_topk ]]; then
+            done_file="$probe_root/logs/exp1_r0_topk_${ds}_judge.done"
+            rm -f -- "$done_file"
+            (
+                rc=0
+                run_step "${experiment}_${ds}_judge" judge "${judge[@]}" || rc=$?
+                echo "$rc" > "$done_file"
+                exit "$rc"
+            ) &
+            judge_pids+=("$!")
+        else
+            exp1_done="$probe_root/logs/exp1_r0_topk_${ds}_judge.done"
+            (
+                while [[ ! -f $exp1_done ]]; do
+                    sleep 1
+                done
+                exp1_rc=$(<"$exp1_done")
+                if (( exp1_rc != 0 )); then
+                    echo "[${experiment}_${ds}_judge] 跳过：exp1 judge 失败 (rc=$exp1_rc)" >&2
+                    exit "$exp1_rc"
+                fi
+                run_step "${experiment}_${ds}_judge" judge "${judge[@]}"
+            ) &
+            judge_pids+=("$!")
         fi
-        run_step "${experiment}_${ds}_judge" judge "${judge[@]}"
     done
 done
+
+judge_failed=0
+for pid in "${judge_pids[@]}"; do
+    if ! wait "$pid"; then
+        judge_failed=1
+    fi
+done
+if (( judge_failed != 0 )); then
+    echo "至少一个异步 Judge 任务失败，请检查 $probe_root/logs/" >&2
+    exit 1
+fi
 run_step summarize summarize --probe-root "$probe_root"
 printf '总耗时 %ds · %s/report.json\n' "$SECONDS" "$probe_root"
