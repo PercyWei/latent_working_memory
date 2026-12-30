@@ -28,7 +28,7 @@ from .modeling import add_decoder_lora, build_model, load_model, make_config
 from .source.sedem.sedem.selector import (
     LateInteractionSelector, selection_infonce_loss, selection_margin_loss,
 )
-from .windowing import window_document
+from .windowing import split_longalpaca, window_document
 
 
 ARCHITECTURE = (
@@ -206,6 +206,9 @@ class TrainingObjective(torch.nn.Module):
         field = "text" if self.stage == "stage1" else "context"
         if field not in row and "paragraphs" not in row:
             raise ValueError(f"expected {field} or paragraphs")
+        if self.stage == "stage2" and row.get("source") == "longalpaca" and "context" in row:
+            context, question = split_longalpaca(row["context"], row["question"])
+            row = {**row, "context": context, "question": question}
         if self.stage != "stage1":
             for name in ("question", "answer"):
                 if not isinstance(row.get(name), str) or not row[name].strip():
@@ -253,10 +256,11 @@ class TrainingObjective(torch.nn.Module):
         logits, loss_tok = model.forward_training_injection(
             text, model.normalize_memory(raw), model._injection_layer,
             context_ids=window.ids if args.ctx_token_loss_weight > 0 else None,
+            logits_to_keep=len(target),
         )
         # 最后一个提示位置预测首个目标 token，最后一个目标词预测 EOS。
         labels = torch.tensor(target, device=logits.device)
-        loss_next = F.cross_entropy(logits[0, -len(target):].float(), labels)
+        loss_next = F.cross_entropy(logits[0].float(), labels)
         zero = loss_next.new_zeros(())
         parts = {
             "loss_next_token": loss_next,
