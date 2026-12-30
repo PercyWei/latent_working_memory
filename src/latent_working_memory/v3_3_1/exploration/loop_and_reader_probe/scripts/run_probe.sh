@@ -92,32 +92,63 @@ run_step() {
 
 exp1_batch_size() {
     case "$1" in
-        musique_dev) echo 32 ;;
-        musique-dev-ext) echo 12 ;;
-        qasper_test) echo 20 ;;
-        locomo) echo 14 ;;
-        longbench_qa) echo 4 ;;
+        musique_dev) echo 22 ;;
+        musique-dev-ext) echo 9 ;;
+        qasper_test) echo 14 ;;
+        locomo) echo 12 ;;
+        longbench_qa) echo 3 ;;
     esac
 }
 
 exp2_batch_size() {
     case "$1" in
-        musique_dev) echo 36 ;;
-        musique-dev-ext) echo 14 ;;
-        qasper_test) echo 24 ;;
-        locomo) echo 16 ;;
-        longbench_qa) echo 5 ;;
+        musique_dev) echo 24 ;;
+        musique-dev-ext) echo 10 ;;
+        qasper_test) echo 16 ;;
+        locomo) echo 12 ;;
+        longbench_qa) echo 3 ;;
     esac
 }
 
 exp2_base_batch_size() {
     case "$1" in
-        musique_dev) echo 48 ;;
-        musique-dev-ext) echo 24 ;;
-        qasper_test) echo 32 ;;
-        locomo) echo 24 ;;
-        longbench_qa) echo 16 ;;
+        musique_dev) echo 32 ;;
+        musique-dev-ext) echo 16 ;;
+        qasper_test) echo 24 ;;
+        locomo) echo 16 ;;
+        longbench_qa) echo 12 ;;
     esac
+}
+
+run_gpu_step() {
+    local experiment=$1 ds=$2 out=$3 bs=$4 base_bs=${5:-}
+    local name="${experiment}_$ds" module="${experiment#*_}" log="$probe_root/logs/${experiment}_${ds}.log"
+    local attempt=0 max_retries=3 use_resume=$resume start_bytes=0 rc=0 args=()
+    while true; do
+        args=(--source "$source_root/$ds" --run-dir "$out" --batch-size "$bs")
+        if $use_resume; then args+=(--resume); fi
+        if [[ $experiment == exp2_reader_replay ]]; then
+            args+=(--base-batch-size "$base_bs"
+                   --exp1-dir "$probe_root/exp1_r0_topk/$ds" --stage-a-checkpoint "$stage_a_ckpt"
+                   --base-model-path "$base_model")
+        fi
+        start_bytes=0
+        if [[ -f $log ]]; then start_bytes=$(wc -c < "$log"); fi
+        rc=0
+        run_step "$name" "$module" "${args[@]}" || rc=$?
+        if (( rc == 0 )); then return 0; fi
+        if (( attempt >= max_retries )) || ! tail -c +"$((start_bytes + 1))" "$log" | grep -qE "OutOfMemoryError|CUDA out of memory"; then
+            return "$rc"
+        fi
+        attempt=$((attempt + 1))
+        bs=$(( bs > 1 ? (bs + 1) / 2 : 1 ))
+        if [[ -n $base_bs ]]; then
+            base_bs=$(( base_bs > 1 ? (base_bs + 1) / 2 : 1 ))
+        fi
+        use_resume=true
+        printf '[%s] 检测到 OOM，自动减半批量重试 (%d/%d): batch_size=%s%s\n' \
+            "$name" "$attempt" "$max_retries" "$bs" "${base_bs:+ base_batch_size=$base_bs}" >&2
+    done
 }
 
 judge_args_for() {
@@ -136,17 +167,11 @@ judge_pids=()
 for experiment in exp1_r0_topk exp2_reader_replay; do
     for ds in "${datasets[@]}"; do
         out=$probe_root/$experiment/$ds
-        args=(--source "$source_root/$ds" --run-dir "$out")
-        if $resume; then args+=(--resume); fi
         if [[ $experiment == exp1_r0_topk ]]; then
-            args+=(--batch-size "$(exp1_batch_size "$ds")")
+            run_gpu_step "$experiment" "$ds" "$out" "$(exp1_batch_size "$ds")"
         else
-            args+=(--batch-size "$(exp2_batch_size "$ds")"
-                   --base-batch-size "$(exp2_base_batch_size "$ds")"
-                   --exp1-dir "$probe_root/exp1_r0_topk/$ds" --stage-a-checkpoint "$stage_a_ckpt"
-                   --base-model-path "$base_model")
+            run_gpu_step "$experiment" "$ds" "$out" "$(exp2_batch_size "$ds")" "$(exp2_base_batch_size "$ds")"
         fi
-        run_step "${experiment}_$ds" "${experiment#*_}" "${args[@]}"
 
         judge_args_for "$out" "$ds"
         if [[ $experiment == exp1_r0_topk ]]; then
