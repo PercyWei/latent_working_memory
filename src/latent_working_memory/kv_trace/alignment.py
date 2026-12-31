@@ -50,10 +50,15 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, profile):
     counts = {}
     native = torch.zeros_like(score, dtype=torch.bool).scatter_(-1, head, True)
     original = retained(raw, head).sum(0)
+    per_layer = head.flatten(2).sort(-1).values
     for name, idx in policies(head, rotated, shared, profile):
         keep = torch.cat((start, idx), -1)
         if (keep[..., 1:] <= keep[..., :-1]).any():
             raise ValueError("预算出现重复或模板位置")
+        if name.startswith(("head_swap", "head_restore")) and not torch.equal(
+            idx.flatten(2).sort(-1).values, per_layer
+        ):
+            raise ValueError("同层置换改变了该层位置副本数")
         # 只搬选择索引，所有实际读取的 K 与 V 各自属于原层和原头。
         past = gather_heads(cache, keep)
         pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)

@@ -1,0 +1,88 @@
+"""将 MuSiQue 训练题上冻结的层集合原样移到 LongBench 测试子集。"""
+
+import argparse
+from functools import partial
+import json
+from pathlib import Path
+import time
+
+import torch
+
+from benchmarks.longbench_qa.data import (
+    SUBSET_QUESTION_FORMATS,
+    SYSTEM_PROMPT,
+    load_longbench_qa,
+)
+from benchmarks.vendor.longbench import SUBSET_MAX_NEW_TOKENS
+from latent_working_memory.prompts import QAInputBuilder, qa_input_format
+
+from .alignment import evaluate
+from .musique import run_batches
+from .runtime import start
+
+
+def encode(builder, sample):
+    suffix = SUBSET_QUESTION_FORMATS[sample.dataset].format(question=sample.question)
+    text = builder.render(sample.history + suffix)
+    enc = builder.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    off = text.index(sample.history)
+    begin = enc.char_to_token(off)
+    cut = enc.char_to_token(off + len(sample.history) + 2)
+    if not 0 < begin < cut < len(enc.input_ids):
+        raise ValueError(f"正文与问题位置错误 {sample.id}")
+    row = {
+        "id": sample.id,
+        "longbench_subset": sample.dataset,
+        "document_id": sample.document_id,
+        "question": sample.question,
+        "references": sample.references,
+        "length": cut,
+        "query_tokens": len(enc.input_ids) - cut,
+        "starts": [begin, cut],
+        "support": [],
+        "results": {},
+    }
+    return row, enc.input_ids[:cut], enc.input_ids[cut:]
+
+
+@torch.inference_mode()
+def main():
+    t0 = time.monotonic()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--subset", choices=["hotpotqa", "2wikimqa"], required=True)
+    parser.add_argument("--batch", type=int, required=True)
+    parser.add_argument("--budget", type=int, required=True)
+    parser.add_argument("--profile", type=Path, required=True)
+    args = parser.parse_args()
+    args.profile = json.loads(args.profile.read_text())
+    if args.model != args.profile["model"] or args.budget < 1:
+        raise ValueError("校准模型或预算错误")
+    inputs = load_longbench_qa(args.source, [args.subset])
+    args.limit = SUBSET_MAX_NEW_TOKENS[args.subset]
+    settings = {
+        "study": "longbench-alignment",
+        **{k: v for k, v in vars(args).items() if k not in ("source", "output")},
+        "source": str(args.source.resolve()),
+        "split": "test",
+        "questions": len(inputs),
+        "system_prompt": SYSTEM_PROMPT,
+        "question_format": SUBSET_QUESTION_FORMATS[args.subset],
+    }
+    tokenizer, model = start(args.output, settings)
+    builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
+    data = sorted((encode(builder, x) for x in inputs), key=lambda item: item[0]["length"])
+    run_batches(
+        args,
+        tokenizer,
+        model,
+        data,
+        partial(evaluate, seed=None, budget=args.budget, profile=args.profile),
+        t0,
+    )
+
+
+if __name__ == "__main__":
+    main()

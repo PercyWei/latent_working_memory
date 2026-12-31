@@ -134,6 +134,8 @@ def measure_coverage(rows, name, score, indices, offsets, expected):
     for row, c, off, ratio in zip(rows, docs, offsets_cpu, mass.tolist(), strict=True):
         stats = row["results"][name]
         stats.update(unique=int(torch.count_nonzero(c)), score_mass=ratio)
+        if not row["support"]:
+            continue
         for role, doc in (("first", row["support"][0]), ("last", row["support"][-1])):
             begin, end = row["starts"][doc : doc + 2]
             inside = c[off + begin : off + end]

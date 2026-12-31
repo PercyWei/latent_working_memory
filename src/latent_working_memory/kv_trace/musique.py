@@ -1,6 +1,7 @@
 """在真实问题中交换首、末证据可见层。仅用于诊断，分组使用人工标注。"""
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import random
@@ -9,6 +10,7 @@ import time
 import torch
 
 from benchmarks.musique.data import QUESTION_FORMAT, SYSTEM_PROMPT, official_context
+from benchmarks.vendor import longbench
 from latent_working_memory.prompts import QAInputBuilder, qa_input_format
 from latent_working_memory.v3_3_1.scoring import score_answer
 
@@ -110,6 +112,8 @@ def cache_subset(cache, lengths, indices):
 def record(rows, name, predictions, stopped, slots):
     for row, prediction, done, count in zip(rows, predictions, stopped, slots, strict=True):
         f1, em = score_answer(prediction, row["references"])
+        if "longbench_subset" in row:
+            f1 = longbench.score_answer(prediction, row["references"])
         row["results"][name] = {
             "prediction": prediction,
             "done": done,
@@ -172,13 +176,21 @@ def run_qa(args, study, evaluate):
     tokenizer, model = start(args.output, settings)
     builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
     data = sorted((encode(builder, x, formats) for x in inputs), key=lambda item: item[0]["length"])
+    run_batches(args, tokenizer, model, data, partial(evaluate, seed=args.seed), t0)
+
+
+def run_batches(args, tokenizer, model, data, evaluate, t0):
+    for _, context, queries in data:
+        qlen = max(map(len, queries.values())) if isinstance(queries, dict) else len(queries)
+        if len(context) + qlen + args.limit > model.config.max_position_embeddings:
+            raise ValueError("上下文与生成长度超过模型窗口")
     path = args.output / "details.jsonl"
     rows = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
     if [r["id"] for r in rows] != [x[0]["id"] for x in data[: len(rows)]]:
         raise ValueError("断点与输入题目不一致")
     with path.open("a") as out:
         for i in range(len(rows), len(data), args.batch):
-            for row in evaluate(tokenizer, model, data[i : i + args.batch], args.limit, args.seed):
+            for row in evaluate(tokenizer, model, data[i : i + args.batch], args.limit):
                 rows.append(row)
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
             out.flush()
