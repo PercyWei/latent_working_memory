@@ -12,28 +12,38 @@ from .decoding import encode_prefix, greedy, padded, position_ids
 from .musique import qa_parser, record, run_qa
 
 
-def question_scores(decoder, cache, mask, qm, eligible, **inputs):
-    """给每层、每个 KV 头、每个前缀 token 打分。逐层计算 Q × (N + Q)，不保留稠密注意力矩阵。"""
-    batch, width = qm.shape
+def question_mask(mask, qm):
+    width = qm.size(1)
     length = mask.size(1)
     query_indices = torch.arange(width, device=qm.device)
     all_keys = torch.arange(length + width, device=qm.device)
-    allowed = (all_keys[None, :] <= length + query_indices[:, None])[None, None] & torch.cat(
+    return (all_keys[None, :] <= length + query_indices[:, None])[None, None] & torch.cat(
         (mask, qm), 1
     )[:, None, None, :].bool()
+
+
+def prefix_attention(module, query, key, allowed, qm):
+    batch, width = qm.shape
+    length = key.size(2) - width
+    h = key.size(1)
+    g = query.size(1) // h
+    x = query.reshape(batch, h, g * width, -1)
+    raw = (x @ key.transpose(-2, -1)).float().view(batch, h, g, width, length + width)
+    raw.mul_(module.scaling).masked_fill_(~allowed[:, :, None], -torch.inf)
+    p = raw.softmax(-1)[..., :length]
+    return (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
+
+
+def question_scores(decoder, cache, mask, qm, eligible, **inputs):
+    """给每层、每个 KV 头、每个前缀 token 打分。逐层计算 Q × (N + Q)，不保留稠密注意力矩阵。"""
+    allowed = question_mask(mask, qm)
     scores = []
     backend = "flash_attention_2"
     original = ALL_ATTENTION_FUNCTIONS[backend]
 
     def observe(module, query, key, value, attention_mask, **settings):
         # 此处截取实际使用的 post-RoPE Q、K；模型前向仍调用原始 FlashAttention 2。
-        h = key.size(1)
-        g = query.size(1) // h
-        x = query.reshape(batch, h, g * width, -1)
-        raw = (x @ key.transpose(-2, -1)).float().view(batch, h, g, width, length + width)
-        raw.mul_(module.scaling).masked_fill_(~allowed[:, :, None], -torch.inf)
-        p = raw.softmax(-1)[..., :length]
-        weight = (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
+        weight = prefix_attention(module, query, key, allowed, qm)
         weight.masked_fill_(~eligible[:, None], 0.0)
         scores.append(weight)
         return original(module, query, key, value, attention_mask, **settings)

@@ -151,6 +151,25 @@ def likelihood_effects(path):
         out[key]["p"] = sign_test(x - y, groups)
         for field in ("first_logp", "first_correct", "prefix", "contains"):
             out[key][field] = compare(values(rows, left, field), values(rows, right, field), groups)
+    for kind, measure in (("raw", "attention"), ("pooled", "score_mass")):
+        for role in ("control", "sensitive"):
+            observed = values(rows, "full", role + "_" + kind)
+            expected = values(original, "head", measure) - values(
+                original, "head_swap_" + role, measure
+            )
+            if not np.allclose(observed, expected, atol=1e-6, rtol=0):
+                raise ValueError(f"完整查询轨迹没有复现选位损失 {kind} {role}")
+        for name, c, s in [
+            ("full", "full", "full"),
+            ("native", "head", "head"),
+            ("intervened", "head_swap_control", "head_swap_sensitive"),
+        ]:
+            out[name + "_" + kind] = compare(
+                values(rows, c, "control_" + kind), values(rows, s, "sensitive_" + kind), groups
+            )
+    out["native_removed"] = compare(
+        values(rows, "head", "control_removed"), values(rows, "head", "sensitive_removed"), groups
+    )
     return out
 
 

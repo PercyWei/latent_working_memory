@@ -1,34 +1,101 @@
 """冻结选位后，按正确前文测量主参考答案的条件对数概率，不计停止符。"""
 
+from contextlib import contextmanager
 from functools import partial
 import json
 from pathlib import Path
 
 import torch
+from torch.nn.functional import avg_pool1d
 from transformers import DynamicCache
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from .alignment import policies
 from .decoding import padded, position_ids
-from .demand import gather_heads, prepare
+from .demand import gather_heads, prepare, prefix_attention, question_mask
 from .localize import index_sets
 from .musique import qa_parser, run_qa
 
 
-def log_prob(model, past, mask, q, qm, lengths, answers, valid):
+@contextmanager
+def observe_read(name, profile):
+    selected = set(profile["control"] + profile["sensitive"])
+    observations = {}
+    backend = "flash_attention_2"
+    original = ALL_ATTENTION_FUNCTIONS[backend]
+
+    def observe(module, query, key, value, attention_mask, **settings):
+        i = module.layer_idx
+        if name == "head" or i in selected:
+            observations[i] = (module, query, key)
+        return original(module, query, key, value, attention_mask, **settings)
+
+    if name in ("head", "full", "head_swap_sensitive", "head_swap_control"):
+        ALL_ATTENTION_FUNCTIONS[backend] = observe
+    try:
+        yield observations
+    finally:
+        ALL_ATTENTION_FUNCTIONS[backend] = original
+
+
+def trace_cost(name, records, cache, masks, qm, eligible, native, rotated, raw, score, profile):
+    if not records:
+        return {}
+    dense, compact = masks
+    losses = {}
+    visible = {}
+    if name == "head":
+        for i, (module, q, k) in records.items():
+            weight = prefix_attention(module, q, k, compact, qm)
+            visible[i] = weight[:, :, -native.size(-1) :]
+        normal = torch.stack(list(visible.values())).sum((0, 2, 3))
+    for role in ("control", "sensitive"):
+        levels = profile[role]
+        deltas = []
+        removed = []
+        for i in levels:
+            module, q, k = records[i]
+            full = torch.cat((cache[i][0], k[:, :, -qm.size(1) :]), 2)
+            weight = prefix_attention(module, q, full, dense, qm).masked_fill_(
+                ~eligible[:, None], 0.0
+            )
+            pooled = avg_pool1d(weight, 5, stride=1, padding=2).masked_fill_(
+                ~eligible[:, None], 0.0
+            )
+            delta = [
+                (w.gather(-1, native[i]) - w.gather(-1, rotated[i])).sum((1, 2))
+                for w in (weight, pooled)
+            ]
+            deltas.append(torch.stack(delta))
+            if name == "head":
+                remaining = torch.zeros_like(weight, dtype=torch.bool).scatter_(
+                    -1, rotated[i], True
+                )
+                removed.append((visible[i] * ~remaining.gather(-1, native[i])).sum((1, 2)))
+        a, b = torch.stack(deltas).sum(0)
+        losses[role + "_raw"] = a / raw.sum((0, 2, 3))
+        losses[role + "_pooled"] = b / score.sum((0, 2, 3))
+        if name == "head":
+            losses[role + "_removed"] = torch.stack(removed).sum(0) / normal
+    return losses
+
+
+def log_prob(model, past, mask, q, qm, lengths, answers, valid, name, profile):
     cache = DynamicCache(past)
     seen = torch.cat((mask, qm), 1)
-    first = (
-        model(
-            input_ids=q,
-            attention_mask=seen,
-            position_ids=lengths[:, None] + position_ids(qm),
-            past_key_values=cache,
-            use_cache=True,
-            logits_to_keep=1,
+    with observe_read(name, profile) as records:
+        first = (
+            model(
+                input_ids=q,
+                attention_mask=seen,
+                position_ids=lengths[:, None] + position_ids(qm),
+                past_key_values=cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            .logits[:, -1]
+            .float()
         )
-        .logits[:, -1]
-        .float()
-    )
     # 先按贪心生成的同一前向取得首词分布。首词以后的每个答案词只依赖真实前缀。
     sizes = valid.sum(1)
     targets = answers.gather(1, (answers.size(1) - sizes)[:, None])
@@ -52,11 +119,11 @@ def log_prob(model, past, mask, q, qm, lengths, answers, valid):
         total += terms.sum(1)
     if not torch.isfinite(total).all():
         raise ValueError("参考答案概率非有限")
-    return total / sizes, initial, first.argmax(-1) == targets.flatten()
+    return (total / sizes, initial, first.argmax(-1) == targets.flatten()), records
 
 
 def evaluate(tokenizer, model, batch, limit, seed, profile, budget):
-    rows, cache, mask, q, qm, lengths, start, eligible, _, score = prepare(model, batch)
+    rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
     head, shift, shared = index_sets(score, eligible, budget)
     assignments = {
         k: v
@@ -70,17 +137,36 @@ def evaluate(tokenizer, model, batch, limit, seed, profile, budget):
     for row, s in zip(rows, ids, strict=True):
         row["answer_tokens"] = len(s)
     visible = mask.new_ones((len(rows), start.size(-1) + budget))
+    masks = (question_mask(mask, qm), question_mask(visible, qm))
     for key in ["full", *assignments]:
         past = (
             cache
             if key == "full"
             else gather_heads(cache, torch.cat((start, assignments[key]), -1))
         )
-        metrics = log_prob(
-            model, past, mask if key == "full" else visible, q, qm, lengths, answers, valid
+        metrics, observed = log_prob(
+            model,
+            past,
+            mask if key == "full" else visible,
+            q,
+            qm,
+            lengths,
+            answers,
+            valid,
+            key,
+            profile,
         )
         for r, x, y, z in zip(rows, *(x.tolist() for x in metrics), strict=True):
             r["results"][key] = {"mean_logp": x, "first_logp": y, "first_correct": z}
+        costs = trace_cost(
+            key, observed, cache, masks, qm, eligible, head, shift, raw, score, profile
+        )
+        for field, data in costs.items():
+            if not torch.isfinite(data).all():
+                raise ValueError("反事实评分非有限")
+            for r, value in zip(rows, data.tolist(), strict=True):
+                r["results"][key][field] = value
+        del observed, past
     return rows
 
 
