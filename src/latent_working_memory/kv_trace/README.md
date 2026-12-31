@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:46:28 Asia/Shanghai
+最后修订时间：20270101 04:51:55 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -397,9 +397,12 @@ done
 .venv/bin/python -m "$module.paragraph" --model "$model" --source "$dev" \
   --split dev --batch 14 --prompt short --limit 32 --budget 64 --pair-seed 154003 \
   --output "$out/eval/paragraph-dev/$model"
+mkdir -p "$out/bin"
+g++ -std=c++17 -O3 -fopenmp -shared -fPIC src/latent_working_memory/kv_trace/transport.cpp \
+  -o "$out/bin/transport.so"
 .venv/bin/python -m "$module.budgets" --model "$model" --source "$dev" \
   --split dev --batch 14 --prompt short --limit 32 --seed 127613 --probe-batch 4 \
-  --profile "$profile" --output "$out/eval/budgets-dev/$model"
+  --solver "$out/bin/transport.so" --profile "$profile" --output "$out/eval/budgets-dev/$model"
 .venv/bin/python -m "$module.phases" --model "$model" --source "$dev" \
   --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/phases-dev/$model"
 for study in paragraph budgets phases; do
@@ -412,7 +415,13 @@ done
 - `budgets` 对 K 为 64、256 和 512 的逐头选择比较问题与复述评分，复述分块时单独使用 `--probe-batch`。每题每层对照保持位置副本数。随机无固定点置换在不同预算和评分间共用。
 - `phases` 将后缀拆成问题、固定指令与模板、最后一个词元及生成。三字母分别表示各段读取的文档，N 表示逐头选位，R 表示同层轮换，F 表示全部正文，Z 表示没有正文。每段继续读取较早的后缀状态。首次预测只在最后一段发生。三阶段的边际贡献取全部六种加入顺序的平均。
 
-`paragraph` 和 `phases` 的探索运行改用 `--source "$train" --split train --seed 100315 --count 256`，输出目录后缀为 `-train`。统计命令在所有相应模型完成后执行。
+`paragraph` 和 `phases` 的探索运行改用 `--source "$train" --split train --seed 100315 --count 256`，输出目录后缀为 `-train`。`budgets` 的训练题使用 `--source "$train" --split train --seed 82201 --count 192`，预算 64、256。统计命令在所有相应模型完成后执行。
+
+### 交叉选择器
+
+预算为 64 和 256 时，`budgets` 还测量两个实际选择器在相同副本数下对头分配的偏好。用 Q 表示问题评分、R 表示分段复述评分。第一位决定每个位置的副本数，第二位决定要最大化的保留分数。原来的 `question_K_head` 和 `replay_K_head` 分别对应 QQ、RR。`question_K_cross` 是 QR，`replay_K_cross` 是 RQ。两种交叉读出都使用完整预填和问题，不能从复述压缩后的 KV 单独重建。
+
+用 C++17 和 OpenMP 在 CPU 上精确求解整数费用下的容量分配。权重按 2⁻⁴⁰ 四舍五入。每个实际解均检查每个头配额、每个位置的副本数和对偶可行性。统计中的头分配贡献为 [(RQ−RR)+(QQ−QR)]/2，副本贡献为 [(QR−RR)+(QQ−RQ)]/2，交互项为 (QQ−QR)−(RQ−RR)。每题各头保留层内原始的词元坐标。
 
 ### 主答案概率与实际查询
 

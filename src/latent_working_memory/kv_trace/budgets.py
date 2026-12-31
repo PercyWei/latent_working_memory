@@ -1,5 +1,6 @@
 """在同一份预填上交叉问题可见性、预算和层内置换。"""
 
+import ctypes
 from functools import partial
 import json
 from pathlib import Path
@@ -43,7 +44,24 @@ def variants(head, shift, order, profile):
             yield name, idx
 
 
-def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch):
+def crossed(native, scores, solve):
+    # 每个位置最多可分给一个头一次。C++ 求解器按列数、行数和对偶势核对最优性。
+    layers, batch, h, n = scores.shape
+    k = native.size(-1)
+    copies = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, native, True)
+    counts = copies.sum(2, dtype=torch.int32).cpu().contiguous()
+    weight = scores.float().cpu().contiguous()
+    result = torch.empty(native.shape, dtype=torch.long, device="cpu")
+    failed = solve(weight.data_ptr(), counts.data_ptr(), layers * batch, h, n, k, result.data_ptr())
+    if failed:
+        raise ValueError(f"分配的可行性或最优性核对失败 {failed}")
+    idx = result.to(native.device)
+    if (idx[..., 1:] <= idx[..., :-1]).any():
+        raise ValueError("同一头内发生重复或乱序")
+    return idx, (~copies.gather(-1, idx)).float().mean((0, 2, 3))
+
+
+def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch, solve):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     if (eligible.sum(-1) < max(budgets)).any():
         raise ValueError("正文短于最大预算")
@@ -73,7 +91,11 @@ def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch
             expected = head.flatten(2).sort(-1).values
             width = start.size(-1) + budget
             visible = mask.new_ones((len(rows), width))
-            for kind, idx in variants(head, shift, order, profile):
+            views = dict(variants(head, shift, order, profile))
+            if budget <= 256:
+                alternate = replay if mode == "question" else question
+                views["cross"], changed = crossed(head, alternate, solve)
+            for kind, idx in views.items():
                 if not torch.equal(expected, idx.flatten(2).sort(-1).values):
                     raise ValueError("变更了逐层位置副本数")
                 name = f"{mode}_{budget}_{kind}"
@@ -81,6 +103,14 @@ def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch
                 pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)
                 record(rows, name, pred, done, [width] * len(rows))
                 del past
+                if kind == "cross":
+                    for row, value in zip(rows, changed.tolist(), strict=True):
+                        row["results"][name]["changed"] = value
+                if kind in ("head", "cross") and budget <= 256:
+                    for source, w in (("question", question), ("replay", replay)):
+                        fraction = retained(w, idx).sum(0)
+                        for row, x in zip(rows, fraction.tolist(), strict=True):
+                            row["results"][name][source + "_fraction"] = x
                 if kind == "head":
                     measure_coverage(rows, name, weights, idx, offsets, {})
                     flat = idx.transpose(0, 1).reshape(len(rows), -1)
@@ -102,20 +132,31 @@ def main():
     parser = qa_parser()
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--probe-batch", type=int, required=True)
+    parser.add_argument("--solver", required=True)
     args = parser.parse_args()
     args.profile = json.loads(args.profile.read_text())
-    if (args.split, args.prompt, args.limit, args.model) != (
-        "dev",
+    if (args.prompt, args.limit, args.model) != (
         "short",
         32,
         args.profile["model"],
     ):
-        raise ValueError("需要固定的完整评估集设置")
-    args.budgets = [64, 256, 512]
+        raise ValueError("需要固定的短回答设置")
+    if args.split == "train" and (args.seed, args.count) != (82201, 192):
+        raise ValueError("探索须沿用问题可见性的 192 道训练题")
+    args.budgets = [64, 256] if args.split == "train" else [64, 256, 512]
+    solve = ctypes.CDLL(args.solver).transport
+    solve.argtypes = [ctypes.c_void_p, ctypes.c_void_p, *([ctypes.c_int] * 4), ctypes.c_void_p]
+    solve.restype = ctypes.c_int
     run_qa(
         args,
         "budget-visibility",
-        partial(evaluate, budgets=args.budgets, profile=args.profile, probe_batch=args.probe_batch),
+        partial(
+            evaluate,
+            budgets=args.budgets,
+            profile=args.profile,
+            probe_batch=args.probe_batch,
+            solve=solve,
+        ),
     )
 
 

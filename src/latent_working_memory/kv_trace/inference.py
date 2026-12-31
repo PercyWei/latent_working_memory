@@ -364,20 +364,73 @@ def phase_effects(path):
     return out
 
 
+def crossed_effects(rows, groups, k):
+    # 第一位决定每个位置分给几个头，第二位决定目标分数。Q 为实际问题，R 为复述。
+    keys = {
+        "RR": f"replay_{k}_head",
+        "RQ": f"replay_{k}_cross",
+        "QR": f"question_{k}_cross",
+        "QQ": f"question_{k}_head",
+    }
+    scores = np.stack([values(rows, name, "f1") for name in keys.values()], 1)
+    em = np.stack([values(rows, name, "em") for name in keys.values()], 1)
+    done = np.stack([values(rows, name, "done") for name in keys.values()], 1)
+    coefficients = {
+        "on_replay": [-1, 1, 0, 0],
+        "on_question": [0, 0, -1, 1],
+        "allocation": [-0.5, 0.5, -0.5, 0.5],
+        "multiplicity": [-0.5, -0.5, 0.5, 0.5],
+        "interaction": [1, -1, -1, 1],
+        "total": [-1, 0, 0, 1],
+    }
+    weight = np.asarray(list(coefficients.values())).T
+    delta = scores @ weight
+    low = (done * scores) @ weight + (1 - done) @ np.minimum(weight, 0)
+    high = (done * scores) @ weight + (1 - done) @ np.maximum(weight, 0)
+    if not np.allclose(delta[:, 2] + delta[:, 3], delta[:, 5], atol=1e-12, rtol=0):
+        raise ValueError("副本和分配的贡献无法还原原生差")
+    measures = np.column_stack((delta, em @ weight, low, high))
+    stats = bootstrap(measures, groups)
+    n = len(coefficients)
+    out = {}
+    for i, name in enumerate(coefficients):
+        out[name] = stats[i] | {
+            "em": stats[n + i],
+            "worst": stats[2 * n + i],
+            "best": stats[3 * n + i],
+        }
+        if k == 64 and name in ("on_replay", "allocation"):
+            out[name]["p"] = sign_test(delta[:, i], groups)
+    for name, key in keys.items():
+        out[name] = {
+            field: float(values(rows, key, field).mean())
+            for field in ("f1", "em", "done", "question_fraction", "replay_fraction", "attention")
+        }
+        if name[0] != name[1]:
+            out[name]["changed"] = float(values(rows, key, "changed").mean())
+    for a, b in (("RQ", "RR"), ("QQ", "QR")):
+        for field, left, right in (("question_fraction", a, b), ("replay_fraction", b, a)):
+            if (values(rows, keys[left], field) + 1e-5 < values(rows, keys[right], field)).any():
+                raise ValueError(f"交叉分配分数方向不一致 {field}, {a}, {b}")
+    return out
+
+
 def budget_effects(path):
     rows = completed(path)
-    original = completed(path.parents[1] / "alignment-dev64" / path.name)
-    pair(rows, original)
-    for left, right in [
-        ("full", "full"),
-        ("question_64_head", "head"),
-        ("question_64_swap", "head_swap"),
-    ]:
-        if any(
-            a["results"][left]["prediction"] != b["results"][right]["prediction"]
-            for a, b in zip(rows, original, strict=True)
-        ):
-            raise ValueError(f"预算实验未复现主实验 {left}")
+    plan = json.loads((path / "plan.json").read_text())
+    if plan["split"] == "dev":
+        original = completed(path.parents[1] / "alignment-dev64" / path.name)
+        pair(rows, original)
+        for left, right in [
+            ("full", "full"),
+            ("question_64_head", "head"),
+            ("question_64_swap", "head_swap"),
+        ]:
+            if any(
+                a["results"][left]["prediction"] != b["results"][right]["prediction"]
+                for a, b in zip(rows, original, strict=True)
+            ):
+                raise ValueError(f"预算实验未复现主实验 {left}")
     groups = clusters(rows)
     out = {
         "questions": len(rows),
@@ -386,7 +439,7 @@ def budget_effects(path):
     }
     body = np.asarray([r["length"] - r["starts"][0] for r in rows])
     for mode in ("question", "replay"):
-        for k in (64, 256, 512):
+        for k in plan["budgets"]:
             label = f"{mode}_{k}"
             head = label + "_head"
             swap = label + "_swap"
@@ -411,6 +464,8 @@ def budget_effects(path):
                     groups,
                 )
             out[label] = effect
+    for k in (64, 256):
+        out[f"cross_{k}"] = crossed_effects(rows, groups, k)
     return out
 
 
@@ -886,6 +941,9 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
+        if args.study == "budgets":
+            for key in ("on_replay", "allocation"):
+                holm(s["cross_64"][key] for s in stats.values())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n")
     print(args.benchmark, len(stats), "models", args.output)

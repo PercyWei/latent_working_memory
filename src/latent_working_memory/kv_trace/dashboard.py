@@ -1010,6 +1010,48 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("budgets-"):
+        with dashboard_section(
+            "问题选位相对复述选位的收益",
+            caption="Q 为题目评分，R 为文档复述评分。第一位决定每个位置保留几份，第二位决定分给哪些头。交叉策略按第二项的总分优化。两个贡献对切换顺序取平均，合计为 QQ 减 RR。",
+        ):
+            effects = []
+            cells = []
+            for m, r in results.items():
+                for k in (64, 256):
+                    d = r[f"cross_{k}"]
+                    cells.append(
+                        {
+                            "模型": NAMES[m],
+                            "K": k,
+                            **{key + " F1": 100 * d[key]["f1"] for key in ("RR", "RQ", "QR", "QQ")},
+                            "RQ 换位 %": 100 * d["RQ"]["changed"],
+                            "QR 换位 %": 100 * d["QR"]["changed"],
+                        }
+                    )
+                    for name, label in (
+                        ("on_replay", "固定复述副本"),
+                        ("on_question", "固定问题副本"),
+                        ("allocation", "头分配贡献"),
+                        ("multiplicity", "副本贡献"),
+                        ("interaction", "交互项"),
+                        ("total", "总差"),
+                    ):
+                        v = d[name]
+                        effects.append(
+                            {
+                                "模型": NAMES[m],
+                                "K": k,
+                                "比较": label,
+                                "ΔF1": 100 * v["mean"],
+                                "95% 区间": f"[{100 * v['lo']:.2f}, {100 * v['hi']:.2f}]",
+                                "ΔEM": 100 * v["em"]["mean"],
+                                "截断最不利": 100 * v["worst"]["mean"],
+                                "校正 p": f"{v['holm']:.4g}" if "holm" in v else "—",
+                            }
+                        )
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame(effects).round(2), hide_index=True, width="stretch")
     with dashboard_section("逐题查看"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
         samples = qa_rows(ROOT / "eval" / stage / m)
