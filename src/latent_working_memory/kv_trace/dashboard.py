@@ -657,6 +657,36 @@ def soft_memory():
                 f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
             )
         names.update({"heads_" + k: v for k, v in HEADS.items()})
+    gates = ROOT / "compare" / (stage.replace("soft-", "gates-") + "-inference.json")
+    if gates.is_file():
+        r = read(gates)[plan["model"]]
+        with dashboard_section(
+            "用门梯度选择原文头",
+            caption="均为 144 头展开。ΔF1 为对应方法减去单头替换 JS，最后一行比较四投影和监督。固定配额时沿用 JS 选择的各层头数。",
+        ):
+            table = []
+            for key, label in {
+                "one": "一个投影平方",
+                "four": "四个投影平方平均",
+                "absolute": "一个投影绝对值",
+                "greedy": "贪心首词",
+                "gold": "答案监督",
+                "fixed_four": "四投影 · 固定配额",
+                "fixed_gold": "答案监督 · 固定配额",
+                "four_gold": "四投影 − 监督",
+            }.items():
+                d = r[key]
+                table.append(
+                    {
+                        "方法": label,
+                        "F1": 100 * d["a"],
+                        "对照 F1": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     matched = ROOT / "compare" / (stage.replace("soft-", "matched-") + "-inference.json")
     if matched.is_file():
         r = read(matched)[plan["model"]]
@@ -798,19 +828,19 @@ def soft_memory():
                     }
                 )
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
-    capacity = ROOT / "eval" / stage.replace("soft-", "capacity-")
-    if (capacity / "summary.json").is_file():
+    capacity = ROOT / "compare" / (stage.replace("soft-", "capacity-") + "-inference.json")
+    if capacity.is_file():
         with dashboard_section(
             "固定 KV 页预算的解码吞吐",
             caption="按原题序逐题装入，每题从已得到的首词开始固定解码 15 步。吞吐不计预填和主机搬运。单次吞吐另计每批的录图和首次调用。",
         ):
             table = []
-            for row in completed(capacity):
+            for scenario, row in read(capacity)[plan["model"]].items():
                 for key, label in (("routed", "288 头"), ("global", "144 头")):
-                    d = row["results"][key]
+                    d = row[key]
                     table.append(
                         {
-                            "上限": "固定批量" if row["id"] == "fixed" else row["id"],
+                            "上限": "固定批量" if scenario == "fixed" else scenario,
                             "配置": label,
                             "批数": d["count"],
                             "题/批": d["requests"],
@@ -818,7 +848,8 @@ def soft_memory():
                             "峰值增量 MiB": d["peak_mib"],
                             "重放词元/秒": d["throughput"],
                             "单次词元/秒": d["one_use_throughput"],
-                            "与原批次逐词一致": f"{d['matched']} / {len(row['questions'])}",
+                            "至停止符相同": f"{d['through_eos']} / {row['questions']}",
+                            "固定 16 步相同": f"{d['matched']} / {row['questions']}",
                         }
                     )
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
@@ -1029,6 +1060,8 @@ EXTRA = {
     "bridge-train": "层排序迁移到 LatentPress 和 ICAE · 训练题探索",
     "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
+    "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
+    "factors-train": "位置集合、副本数与头分配 · 训练题探索",
     "phases-dev": "阅读阶段 · MuSiQue dev",
     "recipient-dev": "固定换入和换出位置 · MuSiQue dev",
     "recipient-hotpotqa": "固定换入和换出位置 · HotpotQA test",
@@ -1213,6 +1246,30 @@ def mechanisms():
                         "ΔEM": r["em"][key]["mean"] * 100,
                     }
                 )
+    elif stage.startswith("factors-"):
+        caption = "同一份预填，K=64。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
+        labels = {"support": "位置集合", "copies": "副本数", "assignment": "头分配"}
+        colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
+        for m, r in results.items():
+            for key, name in (
+                labels | {"on_DD": "DDQ − DDD", "on_QQ": "QQQ − QQD", "total": "QQQ − DDD"}
+            ).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "贡献或差值": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "同长题数": r["equal_length"],
+                        "同长 ΔF1": 100 * d["same"]["mean"],
+                        "ΔEM": 100 * d["em"]["mean"],
+                        "截断最不利": 100 * d["worst"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
     elif stage.startswith("budgets-"):
         caption = "每层每头从正文选取 K 个位置。差值是逐头减去同层轮换。随机对照逐题逐层抽取无固定点的置换。"
         colors = {
@@ -1360,6 +1417,27 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("factors-"):
+        with dashboard_section(
+            "八种受控选择的生成效果",
+            caption="三个字母依次决定当前层保留哪些位置、每个位置有几份、哪些头读取这些副本。D 只用于评分，最终始终回答真实问题。",
+        ):
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "选择器": name,
+                    "F1": 100 * d["f1"],
+                    "EM": 100 * d["em"],
+                    "正常结束 %": 100 * d["done"],
+                    "每层非零位置": d["support"],
+                    "重新分配副本 %": 100 * d["copies_changed"],
+                    "改变槽 %": 100 * d["changed"],
+                    "保留注意力 %": 100 * d["attention"],
+                }
+                for m, r in results.items()
+                for name, d in r["cells"].items()
+            ]
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
     if stage.startswith("budgets-"):
         with dashboard_section(
             "问题选位相对复述选位的收益",
@@ -1430,6 +1508,10 @@ def mechanisms():
                 width="stretch",
             )
             return
+        if stage.startswith("factors-"):
+            st.caption(
+                f"真实问题后缀 {row['query_tokens']} 个词元，替代问题后缀 {row['donor_length']} 个词元。替代题 {row['donor_id']}"
+            )
         if stage.startswith("phases-"):
             st.caption(
                 "依次为问题、固定指令、预测答案。N 为逐头，R 为轮换，F 为完整正文，Z 为只保留开头模板。"

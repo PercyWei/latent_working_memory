@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 06:25:35 Asia/Shanghai
+最后修订时间：20270101 06:28:46 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -404,6 +404,8 @@ for subset in musique_dev hotpotqa; do
     --input "$out/eval/graph-$subset" --output "$out/compare/graph-$subset-inference.json"
   .venv/bin/python -m "$module.capacity" --graph "$out/eval/graph-$subset" \
     --output "$out/eval/capacity-$subset"
+  .venv/bin/python -m "$module.inference" --study capacity --benchmark "$bench" \
+    --input "$out/eval/capacity-$subset" --output "$out/compare/capacity-$subset-inference.json"
 done
 ```
 

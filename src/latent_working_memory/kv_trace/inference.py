@@ -714,6 +714,68 @@ def paper_effects(path):
     return out
 
 
+def capacity_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    records = completed(path)
+    small = completed(path.parent / ("graph-" + plan["subset"]))
+
+    def through_stop(tokens):
+        # 固定读者 Qwen3-4B-Instruct-2507 的 generation_config。
+        for i, t in enumerate(tokens):
+            if t in (151645, 151643):
+                return tokens[: i + 1]
+        return tokens
+
+    out = {}
+    for row in records:
+        name = row["id"]
+        entry = out[name] = {}
+        for policy, d in row["results"].items():
+            control = {
+                q: t
+                for r in small
+                for q, t in zip(r["questions"], r["results"][policy]["tokens"], strict=True)
+            }
+            seen = {}
+            for wave in d["waves"]:
+                if (
+                    len(wave["timings_ms"]) != plan["repeats"]
+                    or np.median(wave["timings_ms"]) != wave["replay_ms"]
+                ):
+                    raise ValueError("固定步数重复计时与原始记录不符")
+                if name == "fixed":
+                    if len(wave["questions"]) != plan["fixed_batch"]:
+                        raise ValueError("固定并发量改变")
+                elif wave["stored_mib"] > int(name.removesuffix("GiB")) * 1024:
+                    raise ValueError("页上限超额")
+                for q, t in zip(wave["questions"], wave["tokens"], strict=True):
+                    if q in seen or t[0] != control[q][0] or len(t) != 1 + plan["steps"]:
+                        raise ValueError("重分批后首词或解码长度变化")
+                    seen[q] = t
+            if (
+                list(seen) != list(control)
+                or sum(seen[q] == control[q] for q in seen) != d["matched"]
+            ):
+                raise ValueError("重分批丢失请求或匹配计数有误")
+            if sum(w["stored_mib"] for w in d["waves"]) != sum(
+                r["results"][policy]["stored_mib"] for r in small
+            ):
+                raise ValueError("重排时改变实存 KV 数量")
+            num = 1000 * len(seen) * plan["steps"]
+            for tag, time in (("throughput", "total_ms"), ("one_use_throughput", "one_use_ms")):
+                if abs(num / d[time] - d[tag]) > 1e-6:
+                    raise ValueError("计时分母不符")
+            result = entry[policy] = {k: v for k, v in d.items() if k != "waves"}
+            result["through_eos"] = sum(
+                through_stop(t) == through_stop(control[q]) for q, t in seen.items()
+            )
+        entry["ratios"] = {
+            k: entry["global"][k] / entry["routed"][k] for k in ("throughput", "one_use_throughput")
+        }
+        entry["questions"] = len(row["questions"])
+    return out
+
+
 def packed_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -1297,6 +1359,7 @@ def main():
             "packed",
             "paged",
             "graph",
+            "capacity",
             "papers",
             "cascade",
         ),
@@ -1320,6 +1383,7 @@ def main():
         "packed",
         "paged",
         "graph",
+        "capacity",
         "papers",
         "cascade",
         "alternatives",
@@ -1347,12 +1411,14 @@ def main():
             if plan["study"] != args.study or args.benchmark != "qasper":
                 raise ValueError("需要 QASPER test 的论文级前缀结果")
             stats[model] = paper_effects(path)
-        elif args.study in ("packed", "paged", "graph"):
+        elif args.study in ("packed", "paged", "graph", "capacity"):
             if plan["study"] != args.study or (plan["subset"] == "hotpotqa") != (
                 args.benchmark == "longbench"
             ):
                 raise ValueError("需要单份缓存的实测批次")
-            stats[model] = packed_effects(path)
+            stats[model] = (
+                capacity_effects(path) if args.study == "capacity" else packed_effects(path)
+            )
         elif args.study == "alternatives":
             if plan["study"] != "soft-alternatives" or (
                 plan["subset"] in ("hotpotqa", "2wikimqa")
