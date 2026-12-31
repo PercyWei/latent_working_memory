@@ -61,6 +61,17 @@ TOKEN = {
     "depth_stride": "敏感层展开，其余层等间距",
     "depth_pool": "敏感层展开，其余层逐头平滑",
 }
+HEADS = {
+    "global": "全局前 144 头",
+    "mirror": "相同层配额的低分头",
+    "random": "相同层配额的随机头",
+    "local": "按局部输出 RMS 选 144 头",
+    "within": "每层前 4 头",
+    "opposite": "每层后 4 头",
+    "eighth": "全局前 36 头",
+    "quarter": "全局前 72 头",
+    "three_quarters": "全局前 216 头",
+}
 SOFT = {
     "soft": "全软记忆",
     "routed": "全部层展开",
@@ -465,6 +476,39 @@ def soft_memory():
             st.caption(
                 "原文对照沿用相同路由和批次。每题的 KV 槽数与敏感层展开相同，末尾两项只在其余层用原文子集替代软槽。"
             )
+    heads_stage = stage.replace("soft-", "heads-")
+    head_report = ROOT / "compare" / f"{heads_stage}-inference.json"
+    if head_report.is_file():
+        peer = read(head_report)[plan["model"]]
+        heads = read(ROOT / "eval" / heads_stage / "summary.json")["means"]
+        with dashboard_section(
+            "同层混合软槽与原文",
+            caption="36 层共 288 个 KV 头。全局前 144 头与展开 18 层的逻辑总预算相同。差值均为全局前 144 头减所在行的策略。",
+        ):
+            table = []
+            for key, label in (
+                HEADS | {k: SOFT[k] for k in ("routed", "sensitive", "block_matched")} | TOKEN
+            ).items():
+                value = heads[key] if key in HEADS else controls[key] if key in TOKEN else data[key]
+                d = peer.get(key)
+                table.append(
+                    {
+                        "策略": label,
+                        "F1": value["f1"] * 100,
+                        "KV 槽数/层/头": value["slots"],
+                        "KV 平均 MiB": value["prefix_mib"]
+                        if key not in TOKEN
+                        else data["sensitive"]["prefix_mib"],
+                        "ΔF1": d["mean"] * 100 if d else None,
+                        "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]" if d else "—",
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+            d = peer["within_opposite"]
+            st.caption(
+                f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
+            )
+        names.update({"heads_" + k: v for k, v in HEADS.items()})
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])
@@ -485,12 +529,14 @@ def soft_memory():
         st.caption(
             f"共 {item['chunks']} 块，原路由选中的块按激活顺序为 {item['activation_order']}。"
         )
-        for col, key in zip(st.columns(2), ("sensitive", other), strict=True):
-            r = (
-                qa_rows(ROOT / "eval" / token_stage)[i]["results"][key]
-                if key in TOKEN
-                else item["results"][key]
-            )
+        left = "heads_global" if head_report.is_file() and other != "heads_global" else "sensitive"
+        for col, key in zip(st.columns(2), (left, other), strict=True):
+            if key.startswith("heads_"):
+                r = qa_rows(ROOT / "eval" / heads_stage)[i]["results"][key.removeprefix("heads_")]
+            elif key in TOKEN:
+                r = qa_rows(ROOT / "eval" / token_stage)[i]["results"][key]
+            else:
+                r = item["results"][key]
             size = item["results"]["sensitive"]["prefix_mib"] if key in TOKEN else r["prefix_mib"]
             with col.container(border=True):
                 st.markdown(f"**{names[key]}**")
@@ -590,12 +636,141 @@ def layers():
         st.dataframe(pd.DataFrame(rows).round(3), hide_index=True, width="stretch")
 
 
+EXTRA = {
+    "budgets-dev": "问题可见性与预算 · MuSiQue dev",
+    "phases-dev": "阅读阶段 · MuSiQue dev",
+    "recipient-dev": "固定换入和换出位置 · MuSiQue dev",
+    "recipient-hotpotqa": "固定换入和换出位置 · HotpotQA test",
+    "recipient-2wikimqa": "固定换入和换出位置 · 2WikiMQA test",
+    "phases-train": "阅读阶段 · 训练题探索",
+    "recipient-train": "固定换入和换出位置 · 训练题探索",
+}
+
+
+def mechanisms():
+    reports = {stage: ROOT / "compare" / f"{stage}-inference.json" for stage in EXTRA}
+    active = [s for s, p in reports.items() if p.is_file()]
+    if not active:
+        st.info("尚无完整的机制对照。")
+        return
+    stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
+    results = read(reports[stage])
+    data = []
+    rows = []
+    if stage.startswith("phases-"):
+        caption = "轮换改成逐头选位时，各阶段的边际增益按六种顺序平均。预测答案阶段从提示末词元开始，前两阶段只提供后缀 KV。三项之和等于所有阶段的总差。"
+        labels = {"question": "问题", "instruction": "固定指令", "answer": "预测答案"}
+        colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
+        for m, r in results.items():
+            for key, name in (
+                labels | {"total": "三阶段总差", "early_minus_answer": "前两阶段 − 预测"}
+            ).items():
+                d = r["f1"][key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "阶段": name,
+                        "ΔF1": d["mean"] * 100,
+                        "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
+                        "ΔEM": r["em"][key]["mean"] * 100,
+                    }
+                )
+    elif stage.startswith("budgets-"):
+        caption = "每层每头从正文选取 K 个位置。差值是逐头减去同层轮换。随机对照逐题逐层抽取无固定点的置换。"
+        colors = {
+            "问题 K64": "#124D43",
+            "问题 K256": "#248576",
+            "问题 K512": "#65AC9C",
+            "复述 K64": "#8B361B",
+            "复述 K256": "#BF592F",
+            "复述 K512": "#D59269",
+        }
+        for m, r in results.items():
+            for key, label in (("question", "问题"), ("replay", "复述")):
+                for k in (64, 256, 512):
+                    d = r[f"{key}_{k}"]
+                    name = f"{label} K{k}"
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                    rows.append(
+                        {
+                            "模型": NAMES[m],
+                            "选位": name,
+                            "逐头 F1": 100 * d["a"],
+                            "轮换 F1": 100 * d["b"],
+                            "ΔF1": 100 * d["mean"],
+                            "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
+                            "随机对照 ΔF1": 100 * d["random"]["mean"] if "random" in d else None,
+                            "正文并集 %": 100 * d["coverage"]["body"],
+                            "完整覆盖支撑段 %": 100 * d["coverage"]["all_support"],
+                        }
+                    )
+    else:
+        caption = "固定供体头、换入和换出的每个位置。差值为低敏感头受影响时的 F1 减去高敏感头受影响时的 F1。严格约束要求低敏感头损失更多注意力与平滑分数。"
+        colors = {"仅匹配进出词": "#207BA1", "加注意力约束": "#146456"}
+        for m, r in results.items():
+            for key, label in zip(("free", "strict"), colors, strict=True):
+                d = r[key]
+                data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "筛选条件": label,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
+                        "实际换位层数": d["active"],
+                        "替换比例 %": 100 * d["moved"],
+                        "对照概率损失 %": 100 * d["attention"]["a"],
+                        "敏感概率损失 %": 100 * d["attention"]["b"],
+                        "校正 p": f"{d['holm']:.4g}",
+                    }
+                )
+    with dashboard_section("配对 F1 差", caption=caption):
+        plot(data, "ΔF1", colors, EXTRA[stage] + " 的配对 F1 差")
+    with dashboard_section(
+        "估计值与 95% 区间",
+        caption="按子问题连通分量或文档整组重抽 10,000 次，层和头仅是干预单位。",
+    ):
+        st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+    with dashboard_section("逐题查看"):
+        m = st.selectbox("模型", list(results), format_func=NAMES.get)
+        samples = qa_rows(ROOT / "eval" / stage / m)
+        idx = st.selectbox(
+            "问题与编号",
+            range(len(samples)),
+            format_func=lambda j: f"{samples[j]['id']} · {samples[j]['question']}",
+        )
+        row = samples[idx]
+        st.write(row["question"])
+        st.caption("参考答案  " + " / ".join(row["references"]))
+        if stage.startswith("phases-"):
+            st.caption(
+                "依次为问题、固定指令、预测答案。N 为逐头，R 为轮换，F 为完整正文，Z 为只保留开头模板。"
+            )
+        st.dataframe(
+            [
+                {
+                    "条件": k,
+                    "答案": v["prediction"],
+                    "F1": round(v["f1"] * 100, 2),
+                    "EM": 100 * v["em"],
+                    "正常结束": v["done"],
+                    "前缀槽数": v["slots"],
+                }
+                for k, v in row["results"].items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+
 def main():
     st.set_page_config(page_title="KV 选择与读出", layout="wide")
     st.title("KV 选择与读出")
     view = st.radio(
         "实验",
-        ["真实问答", "逐层定位", "两表组合", "软记忆展开"],
+        ["真实问答", "逐层定位", "机制对照", "两表组合", "软记忆展开"],
         horizontal=True,
         label_visibility="collapsed",
     )
@@ -603,6 +778,8 @@ def main():
         natural()
     elif view == "逐层定位":
         layers()
+    elif view == "机制对照":
+        mechanisms()
     elif view == "两表组合":
         composition()
     else:
