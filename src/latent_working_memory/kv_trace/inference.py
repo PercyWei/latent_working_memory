@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .statistics import MODELS, bootstrap, compare, completed, values
+from .statistics import MODELS, bootstrap, compare, completed, pair, values
 
 
 def clusters(rows):
@@ -132,6 +132,75 @@ def cycle_effects(path):
     return out
 
 
+def paragraph_effects(path):
+    rows = completed(path)
+    groups = clusters(rows)
+    plan = json.loads((path / "plan.json").read_text())
+    base = values(rows, "head", "f1")
+    if plan["split"] == "dev":
+        original = completed(path.parents[1] / "alignment-dev64" / plan["model"])
+        pair(rows, original)
+        if any(
+            x["results"]["head"]["prediction"] != y["results"]["head"]["prediction"]
+            for x, y in zip(rows, original, strict=True)
+        ):
+            raise ValueError("段内置换基线与主实验读出不同")
+    result = {"questions": len(rows), "clusters": len(set(groups))}
+    for name in ("within", "support", "rest", "protected", "matched_support", "matched_rest"):
+        y = values(rows, name, "f1")
+        stats = compare(base, y, groups)
+        if name in ("within", "protected"):
+            stats["p"] = sign_test(base - y, groups)
+        moved = values(rows, name, "changed")
+        stats.update(
+            changed=float(moved.mean()),
+            unchanged=int((moved == 0).sum()),
+            mass_loss=float(values(rows, name, "loss").mean()),
+            strings_changed=sum(
+                r["results"][name]["prediction"] != r["results"]["head"]["prediction"] for r in rows
+            ),
+        )
+        result[name] = stats
+    if not np.array_equal(
+        values(rows, "matched_support", "changed"), values(rows, "matched_rest", "changed")
+    ):
+        raise ValueError("等量置换不匹配")
+    result["matched_difference"] = compare(
+        values(rows, "matched_rest", "f1"), values(rows, "matched_support", "f1"), groups
+    )
+    interaction = (
+        values(rows, "support", "f1")
+        + values(rows, "rest", "f1")
+        - base
+        - values(rows, "within", "f1")
+    )
+    result["damage_interaction"] = bootstrap(interaction, groups)[0]
+    return result
+
+
+def token_effects(path, subset):
+    token = completed(path)
+    soft = token if subset == "train" else completed(path.parent / ("soft-" + subset))
+    pair(soft, token)
+    groups = clusters(token)
+    target = values(soft, "sensitive", "f1")
+    size = values(soft, "sensitive", "slots")
+    out = {"questions": len(token), "clusters": len(set(groups))}
+    for policy in token[0]["results"]:
+        if policy == "sensitive":
+            continue
+        if policy in ("soft", "routed"):
+            if any(
+                a["results"][policy]["prediction"] != b["results"][policy]["prediction"]
+                for a, b in zip(soft, token, strict=True)
+            ):
+                raise ValueError(f"原生端点不一致 {policy}")
+        elif not np.array_equal(size, values(token, policy, "slots")):
+            raise ValueError(f"按词控制出现预算偏差 {policy}")
+        out[policy] = compare(target, values(token, policy, "f1"), groups)
+    return out
+
+
 def soft_effects(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -176,16 +245,20 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
-    parser.add_argument("--study", choices=("alignment", "cycles", "soft"), default="alignment")
+    parser.add_argument(
+        "--study",
+        choices=("alignment", "cycles", "soft", "paragraph", "tokens"),
+        default="alignment",
+    )
     args = parser.parse_args()
     models = MODELS.copy()
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study == "soft":
+    if args.study in ("soft", "tokens"):
         models = MODELS[:1]
     for model in models:
-        path = args.input if args.study == "soft" else args.input / model
+        path = args.input if args.study in ("soft", "tokens") else args.input / model
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
@@ -197,6 +270,16 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
+        elif args.study == "tokens":
+            if plan["study"] != "soft-tokens" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("按词对照输入有误")
+            stats[model] = token_effects(path, plan["subset"])
+        elif args.study == "paragraph":
+            if plan["study"] != "paragraph" or args.benchmark != "musique":
+                raise ValueError("段内置换需要 MuSiQue")
+            stats[model] = paragraph_effects(path)
         elif args.study == "cycles":
             if plan["study"] != "cycle-evaluation" or args.benchmark != "musique":
                 raise ValueError("需要三循环评估结果")
@@ -212,6 +295,9 @@ def main():
             holm(stats, key)
     elif args.study == "cycles":
         holm(stats, "f1")
+    elif args.study == "paragraph":
+        for key in ("within", "protected"):
+            holm(stats, key)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n")
     print(args.benchmark, len(stats), "models", args.output)
