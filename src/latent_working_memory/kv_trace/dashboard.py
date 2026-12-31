@@ -613,6 +613,45 @@ def soft_memory():
                     }
                 )
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+    content = stage.replace("soft-", "content-")
+    report = ROOT / "compare" / f"{content}-inference.json"
+    if report.is_file():
+        with dashboard_section(
+            "保持软槽数量和位置，替换文档信息",
+            caption="原文层固定。ΔF1 为当前文档的软记忆减去替代条件。末列与上面的样本选择同步。仅换 K 或 V 会打破原来的配对。",
+        ):
+            scores = read(report)[plan["model"]]
+            sample = qa_rows(ROOT / "eval" / content)[i]["results"]
+            table = []
+            for key, label in {
+                "mean": "训练块均值",
+                "donor": "其他文档",
+                "roll": "同文档块循环移位",
+                "mean_key": "只有 K 取均值",
+                "mean_value": "只有 V 取均值",
+                "half_mean": "训练块均值",
+                "half_donor": "其他文档",
+            }.items():
+                d = scores[key]
+                table.append(
+                    {
+                        "原文层数": 18 if key.startswith("half") else 9,
+                        "替代": label,
+                        "本题 F1 均值": 100 * d["a"],
+                        "替代 F1 均值": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "替代 − 仅系统": 100 * d["over_system"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                        "当前问题的答案": sample[key]["prediction"],
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+            st.caption(
+                "相对均值块，按两种加入顺序平均的 F1 贡献为 "
+                f"K {100 * scores['key_share']['mean']:+.2f} 分，"
+                f"V {100 * scores['value_share']['mean']:+.2f} 分。"
+            )
 
 
 SIGNALS = {

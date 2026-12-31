@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:10:53 Asia/Shanghai
+最后修订时间：20270101 04:16:54 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -262,6 +262,23 @@ done
 ```
 
 统计使用同批次的端点检查。训练题复用 `tokens-train`，正式题核对 `soft-<子集>` 的全软端点和原路由展开全部块的样本。
+
+### 保持软记忆长度并替换内容
+
+从独立的 32 个 MuSiQue 训练文档构造固定参照块。按层、头、位置和维度，用 FP32 对未旋转的 K 和 V 分别求块均值。保留原有原文层，软记忆层分别换用训练块均值、随机参照块或原文档内循环移位的块。只替换 K 或 V 的辅助条件用于拆分二者贡献。每题两种原始设置的字符串、停止状态和缓存长度均与 `static` 核对。
+
+```bash
+for subset in train musique_dev hotpotqa 2wikimqa; do
+  case "$subset" in
+    train|musique_dev) bench=musique ;;
+    *) bench=longbench ;;
+  esac
+  .venv/bin/python -m "$module.content" --reference "$out/eval/static-$subset" \
+    --output "$out/eval/content-$subset"
+  .venv/bin/python -m "$module.inference" --study content --benchmark "$bench" \
+    --input "$out/eval/content-$subset" --output "$out/compare/content-$subset-inference.json"
+done
+```
 
 ### 在独立压缩器上使用基座排序
 

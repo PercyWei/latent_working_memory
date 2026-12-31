@@ -524,6 +524,42 @@ def static_effects(path, subset):
     return out
 
 
+def content_effects(path, subset):
+    rows = completed(path)
+    static = completed(path.parent / ("static-" + subset))
+    pair(rows, static)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    for key in rows[0]["results"]:
+        prefix = "half" if key.startswith("half") else "quarter"
+        if not np.array_equal(values(rows, key, "slots"), values(static, prefix, "slots")):
+            raise ValueError(f"软块替代改变了容量 {key}")
+        if key == prefix:
+            if any(
+                r["results"][key]["prediction"] != s["results"][key]["prediction"]
+                for r, s in zip(rows, static, strict=True)
+            ):
+                raise ValueError(f"原文与软槽端点错误 {key}")
+            continue
+        x = values(rows, prefix, "f1")
+        y = values(rows, key, "f1")
+        d = compare(x, y, groups)
+        add_diagnostics(d, rows, prefix, key, x, y, groups)
+        d["over_system"] = compare(y, values(static, prefix + "_empty", "f1"), groups)
+        if key in ("mean", "donor"):
+            d["p"] = sign_test(x - y, groups)
+        out[key] = d
+    holm([out[k] for k in ("mean", "donor")])
+    own, avg, keys, vals = (
+        values(rows, k, "f1") for k in ("quarter", "mean", "mean_value", "mean_key")
+    )
+    # 相对 K 和 V 都用均值时，两个加入次序的平均边际贡献。
+    out["key_share"] = compare((keys + own) / 2, (avg + vals) / 2, groups)
+    out["value_share"] = compare((vals + own) / 2, (avg + keys) / 2, groups)
+    out["interaction"] = compare(own + avg, keys + vals, groups)
+    return out
+
+
 def token_effects(path, subset):
     token = completed(path)
     soft = token if subset == "train" else completed(path.parent / ("soft-" + subset))
@@ -654,6 +690,7 @@ def main():
             "heads",
             "likelihood",
             "static",
+            "content",
             "bridge",
             "packed",
         ),
@@ -666,7 +703,7 @@ def main():
     stats = {}
     if args.study == "bridge":
         models = [MODELS[0], MODELS[3]]
-    single = args.study in ("soft", "tokens", "heads", "static", "packed")
+    single = args.study in ("soft", "tokens", "heads", "static", "content", "packed")
     if single:
         models = MODELS[:1]
     for model in models:
@@ -698,6 +735,12 @@ def main():
             ):
                 raise ValueError("全文预填的输入有误")
             stats[model] = static_effects(path, plan["subset"])
+        elif args.study == "content":
+            if plan["study"] != "soft-content" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("软记忆内容替代的输入有误")
+            stats[model] = content_effects(path, plan["subset"])
         elif args.study == "tokens":
             if plan["study"] != "soft-tokens" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
                 args.benchmark == "longbench"
