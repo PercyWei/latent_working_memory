@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from benchmarks.vendor.musique import normalize_answer
 from .statistics import MODELS, bootstrap, compare, completed, pair, values
 
 
@@ -126,6 +127,30 @@ def analyze(path):
                 values(rows, sensitive, "f1")[mask],
                 np.asarray(groups)[mask],
             )
+    return out
+
+
+def likelihood_effects(path):
+    rows = completed(path)
+    original = completed(path.parents[1] / "alignment-dev64" / path.name)
+    pair(rows, original)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    for r, y in zip(rows, original, strict=True):
+        references = {normalize_answer(a) for a in y["references"]} - {""}
+        for name, resp in r["results"].items():
+            words = normalize_answer(y["results"][name]["prediction"])
+            resp["prefix"] = any((words + " ").startswith(ref + " ") for ref in references)
+            resp["contains"] = any(f" {ref} " in f" {words} " for ref in references)
+    for key, left, right in [
+        ("H1", "head", "head_swap"),
+        ("H2", "head_swap_control", "head_swap_sensitive"),
+    ]:
+        x, y = values(rows, left, "mean_logp"), values(rows, right, "mean_logp")
+        out[key] = compare(x, y, groups)
+        out[key]["p"] = sign_test(x - y, groups)
+        for field in ("first_logp", "first_correct", "prefix", "contains"):
+            out[key][field] = compare(values(rows, left, field), values(rows, right, field), groups)
     return out
 
 
@@ -516,6 +541,7 @@ def main():
             "phases",
             "recipient",
             "heads",
+            "likelihood",
         ),
         default="alignment",
     )
@@ -564,6 +590,10 @@ def main():
             ):
                 raise ValueError("固定进出位置的受试头实验设置不符")
             stats[model] = recipient_effects(path, plan["subset"])
+        elif args.study == "likelihood":
+            if plan["study"] != "likelihood" or args.benchmark != "musique":
+                raise ValueError("参考似然实验输入有误")
+            stats[model] = likelihood_effects(path)
         elif args.study == "phases":
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
@@ -585,6 +615,7 @@ def main():
     if not single:
         families = {
             "alignment": ("H1", "H2"),
+            "likelihood": ("H1", "H2"),
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
             "recipient": ("free", "strict"),
