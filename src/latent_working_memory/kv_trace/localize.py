@@ -37,11 +37,8 @@ def retained(values, indices):
     return values.gather(-1, indices).sum((2, 3)) / values.sum((0, 2, 3))[None, :]
 
 
-def evaluate(tokenizer, model, batch, limit, seed, budget):
-    rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
-    head, shift, shared = index_sets(score, eligible, budget)
-    base = gather_heads(cache, torch.cat((start, head), -1))
-    mask = torch.cat((mask.new_ones((len(rows), base[0][0].size(2))), qm), 1)
+def first_token_reader(model, q, qm, lengths, base):
+    mask = torch.cat((qm.new_ones((len(q), base[0][0].size(2))), qm), 1)
     positions = lengths[:, None] + position_ids(qm)
 
     def read(past):
@@ -55,6 +52,14 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
         ).logits[:, -1]
         return logits.float().log_softmax(-1)
 
+    return read
+
+
+def evaluate(tokenizer, model, batch, limit, seed, budget):
+    rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
+    head, shift, shared = index_sets(score, eligible, budget)
+    base = gather_heads(cache, torch.cat((start, head), -1))
+    read = first_token_reader(model, q, qm, lengths, base)
     reference = read(base)
     ref_mass = retained(raw, head)
     ref_score = retained(score, head)

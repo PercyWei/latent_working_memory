@@ -105,4 +105,7 @@ def finish(directory, rows, count, start_time):
     path = directory / "summary.json"
     path.with_suffix(".tmp").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     path.with_suffix(".tmp").replace(path)
-    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    if len(views) > 100:
+        print(f"{count} samples | {len(views)} conditions | {path}", flush=True)
+    else:
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
