@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from itertools import permutations
+from itertools import permutations, product
 import json
 from pathlib import Path
 
@@ -412,6 +412,93 @@ def crossed_effects(rows, groups, k):
         for field, left, right in (("question_fraction", a, b), ("replay_fraction", b, a)):
             if (values(rows, keys[left], field) + 1e-5 < values(rows, keys[right], field)).any():
                 raise ValueError(f"交叉分配分数方向不一致 {field}, {a}, {b}")
+    return out
+
+
+def factor_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    groups = clusters(rows)
+    dev = plan["split"] == "dev"
+    stage, check = ("alignment-dev64", "head") if dev else ("budgets-train", "question_64_head")
+    anchor = completed(path.parents[1] / stage / path.name)
+    pair(rows, anchor)
+    if len({r["donor_id"] for r in rows}) != len(rows):
+        raise ValueError("重复使用替代问题")
+    for a, b in zip(rows, anchor, strict=True):
+        if any(
+            a["results"]["QQQ"][f] != b["results"][check][f]
+            for f in ("prediction", "done", "slots")
+        ):
+            raise ValueError(f"原问题的完整分配端点出现变化 {a['id']}")
+    exact = np.array([r["donor_length"] == r["query_tokens"] for r in rows])
+    out = {"questions": len(rows), "clusters": len(set(groups)), "equal_length": int(exact.sum())}
+    cells = ["".join(name) for name in product("DQ", repeat=3)]
+    out["cells"] = {
+        n: {
+            f: float(values(rows, n, f).mean())
+            for f in (
+                "f1",
+                "em",
+                "done",
+                "attention",
+                "q_score",
+                "d_score",
+                "support",
+                "changed",
+                "copies_changed",
+            )
+        }
+        for n in cells
+    }
+    for a, b in ("DQ", "QD"):
+        # 同一集合时 b 的最优值在放松列约束后不会下降。
+        for first, last in [(a + a + b, a + b + b), (a + a + a, a + a + b), (a + b + a, a + b + b)]:
+            score = b.lower() + "_score"
+            if (values(rows, first, score) > values(rows, last, score) + 1e-5).any():
+                raise ValueError(f"分配求解结果不满足目标方向 {first}, {last}")
+        for first, last in [(a + a + a, a + a + b), (a + b + a, a + b + b)]:
+            score = a.lower() + "_score"
+            if (values(rows, first, score) + 1e-5 < values(rows, last, score)).any():
+                raise ValueError("交叉副本在原生目标下超过最优值")
+    eye = dict(zip(cells, np.eye(8), strict=True))
+    marginal = np.zeros((3, 8))
+    for order in permutations(range(3)):
+        mask = list("DDD")
+        old = eye["DDD"]
+        for j in order:
+            mask[j] = "Q"
+            new = eye["".join(mask)]
+            marginal[j] += (new - old) / 6
+            old = new
+    factors = ("support", "copies", "assignment")
+    coefficients = dict(zip(factors, marginal, strict=True))
+    coefficients["total"] = eye["QQQ"] - eye["DDD"]
+    for start in ("DD", "DQ", "QD", "QQ"):
+        coefficients["on_" + start] = eye[start + "Q"] - eye[start + "D"]
+    for subset in ((0, 1), (0, 2), (1, 2), (0, 1, 2)):
+        name = "_".join(factors[i] for i in subset)
+        coefficients[name] = np.array(
+            [(-1) ** sum(cell[i] == "D" for i in subset) for cell in cells]
+        ) / (2 ** (3 - len(subset)))
+    weight = np.array(list(coefficients.values())).T
+    scores, em, done = [
+        np.column_stack([values(rows, x, k) for x in cells]) for k in ("f1", "em", "done")
+    ]
+    delta = scores @ weight
+    if not np.allclose(delta[:, :3].sum(1), delta[:, 3], rtol=0, atol=1e-12):
+        raise ValueError("三项边际贡献不等于总差")
+    lower = (done * scores) @ weight + (1 - done) @ np.minimum(weight, 0)
+    upper = (done * scores) @ weight + (1 - done) @ np.maximum(weight, 0)
+    metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper)), groups)
+    same = bootstrap(delta[exact], np.asarray(groups)[exact])
+    n = len(coefficients)
+    for j, key in enumerate(coefficients):
+        out[key] = metrics[j] | dict(
+            em=metrics[n + j], worst=metrics[2 * n + j], best=metrics[3 * n + j], same=same[j]
+        )
+        if key in ("assignment", "on_DD"):
+            out[key]["p"] = sign_test(delta[:, j], groups)
     return out
 
 
@@ -1191,6 +1278,7 @@ def main():
             "paragraph",
             "tokens",
             "budgets",
+            "factors",
             "phases",
             "recipient",
             "orientation",
@@ -1346,6 +1434,10 @@ def main():
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
             stats[model] = phase_effects(path)
+        elif args.study == "factors":
+            if plan["study"] != "three-factors" or args.benchmark != "musique":
+                raise ValueError("需要三因素交叉实验")
+            stats[model] = factor_effects(path)
         elif args.study == "budgets":
             if plan["study"] != "budget-visibility" or args.benchmark != "musique":
                 raise ValueError("需要完整预算实验")
@@ -1372,6 +1464,7 @@ def main():
             "recipient": ("free", "strict"),
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
+            "factors": ("assignment", "on_DD"),
             "paragraph": ("within", "protected"),
         }
         for key in families[args.study]:
