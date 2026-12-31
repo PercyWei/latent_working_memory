@@ -637,6 +637,7 @@ def layers():
 
 
 EXTRA = {
+    "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "phases-dev": "阅读阶段 · MuSiQue dev",
     "recipient-dev": "固定换入和换出位置 · MuSiQue dev",
@@ -657,7 +658,49 @@ def mechanisms():
     results = read(reports[stage])
     data = []
     rows = []
-    if stage.startswith("phases-"):
+    likelihood = stage == "likelihood-dev64"
+    if likelihood:
+        caption = "只计参考主答案各词元在真实前文下的平均 log 概率，每题等权，不计结束符。首词命中率、生成开头与包含答案均以百分点报告。"
+        colors = {"逐头 − 轮换": "#207BA1", "对照 − 敏感": "#146456"}
+        trajectories = []
+        for m, r in results.items():
+            for key, label in zip(("H1", "H2"), colors, strict=True):
+                d = r[key]
+                data.append({"模型": NAMES[m], "序列": label, "Δ nat": d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "条件": label,
+                        "Δ nat": d["mean"],
+                        "95% 区间": f"[{d['lo']:.3f}, {d['hi']:.3f}]",
+                        "首词 Δ nat": d["first_logp"]["mean"],
+                        "首词命中": 100 * d["first_correct"]["mean"],
+                        "开头为答案": 100 * d["prefix"]["mean"],
+                        "包含答案": 100 * d["contains"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}",
+                    }
+                )
+            for name, label in (("full", "完整"), ("native", "原配压缩"), ("intervened", "干预后")):
+                for signal, title in (
+                    ("raw", "概率"),
+                    ("pooled", "平滑分数"),
+                    ("removed", "移出原配概率"),
+                ):
+                    if signal == "removed" and name != "native":
+                        continue
+                    d = r[f"{name}_{signal}"]
+                    trajectories.append(
+                        {
+                            "模型": NAMES[m],
+                            "问题轨迹": label,
+                            "信号": title,
+                            "对照 %": 100 * d["a"],
+                            "敏感 %": 100 * d["b"],
+                            "差值": 100 * d["mean"],
+                            "95% 区间": f"[{100 * d['lo']:.3f}, {100 * d['hi']:.3f}]",
+                        }
+                    )
+    elif stage.startswith("phases-"):
         caption = "轮换改成逐头选位时，各阶段的边际增益按六种顺序平均。预测答案阶段从提示末词元开始，前两阶段只提供后缀 KV。三项之和等于所有阶段的总差。"
         labels = {"question": "问题", "instruction": "固定指令", "answer": "预测答案"}
         colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
@@ -726,13 +769,22 @@ def mechanisms():
                         "校正 p": f"{d['holm']:.4g}",
                     }
                 )
-    with dashboard_section("配对 F1 差", caption=caption):
-        plot(data, "ΔF1", colors, EXTRA[stage] + " 的配对 F1 差")
+    title, measure = ("每词元的配对对数概率差", "Δ nat") if likelihood else ("配对 F1 差", "ΔF1")
+    with dashboard_section(title, caption=caption):
+        plot(data, measure, colors, EXTRA[stage] + " 的" + title)
     with dashboard_section(
         "估计值与 95% 区间",
         caption="按子问题连通分量或文档整组重抽 10,000 次，层和头仅是干预单位。",
     ):
-        st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+        st.dataframe(
+            pd.DataFrame(rows).round(3 if likelihood else 2), hide_index=True, width="stretch"
+        )
+    if likelihood:
+        with dashboard_section(
+            "轮换造成的损失",
+            caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
+        ):
+            st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
     with dashboard_section("逐题查看"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
         samples = qa_rows(ROOT / "eval" / stage / m)
@@ -744,6 +796,23 @@ def mechanisms():
         row = samples[idx]
         st.write(row["question"])
         st.caption("参考答案  " + " / ".join(row["references"]))
+        if likelihood:
+            original = qa_rows(ROOT / "eval" / "alignment-dev64" / m)[idx]
+            st.dataframe(
+                [
+                    {
+                        "条件": VIEWS[k][0],
+                        "生成答案": original["results"][k]["prediction"],
+                        "每词元 log 概率": v["mean_logp"],
+                        "首词 log 概率": v["first_logp"],
+                        "首词命中": v["first_correct"],
+                    }
+                    for k, v in row["results"].items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+            return
         if stage.startswith("phases-"):
             st.caption(
                 "依次为问题、固定指令、预测答案。N 为逐头，R 为轮换，F 为完整正文，Z 为只保留开头模板。"

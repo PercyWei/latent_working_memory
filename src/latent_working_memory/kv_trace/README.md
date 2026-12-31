@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 03:07:18 Asia/Shanghai
+最后修订时间：20270101 03:37:37 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -106,6 +106,28 @@ done
 
 取校准中对轮换最敏感的八层。对每层所有三头组合，分别估计两个循环方向的首词分布扰动。在另一批题上，要求敏感方向保留的原始注意力和平滑分数均较多，再取校准扰动差最大的一组。没有合格三元组的层不干预。正逆循环在每个位置留下和改变的副本数都相同。该检查不要求单个头的改动数相同。
 
+### 同一批位置在不同头之间的交换
+
+三头循环校准同时提供八层的全部三元组均值。对每层拟合参与头的加性效应，按题簇交叉验证。用共同供体与一对候选头构造两种双头交换，换入和换出位置、每个位置的变化次数均相同。严格对照逐层要求低敏感头一侧在原始注意力和平滑分数上损失更多，分别约束受试头和带供体的合计损失。两种设置都按全部题报告。
+
+```bash
+recipient=$out/compare/recipient/$model.json
+.venv/bin/python -m "$module.recipient_profile" --input "$out/eval/cycle-fit/$model" \
+  --output "$recipient"
+for subset in train dev hotpotqa 2wikimqa; do
+  case $subset in
+    train) source=$train; batch=14; bench=musique ;;
+    dev) source=$dev; batch=14; bench=musique ;;
+    *) source=$data/benchmarks/longbench_qa; batch=2; bench=longbench ;;
+  esac
+  .venv/bin/python -m "$module.recipient" --model "$model" --profile "$recipient" \
+    --source "$source" --subset "$subset" --batch "$batch" \
+    --output "$out/eval/recipient-$subset/$model"
+done
+```
+
+统计时使用 `--study recipient --benchmark "$bench"`，输入为对应的 `"$out/eval/recipient-$subset"`，输出为 `"$out/compare/recipient-$subset-inference.json"`。训练题使用固定的 256 题，正式统计用完整的 MuSiQue 与两套 LongBench，Llama 仅使用 MuSiQue。MuSiQue 的每头预算为 64，LongBench 为 256。
+
 ## 两表实验
 
 每个四元组包含四种反事实世界。A 表交换两个人名，B 表交换两个颜色；未交换、只换 B、只换 A、同时交换时，正确答案依次为第一色、第二色、第二色、第一色。不同层序中，每层只看一张表，每张表恰好分得半数层。问题在预填后出现。两道子问题分别询问办公室、给出真实办公室后询问颜色。
@@ -208,6 +230,22 @@ for subset in train musique_dev hotpotqa 2wikimqa; do
 done
 ```
 
+### 在同层按头展开
+
+逐头把路由原文换成软记忆，除受试头外仍读路由原文。按 256 题的平均首词分布变化给全部 288 个 KV 头排序。推理时每个 KV 头及共用它的一组查询头按同一视图的坐标和长度计算注意力，然后合并输出投影。主要比较取 144 头，分别对比按层选择、相同层配额的反序选择；另在每层固定取 4 头时比较高低两组。统计同时读取上面的等预算按词对照。
+
+```bash
+.venv/bin/python -m "$module.soft_heads" --reference "$out/eval/soft-train" \
+  --output "$out/eval/heads-train"
+for subset in musique_dev hotpotqa 2wikimqa; do
+  if [[ $subset == musique_dev ]]; then bench=musique; else bench=longbench; fi
+  .venv/bin/python -m "$module.soft_heads" --reference "$out/eval/soft-$subset" \
+    --calibration "$out/eval/heads-train" --output "$out/eval/heads-$subset"
+  .venv/bin/python -m "$module.inference" --study heads --benchmark "$bench" \
+    --input "$out/eval/heads-$subset" --output "$out/compare/heads-$subset-inference.json"
+done
+```
+
 ## 逐层定位与补充对照
 
 下例仍以 Qwen3 为例。复现其他模型时用表中对应的 batch。`controls` 与 `localize` 的题目顺序相同。`sweep` 的未改动逐头答案应与 `alignment-dev64` 逐题相同。
@@ -252,6 +290,18 @@ done
 - `phases` 将后缀拆成问题、固定指令与模板、最后一个词元及生成。三字母分别表示各段读取的文档，N 表示逐头选位，R 表示同层轮换，F 表示全部正文，Z 表示没有正文。每段继续读取较早的后缀状态。首次预测只在最后一段发生。三阶段的边际贡献取全部六种加入顺序的平均。
 
 `paragraph` 和 `phases` 的探索运行改用 `--source "$train" --split train --seed 100315 --count 256`，输出目录后缀为 `-train`。统计命令在所有相应模型完成后执行。
+
+### 主答案概率与实际查询
+
+```bash
+.venv/bin/python -m "$module.likelihood" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --budget 64 \
+  --profile "$profile" --output "$out/eval/likelihood-dev64/$model"
+.venv/bin/python -m "$module.inference" --benchmark musique --study likelihood \
+  --input "$out/eval/likelihood-dev64" --output "$out/compare/likelihood-dev64-inference.json"
+```
+
+先固定全前缀下选出的索引，以同一后缀求首词分布，然后在参考主答案的真实前文下累计自然对数概率，每题按词元数归一化。首尾空白和结束符不计入分数。逐层保留完整、原配和干预后相应的查询与后缀键，用完整文档重算注意力损失。还在实际可见的原配缓存上计算仅移出、不扣除换入的概率。统计时与 `alignment-dev64` 的注意力和逐题生成交叉核对。
 
 ## 统计与看板
 
