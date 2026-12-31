@@ -160,13 +160,46 @@ def demand(root, model):
     return out
 
 
+def alignment(root, model):
+    data = completed(root / model)
+    out = {}
+    tests = [
+        ("head", "full"),
+        ("head", "head_reverse"),
+        ("head", "head_shift"),
+        ("head", "head_swap"),
+        ("head_swap_control", "head_swap_sensitive"),
+        ("head_restore_sensitive", "head_restore_control"),
+        ("head", "layer"),
+        ("share_js", "layer"),
+        ("share_js", "head"),
+        ("share_js", "share_mass"),
+        ("share_js", "share_middle"),
+    ]
+    for a, b in tests:
+        for metric in ("f1", "em"):
+            out[f"{a}-{b}/{metric}"] = compare(values(data, a, metric), values(data, b, metric))
+    for metric in ("attention", "score_mass", "changed"):
+        out[f"control-sensitive/{metric}"] = compare(
+            values(data, "head_swap_control", metric), values(data, "head_swap_sensitive", metric)
+        )
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
+    studies = {
+        "binding": binding,
+        "depth": depth,
+        "oracle": oracle,
+        "demand": demand,
+        "alignment": alignment,
+    }
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--study", choices=["binding", "depth", "oracle", "demand"], required=True)
+    parser.add_argument("--study", choices=studies, required=True)
     args = parser.parse_args()
-    evaluate = {"binding": binding, "depth": depth, "oracle": oracle, "demand": demand}[args.study]
+    evaluate = studies[args.study]
     results = {model: evaluate(args.input, model) for model in MODELS}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
