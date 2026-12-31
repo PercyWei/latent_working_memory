@@ -16,8 +16,8 @@ from .soft import paired_batches, read
 from .statistics import completed
 
 
-def candidates(model, memories, chosen, routed, prompt):
-    cache, lengths, mask, _, _ = routed
+def layout(model, memories, chosen, routed, prompt):
+    _, lengths, mask, _, _ = routed
     width = max(lengths)
     valid = torch.arange(width, device=prompt.device)[None] >= width - model._ids(lengths)[:, None]
     eligible = torch.zeros_like(valid)
@@ -29,8 +29,13 @@ def candidates(model, memories, chosen, routed, prompt):
     if (eligible & ~valid).any():
         raise ValueError("原文候选位不符合实际前缀")
     qm = mask[:, width:] if mask is not None else valid.new_ones(prompt.shape[:2])
+    return valid, eligible, qm
+
+
+def candidates(model, memories, chosen, routed, prompt):
+    valid, eligible, qm = layout(model, memories, chosen, routed, prompt)
     raw, score = question_scores(
-        model.decoder, cache, valid.long(), qm.long(), eligible, inputs_embeds=prompt
+        model.decoder, routed[0], valid.long(), qm.long(), eligible, inputs_embeds=prompt
     )
     return valid, eligible, qm, raw, score
 

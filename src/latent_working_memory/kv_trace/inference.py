@@ -432,6 +432,43 @@ def paragraph_effects(path):
     return result
 
 
+def static_effects(path, subset):
+    rows = completed(path)
+    ref = completed(path.parent / (("tokens-" if subset == "train" else "soft-") + subset))
+    pair(rows, ref)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    for sample, old in zip(rows, ref, strict=True):
+        for key in ("soft", "full"):
+            if key == "full" and subset != "train" and len(old["expanded"]) != sample["chunks"]:
+                continue
+            if (
+                sample["results"][key]["prediction"]
+                != old["results"]["routed" if key == "full" else key]["prediction"]
+            ):
+                raise ValueError(f"相同预填下的输出有差异 {key}")
+    size = values(rows, "quarter", "slots")
+    for key in ("quarter_recent", "quarter_stride", "transfer"):
+        if not np.array_equal(size, values(rows, key, "slots")):
+            raise ValueError(f"逐题预算不匹配 {key}")
+    out["fraction_saved"] = float(1 - size.sum() / values(rows, "full", "slots").sum())
+    for key in rows[0]["results"]:
+        if key == "quarter":
+            continue
+        x = values(rows, "half" if key == "half_empty" else "quarter", "f1")
+        y = values(rows, key, "f1")
+        out[key] = compare(x, y, groups)
+        if key in ("quarter_empty", "quarter_stride"):
+            out[key]["p"] = sign_test(x - y, groups)
+        out[key]["em"] = compare(
+            values(rows, "half" if key == "half_empty" else "quarter", "em"),
+            values(rows, key, "em"),
+            groups,
+        )
+    holm([out[k] for k in ("quarter_empty", "quarter_stride")])
+    return out
+
+
 def token_effects(path, subset):
     token = completed(path)
     soft = token if subset == "train" else completed(path.parent / ("soft-" + subset))
@@ -561,6 +598,7 @@ def main():
             "recipient",
             "heads",
             "likelihood",
+            "static",
         ),
         default="alignment",
     )
@@ -569,7 +607,7 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    single = args.study in ("soft", "tokens", "heads")
+    single = args.study in ("soft", "tokens", "heads", "static")
     if single:
         models = MODELS[:1]
     for model in models:
@@ -585,6 +623,12 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
+        elif args.study == "static":
+            if plan["study"] != "static-memory" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("全文预填的输入有误")
+            stats[model] = static_effects(path, plan["subset"])
         elif args.study == "tokens":
             if plan["study"] != "soft-tokens" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
                 args.benchmark == "longbench"

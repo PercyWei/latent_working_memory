@@ -211,7 +211,7 @@ def training_batches(args, checkpoint, inputs, device):
         del slots, memories
 
 
-def paired_batches(plan, paired, offset):
+def paired_batches(plan, paired, offset, expand_all=False):
     args = argparse.Namespace(batch_size=plan["batch"])
     device = torch.device("cuda:0")
     training = plan["subset"] == "train"
@@ -233,16 +233,14 @@ def paired_batches(plan, paired, offset):
             continue
         selected, items = [], []
         for (i, r, sample), ref in zip(batch, refs, strict=True):
-            group = (
-                set(range(len(sample["chunks"]))) if training else set(adaptive_chunks(details[i]))
-            )
-            if (r["id"], i, sorted(group), r["question"]) != (
-                ref["id"],
-                ref["index"],
-                ref["expanded"],
-                ref["question"],
-            ):
-                raise ValueError("样本顺序或路由改变")
+            if (r["id"], i, r["question"]) != (ref["id"], ref["index"], ref["question"]):
+                raise ValueError("样本顺序或问题改变")
+            if training or expand_all:
+                group = set(range(len(sample["chunks"])))
+            else:
+                group = set(adaptive_chunks(details[i]))
+            if not expand_all and sorted(group) != ref["expanded"]:
+                raise ValueError("路由改变")
             selected.append(group)
             answers = [r["answer"], *r["answer_aliases"]] if training else ref["references"]
             item = {
