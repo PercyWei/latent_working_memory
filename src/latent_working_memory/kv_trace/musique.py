@@ -33,10 +33,19 @@ def examples(source, split, seed, count):
     return data
 
 
-def encode(builder, example):
+SHORT = "\nGive only the shortest answer (a name, date, number or phrase). Do not write a sentence or explanation."
+
+
+def encode(builder, example, formats):
     context, spans = official_context(example["paragraphs"])
     suffix = QUESTION_FORMAT.format(question=example["question"])
-    text = builder.render(context + suffix)
+    short = builder.render(context + suffix + SHORT)
+    prompts = {
+        "standard": builder.render(context + suffix),
+        "short": short,
+        "lead": short + "Answer:",
+    }
+    text = prompts[formats[0]]
     enc = builder.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     start_at = text.index(context)
     cut = enc.char_to_token(start_at + len(context) + 2)
@@ -53,7 +62,14 @@ def encode(builder, example):
         "support": [q["paragraph_support_idx"] for q in example["question_decomposition"]],
         "results": {},
     }
-    return row, enc.input_ids[:cut], enc.input_ids[cut:]
+    prefix = enc.input_ids[:cut]
+    queries = {formats[0]: enc.input_ids[cut:]}
+    for name in formats[1:]:
+        ids = builder.tokenizer.encode(prompts[name], add_special_tokens=False)
+        if ids[:cut] != prefix:
+            raise ValueError("提示修改影响证据前缀分词")
+        queries[name] = ids[cut:]
+    return row, prefix, queries if len(formats) > 1 else queries[formats[0]]
 
 
 def oracle_indices(row, seed):
@@ -128,9 +144,22 @@ def evaluate_batch(tokenizer, model, batch, limit, seed):
     return rows
 
 
+def calibrate(tokenizer, model, batch, limit, seed):
+    rows, contexts, queries = zip(*batch, strict=True)
+    ids, mask = padded(contexts)
+    lengths = mask.sum(1)
+    cache = encode_prefix(model, ids, mask, position_ids(mask))
+    for name in queries[0]:
+        q, qm = padded([item[name] for item in queries])
+        pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
+        record(rows, name, pred, done, lengths.tolist())
+    return rows
+
+
 def run_qa(args, study, evaluate):
     t0 = time.monotonic()
     inputs = examples(args.source, args.split, args.seed, args.count)
+    formats = ("standard", "short", "lead") if args.prompt == "calibrate" else (args.prompt,)
     settings = {
         "study": study,
         **{k: v for k, v in vars(args).items() if k not in ("source", "output")},
@@ -138,10 +167,11 @@ def run_qa(args, study, evaluate):
         "questions": len(inputs),
         "system_prompt": SYSTEM_PROMPT,
         "question_format": QUESTION_FORMAT,
+        "short_instruction": SHORT,
     }
     tokenizer, model = start(args.output, settings)
     builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
-    data = sorted((encode(builder, x) for x in inputs), key=lambda item: item[0]["length"])
+    data = sorted((encode(builder, x, formats) for x in inputs), key=lambda item: item[0]["length"])
     path = args.output / "details.jsonl"
     rows = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
     if [r["id"] for r in rows] != [x[0]["id"] for x in data[: len(rows)]]:
@@ -169,12 +199,21 @@ def qa_parser():
     parser.add_argument("--count", type=int)
     parser.add_argument("--batch", type=int, default=6)
     parser.add_argument("--limit", type=int, default=16)
+    parser.add_argument(
+        "--prompt", choices=("standard", "short", "lead", "calibrate"), default="standard"
+    )
     return parser
 
 
 @torch.inference_mode()
 def main():
-    run_qa(qa_parser().parse_args(), "musique-oracle", evaluate_batch)
+    args = qa_parser().parse_args()
+    if args.prompt == "calibrate":
+        if args.split != "train":
+            raise ValueError("提示选择仅使用 train")
+        run_qa(args, "musique-prompt", calibrate)
+    else:
+        run_qa(args, "musique-oracle", evaluate_batch)
 
 
 if __name__ == "__main__":
