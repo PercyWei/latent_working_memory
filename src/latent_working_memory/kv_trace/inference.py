@@ -713,6 +713,52 @@ def paragraph_effects(path):
     return result
 
 
+def reuse_success(rows):
+    by_paper = {}
+    for r in rows:
+        if r["group"] == "answerable":
+            by_paper.setdefault(r["document_id"], []).append(r)
+    papers = [p for p in by_paper.values() if len(p) >= 2]
+    selected = [r for p in papers for r in p]
+    sizes = np.array([len(p) for p in papers])
+    start = np.cumsum(sizes) - sizes
+    full = values(selected, "full", "f1")
+    hybrid = values(selected, "global", "f1")
+    out = dict(
+        papers=len(papers),
+        questions=len(selected),
+        paper_f1=bootstrap(np.add.reduceat(hybrid - full, start) / sizes)[0],
+    )
+    for threshold in (1.0, 0.5):
+        a = full >= threshold
+        b = hybrid >= threshold
+        loss = a & ~b
+        gain = ~a & b
+        with_success = np.logical_or.reduceat(a, start)
+        lost = np.logical_or.reduceat(loss, start)
+        gained = np.logical_or.reduceat(gain, start)
+        out[str(threshold)] = dict(
+            retained=int((a & b).sum()),
+            lost=int(loss.sum()),
+            gained=int(gain.sum()),
+            neither=int((~a & ~b).sum()),
+            to_abstain=int(values(selected, "global", "abstain")[loss].sum()),
+            to_cap=int(loss.sum() - values(selected, "global", "done")[loss].sum()),
+            loss_only=int((lost & ~gained).sum()),
+            gain_only=int((gained & ~lost).sum()),
+            both=int((lost & gained).sum()),
+            unchanged=int((~lost & ~gained).sum()),
+            any_loss=bootstrap(lost)[0],
+            any_gain=bootstrap(gained)[0],
+            eligible=int(with_success.sum()),
+            preserved=bootstrap(~lost[with_success])[0],
+            all_success=compare(
+                np.logical_and.reduceat(b, start), np.logical_and.reduceat(a, start)
+            ),
+        )
+    return out
+
+
 def paper_effects(path):
     rows = completed(path)
     cascade = json.loads((path / "plan.json").read_text())["study"] == "cascade"
@@ -723,6 +769,7 @@ def paper_effects(path):
     ):
         raise ValueError("需要 QASPER test 的完整文档分组")
     out = {"questions": len(rows), "papers": len(docs), "means": {}, "groups": {}}
+    out["reuse_success"] = reuse_success(rows)
     target = values(rows, "global", "f1")
     matched = ("layer", "local", "mirror", "transfer")
     tests = () if cascade else ("mirror", "local", "layer")

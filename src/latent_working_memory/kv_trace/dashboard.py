@@ -1052,6 +1052,8 @@ def layers():
 
 EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
+    "edits-dev": "同层两位置交换 · MuSiQue dev",
+    "edits-train": "同层两位置交换 · 训练题探索",
     "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
     "bridge-pairs": "从基座交换头迁移 · LatentPress 与 ICAE",
     "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
@@ -1246,6 +1248,38 @@ def mechanisms():
                         "ΔEM": r["em"][key]["mean"] * 100,
                     }
                 )
+    elif stage.startswith("edits-"):
+        caption = "使用完整前缀的首词分布作参考。每次交换同层两个头各持有的一条 KV，保持每个位置的副本数。"
+        labels = {
+            "one_vs_random": "单次 − 同头随机",
+            "one": "单次 − 原配",
+            "four": "四次 − 原配",
+            "sixteen": "十六次 − 原配",
+            "selected": "按 KL 选择 − 原配",
+            "selected_vs_first": "按 KL 选择 − 直接给首词",
+        }
+        colors = dict(
+            zip(
+                labels.values(),
+                ("#BA5335", "#146456", "#248576", "#65AC9C", "#185779", "#598FB5"),
+                strict=True,
+            )
+        )
+        for m, r in results.items():
+            for key, name in labels.items():
+                d = r[key]
+                data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "ΔEM": 100 * d["em"]["mean"],
+                        "逐字改变 %": 100 * (1 - d["same"] / r["questions"]),
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
     elif stage.startswith("factors-"):
         caption = "同一份预填，K=64。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
         labels = {"support": "位置集合", "copies": "副本数", "assignment": "头分配"}
@@ -1380,6 +1414,35 @@ def mechanisms():
                         }
                     )
                 st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+        reuse = {"分页": r["reuse_success"]}
+        if extra.is_file():
+            reuse["分段"] = kernel["reuse_success"]
+        with dashboard_section(
+            "同一篇论文的多次提问",
+            caption=f"保留同一篇中至少两道标注一致可答的题，共 {reuse['分页']['papers']} 篇。损失与新增按论文计，比较 144 头相对全原文。保留率仅在原先至少答对一题的论文里计算。",
+        ):
+            table = []
+            for label, record in reuse.items():
+                for f in ("1.0", "0.5"):
+                    d = record[f]
+                    p = d["preserved"]
+                    table.append(
+                        {
+                            "读出": label,
+                            "成功标准": f"F1 ≥ {f}",
+                            "原有成功论文": d["eligible"],
+                            "全保留 %": 100 * p["mean"],
+                            "95% 区间": f"[{100 * p['lo']:.1f}, {100 * p['hi']:.1f}]",
+                            "仅损失": d["loss_only"],
+                            "仅新增": d["gain_only"],
+                            "同时增减": d["both"],
+                            "无变化": d["unchanged"],
+                            "损失题数": d["lost"],
+                            "其中转弃答": d["to_abstain"],
+                            "新增题数": d["gained"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
         with dashboard_section("同一问题的回答"):
             samples = qa_rows(ROOT / "eval" / "papers")
             idx = st.selectbox(
@@ -1417,6 +1480,32 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("edits-"):
+        with dashboard_section(
+            "首词分布对实际交换的响应",
+            caption="切线项衡量按实际 logit 变化线性估计的 KL 差。方向变号指切线项非负。过冲指方向正确，但加上非负的曲率项后实测 KL 未降。各列按题统计。",
+        ):
+            table = []
+            for m, r in results.items():
+                for key in ("one", "four", "sixteen"):
+                    x = r["means"][key]
+                    y = r[key]["finite_response"]
+                    table.append(
+                        {
+                            "模型": NAMES[m],
+                            "每题改动 KV": x["changed"],
+                            "预计 ΔKL": x["predicted"],
+                            "切线项": x["tangent"],
+                            "曲率项": x["curvature"],
+                            "实测 ΔKL": r[key]["kl"]["mean"],
+                            "有交换": y["active"],
+                            "方向变号": y["wrong_direction"],
+                            "过冲": y["overshoot"],
+                            "实测改善": y["improved"],
+                            "首词改变 %": 100 * (1 - x["same_native"]),
+                        }
+                    )
+            st.dataframe(pd.DataFrame(table).round(4), hide_index=True, width="stretch")
     if stage.startswith("factors-"):
         with dashboard_section(
             "八种受控选择的生成效果",
@@ -1491,6 +1580,33 @@ def mechanisms():
         row = samples[idx]
         st.write(row["question"])
         st.caption("参考答案  " + " / ".join(row["references"]))
+        if stage.startswith("edits-"):
+            pick = row["results"]["selected"]["policy"]
+            st.caption(f"首词 KL 选择 {pick}。位置以本题文档前缀首个词元为 0。")
+            st.dataframe(
+                [
+                    {
+                        "策略": k,
+                        "回答": d["prediction"],
+                        "F1": 100 * d["f1"],
+                        "EM": 100 * d["em"],
+                        "正常结束": d["done"],
+                        **({"首词 KL": d["kl"], "改动 KV": d["changed"]} if k != "first" else {}),
+                    }
+                    for k, d in row["results"].items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+            st.dataframe(
+                pd.DataFrame(
+                    row["results"]["sixteen"]["moves"],
+                    columns=["层", "头 A", "头 B", "A 移出位置", "B 移出位置"],
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            return
         if likelihood:
             original = qa_rows(ROOT / "eval" / "alignment-dev64" / m)[idx]
             st.dataframe(
