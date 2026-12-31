@@ -8,7 +8,7 @@ import time
 
 import torch
 
-from .depth import generate
+from .depth import READOUTS, generate
 from .runtime import finish, prefill, read, start
 
 
@@ -135,6 +135,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--order", choices=["ab", "ba"], required=True)
+    parser.add_argument("--readout", choices=READOUTS, default="sentence")
     parser.add_argument("--anchor", choices=["joint", "0", "1"], required=True)
     parser.add_argument("--records", type=int, default=24)
     parser.add_argument("--quartets", type=int, required=True)
@@ -155,7 +156,7 @@ def main():
     with path.open("a") as f:
         for i in range(len(rows), args.quartets, args.batch):
             batch = [
-                generate(tokenizer, j, args.seed, args.records, args.order, stems=True)
+                generate(tokenizer, j, args.seed, args.records, args.order, args.readout)
                 for j in range(i, min(i + args.batch, args.quartets))
             ]
             for row in measure(model, batch, args.order, args.anchor, masks):

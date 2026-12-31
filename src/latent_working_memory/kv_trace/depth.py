@@ -23,7 +23,15 @@ Argentina Georgia Kansas Arizona Israel Ohio Singapore Pakistan Iran Phoenix Phi
 Virginia Atlanta USA""".split()
 
 
-def generate(tokenizer, index, seed, records, order, stems=False):
+READOUTS = {
+    "bare": {"color": "", "office": ""},
+    "sentence": {"color": "The badge color is", "office": "The assigned office is"},
+    "label": {"color": "Color:", "office": "Office:"},
+    "hybrid": {"color": "", "office": "The assigned office is"},
+}
+
+
+def generate(tokenizer, index, seed, records, order, readout=None):
     rng = random.Random(seed + index)
     names = rng.sample(NAMES, records)
     offices = rng.sample(OFFICES, records)
@@ -42,7 +50,7 @@ def generate(tokenizer, index, seed, records, order, stems=False):
         "person": f"Which office is {names[0]} assigned to? Reply with only the office name.",
         "office": f"What is the badge color for the {offices[0]} office? Reply with only the lowercase color.",
     }
-    if stems:
+    if readout:
         queries["other"] = (
             f"What is the badge color for the {offices[1]} office? Reply with only the lowercase color."
         )
@@ -54,8 +62,8 @@ def generate(tokenizer, index, seed, records, order, stems=False):
             tokenize=False,
             add_generation_prompt=True,
         )
-        if stems:
-            text += "The assigned office is" if name == "person" else "The badge color is"
+        if readout:
+            text += READOUTS[readout]["office" if name == "person" else "color"]
         enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         offset = text.index(body)
         cut = enc.char_to_token(offset + len(body) + 1)
@@ -90,10 +98,10 @@ def generate(tokenizer, index, seed, records, order, stems=False):
         worlds.append(ids)
     labels = {}
     for key, values in [("color", colors), ("office", offices)]:
-        stem = "The assigned office is" if key == "office" else "The badge color is"
+        stem = READOUTS[readout][key] if readout else ""
 
         def label_tokens(word):
-            if not stems:
+            if not stem:
                 return tokenizer.encode(word, add_special_tokens=False)
             tokens = tokenizer.encode(stem + " " + word, add_special_tokens=False)
             if tokens[:-1] != tokenizer.encode(stem, add_special_tokens=False):
