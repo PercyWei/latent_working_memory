@@ -168,6 +168,52 @@ def pair_policies(path, model, layers):
     return out
 
 
+def matched_policies(path, calibration, source):
+    """先固定每层原文头数，再改变选哪些头。每个名单对所有题和任务相同。"""
+    layers, heads = 36, 8
+    depth = json.loads((path / "plan.json").read_text())
+    base = json.loads((calibration / "plan.json").read_text())
+    if (depth["study"], depth["checkpoint"], depth["subset"]) != (
+        "soft-heads",
+        source["checkpoint"],
+        "train",
+    ) or (base["study"], base["model"], base["budget"]) != (
+        "pair-calibration",
+        source["model"],
+        64,
+    ):
+        raise ValueError("需要相同读者的单头替换与相同基座的成对交换校准")
+    trained = json.loads((path / "summary.json").read_text())
+    pairs = json.loads((calibration / "summary.json").read_text())
+    if (trained["pairs"], pairs["pairs"]) != (256, 128):
+        raise ValueError("两个校准集均须完整")
+    best = schedules(trained["means"], layers, heads)["global"]
+    counts = list(map(len, best))
+    rng = random.Random(412701)
+    policies = {"global": best}
+    for j in range(24):
+        policies[f"draw_{j}"] = [sorted(rng.sample(range(heads), k)) for k in counts]
+    few = rng.sample(completed(path), 16)
+    small = {
+        f"{i}_{h}": {"damage": sum(d["results"][f"{i}_{h}"]["damage"] for d in few) / len(few)}
+        for i in range(layers)
+        for h in range(heads)
+    }
+    for key, scores, field in (
+        ("local", trained["means"], "local"),
+        ("transfer", pairs["means"], "damage"),
+        ("mass", pairs["means"], "mass"),
+        ("base_local", pairs["means"], "local"),
+        ("few", small, "damage"),
+    ):
+        chosen = []
+        for i, count in enumerate(counts):
+            ordered = sorted(range(heads), key=lambda h: -scores[f"{i}_{h}"][field])
+            chosen.append(sorted(ordered[:count]))
+        policies[key] = chosen
+    return policies, [d["id"] for d in few]
+
+
 def pack(views, chosen, g):
     """每层按实际需要的头物化两个子缓存，顺序由查询头编号还原。"""
     cache = []
@@ -282,7 +328,9 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--calibration", type=Path)
-    parser.add_argument("--pairs", choices=("routed", "full"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pairs", choices=("routed", "full"))
+    mode.add_argument("--matched", action="store_true")
     args = parser.parse_args()
     source = json.loads((args.reference / "plan.json").read_text())
     train = source["subset"] == "train"
@@ -299,7 +347,20 @@ def main():
         heads=heads,
         max_new_tokens=1 if train else 32,
     )
-    if args.pairs:
+    if args.matched:
+        if train:
+            parser.error("同配额选头只在完整评估集运行")
+        path = args.reference.parent / "heads-train"
+        policies, few = matched_policies(path, args.calibration, source)
+        plan.update(
+            study="matched-heads",
+            calibration=str(args.calibration.resolve()),
+            adapted=str(path.resolve()),
+            few=few,
+            policies=policies,
+            seed=412701,
+        )
+    elif args.pairs:
         if train:
             parser.error("成对交换只在完整评估集迁移")
         policies = pair_policies(args.calibration, source["model"], layers)

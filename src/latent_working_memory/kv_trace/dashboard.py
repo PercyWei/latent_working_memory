@@ -631,6 +631,38 @@ def soft_memory():
                 f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
             )
         names.update({"heads_" + k: v for k, v in HEADS.items()})
+    matched = ROOT / "compare" / (stage.replace("soft-", "matched-") + "-inference.json")
+    if matched.is_file():
+        r = read(matched)[plan["model"]]
+        with dashboard_section(
+            "相同逐层配额下的选头依据",
+            caption="每层原文头数取自 256 题的单头替换。ΔF1 为全局前 144 头减该项，区间按题簇抽样，检验按六项校正。",
+        ):
+            table = []
+            for key, label in {
+                "draw_mean": "24 份固定随机名单的平均",
+                "local": "读者局部输出 RMS",
+                "transfer": "基座成对交换",
+                "mass": "基座注意力损失",
+                "base_local": "基座局部均方差",
+                "few": "读者 16 题单头替换",
+            }.items():
+                d = r[key]
+                table.append(
+                    {
+                        "排序": label,
+                        "F1": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}",
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+            d = r["draw_mean"]
+            st.caption(
+                f"随机名单的 F1 范围 {100 * min(r['draws']):.2f} 至 {100 * max(r['draws']):.2f}，标准差 {100 * r['sd']:.2f}。"
+                f"同时重抽名单和题簇时，ΔF1 的 95% 区间为 [{100 * d['joint_lo']:.2f}, {100 * d['joint_hi']:.2f}]。"
+            )
     no_route = ROOT / "compare" / (stage.replace("soft-", "unrouted-") + "-inference.json")
     if no_route.is_file():
         result = read(no_route)[plan["model"]]

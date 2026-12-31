@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:33:30 Asia/Shanghai
+最后修订时间：20270101 05:43:28 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -503,6 +503,21 @@ done
 ```
 
 `routed` 保留原路由，需要对应的 `heads` 评估结果。`full` 预填全文，统计时读取 `static` 和 `unrouted`。上节的 `bridge` 命令中改用 `--study pairs --calibration "$out/eval/pair-fit/$base" --output "$out/eval/bridge-pairs/$base"`，去除 `--transfer`，即可对其他两个压缩器做相同的完整 dev 评估。生成结束后用 `inference --study bridge-pairs --benchmark musique` 汇总同名目录。主比较使用前半原文头减相同层配额的低分组、按原文注意力损失选择的前半组以及按头局部均方误差选择的前半组，在每个读者和数据集内做 Holm 校正。
+
+## 固定每层原文头数后的逐头对照
+
+每层沿用 `heads` 全局前 144 头的原文数量。逐层均匀抽取 24 份独立名单，每份用于三个完整数据集。另测读者局部 RMS、16 题单头替换和三种基座分数。各自与全局前 144 头比较，逐数据集对六项做 Holm 校正。随机平均另报同时重抽题簇和名单的区间。需要先完成读者单头替换、基座成对交换校准及对应的 `heads`。
+
+```bash
+for sub in musique_dev hotpotqa 2wikimqa; do
+  bench=longbench
+  if [[ $sub == musique_dev ]]; then bench=musique; fi
+  .venv/bin/python -m "$module.soft_heads" --reference "$out/eval/soft-$sub" \
+    --matched --calibration "$out/eval/pair-fit/Qwen3-4B-Instruct-2507" --output "$out/eval/matched-$sub"
+  .venv/bin/python -m "$module.inference" --study matched --benchmark "$bench" \
+    --input "$out/eval/matched-$sub" --output "$out/compare/matched-$sub-inference.json"
+done
+```
 
 ## 一份文档缓存回答多个问题
 

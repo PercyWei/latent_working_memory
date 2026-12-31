@@ -677,6 +677,61 @@ def packed_effects(path):
     return out
 
 
+def matched_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    ref = path.parent / ("heads-" + plan["subset"])
+    anchor = json.loads((ref / "plan.json").read_text())
+    policies = plan["policies"]
+    best = anchor["policies"]["global"]
+    counts = list(map(len, best))
+    if best != policies["global"] or any(list(map(len, m)) != counts for m in policies.values()):
+        raise ValueError("各层配额或原始名单不同")
+    rows, old = completed(path), completed(ref)
+    pair(rows, old)
+    for a, b in zip(rows, old, strict=True):
+        if a["results"]["global"] != b["results"]["global"] or any(
+            d["prefix_mib"] != b["results"]["global"]["prefix_mib"] for d in a["results"].values()
+        ):
+            raise ValueError("原始答案或各策略的实际缓存预算不同")
+    groups = clusters(rows)
+    main = values(rows, "global", "f1")
+    draws = np.column_stack([values(rows, f"draw_{j}", "f1") for j in range(24)])
+    means = draws.mean(0)
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "draws": means.tolist(),
+        "sd": float(means.std(ddof=1)),
+        "better": int((means > main.mean()).sum()),
+        "overlap": {
+            name: sum(len(set(a).intersection(b)) for a, b in zip(mask, best, strict=True))
+            for name, mask in policies.items()
+        },
+    }
+    tests = ("draw_mean", "local", "transfer", "mass", "base_local", "few")
+    for key in tests:
+        y = draws.mean(1) if key == "draw_mean" else values(rows, key, "f1")
+        out[key] = compare(main, y, groups)
+        out[key]["p"] = sign_test(main - y, groups)
+    holm(out[key] for key in tests)
+    # 每次抽一份新题簇样本和一份新名单样本。同一次抽取在另一维上保持配对。
+    bins = np.unique(groups, return_inverse=True)[1]
+    size = np.bincount(bins)
+    n = len(means)
+    block = np.zeros((len(size), n))
+    np.add.at(block, bins, main[:, None] - draws)
+    rng = np.random.default_rng(412711)
+    both = []
+    for _ in range(100):
+        idx = rng.integers(len(size), size=(100, len(size)))
+        choices = rng.integers(n, size=(100, n))
+        sampled = np.take_along_axis(block[idx].sum(1), choices, axis=1)
+        both.extend(sampled.mean(1) / size[idx].sum(1))
+    lo, hi = np.quantile(both, [0.025, 0.975])
+    out["draw_mean"].update(joint_lo=float(lo), joint_hi=float(hi))
+    return out
+
+
 def pair_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
@@ -1053,6 +1108,7 @@ def main():
             "bridge-heads",
             "bridge-pairs",
             "soft-pairs",
+            "matched",
             "unrouted",
             "alternatives",
             "packed",
@@ -1084,6 +1140,7 @@ def main():
         "alternatives",
         "unrouted",
         "soft-pairs",
+        "matched",
     )
     if single:
         models = MODELS[:1]
@@ -1116,6 +1173,12 @@ def main():
             ) != (args.benchmark == "longbench"):
                 raise ValueError("需要软记忆的同预算校准对照")
             stats[model] = bridge_effects(path)
+        elif args.study == "matched":
+            if plan["study"] != "matched-heads" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("需要同一评估集的逐层同配额选头")
+            stats[model] = matched_effects(path)
         elif args.study in ("bridge-pairs", "soft-pairs"):
             if (args.study == "bridge-pairs") != (plan["study"] == "reader-pairs") or (
                 (plan.get("subset") in ("hotpotqa", "2wikimqa")) != (args.benchmark == "longbench")
