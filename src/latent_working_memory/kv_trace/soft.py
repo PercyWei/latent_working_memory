@@ -24,8 +24,13 @@ from .runtime import finish, plan_run
 def prepare_views(model, batch, memories, selected):
     prompts = [model._question(sample["question_ids"]) for _, _, sample in batch]
     views = {}
+    sizes = {}
     for use_raw, expanded in [(False, [set() for _ in batch]), (True, selected)]:
         contexts = model._prefill_views([m.without_expanded() for m in memories], expanded)
+        sizes[use_raw] = [
+            [unit[0][0].size(2) for unit in view.units[len(memory.system_kv) :]]
+            for view, memory in zip(contexts, memories, strict=True)
+        ]
         cache, lengths = model._pad_contexts(contexts)
         prompt, mask = model._pad_prompts(prompts, lengths)
         width = prompt.size(1)
@@ -36,7 +41,11 @@ def prepare_views(model, batch, memories, selected):
         else:
             ids = position_ids(mask.long())[:, -width:]
         views[use_raw] = (cache, lengths, mask, positions, ids)
-    return prompts, prompt, views
+    growth = [
+        [b - a for a, b in zip(soft, raw, strict=True)]
+        for soft, raw in zip(sizes[False], sizes[True], strict=True)
+    ]
+    return prompts, prompt, views, growth
 
 
 def read(model, prompt, views, raw_layers, limit):
@@ -145,6 +154,49 @@ def evaluate(model, tokenizer, prompt, views, rows, settings):
             for a, b in zip(views[False][1], views[True][1], strict=True)
         ]
         record(rows, name, [s.strip() for s in answers], done.tolist(), slots)
+
+
+def equal_budget_blocks(model, tokenizer, prompts, memories, rows, growth):
+    """按原路由顺序保留前若干块。只在跨过目标预算的两个相邻前缀之间做期望配平。"""
+    lower, upper = [], []
+    for row, delta in zip(rows, growth, strict=True):
+        trace = row["activation_order"]
+        goal = sum(delta) / 2
+        if goal == 0:
+            lower.append(set())
+            upper.append(set())
+            row["upper_probability"] = 0.0
+            continue
+        running = 0
+        for i, j in enumerate(trace):
+            after = running + delta[j]
+            if min(running, after) <= goal <= max(running, after) and after != running:
+                lower.append(set(trace[:i]))
+                upper.append(set(trace[: i + 1]))
+                row["upper_probability"] = (goal - running) / (after - running)
+                break
+            running = after
+        else:
+            raise ValueError("没有覆盖目标预算的路由前缀")
+    eos = model._stop_token_ids()
+    for name, sets in [("block_before", lower), ("block_after", upper)]:
+        contexts = model._prefill_views([m.without_expanded() for m in memories], sets)
+        past, lengths = model._pad_contexts(contexts)
+        generations = model._greedy_decode_batch(prompts, 32, eos, DynamicCache(past), lengths)
+        ids = [x[0] for x in generations]
+        pred = tokenizer.batch_decode(ids, skip_special_tokens=True)
+        record(rows, name, [s.strip() for s in pred], [x[-1] in eos for x in ids], lengths)
+        del past
+    for row in rows:
+        stats = row["results"]
+        p = row["upper_probability"]
+        mixture = {
+            k: (1 - p) * stats["block_before"][k] + p * stats["block_after"][k]
+            for k in ("f1", "em", "done", "slots")
+        }
+        if abs(mixture["slots"] - stats["sensitive"]["slots"]) > 1e-6:
+            raise ValueError("按块与按层的期望预算不符")
+        stats["block_matched"] = mixture
 
 
 def training_batches(args, checkpoint, inputs, device):
@@ -257,12 +309,22 @@ def main():
                 }
                 if not training:
                     item["references"] = details[i]["references"]
+                    item["activation_order"] = list(
+                        dict.fromkeys(
+                            j for group in details[i]["adaptive_expand_expansions"] for j in group
+                        )
+                    )
                     if summary["benchmark"] == "longbench_qa":
                         item.update(
                             document_id=details[i]["document_id"], longbench_subset=args.subset
                         )
                 items.append(item)
-            prompts, prompt, views = prepare_views(model, batch, memories, selected)
+            t_prep = time.monotonic()
+            prompts, prompt, views, growth = prepare_views(model, batch, memories, selected)
+            torch.cuda.synchronize()
+            elapsed = time.monotonic() - t_prep
+            for item in items:
+                item["prepare_both_views_s_per_question"] = elapsed / len(items)
             if not verified:
                 check_reference(model, prompts, prompt, views)
                 verified = True
@@ -270,7 +332,18 @@ def main():
                 calibrate(model, prompt, views, items)
             else:
                 evaluate(model, tokenizer, prompt, views, items, policies)
-            del prompts, prompt, views, memories
+                k, v = views[False][0][0]
+                bytes_per_slot = sum(
+                    z.size(1) * z.size(3) * z.element_size() for z in [k, v]
+                ) * len(model.decoder.layers)
+                del k, v
+            del prompt, views
+            if not training:
+                equal_budget_blocks(model, tokenizer, prompts, memories, items, growth)
+                for item in items:
+                    for stat in item["results"].values():
+                        stat["prefix_mib"] = stat["slots"] * bytes_per_slot / 2**20
+            del prompts, memories
             for item in items:
                 out.write(json.dumps(item, ensure_ascii=False) + "\n")
             out.flush()
