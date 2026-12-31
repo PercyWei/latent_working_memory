@@ -463,6 +463,50 @@ def composition():
             st.code(f"高组  {masks['high']}\n低组  {masks['low']}", language=None)
 
 
+def hybrid_table(r):
+    labels = HEADS | {
+        "full": "全部原文",
+        "soft": "全软槽",
+        "layer": "半数整层展开",
+        "layer_quarter": "四分之一整层展开",
+        "transfer": "#23 头分配迁移",
+        "base_js": "基座轮换选层",
+        "head_pool": "按问题逐头裁剪",
+        "stride": "其余头读等间距原文",
+        "empty": "其余头读系统",
+        "global_stride": "其余头读等间距原文",
+        "global_empty": "其余头读系统",
+        "quarter_stride": "四分之一头 + 等间距原文",
+        "quarter_empty": "四分之一头 + 系统",
+        "within_opposite": "每层高分减低分",
+    }
+    rows = []
+    for k, label in labels.items():
+        if k not in r or k == "global":
+            continue
+        d = r[k]
+        left = (
+            "层内高分"
+            if k == "within_opposite"
+            else "四分之一头"
+            if k in ("quarter_stride", "quarter_empty", "layer_quarter")
+            else "半数头"
+        )
+        rows.append(
+            {
+                "策略": left,
+                "对照": label,
+                "策略 F1": 100 * d["a"],
+                "对照 F1": 100 * d["b"],
+                "ΔF1": 100 * d["mean"],
+                "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                "ΔEM": 100 * d["em"]["mean"],
+                "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+            }
+        )
+    return rows
+
+
 def soft_memory():
     subjects = {
         "soft-musique_dev": "MuSiQue · 完整 dev",
@@ -580,6 +624,16 @@ def soft_memory():
                 f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
             )
         names.update({"heads_" + k: v for k, v in HEADS.items()})
+    no_route = ROOT / "compare" / (stage.replace("soft-", "unrouted-") + "-inference.json")
+    if no_route.is_file():
+        result = read(no_route)[plan["model"]]
+        with dashboard_section(
+            "不使用路由的逐头分配",
+            caption=f"高分头读所有块的原文，半数头相对全原文减少 {result['fraction_saved']:.1%} 有效 KV。只有按问题逐头裁剪的基线使用目标问题选位。",
+        ):
+            st.dataframe(
+                pd.DataFrame(hybrid_table(result)).round(2), hide_index=True, width="stretch"
+            )
     cost = ROOT / "compare" / (stage.replace("soft-", "packed-") + "-inference.json")
     if cost.is_file():
         result = read(cost)[plan["model"]]
@@ -840,6 +894,7 @@ def layers():
 
 
 EXTRA = {
+    "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
     "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
     "orientation-train": "局部读出与逆置换 · 训练题探索",
     "bridge-dev": "层排序迁移到 LatentPress 和 ICAE · MuSiQue dev",
@@ -910,6 +965,18 @@ def mechanisms():
                             "95% 区间": f"[{100 * d['lo']:.3f}, {100 * d['hi']:.3f}]",
                         }
                     )
+    elif stage == "bridge-heads":
+        caption = "LatentPress 使用 Qwen3，ICAE 使用 Mistral。按各压缩器的训练校准敏感度选半数头。图中差值为此配置减去横向对照。"
+        colors = {
+            "全部原文": "#124D43",
+            "半数整层": "#207BA1",
+            "同配额低分头": "#BA5335",
+            "同配额随机头": "#895B9E",
+        }
+        for m, r in results.items():
+            for key, label in zip(("full", "layer", "mirror", "random"), colors, strict=True):
+                data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[key]["mean"]})
+            rows.extend({"模型": NAMES[m], **row} for row in hybrid_table(r))
     elif stage.startswith("bridge-"):
         caption = "Qwen3 对应 LatentPress，Mistral 对应 ICAE v2 微调权重。用原基座的选位轮换散度选一半层读原文，余下层读软槽。差值为此策略减去各行。"
         colors = {
