@@ -176,10 +176,10 @@ def decode(model, state, limit, eos, verify=None):
                         expected[:, :, j * g : (j + 1) * g] = ref[:, :, j * g : (j + 1) * g]
                 delta = (
                     (output.float() - expected.float())
-                    .view(len(output), width, h, -1)
+                    .reshape(len(output), width, h, -1)
                     .transpose(1, 2)
                 )
-                ref = expected.float().view(len(output), width, h, -1).transpose(1, 2)
+                ref = expected.float().reshape(len(output), width, h, -1).transpose(1, 2)
                 rel = (
                     delta.flatten(0, 2).index_select(0, qsrc).norm()
                     / ref.flatten(0, 2).index_select(0, qsrc).norm()
