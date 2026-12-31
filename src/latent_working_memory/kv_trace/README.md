@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:25:02 Asia/Shanghai
+最后修订时间：20270101 04:33:20 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -127,6 +127,29 @@ done
 ```
 
 统计时使用 `--study recipient --benchmark "$bench"`，输入为对应的 `"$out/eval/recipient-$subset"`，输出为 `"$out/compare/recipient-$subset-inference.json"`。训练题使用固定的 256 题，正式统计用完整的 MuSiQue 与两套 LongBench，Llama 仅使用 MuSiQue。MuSiQue 的每头预算为 64，LongBench 为 256。
+
+### 枚举同层逆置换
+
+冻结逐头重读时的查询与后缀 KV。用 H 个循环偏移得到 H×H 种接收头与选位来源的局部代价，H 为 KV 头数。局部误差以输出投影前的均方误差度量。每个问题在固定的 8 层分别枚举所有置换和逆置换。每层、每个位置的保留数和换出数都相同。
+
+- `strict` 要求低误差侧的注意力损失和平滑损失均至少高 2%，是主比较。
+- `tight` 要求两项成本均为正，差都不超过较小值的 2%。
+- `free` 只最大化局部误差差值。
+
+每批把置换空间上的协方差与双中心反对称矩阵给出的数值核对。逐题保留的编号按头编号的字典序枚举，未改动层为 `null`。统计时与 `cycle-train` 或 `alignment-dev64` 核对原配读出。
+
+```bash
+.venv/bin/python -m "$module.orientation" --model "$model" --source "$train" \
+  --split train --count 256 --seed 100315 --batch 14 --prompt short --limit 32 \
+  --profile "$profile" --output "$out/eval/orientation-train/$model"
+.venv/bin/python -m "$module.orientation" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --profile "$profile" \
+  --output "$out/eval/orientation-dev/$model"
+for split in train dev; do
+  .venv/bin/python -m "$module.inference" --benchmark musique --study orientation \
+    --input "$out/eval/orientation-$split" --output "$out/compare/orientation-$split-inference.json"
+done
+```
 
 ## 两表实验
 

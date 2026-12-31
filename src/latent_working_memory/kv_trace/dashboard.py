@@ -776,6 +776,8 @@ def layers():
 
 
 EXTRA = {
+    "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
+    "orientation-train": "局部读出与逆置换 · 训练题探索",
     "bridge-dev": "层排序迁移到 LatentPress 和 ICAE · MuSiQue dev",
     "bridge-train": "层排序迁移到 LatentPress 和 ICAE · 训练题探索",
     "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
@@ -932,8 +934,17 @@ def mechanisms():
     else:
         caption = "固定供体头、换入和换出的每个位置。差值为低敏感头受影响时的 F1 减去高敏感头受影响时的 F1。严格约束要求低敏感头损失更多注意力与平滑分数。"
         colors = {"仅匹配进出词": "#207BA1", "加注意力约束": "#146456"}
+        orientation = stage.startswith("orientation-")
+        if orientation:
+            caption = "同层取置换和逆置换，逐位置换出数相同。低误差减高误差为正时，局部注意力输出变化大的一侧最终 F1 更低。主比较要求低误差侧的两种概率损失都更大。"
+            colors = {
+                "仅匹配位置改动": "#207BA1",
+                "两种成本差不超过 2%": "#8967AC",
+                "低误差侧成本更高": "#146456",
+            }
         for m, r in results.items():
-            for key, label in zip(("free", "strict"), colors, strict=True):
+            settings = ("free", "tight", "strict") if orientation else ("free", "strict")
+            for key, label in zip(settings, colors, strict=True):
                 d = r[key]
                 data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * d["mean"]})
                 rows.append(
@@ -946,7 +957,8 @@ def mechanisms():
                         "替换比例 %": 100 * d["moved"],
                         "对照概率损失 %": 100 * d["attention"]["a"],
                         "敏感概率损失 %": 100 * d["attention"]["b"],
-                        "校正 p": f"{d['holm']:.4g}",
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                        **({"局部误差未解释 %": 100 * r["unexplained"]} if orientation else {}),
                     }
                 )
     title, measure = ("每词元的配对对数概率差", "Δ nat") if likelihood else ("配对 F1 差", "ΔF1")

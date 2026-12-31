@@ -209,7 +209,7 @@ def likelihood_effects(path):
     return out
 
 
-def recipient_effects(path, subset):
+def recipient_effects(path, subset, orientation=False):
     rows = completed(path)
     groups = clusters(rows)
     reference = {"train": "cycle-train", "dev": "alignment-dev64"}.get(
@@ -227,11 +227,18 @@ def recipient_effects(path, subset):
         "clusters": len(set(groups)),
         "native": float(values(rows, "head", "f1").mean()),
     }
-    for key in ("free", "strict"):
+    if orientation:
+        var = np.asarray([r["variance"] for r in rows])
+        residual = np.asarray([r["residual"] for r in rows])
+        out["unexplained"] = float(residual.sum() / var.sum())
+        out["by_layer"] = (residual.sum(0) / var.sum(0)).tolist()
+        out["per_question"] = bootstrap(residual.sum(1) / var.sum(1), groups)[0]
+    for key in ("free", "tight", "strict") if orientation else ("free", "strict"):
         a, b = key + "_control", key + "_sensitive"
         x, y = values(rows, a, "f1"), values(rows, b, "f1")
         effect = compare(x, y, groups)
-        effect["p"] = sign_test(x - y, groups)
+        if not orientation or key == "strict":
+            effect["p"] = sign_test(x - y, groups)
         add_diagnostics(effect, rows, a, b, x, y, groups)
         moved = values(rows, a, "changed")
         if not np.array_equal(moved, values(rows, b, "changed")):
@@ -248,9 +255,19 @@ def recipient_effects(path, subset):
         for field in ("attention", "score_mass"):
             base = values(rows, "head", field)
             loss_a, loss_b = base - values(rows, a, field), base - values(rows, b, field)
+            if (
+                key == "tight"
+                and (abs(loss_a - loss_b) > 0.02 * np.minimum(loss_a, loss_b) + 1e-6).any()
+            ):
+                raise ValueError("两种逆置换的成本差超过规定范围")
             if key == "strict" and (loss_a + 1e-6 < 1.02 * loss_b).any():
                 raise ValueError("受试头对照的损失方向不符合计划")
             effect[field] = compare(loss_a, loss_b, groups)
+        if orientation:
+            left, right = values(rows, a, "local"), values(rows, b, "local")
+            if (left > right).any():
+                raise ValueError("局部误差方向与受试方向不符")
+            effect["local"] = compare(left, right, groups)
         out[key] = effect
     return out
 
@@ -723,6 +740,7 @@ def main():
             "budgets",
             "phases",
             "recipient",
+            "orientation",
             "heads",
             "likelihood",
             "static",
@@ -795,6 +813,10 @@ def main():
             if plan["study"] != "paragraph" or args.benchmark != "musique":
                 raise ValueError("段内置换需要 MuSiQue")
             stats[model] = paragraph_effects(path)
+        elif args.study == "orientation":
+            if plan["study"] != "inverse-orientation" or args.benchmark != "musique":
+                raise ValueError("需要 MuSiQue 逆置换实验")
+            stats[model] = recipient_effects(path, plan["split"], True)
         elif args.study == "recipient":
             if plan["study"] != "recipient" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
                 args.benchmark == "longbench"
@@ -831,6 +853,7 @@ def main():
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
             "recipient": ("free", "strict"),
+            "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
             "paragraph": ("within", "protected"),
         }
