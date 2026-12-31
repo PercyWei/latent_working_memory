@@ -12,7 +12,7 @@ import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
 
-def start(directory, settings):
+def plan_run(directory, settings):
     gpu = os.environ["CUDA_VISIBLE_DEVICES"]
     if gpu not in {"1", "3", "5", "7"} or torch.cuda.device_count() != 1:
         raise ValueError(f"单进程须绑定物理卡 1、3、5 或 7，实际值 {gpu}")
@@ -40,6 +40,11 @@ def start(directory, settings):
     if (directory / "summary.json").exists():
         raise FileExistsError(f"已有汇总 {directory}")
     print(f"GPU {gpu} | {settings['model']} | {directory}", flush=True)
+    return model_path
+
+
+def start(directory, settings):
+    model_path = plan_run(directory, settings)
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
