@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:18:16 Asia/Shanghai
+最后修订时间：20270101 05:22:44 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -343,7 +343,7 @@ done
 
 ### 在独立压缩器上使用基座排序
 
-两种压缩器分别使用同基座的 K=64 定位结果。LatentPress 使用项目已有的 SourceQA CR8 复现权重，ICAE 使用公开的 v2 微调权重。各自的模板、编码器和输入分词保持固定。高分层读原文，其余层读软槽。两者都需要原文预填，比较的是后续问题可复用的 KV 容量。
+两种压缩器分别使用同基座的 K=64 定位结果。LatentPress 使用项目已有的 SourceQA CR8 复现权重，ICAE 使用公开的 v2 微调权重。各自的模板、编码器和输入分词保持固定。高分层读原文，其余层读软槽。两者都需要原文预填，比较的是后续问题可复用的 KV 容量。ICAE 使用原生慢分词器，在根环境上通过 uv 仅为该进程提供与复现环境相同的 SentencePiece。
 
 ```bash
 for split in train dev; do
@@ -351,23 +351,25 @@ for split in train dev; do
   for method in latentpress icae; do
     if [[ $method == latentpress ]]; then
       base=Qwen3-4B-Instruct-2507
+      reader_python=(.venv/bin/python)
       weights=../latent_working_memory/artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8
       batch=12
     else
       base=Mistral-7B-Instruct-v0.2
+      reader_python=(uv run --no-project --python "$PWD/.venv/bin/python" --with sentencepiece==0.2.0 python)
       weights=$HOME/models/reproductions/icae/mistral_7b_ft_icae.safetensors
       batch=10
     fi
-    .venv/bin/python -m "$module.bridge" --reader "$method" --checkpoint "$weights" \
+    "${reader_python[@]}" -m "$module.bridge" --reader "$method" --checkpoint "$weights" \
       --split "$split" --source "$source" --batch "$batch" --calibration "$out/eval/localize64/$base" \
       --controls "$out/eval/controls64/$base" --output "$out/eval/bridge-$split/$base"
     if [[ $split == train ]]; then
-      .venv/bin/python -m "$module.bridge" --study fit --reader "$method" --checkpoint "$weights" \
+      "${reader_python[@]}" -m "$module.bridge" --study fit --reader "$method" --checkpoint "$weights" \
         --split train --source "$train" --batch "$batch" --output "$out/eval/bridge-fit/$base"
     else
       extra=()
       if [[ $method == latentpress ]]; then extra=(--transfer "$out/eval/heads-train"); fi
-      .venv/bin/python -m "$module.bridge" --study heads --reader "$method" --checkpoint "$weights" \
+      "${reader_python[@]}" -m "$module.bridge" --study heads --reader "$method" --checkpoint "$weights" \
         --split dev --source "$dev" --batch "$batch" --calibration "$out/eval/bridge-fit/$base" \
         "${extra[@]}" --output "$out/eval/bridge-heads/$base"
     fi

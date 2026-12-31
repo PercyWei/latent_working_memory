@@ -465,6 +465,13 @@ def composition():
 
 def hybrid_table(r):
     labels = HEADS | {
+        "quarter": "前四分之一头",
+        "eighth": "前八分之一头",
+        "three_quarters": "前四分之三头",
+        "local": "基座局部均方差" if "target" in r else "按局部输出 RMS 选一半头",
+        "mass": "基座注意力损失",
+        "target": "在当前压缩器上校准",
+        "target_quarter": "当前压缩器前四分之一头",
         "full": "全部原文",
         "soft": "全软槽",
         "layer": "半数整层展开",
@@ -489,7 +496,7 @@ def hybrid_table(r):
             "层内高分"
             if k == "within_opposite"
             else "四分之一头"
-            if k in ("quarter_stride", "quarter_empty", "layer_quarter")
+            if k in ("quarter_stride", "quarter_empty", "layer_quarter", "target_quarter")
             else "半数头"
         )
         rows.append(
@@ -634,6 +641,17 @@ def soft_memory():
             st.dataframe(
                 pd.DataFrame(hybrid_table(result)).round(2), hide_index=True, width="stretch"
             )
+    for scope, name in [("routed", "固定路由"), ("full", "无路由")]:
+        transfer = ROOT / "compare" / (stage.replace("soft-", f"pair-{scope}-") + "-inference.json")
+        if transfer.is_file():
+            result = read(transfer)[plan["model"]]
+            with dashboard_section(
+                f"从基座上的两头交换迁移 · {name}",
+                caption="只用基座在 128 道训练题上的首词分布变化选择原文头。每次交换固定所有头的槽数和所有位置的副本数。",
+            ):
+                st.dataframe(
+                    pd.DataFrame(hybrid_table(result)).round(2), hide_index=True, width="stretch"
+                )
     cost = ROOT / "compare" / (stage.replace("soft-", "packed-") + "-inference.json")
     if cost.is_file():
         result = read(cost)[plan["model"]]
@@ -895,6 +913,7 @@ def layers():
 
 EXTRA = {
     "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
+    "bridge-pairs": "从基座交换头迁移 · LatentPress 与 ICAE",
     "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
     "orientation-train": "局部读出与逆置换 · 训练题探索",
     "bridge-dev": "层排序迁移到 LatentPress 和 ICAE · MuSiQue dev",
@@ -965,6 +984,18 @@ def mechanisms():
                             "95% 区间": f"[{100 * d['lo']:.3f}, {100 * d['hi']:.3f}]",
                         }
                     )
+    elif stage == "bridge-pairs":
+        caption = "LatentPress 使用 Qwen3，ICAE 使用 Mistral。按各自基座上的成对交换估计原文需求，差值为前半数头展开减所在行的方法。"
+        colors = {
+            "同配额低分头": "#BA5335",
+            "基座注意力损失": "#207BA1",
+            "基座局部均方差": "#895B9E",
+            "压缩器自身校准": "#124D43",
+        }
+        for m, r in results.items():
+            for key, label in zip(("mirror", "mass", "local", "target"), colors, strict=True):
+                data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[key]["mean"]})
+            rows.extend({"模型": NAMES[m], **row} for row in hybrid_table(r))
     elif stage == "bridge-heads":
         caption = "LatentPress 使用 Qwen3，ICAE 使用 Mistral。按各压缩器的训练校准敏感度选半数头。图中差值为此配置减去横向对照。"
         colors = {
