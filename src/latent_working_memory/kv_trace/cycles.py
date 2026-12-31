@@ -27,7 +27,7 @@ def calibrate(tokenizer, model, batch, limit, seed, budget, levels):
     rows, cache, _, q, qm, lengths, start, eligible, _, score = prepare(model, batch)
     head, _, _ = index_sets(score, eligible, budget)
     base = gather_heads(cache, torch.cat((start, head), -1))
-    read = first_token_reader(model, q, qm, lengths, base)
+    read = first_token_reader(model, q, qm, lengths, qm.new_ones((len(q), start.size(-1) + budget)))
     ref = read(base)
     orders = cycles(head.size(2), head.device)
     for i in levels:

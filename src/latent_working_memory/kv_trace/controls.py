@@ -1,6 +1,7 @@
 """区分选位错配的局部影响、通用层脆弱性及对 K/V 配对的依赖。"""
 
 from functools import partial
+import random
 
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -58,14 +59,48 @@ def omit_mlp(module, inputs, output):
     return torch.zeros_like(output)
 
 
+def noise_response(rows, cache, eligible, read, seed):
+    # RippleKV 的扰动公式。完整前缀、首词 KL，两个幅度使用相同的噪声实现。
+    reference = read(cache)
+    prob = reference.exp()
+    generators = [
+        torch.Generator(device=eligible.device).manual_seed(
+            random.Random(str(seed) + r["id"]).getrandbits(62)
+        )
+        for r in rows
+    ]
+    values = []
+    for i, (k, v) in enumerate(cache):
+        scale = (
+            torch.linalg.vector_norm(v.float(), dim=-1, keepdim=True) * eligible[:, None, :, None]
+        )
+        change = (
+            torch.stack(
+                [torch.randn(v.shape[1:], device=v.device, generator=g) for g in generators]
+            )
+            * scale
+        )
+        stats = []
+        for alpha in (0.03, 0.10):
+            noisy = (v.float() + alpha * change).to(v.dtype)
+            other = read([*cache[:i], (k, noisy), *cache[i + 1 :]])
+            stats.append(((reference - other) * prob).sum(-1))
+        values.append(torch.stack(stats, 1))
+    return values
+
+
 def evaluate(tokenizer, model, batch, limit, seed, budget):
-    rows, cache, _, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
+    rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
     head, rotated, _ = index_sets(score, eligible, budget)
     base, swapped = (
         gather_heads(cache, torch.cat((start, indices), -1)) for indices in [head, rotated]
     )
-    del cache, raw, score
-    read = first_token_reader(model, q, qm, lengths, base)
+    del raw, score
+    noise = noise_response(
+        rows, cache, eligible, first_token_reader(model, q, qm, lengths, mask), seed
+    )
+    del cache
+    read = first_token_reader(model, q, qm, lengths, qm.new_ones((len(q), start.size(-1) + budget)))
     reference, errors = paired_attention(read, base, swapped, qm)
     if not torch.equal(reference, read(base)):
         raise ValueError("测量局部误差影响了未轮换读出")
@@ -82,11 +117,20 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
         moved = torch.cat((v[:, :, :-budget], v[:, :, -budget:].roll(budget // 2, 2)), 2)
         other = read([*base[:i], (k, moved), *base[i + 1 :]])
         out.append(js_divergence(reference, other))
-        metrics.append(torch.cat((errors[i], torch.stack(out, 1)), 1))
+        metrics.append(torch.cat((errors[i], torch.stack(out, 1), noise[i]), 1))
     per_input = torch.stack(metrics, dim=1)
     if not torch.isfinite(per_input).all():
         raise ValueError("逐层控制分数非有限")
-    keys = ("local", "relative", "last", "no_attention", "no_mlp", "shift_v")
+    keys = (
+        "local",
+        "relative",
+        "last",
+        "no_attention",
+        "no_mlp",
+        "shift_v",
+        "noise_003",
+        "noise_010",
+    )
     for row, per_layer in zip(rows, per_input.tolist(), strict=True):
         for i, stats in enumerate(per_layer):
             row["results"][str(i)] = dict(zip(keys, stats, strict=True))

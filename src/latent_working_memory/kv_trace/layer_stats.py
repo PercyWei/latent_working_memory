@@ -12,7 +12,16 @@ from .statistics import MODELS, bootstrap, completed, pair, values
 
 
 POLICY = ("js", "mass_loss", "score_loss", "changed", "flip")
-CONTROLS = ("local", "relative", "last", "no_attention", "no_mlp", "shift_v")
+CONTROLS = (
+    "local",
+    "relative",
+    "last",
+    "no_attention",
+    "no_mlp",
+    "shift_v",
+    "noise_003",
+    "noise_010",
+)
 SIGNALS = (*POLICY, *CONTROLS)
 
 
