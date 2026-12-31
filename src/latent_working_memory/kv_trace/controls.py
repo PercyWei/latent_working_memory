@@ -14,9 +14,11 @@ from .localize import first_token_reader, index_sets, js_divergence
 from .musique import qa_parser, run_qa
 
 
-def paired_attention(read, base, swap, valid):
+def paired_attention(model, read, base, swap, valid):
     """问题在该层的输入固定，反事实分支只替换正文 KV，不送入下一层。"""
     fields = []
+    deltas = []
+    residual = []
     backend = "flash_attention_2"
     attention = ALL_ATTENTION_FUNCTIONS[backend]
 
@@ -29,6 +31,7 @@ def paired_attention(read, base, swap, valid):
         after = attention(module, query, new_k, new_v, attention_mask, **settings)
         original = module.o_proj(before[0].flatten(2)).float()
         modified = module.o_proj(after[0].flatten(2)).float()
+        deltas.append(modified[:, -1] - original[:, -1])
         squared = (original - modified).square().mean(-1)
         change = (squared * valid).sum(-1)
         energy = (original.square().mean(-1) * valid).sum(-1)
@@ -44,14 +47,28 @@ def paired_attention(read, base, swap, valid):
         )
         return before
 
+    norm = model.model.norm
+    capture = norm.register_forward_pre_hook(
+        lambda module, args: residual.append(args[0][:, -1].float())
+    )
     ALL_ATTENTION_FUNCTIONS[backend] = observe
     try:
         reference = read(base)
     finally:
+        capture.remove()
         ALL_ATTENTION_FUNCTIONS[backend] = attention
     if len(fields) != len(base):
         raise ValueError("局部注意力未覆盖所有层")
-    return reference, fields
+    # 只走最后一个词元的恒等残差支路。对 RMSNorm 求方向导数，再投影到词表。
+    (x,) = residual
+    delta = torch.stack(deltas)
+    variance = x.square().mean(-1, keepdim=True) + norm.variance_epsilon
+    dx = delta - x * (delta * x).mean(-1, keepdim=True) / variance
+    projected = norm.weight.float() * variance.rsqrt() * dx
+    logits = F.linear(projected.bfloat16(), model.lm_head.weight).float()
+    estimate = (reference + logits).log_softmax(-1)
+    divergence = ((reference - estimate) * reference.exp()).sum(-1, keepdim=True)
+    return reference, fields, divergence
 
 
 def omit_attention(module, inputs, output):
@@ -145,7 +162,7 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, teacher_limit):
     del cache
     answer_costs = self_answer_costs(model, batch, teacher, base, swapped, lengths)
     read = first_token_reader(model, q, qm, lengths, qm.new_ones((len(q), start.size(-1) + budget)))
-    reference, errors = paired_attention(read, base, swapped, qm)
+    reference, errors, direct = paired_attention(model, read, base, swapped, qm)
     if not torch.equal(reference, read(base)):
         raise ValueError("测量局部误差影响了未轮换读出")
     metrics = []
@@ -161,7 +178,9 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, teacher_limit):
         moved = torch.cat((v[:, :, :-budget], v[:, :, -budget:].roll(budget // 2, 2)), 2)
         other = read([*base[:i], (k, moved), *base[i + 1 :]])
         out.append(js_divergence(reference, other))
-        metrics.append(torch.cat((errors[i], torch.stack(out, 1), noise[i], answer_costs[i]), 1))
+        metrics.append(
+            torch.cat((errors[i], torch.stack(out, 1), noise[i], answer_costs[i], direct[i]), 1)
+        )
     per_input = torch.stack(metrics, dim=1)
     if not torch.isfinite(per_input).all():
         raise ValueError("逐层控制分数非有限")
@@ -176,6 +195,7 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, teacher_limit):
         "noise_010",
         "answer_nll",
         "first_nll",
+        "direct_kl",
     )
     for row, per_layer in zip(rows, per_input.tolist(), strict=True):
         for i, stats in enumerate(per_layer):

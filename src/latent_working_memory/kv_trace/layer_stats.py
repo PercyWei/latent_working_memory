@@ -23,6 +23,7 @@ CONTROLS = (
     "noise_010",
     "answer_nll",
     "first_nll",
+    "direct_kl",
 )
 SIGNALS = (*POLICY, *CONTROLS)
 

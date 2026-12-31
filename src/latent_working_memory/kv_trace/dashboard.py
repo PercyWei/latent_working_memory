@@ -670,6 +670,7 @@ SIGNALS = {
     "noise_010": "V 噪声 0.10",
     "answer_nll": "自生成答案 NLL",
     "first_nll": "自生成首词 NLL",
+    "direct_kl": "直接残差近似 KL",
 }
 
 
