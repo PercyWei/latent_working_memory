@@ -129,6 +129,52 @@ def analyze(path):
     return out
 
 
+def recipient_effects(path, subset):
+    rows = completed(path)
+    groups = clusters(rows)
+    reference = {"train": "cycle-train", "dev": "alignment-dev64"}.get(
+        subset, f"longbench-{subset}256"
+    )
+    original = completed(path.parents[1] / reference / path.name)
+    pair(rows, original)
+    if any(
+        a["results"]["head"]["prediction"] != b["results"]["head"]["prediction"]
+        for a, b in zip(rows, original, strict=True)
+    ):
+        raise ValueError("复验原生读出与相同条件的基线不一致")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "native": float(values(rows, "head", "f1").mean()),
+    }
+    for key in ("free", "strict"):
+        a, b = key + "_control", key + "_sensitive"
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        effect = compare(x, y, groups)
+        effect["p"] = sign_test(x - y, groups)
+        add_diagnostics(effect, rows, a, b, x, y, groups)
+        moved = values(rows, a, "changed")
+        if not np.array_equal(moved, values(rows, b, "changed")):
+            raise ValueError("实际改动量未配平")
+        active = np.array([sum(g is not None for g in r[key]) for r in rows])
+        effect.update(
+            no_change=int((active == 0).sum()),
+            active=float(active.mean()),
+            moved=float(moved.mean()),
+            changed_strings=sum(
+                r["results"][a]["prediction"] != r["results"][b]["prediction"] for r in rows
+            ),
+        )
+        for field in ("attention", "score_mass"):
+            base = values(rows, "head", field)
+            loss_a, loss_b = base - values(rows, a, field), base - values(rows, b, field)
+            if key == "strict" and (loss_a + 1e-6 < 1.02 * loss_b).any():
+                raise ValueError("受试头对照的损失方向不符合计划")
+            effect[field] = compare(loss_a, loss_b, groups)
+        out[key] = effect
+    return out
+
+
 def phase_effects(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -411,7 +457,16 @@ def main():
     parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
     parser.add_argument(
         "--study",
-        choices=("alignment", "cycles", "soft", "paragraph", "tokens", "budgets", "phases"),
+        choices=(
+            "alignment",
+            "cycles",
+            "soft",
+            "paragraph",
+            "tokens",
+            "budgets",
+            "phases",
+            "recipient",
+        ),
         default="alignment",
     )
     args = parser.parse_args()
@@ -444,6 +499,12 @@ def main():
             if plan["study"] != "paragraph" or args.benchmark != "musique":
                 raise ValueError("段内置换需要 MuSiQue")
             stats[model] = paragraph_effects(path)
+        elif args.study == "recipient":
+            if plan["study"] != "recipient" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("固定进出位置的受试头实验设置不符")
+            stats[model] = recipient_effects(path, plan["subset"])
         elif args.study == "phases":
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
@@ -469,6 +530,9 @@ def main():
         holm(stats, "f1")
     elif args.study == "phases":
         holm(stats, "early_minus_answer")
+    elif args.study == "recipient":
+        for key in ("free", "strict"):
+            holm(stats, key)
     elif args.study == "budgets":
         for key in ("question_256", "replay_256"):
             holm(stats, key)
