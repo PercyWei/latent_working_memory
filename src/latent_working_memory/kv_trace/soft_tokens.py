@@ -8,16 +8,11 @@ import time
 import torch
 from transformers import DynamicCache
 
-from latent_working_memory.v3_3_1.exploration.loop_and_reader_probe._common import (
-    adaptive_chunks,
-    iter_probe_batches,
-    load_source,
-)
 from latent_working_memory.v3_3_1.prefill import chunk_view_positions
 from .demand import question_scores
-from .musique import examples, record
+from .musique import record
 from .runtime import finish, plan_run
-from .soft import prepare_views, read, training_batches
+from .soft import paired_batches, read
 from .statistics import completed
 
 
@@ -153,24 +148,14 @@ def main():
     plan = json.loads((args.reference / "plan.json").read_text())
     if plan["study"] != "soft-depth":
         raise ValueError("需要逐层软记忆实验的同一批输入")
-    device = torch.device("cuda:0")
     training = plan["subset"] == "train"
-    args.batch_size = plan["batch"]
     count = plan["questions"]
     paired = completed(args.reference)
     if training:
-        args.max_tokens = plan["max_tokens"]
         scores = json.loads((args.reference / "summary.json").read_text())["means"]
         sensitive = sorted(range(len(scores)), key=lambda i: -scores[str(i)]["damage"])[:18]
-        data = examples(Path(plan["source"]), "train", plan["seed"], count)
-        work = training_batches(args, plan["checkpoint"], data, device)
     else:
         sensitive = plan["raw_layers"]["sensitive"]
-        summary, details, _ = load_source(Path(plan["source"]))
-        if summary["checkpoint"] != plan["checkpoint"]:
-            raise ValueError("原始轨迹的读者变更")
-        indices = {r["index"] for r in paired}
-        work = iter_probe_batches(summary, details, indices, args.batch_size, device)
     plan_run(
         args.output,
         {
@@ -181,7 +166,7 @@ def main():
             "questions": count,
             "reference": str(args.reference.resolve()),
             "reference_commit": plan["commit"],
-            "batch": args.batch_size,
+            "batch": plan["batch"],
             "sensitive": sensitive,
             "max_new_tokens": 32,
         },
@@ -190,40 +175,18 @@ def main():
     rows = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
     if [r["id"] for r in rows] != [r["id"] for r in paired[: len(rows)]]:
         raise ValueError("断点与实验不一致")
-    cursor = 0
     with path.open("a") as out:
-        for model, tokenizer, batch, memories in work:
-            refs = paired[cursor : cursor + len(batch)]
-            cursor += len(batch)
-            if cursor <= len(rows):
-                continue
-            selected, items = [], []
-            for (i, r, sample), ref in zip(batch, refs, strict=True):
-                group = (
-                    set(range(len(sample["chunks"])))
-                    if training
-                    else set(adaptive_chunks(details[i]))
-                )
-                if (r["id"], i, sorted(group), r["question"]) != (
-                    ref["id"],
-                    ref["index"],
-                    ref["expanded"],
-                    ref["question"],
-                ):
-                    raise ValueError("样本顺序或路由改变")
-                selected.append(group)
-                answers = [r["answer"], *r["answer_aliases"]] if training else ref["references"]
-                item = {
-                    "id": ref["id"],
-                    "index": i,
-                    "question": r["question"],
-                    "references": answers,
-                    "results": {},
-                }
-                if "document_id" in ref:
-                    item.update(document_id=ref["document_id"], longbench_subset=plan["subset"])
-                items.append(item)
-            prompts, prompt, views, _ = prepare_views(model, batch, memories, selected)
+        for (
+            model,
+            tokenizer,
+            memories,
+            selected,
+            refs,
+            items,
+            prompts,
+            prompt,
+            views,
+        ) in paired_batches(plan, paired, len(rows)):
             native(model, tokenizer, prompts, views, items)
             if not training:
                 for r, ref in zip(items, refs, strict=True):

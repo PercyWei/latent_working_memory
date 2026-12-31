@@ -211,6 +211,55 @@ def training_batches(args, checkpoint, inputs, device):
         del slots, memories
 
 
+def paired_batches(plan, paired, offset):
+    args = argparse.Namespace(batch_size=plan["batch"])
+    device = torch.device("cuda:0")
+    training = plan["subset"] == "train"
+    if training:
+        args.max_tokens = plan["max_tokens"]
+        data = examples(Path(plan["source"]), "train", plan["seed"], plan["questions"])
+        work = training_batches(args, plan["checkpoint"], data, device)
+    else:
+        summary, details, _ = load_source(Path(plan["source"]))
+        if summary["checkpoint"] != plan["checkpoint"]:
+            raise ValueError("原始轨迹的读者变更")
+        indices = {r["index"] for r in paired}
+        work = iter_probe_batches(summary, details, indices, args.batch_size, device)
+    cursor = 0
+    for model, tokenizer, batch, memories in work:
+        refs = paired[cursor : cursor + len(batch)]
+        cursor += len(batch)
+        if cursor <= offset:
+            continue
+        selected, items = [], []
+        for (i, r, sample), ref in zip(batch, refs, strict=True):
+            group = (
+                set(range(len(sample["chunks"]))) if training else set(adaptive_chunks(details[i]))
+            )
+            if (r["id"], i, sorted(group), r["question"]) != (
+                ref["id"],
+                ref["index"],
+                ref["expanded"],
+                ref["question"],
+            ):
+                raise ValueError("样本顺序或路由改变")
+            selected.append(group)
+            answers = [r["answer"], *r["answer_aliases"]] if training else ref["references"]
+            item = {
+                "id": ref["id"],
+                "index": i,
+                "question": r["question"],
+                "references": answers,
+                "results": {},
+            }
+            if "document_id" in ref:
+                item.update(document_id=ref["document_id"], longbench_subset=plan["subset"])
+            items.append(item)
+        prompts, prompt, views, _ = prepare_views(model, batch, memories, selected)
+        yield model, tokenizer, memories, selected, refs, items, prompts, prompt, views
+        del views, prompts, prompt, memories
+
+
 @torch.inference_mode()
 def main():
     t0 = time.monotonic()
