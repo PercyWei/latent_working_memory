@@ -23,7 +23,7 @@ Argentina Georgia Kansas Arizona Israel Ohio Singapore Pakistan Iran Phoenix Phi
 Virginia Atlanta USA""".split()
 
 
-def generate(tokenizer, index, seed, records, order):
+def generate(tokenizer, index, seed, records, order, stems=False):
     rng = random.Random(seed + index)
     names = rng.sample(NAMES, records)
     offices = rng.sample(OFFICES, records)
@@ -42,6 +42,10 @@ def generate(tokenizer, index, seed, records, order):
         "person": f"Which office is {names[0]} assigned to? Reply with only the office name.",
         "office": f"What is the badge color for the {offices[0]} office? Reply with only the lowercase color.",
     }
+    if stems:
+        queries["other"] = (
+            f"What is the badge color for the {offices[1]} office? Reply with only the lowercase color."
+        )
     body = "".join(a + b if order == "ab" else b + a)
     questions, starts = {}, []
     for name, query in queries.items():
@@ -50,6 +54,8 @@ def generate(tokenizer, index, seed, records, order):
             tokenize=False,
             add_generation_prompt=True,
         )
+        if stems:
+            text += "The assigned office is" if name == "person" else "The badge color is"
         enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         offset = text.index(body)
         cut = enc.char_to_token(offset + len(body) + 1)
@@ -84,7 +90,17 @@ def generate(tokenizer, index, seed, records, order):
         worlds.append(ids)
     labels = {}
     for key, values in [("color", colors), ("office", offices)]:
-        encoded = [tokenizer.encode(word, add_special_tokens=False) for word in values[:2]]
+        stem = "The assigned office is" if key == "office" else "The badge color is"
+
+        def label_tokens(word):
+            if not stems:
+                return tokenizer.encode(word, add_special_tokens=False)
+            tokens = tokenizer.encode(stem + " " + word, add_special_tokens=False)
+            if tokens[:-1] != tokenizer.encode(stem, add_special_tokens=False):
+                raise ValueError(f"补全词需要单 token {word}")
+            return tokens[-1:]
+
+        encoded = [label_tokens(word) for word in values[:2]]
         if any(len(tokens) != 1 for tokens in encoded):
             raise ValueError(f"候选答案须为单 token {values[:2]}")
         labels[key] = [tokens[0] for tokens in encoded]
