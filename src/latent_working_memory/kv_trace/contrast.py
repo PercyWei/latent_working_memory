@@ -9,14 +9,14 @@ import numpy as np
 from .statistics import compare, completed, values
 
 
-def task_hits(row, key):
+def task_hits(row, key, target="color"):
     a, b = row["candidate_ids"]["office"]
-    c, d = row["candidate_ids"]["color"]
+    c, d = row["candidate_ids"][target]
     truth = np.array([[c, d, d, c], [a, a, b, b], [c, d, d, c]])
     return np.array(row["results"][key]["output_ids"]) == truth
 
 
-def paired(rows, high, low):
+def paired(rows, high, low, target="color"):
     metrics = [
         "chain_prefer",
         "first_prefer",
@@ -42,9 +42,21 @@ def paired(rows, high, low):
             out[key + "_common"] = compare(
                 values(rows, high, key)[common], values(rows, low, key)[common]
             )
-    hits = np.array([[task_hits(r, m) for r in rows] for m in [high, low]])
+    hits = np.array([[task_hits(r, m, target) for r in rows] for m in [high, low]])
     serial = hits[:, :, 1, :] & hits[:, :, 2, :]
     mask = serial[0] & serial[1]
+    direct = hits[:, :, 0, :]
+    out["joint_contribution"] = compare(*((direct & mask[None]).mean(2)))
+    out["direct_minus_serial"] = compare(*(direct.astype(float) - serial).mean(2))
+    out["common_rate"] = float(mask.mean())
+    strict = mask.all(1)
+    if strict.any():
+        out["common_four"] = compare(*direct[:, strict].all(2))
+    uncompressed = np.array([task_hits(r, "full", target) for r in rows]).all(1)
+    ok = mask & uncompressed
+    if ok.any():
+        idx = np.repeat(np.arange(len(rows)), 4)[ok.ravel()]
+        out["greedy_full_common"] = compare(direct[0][ok], direct[1][ok], idx)
     if mask.any():
         group = np.repeat(np.arange(len(rows)), 4)[mask.ravel()]
         out["greedy_common"] = compare(hits[0, :, 0, :][mask], hits[1, :, 0, :][mask], group)

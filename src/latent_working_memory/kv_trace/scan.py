@@ -60,7 +60,7 @@ def views(cache, tokens, split, prefix, order, anchor, masks):
         yield mask, [(a if letter == "A" else b)[i] for i, letter in enumerate(mask)]
 
 
-def measure(model, batch, order, anchor, masks):
+def measure(model, batch, order, anchor, masks, target):
     rows, contexts, queries, labels = zip(*batch, strict=True)
     tokens = torch.tensor(contexts, device="cuda").flatten(0, 1)
     prefix, table = rows[0]["prefix"], rows[0]["table_tokens"]
@@ -70,7 +70,7 @@ def measure(model, batch, order, anchor, masks):
     last = torch.tensor(
         [q[k] for q in queries for k in ("office", "office", "other", "other")], device="cuda"
     )
-    palette = torch.tensor([lab["color"] for lab in labels], device="cuda")
+    palette = torch.tensor([lab[target] for lab in labels], device="cuda")
     place = torch.tensor([lab["office"] for lab in labels], device="cuda")
     ab = torch.tensor([0, 1, 1, 0], device="cuda")
     aa = torch.tensor([0, 0, 1, 1], device="cuda")
@@ -136,6 +136,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--order", choices=["ab", "ba"], required=True)
     parser.add_argument("--readout", choices=READOUTS, default="sentence")
+    parser.add_argument("--target", choices=("color", "mascot"), default="color")
+    parser.add_argument(
+        "--neighbor-of", help="加入和指定层序恰好交换一个 A 层与一个 B 层的所有方案"
+    )
     parser.add_argument("--anchor", choices=["joint", "0", "1"], required=True)
     parser.add_argument("--records", type=int, default=24)
     parser.add_argument("--quartets", type=int, required=True)
@@ -145,10 +149,23 @@ def main():
     parser.add_argument("--mask-seed", type=int, default=96601)
     parser.add_argument("--masks", nargs="+", default=[])
     args = parser.parse_args()
+    if args.target == "mascot" and args.readout != "label":
+        raise ValueError("吉祥物迁移只使用预定的短标签")
     settings = {"study": "scan", **{k: v for k, v in vars(args).items() if k != "output"}}
     t0 = time.monotonic()
     tokenizer, model = start(args.output, settings)
     masks = patterns(model.config.num_hidden_layers, args.pairs, args.mask_seed, args.masks)
+    if args.neighbor_of:
+        base = args.neighbor_of
+        patterns(model.config.num_hidden_layers, 0, args.mask_seed, [base])
+        nearby = [base]
+        for i, x in enumerate(base):
+            for j, y in enumerate(base):
+                if x == "A" and y == "B":
+                    v = list(base)
+                    v[i], v[j] = y, x
+                    nearby.append("".join(v))
+        masks = list(dict.fromkeys([*masks, *nearby]))
     path = args.output / "details.jsonl"
     rows = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
     if [r["id"] for r in rows] != list(range(len(rows))):
@@ -156,10 +173,12 @@ def main():
     with path.open("a") as f:
         for i in range(len(rows), args.quartets, args.batch):
             batch = [
-                generate(tokenizer, j, args.seed, args.records, args.order, args.readout)
+                generate(
+                    tokenizer, j, args.seed, args.records, args.order, args.readout, args.target
+                )
                 for j in range(i, min(i + args.batch, args.quartets))
             ]
-            for row in measure(model, batch, args.order, args.anchor, masks):
+            for row in measure(model, batch, args.order, args.anchor, masks, args.target):
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 rows.append(row)
             f.flush()

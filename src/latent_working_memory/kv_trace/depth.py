@@ -21,25 +21,28 @@ Washington Texas Colorado California Florida Canada France Italy Spain Sweden In
 Russia Egypt Germany Toronto Mexico Europe Asia Africa America Brazil Australia England Scotland
 Argentina Georgia Kansas Arizona Israel Ohio Singapore Pakistan Iran Phoenix Philadelphia
 Virginia Atlanta USA""".split()
+MASCOTS = "cat dog horse mouse wolf bear lion fish bird cow pig duck deer chicken snake bat bull sheep dragon ant rat crow".split()
 
 
 READOUTS = {
     "bare": {"color": "", "office": ""},
     "sentence": {"color": "The badge color is", "office": "The assigned office is"},
-    "label": {"color": "Color:", "office": "Office:"},
+    "label": {"color": "Color:", "office": "Office:", "mascot": "Mascot:"},
     "hybrid": {"color": "", "office": "The assigned office is"},
 }
 
 
-def generate(tokenizer, index, seed, records, order, readout=None):
+def generate(tokenizer, index, seed, records, order, readout=None, target="color"):
     rng = random.Random(seed + index)
     names = rng.sample(NAMES, records)
     offices = rng.sample(OFFICES, records)
-    colors = rng.choices(COLORS, k=records)
-    colors[:2] = rng.sample(COLORS, 2)
+    candidates = COLORS if target == "color" else MASCOTS
+    values_b = rng.choices(candidates, k=records)
+    values_b[:2] = rng.sample(candidates, 2)
     first, second = rng.sample(range(records), records), rng.sample(range(records), records)
-    a = [f" {names[i]} -> {offices[i]};" for i in first]
-    b = [f" {offices[i]} -> {colors[i]};" for i in second]
+    sep = " -> " if target == "color" else ": "
+    a = [f" {names[i]}{sep}{offices[i]};" for i in first]
+    b = [f" {offices[i]}{sep}{values_b[i]};" for i in second]
     header = (
         "Use these two lists. One assigns a person to an office, the other assigns "
         "each office a badge color. Everyone wears their office's color. Lists:"
@@ -54,6 +57,18 @@ def generate(tokenizer, index, seed, records, order, readout=None):
         queries["other"] = (
             f"What is the badge color for the {offices[1]} office? Reply with only the lowercase color."
         )
+    if target == "mascot":
+        header = (
+            "The company lists each employee with their office and each office with its animal mascot. "
+            "Staff use their own office's mascot. Directory:"
+        )
+        end = " End of directory.\n\n"
+        queries = {
+            "chain": f"Which animal is {names[0]}'s mascot? Give just the animal in lowercase.",
+            "person": f"Name the office where {names[0]} works. Give just the office name.",
+            "office": f"Which animal is the mascot of the {offices[0]} office? Give just the animal in lowercase.",
+            "other": f"Which animal is the mascot of the {offices[1]} office? Give just the animal in lowercase.",
+        }
     body = "".join(a + b if order == "ab" else b + a)
     questions, starts = {}, []
     for name, query in queries.items():
@@ -63,7 +78,7 @@ def generate(tokenizer, index, seed, records, order, readout=None):
             add_generation_prompt=True,
         )
         if readout:
-            text += READOUTS[readout]["office" if name == "person" else "color"]
+            text += READOUTS[readout]["office" if name == "person" else target]
         enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         offset = text.index(body)
         cut = enc.char_to_token(offset + len(body) + 1)
@@ -80,10 +95,10 @@ def generate(tokenizer, index, seed, records, order, readout=None):
     spans = [begin, begin + width * records]
     if order == "ba":
         spans.reverse()
-    # A 交换两个人名，B 交换两种颜色。所有文本 token 的多重集合保持不变。
+    # A 交换两个人名，B 交换两个末跳答案。所有文本 token 的多重集合保持不变。
     ai = [spans[0] + first.index(i) * width for i in (0, 1)]
     bi = [spans[1] + second.index(i) * width + width - 2 for i in (0, 1)]
-    for locations, values in [(ai, names), (bi, colors)]:
+    for locations, values in [(ai, names), (bi, values_b)]:
         if any(
             tokenizer.decode([words[p]]).strip() != v
             for p, v in zip(locations, values[:2], strict=True)
@@ -97,7 +112,7 @@ def generate(tokenizer, index, seed, records, order, readout=None):
                 ids[i], ids[j] = ids[j], ids[i]
         worlds.append(ids)
     labels = {}
-    for key, values in [("color", colors), ("office", offices)]:
+    for key, values in [(target, values_b), ("office", offices)]:
         stem = READOUTS[readout][key] if readout else ""
 
         def label_tokens(word):
@@ -116,7 +131,7 @@ def generate(tokenizer, index, seed, records, order, readout=None):
         "id": index,
         "names": names[:2],
         "offices": offices[:2],
-        "colors": colors[:2],
+        target + "s": values_b[:2],
         "a_positions": ai,
         "b_positions": bi,
         "prefix": begin,
