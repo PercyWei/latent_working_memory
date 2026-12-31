@@ -457,7 +457,17 @@ def edit_effects(path):
     for key in rows[0]["results"]:
         fields = ["f1", "em", "done"]
         if key != "first":
-            fields += ["kl", "js", "attention", "predicted", "same_full", "same_native", "changed"]
+            fields += [
+                "kl",
+                "js",
+                "attention",
+                "predicted",
+                "same_full",
+                "same_native",
+                "changed",
+                "tangent",
+                "curvature",
+            ]
         out["means"][key] = {f: float(values(rows, key, f).mean()) for f in fields}
     contrasts = {k: (k, "native") for k in out["means"] if k != "native"}
     for name in ("one", "four"):
@@ -476,6 +486,17 @@ def edit_effects(path):
         if "first" not in (a, b):
             for k in ("kl", "js", "same_full", "attention"):
                 d[k] = compare(values(rows, a, k), values(rows, b, k), groups)
+        if name in ("one", "four", "sixteen"):
+            t = values(rows, a, "tangent")
+            active = values(rows, a, "changed") > 0
+            gain = values(rows, a, "kl") < values(rows, b, "kl")
+            d["finite_response"] = {
+                "active": int(active.sum()),
+                "wrong_direction": int((active & (t >= 0) & ~gain).sum()),
+                "overshoot": int((active & (t < 0) & ~gain).sum()),
+                "improved": int((active & gain).sum()),
+                "residual": bootstrap(t - values(rows, a, "predicted"), groups)[0],
+            }
         out[name] = d
     return out
 

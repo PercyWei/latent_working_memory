@@ -208,6 +208,9 @@ def evaluate(tokenizer, model, batch, limit, seed, move_seed):
     baseline, states, gradients = readout_gradient(model, base, visible, q, qm, lengths, target)
     if not torch.equal(baseline, read(base)):
         raise ValueError("带梯度和普通读出的首词分布不同")
+    # 用已产生的首词分布分解有限改动的误差，不改变 BF16 的前向或反向。
+    p = target.double().log_softmax(-1)
+    q0 = baseline.double().log_softmax(-1)
     n = mask.size(1)
     native = torch.zeros_like(raw, dtype=torch.bool).scatter_(-1, head, True)
 
@@ -222,14 +225,22 @@ def evaluate(tokenizer, model, batch, limit, seed, move_seed):
         if first != logp.argmax(-1).tolist():
             raise ValueError("评分和完整生成的首词不同")
         changed = (~native.gather(-1, idx)).sum((0, 2, 3))
+        r = logp.double().log_softmax(-1)
+        tangent = ((q0.exp() - p.exp()) * (r - q0)).sum(-1)
+        curvature = kl(q0, r)
+        loss = kl(p, r)
+        if not torch.allclose(loss - kl(p, q0), tangent + curvature, atol=1e-10, rtol=0):
+            raise ValueError("首词 KL 变化的切线与曲率分解有误")
         details = torch.stack(
             (
-                kl(target, logp),
-                js_divergence(target, logp),
+                loss,
+                js_divergence(p, r),
                 retained(raw, idx).sum(0),
                 (logp.argmax(-1) == target.argmax(-1)).float(),
                 (logp.argmax(-1) == baseline.argmax(-1)).float(),
                 expected,
+                tangent,
+                curvature,
             ),
             1,
         )
@@ -249,6 +260,8 @@ def evaluate(tokenizer, model, batch, limit, seed, move_seed):
                 same_full=bool(vals[3]),
                 same_native=bool(vals[4]),
                 predicted=vals[5],
+                tangent=vals[6],
+                curvature=vals[7],
             )
 
     evaluate_mask("native", base, baseline, head, [[] for _ in rows], target.new_zeros(len(rows)))
