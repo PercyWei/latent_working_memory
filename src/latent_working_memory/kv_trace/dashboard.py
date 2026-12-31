@@ -657,6 +657,37 @@ def soft_memory():
                 f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
             )
         names.update({"heads_" + k: v for k, v in HEADS.items()})
+    exposure = ROOT / "compare" / "reader-exposure-effects.json"
+    if stage == "soft-musique_dev" and exposure.is_file():
+        replay = read(exposure)
+        cal = replay["rankings"]
+        with dashboard_section(
+            "校准题与支撑段在监督问答中的重合",
+            caption=(
+                f"第 1,600 步前的 {replay['draws']:,} 次监督 QA 中出现了 {cal['exposed']} 道校准题。"
+                f"已见和未见各取 {cal['balanced']} 题，前 144 头重合 {cal['heads']['balanced']['common']} 个。"
+                "下表按评估题的完整支撑段正文是否进入这批训练输入分组。"
+            ),
+        ):
+            table = []
+            for key, label in [
+                ("none", "未匹配"),
+                ("distractors_only", "只用作干扰"),
+                ("evidence", "用作证据"),
+            ]:
+                rec = replay["strata"][key]
+                row = {
+                    "支撑段": label,
+                    "题数": rec["questions"],
+                    "144 头 F1": 100 * rec["routed"]["a"],
+                }
+                for policy, compare_to in (("routed", "全展开"), ("mirror", "同配额低分")):
+                    d = rec[policy]
+                    row["相对" + compare_to + " ΔF1 [95% 区间]"] = (
+                        f"{100 * d['mean']:+.2f} [{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]"
+                    )
+                table.append(row)
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     gates = ROOT / "compare" / (stage.replace("soft-", "gates-") + "-inference.json")
     if gates.is_file():
         r = read(gates)[plan["model"]]
@@ -1393,6 +1424,44 @@ def mechanisms():
                     row[group_label + "弃答 %"] = 100 * rec[k]["abstain"]
                 table.append(row)
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+        raw_path = ROOT / "compare" / "paper-hard-inference.json"
+        if raw_path.is_file():
+            baseline = next(iter(read(raw_path).values()))
+            raw_labels = {
+                "stride": "等距 · 长短头",
+                "short_replay": "复述 · 长短头",
+                "short_swap": "复述轮换 · 长短头",
+                "even_replay": "复述 · 均分",
+                "even_swap": "复述轮换 · 均分",
+            }
+            with dashboard_section(
+                "建缓存时不看问题，全部头只保留原文",
+                caption="长短头逐头匹配 144 头混合表示的长度，均分只匹配总量。每种复述另在等长组内轮换位置。差值为混合表示减去各项。",
+            ):
+                table = []
+                for key, label in raw_labels.items():
+                    effect = baseline[key]
+                    stats = baseline["means"][key]
+                    table.append(
+                        {
+                            "原文选位": label,
+                            "F1": 100 * stats["f1"],
+                            "ΔF1": 100 * effect["mean"],
+                            "95% 区间": f"[{100 * effect['lo']:.2f}, {100 * effect['hi']:.2f}]",
+                            "校正 p": f"{effect['holm']:.4g}" if "holm" in effect else "—",
+                            "有效 MiB/篇": stats["prefix_mib"],
+                            "实存 MiB/篇": stats["stored_mib"],
+                            "未结束题数": stats["capped"],
+                        }
+                    )
+                st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+                effects = []
+                for key, label in (("short", "长短头"), ("even", "均分")):
+                    d = baseline["rotations"][key]
+                    effects.append(
+                        f"{label} {100 * d['mean']:+.2f} [{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]"
+                    )
+                st.caption("复述原配减轮换的 F1 及 95% 区间  " + "，".join(effects))
         extra = ROOT / "compare" / "cascade-inference.json"
         if extra.is_file():
             kernel = next(iter(read(extra).values()))
@@ -1456,6 +1525,10 @@ def mechanisms():
             st.write(row["question"])
             st.caption("参考答案  " + " / ".join(a["answer"] for a in row["references"]))
             variants = {"分页": row["results"]}
+            if raw_path.is_file():
+                names = names | raw_labels
+                raw = qa_rows(ROOT / "eval" / "paper-hard")[idx]["results"]
+                variants["原文选位"] = {k: raw[k] for k in raw_labels}
             if extra.is_file():
                 variants["分段"] = qa_rows(ROOT / "eval" / "cascade")[idx]["results"]
             st.dataframe(

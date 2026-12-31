@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 07:24:17 Asia/Shanghai
+最后修订时间：20270101 07:26:23 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -614,6 +614,9 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 CUDA_VISIBLE_DEVICES='' .venv/bin/python -m "$module.exposure" \
   --root ../latent_working_memory --checkpoint "$state" --input "$out/eval" \
   --output "$out/compare/reader-exposure.json"
+# heads-train、heads-musique_dev 与 gates-train 就绪后，复算校准排名和支撑段分组效果。
+CUDA_VISIBLE_DEVICES='' .venv/bin/python -m "$module.exposure_effects" \
+  --input "$out" --output "$out/compare/reader-exposure-effects.json"
 ```
 
 按训练的原始长度比例和实际顺序取题，过长或过短的候选沿用原有替换规则。统计校准题和展示次数，查找评估题与训练题词二元组集合的 Dice 相似度至少为 0.8 的题。对 MuSiQue 标注支撑段按全文匹配，分别记录它作为证据或干扰段进入训练输入的情况。文字匹配先做 NFKC、大小写折叠与空白合并。仅覆盖本阶段的问答目标。
