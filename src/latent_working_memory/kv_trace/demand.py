@@ -12,12 +12,12 @@ from .decoding import encode_prefix, greedy, padded, position_ids
 from .musique import qa_parser, record, run_qa
 
 
-def question_scores(model, cache, mask, q, qm, eligible):
+def question_scores(decoder, cache, mask, qm, eligible, **inputs):
     """给每层、每个 KV 头、每个前缀 token 打分。逐层计算 Q × (N + Q)，不保留稠密注意力矩阵。"""
-    batch, width = q.shape
+    batch, width = qm.shape
     length = mask.size(1)
-    query_indices = torch.arange(width, device=q.device)
-    all_keys = torch.arange(length + width, device=q.device)
+    query_indices = torch.arange(width, device=qm.device)
+    all_keys = torch.arange(length + width, device=qm.device)
     allowed = (all_keys[None, :] <= length + query_indices[:, None])[None, None] & torch.cat(
         (mask, qm), 1
     )[:, None, None, :].bool()
@@ -40,8 +40,8 @@ def question_scores(model, cache, mask, q, qm, eligible):
 
     ALL_ATTENTION_FUNCTIONS[backend] = observe
     try:
-        model.model(
-            input_ids=q,
+        decoder(
+            **inputs,
             attention_mask=torch.cat((mask, qm), 1),
             position_ids=mask.sum(1)[:, None] + position_ids(qm),
             past_key_values=DynamicCache(cache),
@@ -164,7 +164,7 @@ def prepare_prefix(model, batch):
 
 def prepare(model, batch):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
-    raw, score = question_scores(model, cache, mask, q, qm, eligible)
+    raw, score = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
     return rows, cache, mask, q, qm, lengths, start, eligible, raw, score
 
 

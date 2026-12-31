@@ -43,11 +43,11 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, profile, selection):
         contexts = [ctx for _, ctx, _ in batch]
         score = replay_scores(tokenizer, model, cache, mask, contexts, start.size(-1))
     else:
-        raw, score = question_scores(model, cache, mask, q, qm, eligible)
+        raw, score = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
     head, rotated, shared = index_sets(score, eligible, budget)
     if selection == "replay":
         # 选位已完成。额外的真实问题注意力只供成本比较，不进入任何索引。
-        raw, _ = question_scores(model, cache, mask, q, qm, eligible)
+        raw, _ = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
     if len(profile["share_js_rank"]) != len(head):
         raise ValueError("校准层数不一致")
     pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
