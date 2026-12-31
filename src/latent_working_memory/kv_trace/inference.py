@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from itertools import permutations
 import json
 from pathlib import Path
 
@@ -125,6 +126,98 @@ def analyze(path):
                 values(rows, sensitive, "f1")[mask],
                 np.asarray(groups)[mask],
             )
+    return out
+
+
+def phase_effects(path):
+    rows = completed(path)
+    groups = clusters(rows)
+    plan = json.loads((path / "plan.json").read_text())
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    if plan["split"] == "dev":
+        original = completed(path.parents[1] / "alignment-dev64" / path.name)
+        pair(rows, original)
+        out["matched"] = {
+            early: sum(
+                x["results"][early]["prediction"] == y["results"][late]["prediction"]
+                for x, y in zip(rows, original, strict=True)
+            )
+            for early, late in [("NNN", "head"), ("RRR", "head_swap"), ("FFF", "full")]
+        }
+    out["answers"] = {
+        name: {
+            field: float(values(rows, name, field).mean())
+            for field in ("f1", "em", "done", "slots")
+        }
+        for name in rows[0]["results"]
+    }
+    for metric in ("f1", "em"):
+        scores = {name: values(rows, name, metric) for name in out["answers"]}
+        by_stage = np.zeros((len(rows), 3))
+        for order in permutations(range(3)):
+            key = list("RRR")
+            before = scores["RRR"]
+            for j in order:
+                key[j] = "N"
+                after = scores["".join(key)]
+                by_stage[:, j] += (after - before) / 6
+                before = after
+        total = scores["NNN"] - scores["RRR"]
+        if not np.allclose(by_stage.sum(1), total, atol=1e-12, rtol=0):
+            raise ValueError("阶段贡献没有加和到总差")
+        early = by_stage[:, 0] + by_stage[:, 1]
+        data = np.column_stack(
+            [
+                by_stage,
+                total,
+                early,
+                early - by_stage[:, 2],
+                total - scores["NRR"] - scores["RNR"] - scores["RRN"] + 3 * scores["RRR"],
+                scores["NNN"]
+                - scores["NNR"]
+                - scores["NRN"]
+                - scores["RNN"]
+                + scores["NRR"]
+                + scores["RNR"]
+                + scores["RRN"]
+                - scores["RRR"],
+            ]
+        )
+        out[metric] = dict(
+            zip(
+                (
+                    "question",
+                    "instruction",
+                    "answer",
+                    "total",
+                    "early",
+                    "early_minus_answer",
+                    "nonadditive",
+                    "three_way",
+                ),
+                bootstrap(data, groups),
+                strict=True,
+            )
+        )
+        if metric == "f1":
+            out["early_minus_answer"] = out[metric]["early_minus_answer"]
+            out["early_minus_answer"]["p"] = sign_test(early - by_stage[:, 2], groups)
+    for x, y in [
+        ("NNN", "RRR"),
+        ("NNN", "NNR"),
+        ("RRN", "RRR"),
+        ("FFN", "FFR"),
+        ("FFF", "FFZ"),
+        ("FFZ", "ZZZ"),
+        ("FFZ_instruction", "FFZ_question"),
+        ("FZZ", "ZFZ"),
+        ("NNZ", "RRZ"),
+    ]:
+        effect = compare(values(rows, x, "f1"), values(rows, y, "f1"), groups)
+        effect["first_change"] = float(
+            (values(rows, x, "first_id") != values(rows, y, "first_id")).mean()
+        )
+        out[x + "-" + y] = effect
     return out
 
 
@@ -318,7 +411,7 @@ def main():
     parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
     parser.add_argument(
         "--study",
-        choices=("alignment", "cycles", "soft", "paragraph", "tokens", "budgets"),
+        choices=("alignment", "cycles", "soft", "paragraph", "tokens", "budgets", "phases"),
         default="alignment",
     )
     args = parser.parse_args()
@@ -351,6 +444,10 @@ def main():
             if plan["study"] != "paragraph" or args.benchmark != "musique":
                 raise ValueError("段内置换需要 MuSiQue")
             stats[model] = paragraph_effects(path)
+        elif args.study == "phases":
+            if plan["study"] != "phase-assignment" or args.benchmark != "musique":
+                raise ValueError("需要阶段选位结果")
+            stats[model] = phase_effects(path)
         elif args.study == "budgets":
             if plan["study"] != "budget-visibility" or args.benchmark != "musique":
                 raise ValueError("需要完整预算实验")
@@ -370,6 +467,8 @@ def main():
             holm(stats, key)
     elif args.study == "cycles":
         holm(stats, "f1")
+    elif args.study == "phases":
+        holm(stats, "early_minus_answer")
     elif args.study == "budgets":
         for key in ("question_256", "replay_256"):
             holm(stats, key)
