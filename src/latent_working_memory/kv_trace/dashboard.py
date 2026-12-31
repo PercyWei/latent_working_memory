@@ -938,6 +938,7 @@ def layers():
 
 
 EXTRA = {
+    "papers": "同一篇论文共用 KV · QASPER test",
     "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
     "bridge-pairs": "从基座交换头迁移 · LatentPress 与 ICAE",
     "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
@@ -966,7 +967,46 @@ def mechanisms():
     data = []
     rows = []
     likelihood = stage == "likelihood-dev64"
-    if likelihood:
+    if stage == "papers":
+        r = next(iter(results.values()))
+        caption = "每篇只做一次原文、一次软槽预填。相同文档的问题共享完整页。差值为全局高分 144 头减各策略。"
+        colors = {
+            "全原文": "#124D43",
+            "同配额低分头": "#BA5335",
+            "18 层": "#207BA1",
+            "局部误差": "#895B9E",
+        }
+        for k, label in zip(("full", "mirror", "layer", "local"), colors, strict=True):
+            data.append({"模型": "QASPER", "序列": label, "ΔF1": 100 * r[k]["mean"]})
+        names = {
+            "full": "全原文",
+            "global": "高分 144 头",
+            "layer": "高分 18 层",
+            "local": "按局部误差选头",
+            "transfer": "按基座交换选头",
+            "mirror": "同配额低分头",
+            "quarter": "高分 72 头",
+            "soft": "全软槽",
+        }
+        for key, label in names.items():
+            d = r["means"][key]
+            effect = r.get(key)
+            rows.append(
+                {
+                    "设置": label,
+                    "F1": 100 * d["f1"],
+                    "ΔF1": 100 * effect["mean"] if effect else None,
+                    "95% 区间": f"[{100 * effect['lo']:.2f}, {100 * effect['hi']:.2f}]"
+                    if effect
+                    else "—",
+                    "校正 p": f"{effect['holm']:.4g}" if effect and "holm" in effect else "—",
+                    "触顶数": d["capped"],
+                    "平均前缀 MiB": d["prefix_mib"],
+                    "实存页 MiB/篇": d["stored_mib"],
+                    "独立页 MiB/篇": d["private_mib"],
+                }
+            )
+    elif likelihood:
         caption = "只计参考主答案各词元在真实前文下的平均 log 概率，每题等权，不计结束符。首词命中率、生成开头与包含答案均以百分点报告。"
         colors = {"逐头 − 轮换": "#207BA1", "对照 − 敏感": "#146456"}
         trajectories = []
@@ -1160,6 +1200,24 @@ def mechanisms():
         st.dataframe(
             pd.DataFrame(rows).round(3 if likelihood else 2), hide_index=True, width="stretch"
         )
+    if stage == "papers":
+        with dashboard_section(
+            "按标注是否可答分组",
+            caption="分组由全部人工标注决定。弃答要求规范化后整条回答为 Unanswerable。",
+        ):
+            table = []
+            for k, label in names.items():
+                row = {"设置": label}
+                for kind, group_label in [
+                    ("answerable", "可答"),
+                    ("unanswerable", "不可答"),
+                    ("mixed", "有分歧"),
+                ]:
+                    rec = r["groups"][kind]
+                    row[f"{group_label} F1（{rec['questions']} 题）"] = 100 * rec[k]["f1"]
+                    row[group_label + "弃答 %"] = 100 * rec[k]["abstain"]
+                table.append(row)
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     if likelihood:
         with dashboard_section(
             "轮换造成的损失",

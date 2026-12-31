@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:28:13 Asia/Shanghai
+最后修订时间：20270101 05:33:30 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -503,6 +503,19 @@ done
 ```
 
 `routed` 保留原路由，需要对应的 `heads` 评估结果。`full` 预填全文，统计时读取 `static` 和 `unrouted`。上节的 `bridge` 命令中改用 `--study pairs --calibration "$out/eval/pair-fit/$base" --output "$out/eval/bridge-pairs/$base"`，去除 `--transfer`，即可对其他两个压缩器做相同的完整 dev 评估。生成结束后用 `inference --study bridge-pairs --benchmark musique` 汇总同名目录。主比较使用前半原文头减相同层配额的低分组、按原文注意力损失选择的前半组以及按头局部均方误差选择的前半组，在每个读者和数据集内做 Holm 校正。
+
+## 一份文档缓存回答多个问题
+
+QASPER v0.3 test 每篇论文仅预填一次原文和一次软槽。用已固定的 MuSiQue 训练题排序选择原文层或头，不读取保存过的路由。每个头最前面的完整页由当前论文的各道问题共享，最后一页不足 256 个位置的部分复制到各自的私有页，追加题干和最多 128 个回答词元。首篇多问题文档核对独立存储和共享页读出的全部生成。先运行 `soft-musique_dev`、`heads-musique_dev` 和 Qwen3 的 `pair-fit`。
+
+```bash
+qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_s-chain_20261228/eval/global_step_1600/qasper_test
+.venv/bin/python -m "$module.papers" --source "$qa_source" --input "$out/eval" --output "$out/eval/papers"
+.venv/bin/python -m "$module.inference" --study papers --benchmark qasper \
+  --input "$out/eval/papers" --output "$out/compare/papers-inference.json"
+```
+
+用官方 QASPER 多标注 F1，按问题等权、整篇论文重抽。可答、不可答和标注分歧各自报告。弃答率是标准化后整条回答等于 `Unanswerable` 的比例。有效前缀、含问题与生成预留的实存页，以及每题独立存页所需空间按文档统计。
 
 ## 统计与看板
 

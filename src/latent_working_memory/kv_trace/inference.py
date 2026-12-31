@@ -540,6 +540,70 @@ def paragraph_effects(path):
     return result
 
 
+def paper_effects(path):
+    rows = completed(path)
+    groups = np.asarray([r["document_id"] for r in rows])
+    docs, first, counts = np.unique(groups, return_index=True, return_counts=True)
+    if (len(rows), len(docs)) != (1451, 416) or any(
+        rows[j]["questions"] != n for j, n in zip(first, counts, strict=True)
+    ):
+        raise ValueError("需要 QASPER test 的完整文档分组")
+    out = {"questions": len(rows), "papers": len(docs), "means": {}, "groups": {}}
+    target = values(rows, "global", "f1")
+    matched = ("layer", "local", "mirror", "transfer")
+    tests = ("mirror", "local", "layer")
+    for k in rows[0]["results"]:
+        y = values(rows, k, "f1")
+        cost = {f: values(rows, k, f) for f in ("prefix_mib", "stored_mib", "private_mib")}
+        if k in matched and any(
+            not np.array_equal(x, values(rows, "global", f)) for f, x in cost.items()
+        ):
+            raise ValueError(f"逐篇共享预算不匹配 {k}")
+        if (cost["stored_mib"] > cost["private_mib"]).any() or (
+            cost["prefix_mib"] > cost["stored_mib"]
+        ).any():
+            raise ValueError("共享页存储统计有误")
+        out["means"][k] = dict(
+            f1=float(y.mean()),
+            abstain=float(values(rows, k, "abstain").mean()),
+            capped=int(len(rows) - values(rows, k, "done").sum()),
+            **{f: float(x[first].mean()) for f, x in cost.items()},
+        )
+        if k != "global":
+            out[k] = compare(target, y, groups)
+            if k in tests:
+                out[k]["p"] = sign_test(target - y, groups)
+    holm(out[k] for k in tests)
+    for kind in ("answerable", "unanswerable", "mixed"):
+        subset = [r for r in rows if r["group"] == kind]
+        g = [r["document_id"] for r in subset]
+        record = out["groups"][kind] = {"questions": len(g), "papers": len(set(g))}
+        for k in out["means"]:
+            record[k] = {f: float(values(subset, k, f).mean()) for f in ("f1", "abstain", "done")}
+        for f in ("f1", "abstain"):
+            record["vs_full_" + f] = compare(
+                values(subset, "global", f), values(subset, "full", f), g
+            )
+    out["within_two_f1"] = out["full"]["lo"] > -0.02
+    rng = np.random.default_rng(401201)
+    sample = rng.integers(0, len(first), size=(10000, len(first)))
+    for field, a, b, other in (
+        ("prefix", "global", "full", "prefix_mib"),
+        ("physical", "global", "full", "stored_mib"),
+        ("reuse", "global", "global", "private_mib"),
+    ):
+        x = values(rows, a, "stored_mib" if field == "reuse" else other)[first]
+        y = values(rows, b, other)[first]
+        savings = 1 - x[sample].sum(1) / y[sample].sum(1)
+        lo, hi = np.quantile(savings, [0.025, 0.975])
+        out[field + "_savings"] = {
+            "mean": float(1 - x.sum() / y.sum()),
+            "lo": float(lo),
+            "hi": float(hi),
+        }
+    return out
+
+
 def packed_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -968,7 +1032,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
+    parser.add_argument("--benchmark", choices=("musique", "longbench", "qasper"), required=True)
     parser.add_argument(
         "--study",
         choices=(
@@ -994,10 +1058,13 @@ def main():
             "packed",
             "paged",
             "graph",
+            "papers",
         ),
         default="alignment",
     )
     args = parser.parse_args()
+    if (args.study == "papers") != (args.benchmark == "qasper"):
+        parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
@@ -1013,6 +1080,7 @@ def main():
         "packed",
         "paged",
         "graph",
+        "papers",
         "alternatives",
         "unrouted",
         "soft-pairs",
@@ -1032,6 +1100,10 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
+        elif args.study == "papers":
+            if plan["study"] != "papers" or args.benchmark != "qasper":
+                raise ValueError("需要 QASPER test 的论文级前缀结果")
+            stats[model] = paper_effects(path)
         elif args.study in ("packed", "paged", "graph"):
             if plan["study"] != args.study or (plan["subset"] == "hotpotqa") != (
                 args.benchmark == "longbench"
