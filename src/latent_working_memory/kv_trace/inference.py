@@ -542,6 +542,7 @@ def paragraph_effects(path):
 
 def paper_effects(path):
     rows = completed(path)
+    cascade = json.loads((path / "plan.json").read_text())["study"] == "cascade"
     groups = np.asarray([r["document_id"] for r in rows])
     docs, first, counts = np.unique(groups, return_index=True, return_counts=True)
     if (len(rows), len(docs)) != (1451, 416) or any(
@@ -551,7 +552,7 @@ def paper_effects(path):
     out = {"questions": len(rows), "papers": len(docs), "means": {}, "groups": {}}
     target = values(rows, "global", "f1")
     matched = ("layer", "local", "mirror", "transfer")
-    tests = ("mirror", "local", "layer")
+    tests = () if cascade else ("mirror", "local", "layer")
     for k in rows[0]["results"]:
         y = values(rows, k, "f1")
         cost = {f: values(rows, k, f) for f in ("prefix_mib", "stored_mib", "private_mib")}
@@ -587,6 +588,28 @@ def paper_effects(path):
     out["within_two_f1"] = out["full"]["lo"] > -0.02
     rng = np.random.default_rng(401201)
     sample = rng.integers(0, len(first), size=(10000, len(first)))
+    if cascade:
+        original = completed(path.parent / "papers")
+        pair(rows, original)
+        out["kernels"] = {}
+        for key in ("global", "full"):
+            if not np.array_equal(
+                values(rows, key, "prefix_mib"), values(original, key, "prefix_mib")
+            ):
+                raise ValueError("两段读出与分页读出的有效前缀不同")
+            x = values(rows, key, "stored_mib")[first]
+            y = values(original, key, "stored_mib")[first]
+            lo, hi = np.quantile(1 - x[sample].sum(1) / y[sample].sum(1), [0.025, 0.975])
+            out["kernels"][key] = dict(
+                f1=compare(values(rows, key, "f1"), values(original, key, "f1"), groups),
+                strings=sum(
+                    a["results"][key]["prediction"] == b["results"][key]["prediction"]
+                    for a, b in zip(rows, original, strict=True)
+                ),
+                stops=int((values(rows, key, "done") == values(original, key, "done")).sum()),
+                stored=compare(x, y),
+                savings=dict(mean=float(1 - x.sum() / y.sum()), lo=float(lo), hi=float(hi)),
+            )
     for field, a, b, other in (
         ("prefix", "global", "full", "prefix_mib"),
         ("physical", "global", "full", "stored_mib"),
@@ -1142,11 +1165,12 @@ def main():
             "paged",
             "graph",
             "papers",
+            "cascade",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study == "papers") != (args.benchmark == "qasper"):
+    if (args.study in ("papers", "cascade")) != (args.benchmark == "qasper"):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
     if args.benchmark == "longbench":
@@ -1164,6 +1188,7 @@ def main():
         "paged",
         "graph",
         "papers",
+        "cascade",
         "alternatives",
         "unrouted",
         "soft-pairs",
@@ -1184,8 +1209,8 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
-        elif args.study == "papers":
-            if plan["study"] != "papers" or args.benchmark != "qasper":
+        elif args.study in ("papers", "cascade"):
+            if plan["study"] != args.study or args.benchmark != "qasper":
                 raise ValueError("需要 QASPER test 的论文级前缀结果")
             stats[model] = paper_effects(path)
         elif args.study in ("packed", "paged", "graph"):

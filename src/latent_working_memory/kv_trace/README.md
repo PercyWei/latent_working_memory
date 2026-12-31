@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:52:21 Asia/Shanghai
+最后修订时间：20270101 06:05:22 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -537,9 +537,14 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 .venv/bin/python -m "$module.papers" --source "$qa_source" --input "$out/eval" --output "$out/eval/papers"
 .venv/bin/python -m "$module.inference" --study papers --benchmark qasper \
   --input "$out/eval/papers" --output "$out/compare/papers-inference.json"
+.venv/bin/python -m "$module.papers" --cascade --source "$qa_source" --input "$out/eval" --output "$out/eval/cascade"
+.venv/bin/python -m "$module.inference" --study cascade --benchmark qasper \
+  --input "$out/eval/cascade" --output "$out/compare/cascade-inference.json"
 ```
 
 用官方 QASPER 多标注 F1，按问题等权、整篇论文重抽。可答、不可答和标注分歧各自报告。弃答率是标准化后整条回答等于 `Unanswerable` 的比例。有效前缀、含问题与生成预留的实存页，以及每题独立存页所需空间按文档统计。
+
+分段读出沿用 [Hydragen](https://arxiv.org/abs/2402.05099) 的前缀和后缀注意力分解。压缩分配和全原文各保存一份完整、无填充的文档 KV，私有后缀按同一篇论文内最长问题加 128 个生成词元预留。所有问题的查询在每个 KV 头上合并，按变长文档做一次 FlashAttention 2，再对私有后缀做一次因果注意力，按两段的对数归一化常数合并。首个多问题和单问题文档逐层核对相同输入下与整页读出的一致程度。汇总时使用完整 `papers` 做配对。
 
 ## 统计与看板
 

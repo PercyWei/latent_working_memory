@@ -16,6 +16,7 @@ from latent_working_memory.v3_3_1.exploration.loop_and_reader_probe._common impo
     iter_probe_batches,
     load_source,
 )
+from .cascade import cascade_decode
 from .paged import PAGE, Pages, decode
 from .runtime import finish, plan_run
 from .soft_heads import pair_policies
@@ -99,7 +100,7 @@ def document_pages(model, prompts, sources, chosen, shared):
     )
 
 
-def answer(model, tok, items, mem, settings, verify):
+def answer(model, tok, items, mem, settings, verify, cascade):
     torch.cuda.synchronize()
     start = time.perf_counter()
     sources = {}
@@ -128,10 +129,15 @@ def answer(model, tok, items, mem, settings, verify):
     ]
     eos = torch.tensor(sorted(model._stop_token_ids()), device=model.device)
     for policy, chosen in settings.items():
-        state, size = document_pages(model, prompts, sources, chosen, True)
-        tokens, done = decode(model, state, LIMIT, eos)
-        del state
-        if verify:
+        if cascade:
+            ref = document_pages(model, prompts, sources, chosen, True)[0] if verify else None
+            tokens, done, size = cascade_decode(model, prompts, sources, chosen, LIMIT, eos, ref)
+            del ref
+        else:
+            state, size = document_pages(model, prompts, sources, chosen, True)
+            tokens, done = decode(model, state, LIMIT, eos)
+            del state
+        if verify and not cascade:
             alone, cost = document_pages(model, prompts, sources, chosen, False)
             ids, ended = decode(model, alone, LIMIT, eos)
             if (
@@ -163,6 +169,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cascade", action="store_true")
     args = parser.parse_args()
     summary, details, _ = load_source(args.source)
     if (
@@ -188,10 +195,12 @@ def main():
         "layer": [list(range(8)) if i in raw else [] for i in range(layers)],
         "transfer": pair_policies(args.input / "pair-fit" / name, name, layers)["global"],
     }
+    if args.cascade:
+        settings = {key: settings[key] for key in ("full", "global")}
     plan_run(
         args.output,
         dict(
-            study="papers",
+            study="cascade" if args.cascade else "papers",
             model=name,
             source=str(args.source.resolve()),
             checkpoint=summary["checkpoint"],
@@ -199,7 +208,7 @@ def main():
             max_new_tokens=LIMIT,
             questions=len(details),
             policies=settings,
-            page_size=PAGE,
+            page_size=None if args.cascade else PAGE,
             calibration=str(args.input.resolve()),
             batch="one paper",
         ),
@@ -211,6 +220,7 @@ def main():
         raise ValueError("已保存题序有误")
     seen = {r["document_id"] for r in rows}
     checked = any(r["questions"] > 1 for r in rows)
+    single = any(r["questions"] == 1 for r in rows)
     todo = {d["index"] for d in order[len(rows) :]}
     inputs = iter_probe_batches(summary, details, todo, 1, torch.device("cuda:0"))
     with path.open("a") as out:
@@ -222,15 +232,17 @@ def main():
             items = list(batch)
             for _, _, part, _ in group:
                 items.extend(part)
-            verify = not checked and len(items) > 1
-            results = answer(model, tok, items, caches[0], settings, verify)
+            multi = len(items) > 1
+            verify = not checked if multi else args.cascade and not single
+            results = answer(model, tok, items, caches[0], settings, verify, args.cascade)
             del caches, items
-            if verify:
+            if verify and not args.cascade:
                 print(
                     f"共享页及逐题独立页的 {len(settings)} 组输出一致，共 {len(results)} 道题",
                     flush=True,
                 )
-                checked = True
+            checked |= multi
+            single |= not multi
             out.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in results)
             out.flush()
             rows.extend(results)

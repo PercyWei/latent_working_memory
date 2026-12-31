@@ -1300,6 +1300,60 @@ def mechanisms():
                     row[group_label + "弃答 %"] = 100 * rec[k]["abstain"]
                 table.append(row)
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+        extra = ROOT / "compare" / "cascade-inference.json"
+        if extra.is_file():
+            kernel = next(iter(read(extra).values()))
+            with dashboard_section(
+                "按文档末尾拆分共享前缀",
+                caption="文档单独存储一份，每题另存后缀。ΔF1 为分段读出减整页读出，节省量相对同一选头设置的实际分页缓存。",
+            ):
+                table = []
+                for k, d in kernel["kernels"].items():
+                    effect = d["f1"]
+                    table.append(
+                        {
+                            "策略": names[k],
+                            "整页 MiB/篇": d["stored"]["b"],
+                            "分段 MiB/篇": d["stored"]["a"],
+                            "存储减少 %": 100 * d["savings"]["mean"],
+                            "逐字相同": d["strings"],
+                            "停止相同": d["stops"],
+                            "ΔF1": 100 * effect["mean"],
+                            "95% 区间": f"[{100 * effect['lo']:.2f}, {100 * effect['hi']:.2f}]",
+                        }
+                    )
+                st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+        with dashboard_section("同一问题的回答"):
+            samples = qa_rows(ROOT / "eval" / "papers")
+            idx = st.selectbox(
+                "问题与论文",
+                range(len(samples)),
+                format_func=lambda j: f"{samples[j]['document_id']} · {samples[j]['question']}",
+            )
+            row = samples[idx]
+            st.write(row["question"])
+            st.caption("参考答案  " + " / ".join(a["answer"] for a in row["references"]))
+            variants = {"分页": row["results"]}
+            if extra.is_file():
+                variants["分段"] = qa_rows(ROOT / "eval" / "cascade")[idx]["results"]
+            st.dataframe(
+                [
+                    {
+                        "读出": label,
+                        "策略": names[k],
+                        "回答": d["prediction"],
+                        "F1": round(100 * d["f1"], 2),
+                        "匹配类型": d["kind"],
+                        "弃答": d["abstain"],
+                        "正常结束": d["done"],
+                    }
+                    for label, entries in variants.items()
+                    for k, d in entries.items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+        return
     if likelihood:
         with dashboard_section(
             "轮换造成的损失",
