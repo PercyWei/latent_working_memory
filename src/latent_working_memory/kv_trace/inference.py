@@ -700,15 +700,14 @@ def packed_effects(path):
     return out
 
 
-def matched_effects(path):
+def replicated_heads(path):
     plan = json.loads((path / "plan.json").read_text())
     ref = path.parent / ("heads-" + plan["subset"])
     anchor = json.loads((ref / "plan.json").read_text())
     policies = plan["policies"]
     best = anchor["policies"]["global"]
-    counts = list(map(len, best))
-    if best != policies["global"] or any(list(map(len, m)) != counts for m in policies.values()):
-        raise ValueError("各层配额或原始名单不同")
+    if best != policies["global"] or plan["checkpoint"] != anchor["checkpoint"]:
+        raise ValueError("原始名单或读者不同")
     rows, old = completed(path), completed(ref)
     pair(rows, old)
     for a, b in zip(rows, old, strict=True):
@@ -716,6 +715,32 @@ def matched_effects(path):
             d["prefix_mib"] != b["results"]["global"]["prefix_mib"] for d in a["results"].values()
         ):
             raise ValueError("原始答案或各策略的实际缓存预算不同")
+    return policies, best, rows
+
+
+def gate_effects(path):
+    policies, best, rows = replicated_heads(path)
+    for key, mask in policies.items():
+        if key.startswith("fixed_") and list(map(len, mask)) != list(map(len, best)):
+            raise ValueError("逐层配额改变")
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    for key in (*[k for k in policies if k != "global"], "four_gold"):
+        left, right = ("four", "gold") if key == "four_gold" else (key, "global")
+        x, y = values(rows, left, "f1"), values(rows, right, "f1")
+        result = compare(x, y, groups)
+        add_diagnostics(result, rows, left, right, x, y, groups)
+        result["p"] = sign_test(x - y, groups)
+        out[key] = result
+    holm(out[k] for k in ("four", "gold", "four_gold"))
+    return out
+
+
+def matched_effects(path):
+    policies, best, rows = replicated_heads(path)
+    counts = list(map(len, best))
+    if any(list(map(len, m)) != counts for m in policies.values()):
+        raise ValueError("各层配额不同")
     groups = clusters(rows)
     main = values(rows, "global", "f1")
     draws = np.column_stack([values(rows, f"draw_{j}", "f1") for j in range(24)])
@@ -1159,6 +1184,7 @@ def main():
             "bridge-pairs",
             "soft-pairs",
             "matched",
+            "gates",
             "unrouted",
             "alternatives",
             "packed",
@@ -1193,6 +1219,7 @@ def main():
         "unrouted",
         "soft-pairs",
         "matched",
+        "gates",
     )
     if single:
         models = MODELS[:1]
@@ -1225,12 +1252,13 @@ def main():
             ) != (args.benchmark == "longbench"):
                 raise ValueError("需要软记忆的同预算校准对照")
             stats[model] = bridge_effects(path)
-        elif args.study == "matched":
-            if plan["study"] != "matched-heads" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+        elif args.study in ("matched", "gates"):
+            expected = "matched-heads" if args.study == "matched" else "gate-heads"
+            if plan["study"] != expected or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
                 args.benchmark == "longbench"
             ):
-                raise ValueError("需要同一评估集的逐层同配额选头")
-            stats[model] = matched_effects(path)
+                raise ValueError("需要相同评估集的逐头对照")
+            stats[model] = matched_effects(path) if args.study == "matched" else gate_effects(path)
         elif args.study in ("bridge-pairs", "soft-pairs"):
             if (args.study == "bridge-pairs") != (plan["study"] == "reader-pairs") or (
                 (plan.get("subset") in ("hotpotqa", "2wikimqa")) != (args.benchmark == "longbench")

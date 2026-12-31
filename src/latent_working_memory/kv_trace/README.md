@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 06:05:22 Asia/Shanghai
+最后修订时间：20270101 06:16:17 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -525,6 +525,22 @@ for sub in musique_dev hotpotqa 2wikimqa; do
     --matched --calibration "$out/eval/pair-fit/Qwen3-4B-Instruct-2507" --output "$out/eval/matched-$sub"
   .venv/bin/python -m "$module.inference" --study matched --benchmark "$bench" \
     --input "$out/eval/matched-$sub" --output "$out/compare/matched-$sub-inference.json"
+done
+```
+
+## 估计由原文切换到软槽的门梯度
+
+冻结读者，在每个 KV 头的注意力输出和投影之间给软槽替换方向加一个标量门。零门沿用原文，核对首词分布。沿用 256 道训练题，逐题对门求导。监督对照取含 EOS 的答案平均交叉熵，伪标签对照取预测首词的负对数概率，均用绝对梯度。令 p 为首词分布，r 为独立随机正负号。用 `u = sqrt(p) * r` 和 `u - p * sum(u)` 对 logits 做向量雅可比积，梯度平方的期望给出门的 Fisher 信息对角。按一个或四个投影的均值排序，另看首个投影的绝对值。取全局前 144 头，用原路由重做生成。计时中的梯度部分不含前缀预填。所有门仅用于统计。
+
+```bash
+.venv/bin/python -m "$module.gates" --reference "$out/eval/soft-train" --output "$out/eval/gates-train"
+for sub in musique_dev hotpotqa 2wikimqa; do
+  bench=longbench
+  if [[ $sub == musique_dev ]]; then bench=musique; fi
+  .venv/bin/python -m "$module.gates" --reference "$out/eval/soft-$sub" \
+    --calibration "$out/eval/gates-train" --output "$out/eval/gates-$sub"
+  .venv/bin/python -m "$module.inference" --study gates --benchmark "$bench" \
+    --input "$out/eval/gates-$sub" --output "$out/compare/gates-$sub-inference.json"
 done
 ```
 
