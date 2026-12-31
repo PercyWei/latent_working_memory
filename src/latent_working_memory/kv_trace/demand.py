@@ -35,7 +35,7 @@ def question_scores(model, cache, mask, q, qm, eligible):
         p = raw.softmax(-1)[..., :length]
         weight = (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
         weight.masked_fill_(~eligible[:, None], 0.0)
-        scores.append(F.avg_pool1d(weight, 5, stride=1, padding=2))
+        scores.append(weight)
         return original(module, query, key, value, attention_mask, **settings)
 
     ALL_ATTENTION_FUNCTIONS[backend] = observe
@@ -51,10 +51,11 @@ def question_scores(model, cache, mask, q, qm, eligible):
         ALL_ATTENTION_FUNCTIONS[backend] = original
     if len(scores) != len(cache):
         raise ValueError("未能观测所有层的注意力")
-    score = torch.stack(scores)
-    if not torch.isfinite(score).all():
+    raw = torch.stack(scores)
+    if not torch.isfinite(raw).all():
         raise ValueError("非有限注意力统计")
-    return score.masked_fill_(~eligible[None, :, None, :], 0.0)
+    pooled = F.avg_pool1d(raw.flatten(0, 1), 5, stride=1, padding=2).view_as(raw)
+    return raw, pooled.masked_fill_(~eligible[None, :, None, :], 0.0)
 
 
 def gather_heads(cache, indices):
@@ -140,7 +141,7 @@ def measure_coverage(rows, name, score, indices, offsets, expected):
             stats[role + "_density"] = float(inside.float().mean()) / (layers * heads)
 
 
-def evaluate(tokenizer, model, batch, limit, seed, budget):
+def prepare(model, batch):
     rows, contexts, queries = zip(*batch, strict=True)
     ids, mask = padded(contexts)
     q, qm = padded(queries)
@@ -151,15 +152,22 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
     if any(r["starts"][0] != header for r in rows):
         raise ValueError("同一批的指令长度不同")
     cache = encode_prefix(model, ids, mask, position_ids(mask))
-    pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
-    record(rows, "full", pred, done, lengths.tolist())
     eligible = torch.arange(n, device=ids.device)[None, :] >= offsets[:, None] + header
-    score = question_scores(model, cache, mask, q, qm, eligible)
+    raw, score = question_scores(model, cache, mask, q, qm, eligible)
     layers, _, heads, _ = score.shape
     start = (offsets[:, None] + torch.arange(header, device=ids.device))[None, :, None, :].expand(
         layers, -1, heads, -1
     )
-    slots = [header + budget] * b
+    return rows, cache, mask, q, qm, lengths, start, eligible, raw, score
+
+
+def evaluate(tokenizer, model, batch, limit, seed, budget):
+    rows, cache, mask, q, qm, lengths, start, eligible, _, score = prepare(model, batch)
+    b, n = mask.shape
+    offsets = n - lengths
+    pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
+    record(rows, "full", pred, done, lengths.tolist())
+    slots = [start.size(-1) + budget] * b
     visible = mask.new_ones((b, slots[0]))
     expected = {}
     seeds = [random.Random(f"{seed}-{row['id']}").getrandbits(63) for row in rows]
