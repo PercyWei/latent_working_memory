@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 03:52:30 Asia/Shanghai
+最后修订时间：20270101 04:10:53 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -263,6 +263,46 @@ done
 
 统计使用同批次的端点检查。训练题复用 `tokens-train`，正式题核对 `soft-<子集>` 的全软端点和原路由展开全部块的样本。
 
+### 在独立压缩器上使用基座排序
+
+两种压缩器分别使用同基座的 K=64 定位结果。LatentPress 使用项目已有的 SourceQA CR8 复现权重，ICAE 使用公开的 v2 微调权重。各自的模板、编码器和输入分词保持固定。高分层读原文，其余层读软槽。两者都需要原文预填，比较的是后续问题可复用的 KV 容量。
+
+```bash
+for split in train dev; do
+  if [[ $split == train ]]; then source=$train; else source=$dev; fi
+  for method in latentpress icae; do
+    if [[ $method == latentpress ]]; then
+      base=Qwen3-4B-Instruct-2507
+      weights=../latent_working_memory/artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8
+      batch=12
+    else
+      base=Mistral-7B-Instruct-v0.2
+      weights=$HOME/models/reproductions/icae/mistral_7b_ft_icae.safetensors
+      batch=10
+    fi
+    .venv/bin/python -m "$module.bridge" --reader "$method" --checkpoint "$weights" \
+      --split "$split" --source "$source" --batch "$batch" --calibration "$out/eval/localize64/$base" \
+      --output "$out/eval/bridge-$split/$base"
+  done
+  .venv/bin/python -m "$module.inference" --study bridge --benchmark musique \
+    --input "$out/eval/bridge-$split" --output "$out/compare/bridge-$split-inference.json"
+done
+```
+
+### 单份缓存的显存与时间
+
+每个设置按原批次顺序抽取 32 个完整批次。各策略分别组装一份缓存，核对先前的贪心答案。固定解码 16 步，每批重复计时三次取中位数。统计中一批只算一个观测。准备耗时包含路由选中原文的预填，不包含前期路由和软槽编码。逻辑存储、含填充的实际存储、准备与解码的峰值增量分别报告。
+
+```bash
+for subset in musique_dev hotpotqa; do
+  if [[ $subset == musique_dev ]]; then bench=musique; else bench=longbench; fi
+  .venv/bin/python -m "$module.packed" --reference "$out/eval/soft-$subset" \
+    --output "$out/eval/packed-$subset"
+  .venv/bin/python -m "$module.inference" --benchmark "$bench" --study packed \
+    --input "$out/eval/packed-$subset" --output "$out/compare/packed-$subset-inference.json"
+done
+```
+
 ## 逐层定位与补充对照
 
 下例仍以 Qwen3 为例。复现其他模型时用表中对应的 batch。`controls` 与 `localize` 的题目顺序相同。`sweep` 的未改动逐头答案应与 `alignment-dev64` 逐题相同。
@@ -277,6 +317,8 @@ done
 ```
 
 逐层干预按训练题估计各类信号，用完整 dev 上每个单层轮换造成的降分和回答变化检验排名。相关性用所有层计算，抽样单位仍是问题簇。软记忆迁移将相同基座和 #23 的训练题按子问题连通分量分成两半，双向检验跨读者的层排序。前者需要四模型完成，后者需要 Qwen3 和软记忆校准。
+
+`controls` 同时测量注意力输出误差、移除子层、打乱 K 与 V 配对、完整正文 V 加噪和模型自生成答案的损失。后者在完整前缀上独立生成至首个停止符或 32 个词元，再比较同一答案在原配和单层轮换下的平均负对数似然。首词的单独损失也保留。校准不读取人工答案。
 
 ```bash
 for study in sweep transfer; do

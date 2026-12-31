@@ -21,6 +21,8 @@ CONTROLS = (
     "shift_v",
     "noise_003",
     "noise_010",
+    "answer_nll",
+    "first_nll",
 )
 SIGNALS = (*POLICY, *CONTROLS)
 

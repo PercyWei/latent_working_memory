@@ -522,6 +522,36 @@ def soft_memory():
                 f"每层前 4 头减每层后 4 头  {d['mean'] * 100:+.2f}  [{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]。此比较固定每层每个位置的副本数。"
             )
         names.update({"heads_" + k: v for k, v in HEADS.items()})
+    cost = ROOT / "compare" / (stage.replace("soft-", "packed-") + "-inference.json")
+    if cost.is_file():
+        result = read(cost)[plan["model"]]
+        with dashboard_section(
+            "单份作答缓存实测",
+            caption=f"{result['batches']} 个抽取批次，共 {result['questions']} 题。每批实际物化一份缓存。解码含读问题和固定 16 个词元，取三次中位数。原生 36 层解码平均 {result['routed_native_ms']:.1f} ms。",
+        ):
+            measurements = {
+                "effective_mib": "有效 KV（MiB）",
+                "stored_mib": "含填充 KV（MiB）",
+                "ready_mib": "就绪分配增量（MiB）",
+                "prepare_peak_mib": "准备峰值增量（MiB）",
+                "decode_peak_mib": "解码峰值增量（MiB）",
+                "prepare_ms": "原文预填与组装（ms）",
+                "decode_ms": "解码（ms）",
+            }
+            table = []
+            for key, label in measurements.items():
+                row = {"批均值": label, "36 层": result["sensitive"][key]["b"]}
+                for name, head in (("three_quarters", "27 层"), ("sensitive", "18 层")):
+                    r = result[name][key]
+                    row[head] = r["a"]
+                    row[head + " / 36 层"] = (
+                        f"{r['ratio']:.2f} [{r['ratio_lo']:.2f}, {r['ratio_hi']:.2f}]"
+                    )
+                table.append(row)
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+            st.caption(
+                "方括号为按批次重抽的 95% 区间。分配增量相对加载模型、软记忆和问题后的共同基线，不含初始编码或选块。"
+            )
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])
@@ -599,6 +629,8 @@ SIGNALS = {
     "shift_v": "打乱 K/V 配对",
     "noise_003": "V 噪声 0.03",
     "noise_010": "V 噪声 0.10",
+    "answer_nll": "自生成答案 NLL",
+    "first_nll": "自生成首词 NLL",
 }
 
 
@@ -678,6 +710,8 @@ def layers():
 
 
 EXTRA = {
+    "bridge-dev": "层排序迁移到 LatentPress 和 ICAE · MuSiQue dev",
+    "bridge-train": "层排序迁移到 LatentPress 和 ICAE · 训练题探索",
     "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "phases-dev": "阅读阶段 · MuSiQue dev",
@@ -741,6 +775,42 @@ def mechanisms():
                             "95% 区间": f"[{100 * d['lo']:.3f}, {100 * d['hi']:.3f}]",
                         }
                     )
+    elif stage.startswith("bridge-"):
+        caption = "Qwen3 对应 LatentPress，Mistral 对应 ICAE v2 微调权重。用原基座的选位轮换散度选一半层读原文，余下层读软槽。差值为此策略减去各行。"
+        colors = {
+            "互补层": "#BA5335",
+            "按注意力损失": "#207BA1",
+            "后半层": "#146456",
+            "以稀疏原文替代软槽": "#8E75B1",
+        }
+        others = {
+            "full": "全原文",
+            "soft": "全软槽",
+            "flip": "按首词翻转",
+            "even": "偶数层",
+            "middle": "中间层",
+            "quarter": "原文 1/4 层",
+            "three_quarters": "原文 3/4 层",
+            "empty": "其余层仅保留系统",
+        }
+        labels = dict(zip(("complement", "mass", "last", "stride"), colors, strict=True)) | others
+        for m, r in results.items():
+            for k, name in labels.items():
+                d = r[k]
+                if name in colors:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "对照": name,
+                        "基座排序 F1": 100 * d["a"],
+                        "对照 F1": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "ΔEM": 100 * d["em"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
     elif stage.startswith("phases-"):
         caption = "轮换改成逐头选位时，各阶段的边际增益按六种顺序平均。预测答案阶段从提示末词元开始，前两阶段只提供后缀 KV。三项之和等于所有阶段的总差。"
         labels = {"question": "问题", "instruction": "固定指令", "answer": "预测答案"}

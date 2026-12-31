@@ -432,6 +432,35 @@ def paragraph_effects(path):
     return result
 
 
+def packed_effects(path):
+    rows = completed(path)
+    if len(rows) != 32:
+        raise ValueError("需要完整的 32 个配对批次")
+    out = {
+        "batches": len(rows),
+        "questions": sum(len(r["questions"]) for r in rows),
+        "routed_native_ms": float(values(rows, "routed", "native_ms").mean()),
+    }
+    samples = np.random.default_rng(73191).integers(0, len(rows), size=(10000, len(rows)))
+    for method in ("sensitive", "three_quarters"):
+        out[method] = {}
+        for field in (
+            "effective_mib",
+            "stored_mib",
+            "ready_mib",
+            "prepare_peak_mib",
+            "decode_peak_mib",
+            "prepare_ms",
+            "decode_ms",
+        ):
+            x, y = values(rows, method, field), values(rows, "routed", field)
+            r = compare(x, y)
+            lo, hi = np.quantile(x[samples].sum(1) / y[samples].sum(1), [0.025, 0.975])
+            r.update(ratio=float(x.mean() / y.mean()), ratio_lo=float(lo), ratio_hi=float(hi))
+            out[method][field] = r
+    return out
+
+
 def bridge_effects(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -626,6 +655,7 @@ def main():
             "likelihood",
             "static",
             "bridge",
+            "packed",
         ),
         default="alignment",
     )
@@ -636,7 +666,7 @@ def main():
     stats = {}
     if args.study == "bridge":
         models = [MODELS[0], MODELS[3]]
-    single = args.study in ("soft", "tokens", "heads", "static")
+    single = args.study in ("soft", "tokens", "heads", "static", "packed")
     if single:
         models = MODELS[:1]
     for model in models:
@@ -652,6 +682,12 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
+        elif args.study == "packed":
+            if plan["study"] != "packed" or (plan["subset"] == "hotpotqa") != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("需要单份缓存的实测批次")
+            stats[model] = packed_effects(path)
         elif args.study == "bridge":
             if plan["study"] != "reader-transfer" or args.benchmark != "musique":
                 raise ValueError("需要两种软压缩器的基座迁移结果")

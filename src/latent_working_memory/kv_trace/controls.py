@@ -4,8 +4,11 @@ from functools import partial
 import random
 
 import torch
+from torch.nn import functional as F
+from transformers import DynamicCache
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from .decoding import greedy_ids, padded, position_ids
 from .demand import gather_heads, prepare
 from .localize import first_token_reader, index_sets, js_divergence
 from .musique import qa_parser, run_qa
@@ -89,7 +92,46 @@ def noise_response(rows, cache, eligible, read, seed):
     return values
 
 
-def evaluate(tokenizer, model, batch, limit, seed, budget):
+def self_answer_costs(model, batch, teacher, base, swapped, lengths):
+    """用未压缩模型的回答构造目标。左填充后，末尾有效位置依次预测该回答的词元。"""
+    eos = model.generation_config.eos_token_id
+    stops = set(eos if isinstance(eos, list) else [eos])
+    inputs, targets = [], []
+    for (row, _, query), seq in zip(batch, teacher, strict=True):
+        n = next((j + 1 for j, t in enumerate(seq) if t in stops), len(seq))
+        target = seq[:n]
+        row["teacher_ids"] = target
+        inputs.append(query + target[:-1])
+        targets.append(target)
+    ids, mask = padded(inputs)
+    labels, active = padded(targets)
+    n = active.sum(1)
+    width = labels.size(1)
+    start = (width - n)[:, None]
+    pos = lengths[:, None] + position_ids(mask)
+    full = torch.cat((mask.new_ones((len(batch), base[0][0].size(2))), mask), 1)
+
+    def score(past):
+        logits = model(
+            input_ids=ids,
+            attention_mask=full,
+            position_ids=pos,
+            past_key_values=DynamicCache(past),
+            use_cache=True,
+            logits_to_keep=width,
+        ).logits
+        loss = F.cross_entropy(
+            logits.flatten(0, 1).float(), labels.flatten(), reduction="none"
+        ).view_as(active)
+        return torch.stack(((loss * active).sum(1) / n, loss.gather(1, start).squeeze(1)), 1)
+
+    reference = score(base)
+    return [
+        score([*base[:i], other, *base[i + 1 :]]) - reference for i, other in enumerate(swapped)
+    ]
+
+
+def evaluate(tokenizer, model, batch, limit, seed, budget, teacher_limit):
     rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
     head, rotated, _ = index_sets(score, eligible, budget)
     base, swapped = (
@@ -99,7 +141,9 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
     noise = noise_response(
         rows, cache, eligible, first_token_reader(model, q, qm, lengths, mask), seed
     )
+    teacher, _ = greedy_ids(model, cache, mask, q, qm, lengths, teacher_limit)
     del cache
+    answer_costs = self_answer_costs(model, batch, teacher, base, swapped, lengths)
     read = first_token_reader(model, q, qm, lengths, qm.new_ones((len(q), start.size(-1) + budget)))
     reference, errors = paired_attention(read, base, swapped, qm)
     if not torch.equal(reference, read(base)):
@@ -117,7 +161,7 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
         moved = torch.cat((v[:, :, :-budget], v[:, :, -budget:].roll(budget // 2, 2)), 2)
         other = read([*base[:i], (k, moved), *base[i + 1 :]])
         out.append(js_divergence(reference, other))
-        metrics.append(torch.cat((errors[i], torch.stack(out, 1), noise[i]), 1))
+        metrics.append(torch.cat((errors[i], torch.stack(out, 1), noise[i], answer_costs[i]), 1))
     per_input = torch.stack(metrics, dim=1)
     if not torch.isfinite(per_input).all():
         raise ValueError("逐层控制分数非有限")
@@ -130,6 +174,8 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
         "shift_v",
         "noise_003",
         "noise_010",
+        "answer_nll",
+        "first_nll",
     )
     for row, per_layer in zip(rows, per_input.tolist(), strict=True):
         for i, stats in enumerate(per_layer):
@@ -151,7 +197,12 @@ def main():
         64,
     ):
         raise ValueError("控制实验需使用同一份训练校准集")
-    run_qa(args, "layer-controls", partial(evaluate, budget=args.budget))
+    args.teacher_limit = 32
+    run_qa(
+        args,
+        "layer-controls",
+        partial(evaluate, budget=args.budget, teacher_limit=args.teacher_limit),
+    )
 
 
 if __name__ == "__main__":
