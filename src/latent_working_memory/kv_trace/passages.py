@@ -1,4 +1,4 @@
-"""以 SQuAD 训练段落中的年份为替换点，检查真值位被移除后的自由生成。"""
+"""用 SQuAD 训练段落中的年份或地点线索做成对替换，检查删除答案后的自由生成。"""
 
 import argparse
 from collections import Counter
@@ -12,6 +12,7 @@ import torch
 
 from .binding import patched
 from .decoding import encode_prefix, greedy, padded, position_ids
+from .depth import OFFICES
 from .runtime import finish, select, start
 
 
@@ -24,7 +25,7 @@ def content(text):
     return set(re.findall("[a-z]{4,}", text.lower())) - STOP
 
 
-def candidates(source, fold, seed):
+def candidates(source, fold, seed, field):
     articles = json.loads(source.read_text())["data"]
     rng = random.Random(seed)
     rng.shuffle(articles)
@@ -37,13 +38,23 @@ def candidates(source, fold, seed):
             for qa in para["qas"]:
                 answer = qa["answers"][0]
                 original, pos, question = answer["text"], answer["answer_start"], qa["question"]
-                if not re.fullmatch(r"1[0-9]{3}|20[01][0-9]", original):
-                    continue
-                if not re.search(r"\b(year|when)\b", question, re.I):
-                    continue
-                if context[pos : pos + 4] != original:
+                if field == "year":
+                    if not re.fullmatch(r"1[0-9]{3}|20[01][0-9]", original):
+                        continue
+                    if not re.search(r"\b(year|when)\b", question, re.I):
+                        continue
+                else:
+                    if not re.fullmatch("[A-Z][a-z]+", original):
+                        continue
+                    if not re.search(
+                        r"\b(city|country|nation|state|continent|where|town|island|region|province|capital)\b",
+                        question,
+                        re.I,
+                    ):
+                        continue
+                if context[pos : pos + len(original)] != original:
                     raise ValueError(f"原始答案与标注位置不符 {qa['id']}")
-                before, after = context[:pos], context[pos + 4 :]
+                before, after = context[:pos], context[pos + len(original) :]
                 if (
                     len(before) < 80
                     or len(after) < 90
@@ -53,13 +64,19 @@ def candidates(source, fold, seed):
                     or re.match(r"[\w–/-]", after)
                 ):
                     continue
-                # 两个世界均偏离原文，保留同世纪和四位数字，不在题文的其他位置出现。
-                century = int(original) // 100 * 100
-                pool = [
-                    str(t)
-                    for t in range(century, min(century + 100, 2026))
-                    if str(t) not in question + context
-                ]
+                if field == "year":
+                    century = int(original) // 100 * 100
+                    pool = [
+                        str(t)
+                        for t in range(century, min(century + 100, 2026))
+                        if str(t) not in question + context
+                    ]
+                else:
+                    if after[0] not in "., " or before.lower().endswith(" the "):
+                        continue
+                    pool = [
+                        word for word in OFFICES if word.lower() not in (question + context).lower()
+                    ]
                 arng = random.Random(qa["id"] + str(seed))
                 values = arng.sample(pool, 2)
                 cue = content(question)
@@ -67,6 +84,7 @@ def candidates(source, fold, seed):
                 right = sorted(content(after[:80]) & cue)
                 item = {
                     "id": qa["id"],
+                    "field": field,
                     "article": article["title"],
                     "para": para_index,
                     "original": original,
@@ -84,8 +102,9 @@ def candidates(source, fold, seed):
 
 def encode(tokenizer, item):
     row, before, after = item
+    target = "four-digit year" if row["field"] == "year" else "one-word place name"
     suffix = (
-        "Question: " + row["question"] + "\nAnswer from the passage with only the four-digit year."
+        "Question: " + row["question"] + "\nAnswer from the passage with only the " + target + "."
     )
     header = "Use the passage as written, even if it conflicts with outside knowledge.\nPassage: "
     worlds = []
@@ -100,20 +119,20 @@ def encode(tokenizer, item):
         cut = enc.char_to_token(text.rindex(suffix))
         begin = text.index(before) + len(before)
         location = enc.char_to_token(begin)
-        stop = enc.char_to_token(begin + 3) + 1
+        stop = enc.char_to_token(begin + len(value) - 1) + 1
         if worlds and (
             enc.input_ids[cut:] != question
             or prior != (location, stop)
             or enc.input_ids[:location] != worlds[0][:location]
             or enc.input_ids[stop:cut] != worlds[0][stop:]
         ):
-            raise ValueError(f"反事实改变了年份以外的 token {row['id']}")
+            raise ValueError(f"反事实改变了答案以外的 token {row['id']}")
         prior = location, stop
         question = enc.input_ids[cut:]
         worlds.append(enc.input_ids[:cut])
     row.update(begin=location, width=stop - location, length=cut, query_tokens=len(question))
-    if cut - stop < 8:
-        raise ValueError("年份右侧不足八个位置")
+    if cut - stop < 8 or (row["field"] == "place" and stop - location != 1):
+        raise ValueError("后继位置不足或地点不满足单 token 约束")
     return row, worlds, question
 
 
@@ -127,7 +146,7 @@ def evaluate_batch(model, tokenizer, batch, limit):
     cache = encode_prefix(model, ids, mask, positions)
     width = rows[0]["width"]
     if any(r["width"] != width for r in rows):
-        raise ValueError("批内年份宽度不同")
+        raise ValueError("批内值宽度不同")
     begin = (
         torch.tensor([r["begin"] for r in rows], device="cuda").repeat_interleave(2)
         + length
@@ -140,7 +159,7 @@ def evaluate_batch(model, tokenizer, batch, limit):
     post_mask = mask.gather(1, keep)
     pruned = ids.gather(1, keep)
     if not torch.equal(pruned[::2], pruned[1::2]):
-        raise ValueError("删除年份后文本不同")
+        raise ValueError("删除答案后文本不同")
 
     def run(view, states, visible):
         outputs, stopped = greedy(model, tokenizer, states, visible, q, qm, lengths, limit)
@@ -175,15 +194,16 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--field", choices=["year", "place"], required=True)
     parser.add_argument("--fold", choices=["discovery", "heldout"], required=True)
     parser.add_argument("--seed", type=int, default=73001)
     parser.add_argument("--batch", type=int, default=12)
     parser.add_argument("--limit", type=int, default=8)
     args = parser.parse_args()
     t0 = time.monotonic()
-    items = candidates(args.source, args.fold, args.seed)
+    items = candidates(args.source, args.fold, args.seed, args.field)
     settings = {
-        "study": "year",
+        "study": args.field,
         "source": str(args.source.resolve()),
         "model": args.model,
         "seed": args.seed,
