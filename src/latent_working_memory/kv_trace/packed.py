@@ -117,6 +117,32 @@ def measure(model, tok, prompts, memories, chosen, refs, key, raw_layers, repeat
     return out
 
 
+def replay_batches(plan, reference, groups, seen):
+    size = plan["batch"]
+    summary, details, _ = load_source(Path(plan["source"]))
+    if plan["checkpoint"] != summary["checkpoint"]:
+        raise ValueError("原始读者不符")
+    batches = {g: reference[g * size : (g + 1) * size] for g in groups}
+    by_id = {v[0]["index"]: k for k, v in batches.items()}
+    # MuSiQue 原数据管线在四个批次的窗口内排序。保留完整窗口，预填顺序不变。
+    indices = {r["index"] for r in reference}
+    if plan["subset"] == "musique_dev":
+        windows = {g // 4 for g in groups}
+        indices = {r["index"] for j, r in enumerate(reference) if j // (4 * size) in windows}
+    for model, tok, batch, memories in iter_probe_batches(
+        summary, details, indices, size, torch.device("cuda:0")
+    ):
+        g = by_id.get(batch[0][0])
+        if g is None or g in seen:
+            continue
+        refs = batches[g]
+        if [(j, r["id"]) for j, r, _ in batch] != [(r["index"], r["id"]) for r in refs]:
+            raise ValueError("批次与原软记忆评估不一致")
+        prompts = [model._question(s["question_ids"]) for _, _, s in batch]
+        chosen = [set(r["expanded"]) for r in refs]
+        yield g, model, tok, prompts, memories, chosen, refs
+
+
 @torch.inference_mode()
 def main():
     t0 = time.monotonic()
@@ -129,19 +155,9 @@ def main():
     if plan["study"] != "soft-depth" or plan["subset"] not in ("musique_dev", "hotpotqa"):
         raise ValueError("需要完整的 #23 软记忆评估")
     size = plan["batch"]
-    summary, details, _ = load_source(Path(plan["source"]))
-    if plan["checkpoint"] != summary["checkpoint"]:
-        raise ValueError("原始读者不符")
     seed = 241907
     rng = random.Random(seed)
     groups = sorted(rng.sample(range(len(reference) // size), 32))
-    batches = {g: reference[g * size : (g + 1) * size] for g in groups}
-    by_id = {v[0]["index"]: k for k, v in batches.items()}
-    # MuSiQue 原数据管线在四个批次的窗口内排序。保留完整窗口，预填顺序不变。
-    indices = {r["index"] for r in reference}
-    if plan["subset"] == "musique_dev":
-        windows = {g // 4 for g in groups}
-        indices = {r["index"] for j, r in enumerate(reference) if j // (4 * size) in windows}
     settings = {k: plan["raw_layers"][k] for k in ("routed", "three_quarters", "sensitive")}
     orders = {g: rng.sample(list(settings), len(settings)) for g in groups}
     plan_run(
@@ -166,17 +182,9 @@ def main():
     seen = {r["id"] for r in rows}
     warm = True
     with path.open("a") as out:
-        for model, tok, batch, memories in iter_probe_batches(
-            summary, details, indices, size, torch.device("cuda:0")
+        for g, model, tok, prompts, memories, chosen, refs in replay_batches(
+            plan, reference, groups, seen
         ):
-            g = by_id.get(batch[0][0])
-            if g is None or g in seen:
-                continue
-            refs = batches[g]
-            if [(j, r["id"]) for j, r, _ in batch] != [(r["index"], r["id"]) for r in refs]:
-                raise ValueError("批次与原软记忆评估不一致")
-            prompts = [model._question(s["question_ids"]) for _, _, s in batch]
-            chosen = [set(r["expanded"]) for r in refs]
             row = {"id": g, "order": orders[g], "questions": [r["id"] for r in refs], "results": {}}
             if warm:
                 for k in settings:

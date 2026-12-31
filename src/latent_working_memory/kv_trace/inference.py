@@ -542,15 +542,36 @@ def paragraph_effects(path):
 
 def packed_effects(path):
     rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
     if len(rows) != 32:
         raise ValueError("需要完整的 32 个配对批次")
     out = {
         "batches": len(rows),
         "questions": sum(len(r["questions"]) for r in rows),
-        "routed_native_ms": float(values(rows, "routed", "native_ms").mean()),
     }
+    if plan["study"] == "paged":
+        original = completed(path.parent / ("packed-" + plan["subset"]))
+        pair(rows, original)
+        if any(a["questions"] != b["questions"] for a, b in zip(rows, original, strict=True)):
+            raise ValueError("分页实测的批次与对照不符")
+        out["agreement"] = {
+            k: {
+                "strings": int(values(rows, k, "matches").sum()),
+                "stops": int(values(rows, k, "stops").sum()),
+                "f1": compare(values(rows, k, "f1"), values(rows, k, "original_f1")),
+            }
+            for k in plan["settings"]
+        }
+        out["padded_comparison"] = {
+            k: compare(values(rows, k, "decode_ms"), values(original, k, "decode_ms"))
+            for k in ("routed", "sensitive")
+        }
+    else:
+        out["routed_native_ms"] = float(values(rows, "routed", "native_ms").mean())
     samples = np.random.default_rng(73191).integers(0, len(rows), size=(10000, len(rows)))
-    for method in ("sensitive", "three_quarters"):
+    for method in plan["settings"]:
+        if method == "routed":
+            continue
         out[method] = {}
         for field in (
             "effective_mib",
@@ -815,6 +836,7 @@ def main():
             "bridge",
             "alternatives",
             "packed",
+            "paged",
         ),
         default="alignment",
     )
@@ -832,6 +854,7 @@ def main():
         "static",
         "content",
         "packed",
+        "paged",
         "alternatives",
     )
     if single:
@@ -849,8 +872,8 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
-        elif args.study == "packed":
-            if plan["study"] != "packed" or (plan["subset"] == "hotpotqa") != (
+        elif args.study in ("packed", "paged"):
+            if plan["study"] != args.study or (plan["subset"] == "hotpotqa") != (
                 args.benchmark == "longbench"
             ):
                 raise ValueError("需要单份缓存的实测批次")

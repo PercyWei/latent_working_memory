@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:51:55 Asia/Shanghai
+最后修订时间：20270101 05:01:33 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -364,8 +364,14 @@ for subset in musique_dev hotpotqa; do
     --output "$out/eval/packed-$subset"
   .venv/bin/python -m "$module.inference" --benchmark "$bench" --study packed \
     --input "$out/eval/packed-$subset" --output "$out/compare/packed-$subset-inference.json"
+  .venv/bin/python -m "$module.paged" --input "$out/eval" --subset "$subset" \
+    --output "$out/eval/paged-$subset"
+  .venv/bin/python -m "$module.inference" --study paged --benchmark "$bench" \
+    --input "$out/eval/paged-$subset" --output "$out/compare/paged-$subset-inference.json"
 done
 ```
+
+`paged` 需要先完成同一子集的 `soft`、`soft_heads` 和 `packed`。它把同一层的每个样本、每个 KV 头作为一个变长序列，每个序列的页数由自己的前缀、问题长度和生成预留决定。每层每步一次 `flash_attn_with_kvcache`，页大小 256，剩余缓存原地追加。用相同的 32 个完整批次核对有效容量、回答及结束状态，另记真实分配页、峰值与时间。正式任务得分使用上面的逐层及逐头路径。
 
 ## 逐层定位与补充对照
 

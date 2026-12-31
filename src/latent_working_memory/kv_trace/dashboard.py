@@ -610,6 +610,38 @@ def soft_memory():
             st.caption(
                 "方括号为按批次重抽的 95% 区间。分配增量相对加载模型、软记忆和问题后的共同基线，不含初始编码或选块。"
             )
+    paged = ROOT / "compare" / (stage.replace("soft-", "paged-") + "-inference.json")
+    if paged.is_file():
+        result = read(paged)[plan["model"]]
+        with dashboard_section(
+            "逐头分页缓存实测",
+            caption="每层将各个 KV 头放入同一次 FA2 调用。每页 256 个位置，含问题和最多 32 个生成词元的预留空间。差值对照为原始未分页实现的同批次答案。",
+        ):
+            labels = {
+                "routed": "36 层",
+                "sensitive": "18 层",
+                "global": "144 头",
+                "quarter": "72 头",
+            }
+            table = []
+            for key, label in labels.items():
+                d = result["global"] if key == "routed" else result[key]
+                side = "b" if key == "routed" else "a"
+                g = result["agreement"][key]
+                table.append(
+                    {
+                        "配置": label,
+                        "有效前缀 MiB": d["effective_mib"][side],
+                        "实存页 MiB": d["stored_mib"][side],
+                        "准备峰值增量 MiB": d["prepare_peak_mib"][side],
+                        "解码峰值增量 MiB": d["decode_peak_mib"][side],
+                        "准备 ms": d["prepare_ms"][side],
+                        "16 步 ms": d["decode_ms"][side],
+                        "答案相同": f"{g['strings']} / {result['questions']}",
+                        "ΔF1": 100 * g["f1"]["mean"],
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])
