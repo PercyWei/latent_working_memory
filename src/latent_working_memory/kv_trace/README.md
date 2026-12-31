@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 06:50:53 Asia/Shanghai
+最后修订时间：20270101 07:04:30 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -596,6 +596,18 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 分段读出沿用 [Hydragen](https://arxiv.org/abs/2402.05099) 的前缀和后缀注意力分解。压缩分配和全原文各保存一份完整、无填充的文档 KV，私有后缀按同一篇论文内最长问题加 128 个生成词元预留。所有问题的查询在每个 KV 头上合并，按变长文档做一次 FlashAttention 2，再对私有后缀做一次因果注意力，按两段的对数归一化常数合并。首个多问题和单问题文档逐层核对相同输入下与整页读出的一致程度。汇总时使用完整 `papers` 做配对。
 
 共享读出的稳定性按论文等权统计。每篇取全部标注都可答的题，保留至少两道的论文。以 token F1 等于 1 或至少 0.5 为成功条件，比较 144 个原文头和全部原文头。原有成功的保留率只在全部原文至少成功一次的论文中计算。每种实现的结果都在相应推断文件的 `reuse_success` 中。
+
+## 复核读者的训练暴露
+
+使用 #23 的 stage B 训练目录下 `checkpoints/global_step_1600/state.pt` 作为 `$state`。仅在 CPU 读取配置与首轮采样游标。完整读出 `soft-train`、`soft-musique_dev`、`soft-hotpotqa` 和 `soft-2wikimqa` 后执行。
+
+```bash
+CUDA_VISIBLE_DEVICES='' .venv/bin/python -m "$module.exposure" \
+  --root ../latent_working_memory --checkpoint "$state" --input "$out/eval" \
+  --output "$out/compare/reader-exposure.json"
+```
+
+按训练的原始长度比例和实际顺序取题，过长或过短的候选沿用原有替换规则。统计校准题和展示次数，查找评估题与训练题词二元组集合的 Dice 相似度至少为 0.8 的题。对 MuSiQue 标注支撑段按全文匹配，分别记录它作为证据或干扰段进入训练输入的情况。文字匹配先做 NFKC、大小写折叠与空白合并。仅覆盖本阶段的问答目标。
 
 ## 统计与看板
 
