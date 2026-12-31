@@ -243,6 +243,31 @@ def qa_overview(stage, summaries, comparisons):
                             }
                         )
                 st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+    inclusion = ROOT / "compare" / "mentions.json"
+    if inclusion.is_file() and stage in (records := read(inclusion)):
+        with st.expander("忽略多余文字后，回答中是否包含完整参考"):
+            st.caption(
+                "命中要求归一化后连续出现一条非空参考的全部词。多答、互相矛盾的输出也可能命中。"
+                "差值按百分点显示。最不利列把左侧未结束的回答判为未命中，右侧判为命中。"
+            )
+            rows = []
+            for m in summaries:
+                for key, label in (("all", "逐头 − 同层轮换"), ("triples", "对照 − 敏感")):
+                    r = records[stage][m][key]
+                    rows.append(
+                        {
+                            "模型": NAMES[m],
+                            "比较": label,
+                            "仅左命中": r["gain"],
+                            "仅右命中": r["loss"],
+                            "命中率差": 100 * r["mean"],
+                            "95% 区间": f"[{100 * r['lo']:.2f}, {100 * r['hi']:.2f}]",
+                            "都结束的题数": r["both_ended"]["n"],
+                            "该组命中率差": 100 * r["both_ended"]["mean"],
+                            "最不利": 100 * r["worst"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
     with dashboard_section(
         "运行统计",
         caption="注意力保留率为实际问题对正文的概率质量占比。换位占比以逐头选位为基准，分母为所有层和头的正文 KV 槽。独立选位数量与 KV 槽数是两个指标。",
@@ -335,6 +360,22 @@ def drilldown(directory, models, comparisons):
             )
         else:
             st.caption("完整缓存输出  " + (row["results"]["full"]["prediction"] or "（空输出）"))
+        if len(models) > 1 and st.toggle("并排核对其他模型的同一道题"):
+            for other in models:
+                if other == model:
+                    continue
+                result = next(
+                    r["results"] for r in qa_rows(directory / other) if r["id"] == row["id"]
+                )
+                st.markdown(f"**{NAMES[other]}**")
+                for col, view in zip(st.columns(2), pair, strict=True):
+                    answer = result[view]
+                    with col.container(border=True):
+                        st.text(answer["prediction"] or "（空输出）")
+                        stop = "正常结束" if answer["done"] else "达到输出上限"
+                        st.caption(f"{VIEWS[view][0]} · F1 {100 * answer['f1']:.1f} · {stop}")
+                if "full" in result:
+                    st.caption("完整缓存输出  " + (result["full"]["prediction"] or "（空输出）"))
 
 
 def natural():
