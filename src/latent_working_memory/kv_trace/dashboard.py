@@ -208,6 +208,32 @@ def qa_overview(stage, summaries, comparisons):
                         }
                     )
             st.dataframe(rows, hide_index=True, width="stretch")
+        if "H1" in comparisons:
+            with dashboard_section(
+                "延长回复后配对差的保守下界",
+                caption="已停止的答案保持不变。对未结束输出分别允许完全改写、保留除末尾几个片段之外的归一化词。片段按空白切分。这里计算假设下的最低分差，未实际延长生成。",
+            ):
+                table = []
+                for key in ("H1", "H2"):
+                    left, right = comparisons[key]
+                    for m, stats in inference.items():
+                        d = stats[key]
+                        c = d["cap_bounds"]
+                        p = c["prefix_1"]["worst"]
+                        table.append(
+                            {
+                                "比较": VIEWS[left][0] + " − " + VIEWS[right][0],
+                                "模型": NAMES[m],
+                                "左侧未结束": c["left_hit_limit"],
+                                "右侧未结束": c["right_hit_limit"],
+                                "实测 ΔF1": 100 * d["mean"],
+                                "完全改写": 100 * c["worst"]["mean"],
+                                "放开末 3 段": 100 * c["prefix_3"]["worst"]["mean"],
+                                "放开末 1 段": 100 * p["mean"],
+                                "末 1 段下界的 95% 区间": f"[{100 * p['lo']:.2f}, {100 * p['hi']:.2f}]",
+                            }
+                        )
+                st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     with dashboard_section(
         "运行统计",
         caption="注意力保留率为实际问题对正文的概率质量占比。换位占比以逐头选位为基准，分母为所有层和头的正文 KV 槽。独立选位数量与 KV 槽数是两个指标。",

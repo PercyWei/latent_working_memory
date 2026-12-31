@@ -72,6 +72,28 @@ def add_diagnostics(measure, rows, a, b, x, y, groups):
     measure["em"] = compare(values(rows, a, "em"), values(rows, b, "em"), groups)
 
 
+def continuation_ceiling(row, policy, discard):
+    result = row["results"][policy]
+    if result["done"]:
+        return result["f1"]
+    # 保留末尾可能不完整的片段之前的词。允许之后任意补充未命中的参考词。
+    words = normalize_answer(" ".join(result["prediction"].split()[:-discard])).split()
+    fixed = Counter(words)
+    ceiling = 0.0
+    for reference in row["references"]:
+        target = normalize_answer(reference).split()
+        n = len(target)
+        if n == 0:
+            bound = float(not words and "longbench_subset" not in row)
+        else:
+            overlap = (fixed & Counter(target)).total()
+            bound = 2 * n / (len(words) + 2 * n - overlap)
+        ceiling = max(ceiling, bound)
+    if ceiling + 1e-12 < result["f1"]:
+        raise ValueError("保留前缀的上界低于已实现分数")
+    return ceiling
+
+
 def analyze(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -99,6 +121,17 @@ def analyze(path):
             measure["p"] = sign_test(x - y, groups)
             measure["unclustered"] = bootstrap(x - y)[0]
             add_diagnostics(measure, rows, a, b, x, y, groups)
+            for discard in (1, 3):
+                lo = np.where(values(rows, a, "done"), x, 0)
+                hi = np.where(values(rows, b, "done"), y, 0)
+                measure["cap_bounds"][f"prefix_{discard}"] = {
+                    "worst": bootstrap(
+                        lo - np.array([continuation_ceiling(r, b, discard) for r in rows]), groups
+                    )[0],
+                    "best": bootstrap(
+                        np.array([continuation_ceiling(r, a, discard) for r in rows]) - hi, groups
+                    )[0],
+                }
             measure["by_hops"] = {}
             if "longbench_subset" not in rows[0]:
                 hops = np.array([int(r["id"][0]) for r in rows])
