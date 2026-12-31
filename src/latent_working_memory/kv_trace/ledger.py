@@ -1,4 +1,4 @@
-"""交换两条记录的颜色，只改变两个 token。预填截止到问题出现之前。"""
+"""交换两条记录的索引或颜色，预填截止到问题出现之前。"""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ from .runtime import finish, prefill, read, select, start
 COLORS = "red blue green black white yellow brown orange pink purple gray gold silver".split()
 
 
-def ledger(tokenizer, index, seed, records):
+def ledger(tokenizer, index, seed, records, field, order):
     rng = random.Random(seed + index)
     keys = rng.sample(range(1000, 10000), records)
     answers = rng.sample(COLORS, 2)
@@ -25,20 +25,50 @@ def ledger(tokenizer, index, seed, records):
         a, b = b, a
     suffix = f"Question: What color is assigned to locker A{keys[a]}? Answer only with the lowercase color."
     worlds = []
-    for pair in [answers, answers[::-1]]:
-        colors[a], colors[b] = pair
-        lines = [f"Locker A{k}: {c}." for k, c in zip(keys, colors, strict=True)]
+    colors[a], colors[b] = answers
+    target_keys = [keys[a], keys[b]]
+    for state in range(2):
+        if state == 1:
+            if field == "color":
+                colors[a], colors[b] = colors[b], colors[a]
+            else:
+                keys[a], keys[b] = keys[b], keys[a]
+        if order == "id-first":
+            lines = [f"Locker A{k}: {c}." for k, c in zip(keys, colors, strict=True)]
+        else:
+            lines = [f"Color {c}: locker A{k}." for k, c in zip(keys, colors, strict=True)]
         content = "Read the register.\n" + "\n".join(lines) + "\n\n" + suffix
         text = tokenizer.apply_chat_template(
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
         )
         encode = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         split = encode.char_to_token(text.index(suffix))
+        if not state:
+            question = encode.input_ids[split:]
+            ranges = []
+            for key, color in zip(target_keys, answers, strict=True):
+                if field == "id":
+                    value = str(key)
+                    pos = text.index(f"A{key}") + 1
+                else:
+                    value = color
+                    pos = text.index(" " + color) + 1
+                ranges.append(
+                    (encode.char_to_token(pos), encode.char_to_token(pos + len(value) - 1))
+                )
+        elif question != encode.input_ids[split:]:
+            raise ValueError("两个版本的问题不同")
         worlds.append(encode.input_ids[:split])
-        question = encode.input_ids[split:]
     edits = [i for i, (x, y) in enumerate(zip(*worlds, strict=True)) if x != y]
-    if len(edits) != 2:
-        raise ValueError(f"反事实对必须恰好有两个位置不同 {edits}")
+    intervals = sorted(ranges)
+    widths = {end - begin + 1 for begin, end in intervals}
+    if (
+        len(widths) != 1
+        or not edits
+        or not all(any(lo <= i <= hi for lo, hi in intervals) for i in edits)
+    ):
+        raise ValueError(f"预期只有两个等长区间发生改变 {intervals} {edits}")
+    edits = [end for begin, end in intervals]
     targets = [tokenizer.encode(word, add_special_tokens=False) for word in answers]
     if any(len(tokens) != 1 for tokens in targets):
         raise ValueError("颜色须对应单个回答 token")
@@ -47,6 +77,7 @@ def ledger(tokenizer, index, seed, records):
         "query_row": a,
         "other_row": b,
         "edits": edits,
+        "width": widths.pop(),
         "answers": answers,
         "prefix_tokens": len(worlds[0]),
         "query_tokens": len(question),
@@ -70,6 +101,7 @@ def measure(tokenizer, model, examples):
     edits = torch.tensor([r["edits"] for r in rows], device="cuda").repeat_interleave(2, dim=0)
     targets = torch.tensor(targets, device="cuda")
     length = tokens.size(1)
+    width = rows[0]["width"]
     cache = prefill(model, tokens)
     scores = {}
 
@@ -80,20 +112,20 @@ def measure(tokenizer, model, examples):
         scores[name] = (logits.argmax(1).view(-1, 2), margin, past[0][0].size(2))
 
     evaluate("full", cache)
-    keep = retained(length, edits, 0, 0)
+    keep = retained(length, edits, width - 1, 0)
     truncated = tokens.gather(1, keep)
     if not torch.equal(truncated[::2], truncated[1::2]):
         raise ValueError("删源后两个输入仍有差异")
     evaluate("precut", prefill(model, truncated, keep))
     for left, right in [(0, 0), (0, 1), (0, 2), (0, 4), (0, 16), (4, 0)]:
-        indices = retained(length, edits, left, right)
+        indices = retained(length, edits, width - 1 + left, right)
         name = "evict" if left == right == 0 else f"before{left}" if left else f"after{right}"
         evaluate(name, select(cache, indices))
     # 源位置全部删除，邻域直接换成另一世界同位置的 KV，长度及地址完全不变。
     for shift in [1, 4]:
         reduced = select(cache, keep)
         offsets = torch.arange(1, shift + 1, device="cuda")
-        idx = ((edits - torch.arange(1, 3, device="cuda"))[..., None] + offsets).flatten(1)
+        idx = ((edits - width * torch.arange(1, 3, device="cuda"))[..., None] + offsets).flatten(1)
         for layer in reduced:
             for x in layer:
                 index = idx[:, None, :, None].expand(-1, x.size(1), -1, x.size(3))
@@ -124,6 +156,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--field", choices=["color", "id"], required=True)
+    parser.add_argument("--order", choices=["id-first", "color-first"], required=True)
     parser.add_argument("--records", type=int, default=128)
     parser.add_argument("--pairs", type=int, default=192)
     parser.add_argument("--batch", type=int, default=4)
@@ -131,6 +165,8 @@ def main():
     args = parser.parse_args()
     settings = {
         "study": "ledger",
+        "field": args.field,
+        "order": args.order,
         "model": args.model,
         "records": args.records,
         "pairs": args.pairs,
@@ -146,7 +182,7 @@ def main():
     with path.open("a") as out:
         for i in range(len(rows), args.pairs, args.batch):
             examples = [
-                ledger(tokenizer, j, args.seed, args.records)
+                ledger(tokenizer, j, args.seed, args.records, args.field, args.order)
                 for j in range(i, min(i + args.batch, args.pairs))
             ]
             for row in measure(tokenizer, model, examples):
