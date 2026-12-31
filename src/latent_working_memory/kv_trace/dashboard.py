@@ -1096,6 +1096,8 @@ EXTRA = {
     "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
+    "factors-hotpotqa": "位置集合、副本数与头分配 · LongBench HotpotQA test",
+    "factors-2wikimqa": "位置集合、副本数与头分配 · LongBench 2WikiMQA test",
     "factors-train": "位置集合、副本数与头分配 · 训练题探索",
     "phases-dev": "阅读阶段 · MuSiQue dev",
     "recipient-dev": "固定换入和换出位置 · MuSiQue dev",
@@ -1314,7 +1316,8 @@ def mechanisms():
                     }
                 )
     elif stage.startswith("factors-"):
-        caption = "同一份预填，K=64。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
+        budget = 256 if stage in ("factors-hotpotqa", "factors-2wikimqa") else 64
+        caption = f"同一份预填，K={budget}。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
         labels = {"support": "位置集合", "copies": "副本数", "assignment": "头分配"}
         colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
         for m, r in results.items():

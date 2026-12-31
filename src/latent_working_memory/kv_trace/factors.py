@@ -8,6 +8,7 @@ import random
 
 import torch
 
+from benchmarks.longbench_qa.data import SUBSET_QUESTION_FORMATS
 from .budgets import assignment_solver, crossed
 from .decoding import greedy, padded
 from .demand import gather_heads, prepare_prefix, question_scores
@@ -19,9 +20,11 @@ def distractors(builder, data, path, seed):
     # 用模板中问题前后的固定文字做相同切分，逐题核对与真实渲染相同。
     start = "Context."
     suffix = builder.parts().suffix
+    subset = data[0][0].get("longbench_subset")
+    template = SUBSET_QUESTION_FORMATS[subset] if subset else QUESTION_FORMAT + SHORT
 
     def query_ids(text):
-        s = start + QUESTION_FORMAT.format(question=text) + SHORT + suffix
+        s = start + template.format(question=text) + suffix
         enc = builder.tokenizer(s, add_special_tokens=False, return_offsets_mapping=True)
         return enc.input_ids[enc.char_to_token(len(start) + 2) :]
 
@@ -30,7 +33,7 @@ def distractors(builder, data, path, seed):
         for line in f:
             x = json.loads(line)
             ids = query_ids(x["question"])
-            pool[len(ids)].append((x["id"], x["question"], ids))
+            pool[len(ids)].append((x["_id" if subset else "id"], x["question"], ids))
     rng = random.Random(seed)
     for group in pool.values():
         rng.shuffle(group)
@@ -38,7 +41,7 @@ def distractors(builder, data, path, seed):
     for row, _, q in data:
         if q != query_ids(row["question"]):
             raise ValueError("替代问题边界与真实问题渲染不一致")
-        parts = set(row["id"].split("__")[1].split("_"))
+        parts = set() if subset else set(row["id"].split("__")[1].split("_"))
         for n in sorted(pool, key=lambda k: (abs(k - len(q)), k)):
             group = pool[n]
             found = next(
@@ -46,7 +49,7 @@ def distractors(builder, data, path, seed):
                     i
                     for i in range(len(group) - 1, -1, -1)
                     if group[i][1] != row["question"]
-                    and parts.isdisjoint(group[i][0].split("__")[1].split("_"))
+                    and (not parts or parts.isdisjoint(group[i][0].split("__")[1].split("_")))
                 ),
                 None,
             )
@@ -69,7 +72,7 @@ def counts(idx, width):
     )
 
 
-def evaluate(tokenizer, model, batch, limit, seed, solve):
+def evaluate(tokenizer, model, batch, limit, seed, solve, budget):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     d, dm = padded([r.pop("donor_tokens") for r in rows])
     if (lengths + dm.sum(1) > model.config.max_position_embeddings).any():
@@ -77,9 +80,9 @@ def evaluate(tokenizer, model, batch, limit, seed, solve):
     raw_d, score_d = question_scores(model.model, cache, mask, dm, eligible, input_ids=d)
     del raw_d
     raw, score_q = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
-    native = {k: index_sets(s, eligible, 64)[0] for k, s in (("D", score_d), ("Q", score_q))}
+    native = {k: index_sets(s, eligible, budget)[0] for k, s in (("D", score_d), ("Q", score_q))}
     width = mask.size(1)
-    slots = start.size(-1) + 64
+    slots = start.size(-1) + budget
     visible = mask.new_ones((len(rows), slots))
     head_mean = score_q.mean(2)
     total = score_q.sum((0, 2, 3))
@@ -164,7 +167,7 @@ def main():
     run_qa(
         args,
         "three-factors",
-        partial(evaluate, solve=assignment_solver(args.solver)),
+        partial(evaluate, solve=assignment_solver(args.solver), budget=args.budget),
         prepare_queries=partial(distractors, path=args.donors, seed=args.donor_seed),
     )
 

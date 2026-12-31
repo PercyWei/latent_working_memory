@@ -505,8 +505,12 @@ def factor_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
     groups = clusters(rows)
-    dev = plan["split"] == "dev"
-    stage, check = ("alignment-dev64", "head") if dev else ("budgets-train", "question_64_head")
+    if plan["split"] == "test":
+        stage, check = f"longbench-{plan['subset']}256", "head"
+    elif plan["split"] == "dev":
+        stage, check = "alignment-dev64", "head"
+    else:
+        stage, check = "budgets-train", "question_64_head"
     anchor = completed(path.parents[1] / stage / path.name)
     pair(rows, anchor)
     if len({r["donor_id"] for r in rows}) != len(rows):
@@ -1691,7 +1695,9 @@ def main():
                 raise ValueError("需要相同模型的两位置交换")
             stats[model] = edit_effects(path)
         elif args.study == "factors":
-            if plan["study"] != "three-factors" or args.benchmark != "musique":
+            if plan["study"] != "three-factors" or (plan["split"] == "test") != (
+                args.benchmark == "longbench"
+            ):
                 raise ValueError("需要三因素交叉实验")
             stats[model] = factor_effects(path)
         elif args.study == "budgets":

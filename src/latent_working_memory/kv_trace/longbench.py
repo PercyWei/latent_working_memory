@@ -16,7 +16,9 @@ from benchmarks.longbench_qa.data import (
 from benchmarks.vendor.longbench import SUBSET_MAX_NEW_TOKENS
 from latent_working_memory.prompts import QAInputBuilder, qa_input_format
 
+from . import factors
 from .alignment import evaluate
+from .budgets import assignment_solver
 from .musique import run_batches
 from .runtime import start
 
@@ -45,7 +47,7 @@ def encode(builder, sample):
     return row, enc.input_ids[:cut], enc.input_ids[cut:]
 
 
-def run_longbench(args, study, evaluate_batch):
+def run_longbench(args, study, evaluate_batch, prepare_queries=None):
     t0 = time.monotonic()
     inputs = load_longbench_qa(args.source, [args.subset])
     args.limit = SUBSET_MAX_NEW_TOKENS[args.subset]
@@ -61,6 +63,8 @@ def run_longbench(args, study, evaluate_batch):
     tokenizer, model = start(args.output, settings)
     builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
     data = sorted((encode(builder, x) for x in inputs), key=lambda item: item[0]["length"])
+    if prepare_queries is not None:
+        prepare_queries(builder, data)
     run_batches(args, tokenizer, model, data, evaluate_batch, t0)
 
 
@@ -73,8 +77,30 @@ def main():
     parser.add_argument("--subset", choices=["hotpotqa", "2wikimqa"], required=True)
     parser.add_argument("--batch", type=int, required=True)
     parser.add_argument("--budget", type=int, required=True)
-    parser.add_argument("--profile", type=Path, required=True)
+    experiment = parser.add_mutually_exclusive_group(required=True)
+    experiment.add_argument("--profile", type=Path)
+    experiment.add_argument("--solver")
     args = parser.parse_args()
+    if args.solver:
+        if args.budget != 256:
+            parser.error("LongBench 三因素对照沿用每头 256 个位置")
+        del args.profile
+        dataset = {"hotpotqa": "hotpotqa", "2wikimqa": "2wikimultihopqa"}[args.subset]
+        args.donors = str(args.source.parents[1] / "processed" / dataset / "train.jsonl")
+        args.donor_seed = 472901
+        run_longbench(
+            args,
+            "three-factors",
+            partial(
+                factors.evaluate,
+                seed=None,
+                solve=assignment_solver(args.solver),
+                budget=args.budget,
+            ),
+            partial(factors.distractors, path=args.donors, seed=args.donor_seed),
+        )
+        return
+    del args.solver
     args.profile = json.loads(args.profile.read_text())
     if args.model != args.profile["model"] or args.budget < 1:
         raise ValueError("校准模型或预算错误")

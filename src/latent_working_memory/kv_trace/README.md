@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 07:26:23 Asia/Shanghai
+最后修订时间：20270101 07:36:33 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -481,9 +481,20 @@ done
   --solver "$out/bin/transport.so" --output "$out/eval/factors-dev/$model"
 .venv/bin/python -m "$module.inference" --study factors --benchmark musique \
   --input "$out/eval/factors-dev" --output "$out/compare/factors-dev-inference.json"
+
+for subset in hotpotqa 2wikimqa; do
+  .venv/bin/python -m "$module.longbench" --model "$model" \
+    --source "$data/benchmarks/longbench_qa" --subset "$subset" --batch 2 --budget 256 \
+    --solver "$out/bin/transport.so" --output "$out/eval/factors-${subset}/$model"
+done
+# 两个 Qwen 与 Mistral 完成后逐项统计。
+for subset in hotpotqa 2wikimqa; do
+  .venv/bin/python -m "$module.inference" --study factors --benchmark longbench \
+    --input "$out/eval/factors-${subset}" --output "$out/compare/factors-${subset}-inference.json"
+done
 ```
 
-Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自按相同模板和平滑规则评分。三个字母依次决定每一层的位置集合、集合内每个位置的副本数和各个头应保留哪些副本。每头 64 个正文位置。先用第一项原配得到位置集合，再以第二项最大化该集合内的保留分数，最后按第三项在各位置副本数固定时重新分配。三步各自保留同一份文档预填，所有回答均重新读取真实问题。对比八格 F1，按六种切换顺序平均边际贡献。
+Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自按相同模板和平滑规则评分。三个字母依次决定每一层的位置集合、每个位置的副本数和各个头应保留哪些副本。MuSiQue 每头 64 个正文位置。LongBench 每头 256 个位置，各自的替代题取自 `data/processed/hotpotqa/train.jsonl` 或 `data/processed/2wikimultihopqa/train.jsonl`，只使用题面及标识。先用第一项原配得到位置集合，再以第二项最大化该集合内的保留分数，最后按第三项在各位置副本数固定时重新分配。三步各自保留同一份文档预填，所有回答均重新读取真实问题。对比八格 F1，按六种切换顺序平均边际贡献。
 
 只固定位置集合时允许每个入选位置有 1 到 H 份副本，初始选择最高分头。在残量图中加一个虚拟节点，允许转出一个新增副本，或在某位置已有至少两个副本时回收一个。算法结束后校验行配额、位置集合以及加入对偶势后每列的最优性。只要一列有多份，最低入选调整分必须不低于虚拟节点的势。未入选的调整分都不得高于此势。
 
