@@ -782,7 +782,7 @@ def reuse_success(rows):
 
 def paper_effects(path):
     rows = completed(path)
-    cascade = json.loads((path / "plan.json").read_text())["study"] == "cascade"
+    study = json.loads((path / "plan.json").read_text())["study"]
     groups = np.asarray([r["document_id"] for r in rows])
     docs, first, counts = np.unique(groups, return_index=True, return_counts=True)
     if (len(rows), len(docs)) != (1451, 416) or any(
@@ -792,8 +792,12 @@ def paper_effects(path):
     out = {"questions": len(rows), "papers": len(docs), "means": {}, "groups": {}}
     out["reuse_success"] = reuse_success(rows)
     target = values(rows, "global", "f1")
-    matched = ("layer", "local", "mirror", "transfer")
-    tests = () if cascade else ("mirror", "local", "layer")
+    matched = ("layer", "local", "mirror", "transfer", "stride", "short_replay", "short_swap")
+    tests = {
+        "papers": ("mirror", "local", "layer"),
+        "cascade": (),
+        "paper-hard": ("short_replay", "even_replay"),
+    }[study]
     for k in rows[0]["results"]:
         y = values(rows, k, "f1")
         cost = {f: values(rows, k, f) for f in ("prefix_mib", "stored_mib", "private_mib")}
@@ -816,6 +820,27 @@ def paper_effects(path):
             if k in tests:
                 out[k]["p"] = sign_test(target - y, groups)
     holm(out[k] for k in tests)
+    if study == "paper-hard":
+        original = completed(path.parent / "papers")
+        pair(rows, original)
+        for row, prior in zip(rows, original, strict=True):
+            if any(row["results"][k] != prior["results"][k] for k in ("global", "full")):
+                raise ValueError(f"原文对照与主读出不一致 {row['id']}")
+        out["rotations"] = {}
+        for length in ("short", "even"):
+            native, shift = length + "_replay", length + "_swap"
+            if any(
+                not np.array_equal(
+                    values(rows, k, "prefix_mib"), values(rows, "global", "prefix_mib")
+                )
+                for k in (native, shift)
+            ) or not np.array_equal(
+                values(rows, native, "stored_mib"), values(rows, shift, "stored_mib")
+            ):
+                raise ValueError("复述对照预算不一致")
+            x, y = values(rows, native, "f1"), values(rows, shift, "f1")
+            out["rotations"][length] = compare(x, y, groups) | {"p": sign_test(x - y, groups)}
+        holm(out["rotations"].values())
     for kind in ("answerable", "unanswerable", "mixed"):
         subset = [r for r in rows if r["group"] == kind]
         g = [r["document_id"] for r in subset]
@@ -829,7 +854,7 @@ def paper_effects(path):
     out["within_two_f1"] = out["full"]["lo"] > -0.02
     rng = np.random.default_rng(401201)
     sample = rng.integers(0, len(first), size=(10000, len(first)))
-    if cascade:
+    if study == "cascade":
         original = completed(path.parent / "papers")
         pair(rows, original)
         out["kernels"] = {}
@@ -1521,11 +1546,12 @@ def main():
             "capacity",
             "papers",
             "cascade",
+            "paper-hard",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study in ("papers", "cascade")) != (args.benchmark == "qasper"):
+    if (args.study in ("papers", "cascade", "paper-hard")) != (args.benchmark == "qasper"):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
     if args.benchmark == "longbench":
@@ -1545,6 +1571,7 @@ def main():
         "capacity",
         "papers",
         "cascade",
+        "paper-hard",
         "alternatives",
         "unrouted",
         "soft-pairs",
@@ -1566,7 +1593,7 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
-        elif args.study in ("papers", "cascade"):
+        elif args.study in ("papers", "cascade", "paper-hard"):
             if plan["study"] != args.study or args.benchmark != "qasper":
                 raise ValueError("需要 QASPER test 的论文级前缀结果")
             stats[model] = paper_effects(path)

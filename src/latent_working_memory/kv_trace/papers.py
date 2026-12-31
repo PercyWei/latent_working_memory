@@ -18,13 +18,14 @@ from latent_working_memory.v3_3_1.exploration.loop_and_reader_probe._common impo
 )
 from .cascade import cascade_decode
 from .paged import PAGE, Pages, decode
+from .paper_selection import hard_views
 from .runtime import finish, plan_run
 from .soft_heads import pair_policies
 
 LIMIT = 128
 
 
-def document_pages(model, prompts, sources, chosen, shared):
+def document_pages(model, prompts, sources, chosen, shared, original_length=None):
     """第一问的前缀按头连续存放。其余问题只复制未满页的尾部，每个后缀有私有页。"""
     b = len(prompts)
     d = model.decoder
@@ -34,7 +35,9 @@ def document_pages(model, prompts, sources, chosen, shared):
     qlen = np.array([len(q) for q in prompts])
     heads = d.config.num_key_value_heads
     width = prompt.size(1)
-    end = np.concatenate([lengths[r] + qlen for r in (True, False)])
+    end = np.concatenate(
+        [(lengths[r] if original_length is None else original_length) + qlen for r in (True, False)]
+    )
     positions = end[:, None] - width + np.arange(width + LIMIT - 1)
     rotary = d.rotary_emb(prompt, torch.as_tensor(positions, device=device))
     valid = np.arange(width) >= width - np.repeat(qlen, heads)[:, None]
@@ -100,7 +103,7 @@ def document_pages(model, prompts, sources, chosen, shared):
     )
 
 
-def answer(model, tok, items, mem, settings, verify, cascade):
+def answer(model, tok, items, mem, settings, verify, study):
     torch.cuda.synchronize()
     start = time.perf_counter()
     sources = {}
@@ -128,17 +131,32 @@ def answer(model, tok, items, mem, settings, verify, cascade):
         for i, r, s in items
     ]
     eos = torch.tensor(sorted(model._stop_token_ids()), device=model.device)
-    for policy, chosen in settings.items():
+
+    def variants():
+        for policy in settings:
+            yield policy, sources, None
+        if study == "paper-hard":
+            n = sources[True][0][0].size(2)
+            short = sources[False][0][0].size(2)
+            for policy, selected in hard_views(
+                model, tok, mem, sources[True], short, settings["global"]
+            ):
+                yield policy, selected, n
+                del selected
+
+    cascade = study == "cascade"
+    for policy, selected, n in variants():
+        chosen = settings[policy] if n is None else settings["global"]
         if cascade:
             ref = document_pages(model, prompts, sources, chosen, True)[0] if verify else None
             tokens, done, size = cascade_decode(model, prompts, sources, chosen, LIMIT, eos, ref)
             del ref
         else:
-            state, size = document_pages(model, prompts, sources, chosen, True)
+            state, size = document_pages(model, prompts, selected, chosen, True, n)
             tokens, done = decode(model, state, LIMIT, eos)
             del state
         if verify and not cascade:
-            alone, cost = document_pages(model, prompts, sources, chosen, False)
+            alone, cost = document_pages(model, prompts, selected, chosen, False, n)
             ids, ended = decode(model, alone, LIMIT, eos)
             if (
                 size["private_mib"] != cost["stored_mib"]
@@ -147,6 +165,16 @@ def answer(model, tok, items, mem, settings, verify, cascade):
             ):
                 raise ValueError(f"共享页与独立页不一致 {policy}")
             del alone
+        if n is not None:
+            ref = rows[0]["results"]["global"]
+            if size["prefix_mib"] != ref["prefix_mib"]:
+                raise ValueError("原文总 KV 不等于 144 头混合预算")
+            if (
+                policy in ("stride", "short_replay", "short_swap")
+                and size["stored_mib"] != ref["stored_mib"]
+            ):
+                raise ValueError("每头长度相同时分配量不同")
+        del selected
         strings = tok.batch_decode(tokens.tolist(), skip_special_tokens=True)
         for text, stop, row in zip(strings, done.tolist(), rows, strict=True):
             text = text.strip()
@@ -169,8 +197,11 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cascade", action="store_true")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--cascade", action="store_true")
+    control.add_argument("--hard", action="store_true")
     args = parser.parse_args()
+    study = "paper-hard" if args.hard else "cascade" if args.cascade else "papers"
     summary, details, _ = load_source(args.source)
     if (
         summary["benchmark"],
@@ -195,12 +226,12 @@ def main():
         "layer": [list(range(8)) if i in raw else [] for i in range(layers)],
         "transfer": pair_policies(args.input / "pair-fit" / name, name, layers)["global"],
     }
-    if args.cascade:
+    if args.cascade or args.hard:
         settings = {key: settings[key] for key in ("full", "global")}
     plan_run(
         args.output,
         dict(
-            study="cascade" if args.cascade else "papers",
+            study=study,
             model=name,
             source=str(args.source.resolve()),
             checkpoint=summary["checkpoint"],
@@ -234,11 +265,11 @@ def main():
                 items.extend(part)
             multi = len(items) > 1
             verify = not checked if multi else args.cascade and not single
-            results = answer(model, tok, items, caches[0], settings, verify, args.cascade)
+            results = answer(model, tok, items, caches[0], settings, verify, study)
             del caches, items
             if verify and not args.cascade:
                 print(
-                    f"共享页及逐题独立页的 {len(settings)} 组输出一致，共 {len(results)} 道题",
+                    f"共享页及逐题独立页的 {len(results[0]['results'])} 组输出一致，共 {len(results)} 道题",
                     flush=True,
                 )
             checked |= multi
