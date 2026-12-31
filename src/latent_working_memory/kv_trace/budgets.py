@@ -1,0 +1,123 @@
+"""在同一份预填上交叉问题可见性、预算和层内置换。"""
+
+from functools import partial
+import json
+from pathlib import Path
+import random
+
+import torch
+
+from .decoding import greedy
+from .demand import gather_heads, measure_coverage, prepare_prefix, question_scores
+from .localize import index_sets, retained
+from .musique import qa_parser, record, run_qa
+from .replay import replay_scores
+
+
+def permutations(rows, layers, heads, seed, device):
+    # 每一层独立均匀抽取无固定点置换。对同一题，预算和评分来源均共用。
+    order = []
+    for row in rows:
+        rng = random.Random(str(seed) + "/" + row["id"])
+        per_layer = []
+        for _ in range(layers):
+            while True:
+                perm = rng.sample(range(heads), heads)
+                if all(i != h for i, h in enumerate(perm)):
+                    per_layer.append(perm)
+                    break
+        order.append(per_layer)
+    return torch.tensor(order, device=device).transpose(0, 1)[..., None]
+
+
+def variants(head, shift, order, profile):
+    yield "head", head
+    yield "swap", shift
+    if head.size(-1) <= 256:
+        yield "random", head.gather(2, order.expand_as(head))
+    if head.size(-1) == 256:
+        for name in ("sensitive", "control"):
+            idx = head.clone()
+            selected = profile[name]
+            idx[selected] = shift[selected]
+            yield name, idx
+
+
+def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch):
+    rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
+    if (eligible.sum(-1) < max(budgets)).any():
+        raise ValueError("正文短于最大预算")
+    # 复述的长后缀单独分批。每条使用自己的正文起点和分块边界。
+    contexts = [x for _, x, _ in batch]
+    by_part = []
+    for a in range(0, len(rows), probe_batch):
+        sl = slice(a, a + probe_batch)
+        part = [(k[sl], v[sl]) for k, v in cache]
+        by_part.append(
+            replay_scores(tokenizer, model, part, mask[sl], contexts[sl], start.size(-1))
+        )
+    replay = torch.cat(by_part, dim=1)
+    del by_part
+    unseen = {k: index_sets(replay, eligible, k)[:2] for k in budgets}
+    # 只有在固定了所有问题不可见选位后，才运行真实问题的评分前向。
+    raw, question = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
+    order = permutations(rows, len(cache), start.size(2), seed, q.device)
+    pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
+    record(rows, "full", pred, done, lengths.tolist())
+    offsets = mask.size(1) - lengths
+    for mode, weights in (("question", question), ("replay", replay)):
+        for budget in budgets:
+            head, shift = (
+                unseen[budget] if mode == "replay" else index_sets(weights, eligible, budget)[:2]
+            )
+            expected = head.flatten(2).sort(-1).values
+            width = start.size(-1) + budget
+            visible = mask.new_ones((len(rows), width))
+            for kind, idx in variants(head, shift, order, profile):
+                if not torch.equal(expected, idx.flatten(2).sort(-1).values):
+                    raise ValueError("变更了逐层位置副本数")
+                name = f"{mode}_{budget}_{kind}"
+                past = gather_heads(cache, torch.cat((start, idx), -1))
+                pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)
+                record(rows, name, pred, done, [width] * len(rows))
+                del past
+                if kind == "head":
+                    measure_coverage(rows, name, weights, idx, offsets, {})
+                    flat = idx.transpose(0, 1).reshape(len(rows), -1)
+                    picked = torch.zeros_like(eligible).scatter_(-1, flat, True).cpu()
+                    for row, c, off in zip(rows, picked, offsets.tolist(), strict=True):
+                        spans = [row["starts"][d : d + 2] for d in sorted(set(row["support"]))]
+                        support = torch.cat([c[off + a : off + b] for a, b in spans])
+                        row["results"][name].update(
+                            support_union=float(support.float().mean()),
+                            all_support=bool(support.all()),
+                        )
+                for row, attention in zip(rows, retained(raw, idx).sum(0).tolist(), strict=True):
+                    row["results"][name]["attention"] = attention
+    return rows
+
+
+@torch.inference_mode()
+def main():
+    parser = qa_parser()
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--probe-batch", type=int, required=True)
+    args = parser.parse_args()
+    args.profile = json.loads(args.profile.read_text())
+    if (args.split, args.prompt, args.limit, args.model) != (
+        "dev",
+        "short",
+        32,
+        args.profile["model"],
+    ):
+        raise ValueError("需要固定的完整评估集设置")
+    args.budgets = [64, 256, 512]
+    run_qa(
+        args,
+        "budget-visibility",
+        partial(evaluate, budgets=args.budgets, profile=args.profile, probe_batch=args.probe_batch),
+    )
+
+
+if __name__ == "__main__":
+    main()

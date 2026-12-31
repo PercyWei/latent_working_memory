@@ -50,6 +50,26 @@ def holm(results, field):
         results[name][field]["holm"] = prev
 
 
+def add_diagnostics(measure, rows, a, b, x, y, groups):
+    done_a = values(rows, a, "done").astype(bool)
+    done_b = values(rows, b, "done").astype(bool)
+    completed_pair = done_a & done_b
+    # 对每个触及输出上限的答案，允许后续任意生成导致其 F1 取 [0,1] 中任意值。
+    worst = np.where(done_a, x, 0.0) - np.where(done_b, y, 1.0)
+    best = np.where(done_a, x, 1.0) - np.where(done_b, y, 0.0)
+    measure["cap_bounds"] = {
+        "left_hit_limit": int((~done_a).sum()),
+        "right_hit_limit": int((~done_b).sum()),
+        "worst": bootstrap(worst, groups)[0],
+        "best": bootstrap(best, groups)[0],
+    }
+    if completed_pair.any():
+        measure["both_ended"] = compare(
+            x[completed_pair], y[completed_pair], np.array(groups)[completed_pair]
+        )
+    measure["em"] = compare(values(rows, a, "em"), values(rows, b, "em"), groups)
+
+
 def analyze(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -76,6 +96,7 @@ def analyze(path):
         if label in ("H1", "H2"):
             measure["p"] = sign_test(x - y, groups)
             measure["unclustered"] = bootstrap(x - y)[0]
+            add_diagnostics(measure, rows, a, b, x, y, groups)
             measure["by_hops"] = {}
             if "longbench_subset" not in rows[0]:
                 hops = np.array([int(r["id"][0]) for r in rows])
@@ -104,6 +125,56 @@ def analyze(path):
                 values(rows, sensitive, "f1")[mask],
                 np.asarray(groups)[mask],
             )
+    return out
+
+
+def budget_effects(path):
+    rows = completed(path)
+    original = completed(path.parents[1] / "alignment-dev64" / path.name)
+    pair(rows, original)
+    for left, right in [
+        ("full", "full"),
+        ("question_64_head", "head"),
+        ("question_64_swap", "head_swap"),
+    ]:
+        if any(
+            a["results"][left]["prediction"] != b["results"][right]["prediction"]
+            for a, b in zip(rows, original, strict=True)
+        ):
+            raise ValueError(f"预算实验未复现主实验 {left}")
+    groups = clusters(rows)
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "full": float(values(rows, "full", "f1").mean()),
+    }
+    body = np.asarray([r["length"] - r["starts"][0] for r in rows])
+    for mode in ("question", "replay"):
+        for k in (64, 256, 512):
+            label = f"{mode}_{k}"
+            head = label + "_head"
+            swap = label + "_swap"
+            x, y = values(rows, head, "f1"), values(rows, swap, "f1")
+            effect = compare(x, y, groups)
+            add_diagnostics(effect, rows, head, swap, x, y, groups)
+            effect["coverage"] = {
+                field: float(values(rows, head, field).mean())
+                for field in ("support_union", "all_support", "first_union", "last_union")
+            }
+            effect["coverage"]["body"] = float((values(rows, head, "unique") / body).mean())
+            effect["attention_loss"] = float(
+                (values(rows, head, "attention") - values(rows, swap, "attention")).mean()
+            )
+            if k <= 256:
+                effect["random"] = compare(x, values(rows, label + "_random", "f1"), groups)
+            if k == 256:
+                effect["p"] = sign_test(x - y, groups)
+                effect["H2"] = compare(
+                    values(rows, label + "_control", "f1"),
+                    values(rows, label + "_sensitive", "f1"),
+                    groups,
+                )
+            out[label] = effect
     return out
 
 
@@ -247,7 +318,7 @@ def main():
     parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
     parser.add_argument(
         "--study",
-        choices=("alignment", "cycles", "soft", "paragraph", "tokens"),
+        choices=("alignment", "cycles", "soft", "paragraph", "tokens", "budgets"),
         default="alignment",
     )
     args = parser.parse_args()
@@ -280,6 +351,10 @@ def main():
             if plan["study"] != "paragraph" or args.benchmark != "musique":
                 raise ValueError("段内置换需要 MuSiQue")
             stats[model] = paragraph_effects(path)
+        elif args.study == "budgets":
+            if plan["study"] != "budget-visibility" or args.benchmark != "musique":
+                raise ValueError("需要完整预算实验")
+            stats[model] = budget_effects(path)
         elif args.study == "cycles":
             if plan["study"] != "cycle-evaluation" or args.benchmark != "musique":
                 raise ValueError("需要三循环评估结果")
@@ -295,6 +370,9 @@ def main():
             holm(stats, key)
     elif args.study == "cycles":
         holm(stats, "f1")
+    elif args.study == "budgets":
+        for key in ("question_256", "replay_256"):
+            holm(stats, key)
     elif args.study == "paragraph":
         for key in ("within", "protected"):
             holm(stats, key)
