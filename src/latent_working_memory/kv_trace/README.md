@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 02:34:49 Asia/Shanghai
+最后修订时间：20270101 03:07:18 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -193,6 +193,65 @@ done
 ```
 
 展开层沿用已选原文块，未展开层只看软记忆。按块对照按激活顺序取相邻两个前缀，在每题用槽位数计算等期望存储的权重，比较随机策略的解析期望。`prefix_mib` 只统计去掉 padding 后答案前缀的 BF16 KV，不计问题、生成、双视图预填和路由开销。此运行会同时构造多种读法，不能据此估算单个策略的峰值显存。
+
+### 相同总预算的原文对照
+
+逐层展开与按词选择在每题的实际 KV 槽数相同。按词策略保留指令、原本未展开的软块与展开块的包装，只在展开的原文中选择位置。先对所有原文块展开的训练题运行，再在每个完整评估集上复用相同路由与批次。正式对照将原生全软、全部层展开的文本与逐层实现逐题核对。
+
+```bash
+for subset in train musique_dev hotpotqa 2wikimqa; do
+  .venv/bin/python -m "$module.soft_tokens" --reference "$out/eval/soft-$subset" \
+    --output "$out/eval/tokens-$subset"
+  case $subset in train|musique_dev) bench=musique ;; *) bench=longbench ;; esac
+  .venv/bin/python -m "$module.inference" --benchmark "$bench" --study tokens \
+    --input "$out/eval/tokens-$subset" --output "$out/compare/tokens-$subset-inference.json"
+done
+```
+
+## 逐层定位与补充对照
+
+下例仍以 Qwen3 为例。复现其他模型时用表中对应的 batch。`controls` 与 `localize` 的题目顺序相同。`sweep` 的未改动逐头答案应与 `alignment-dev64` 逐题相同。
+
+```bash
+.venv/bin/python -m "$module.controls" --model "$model" --source "$train" \
+  --split train --count 256 --seed 91301 --batch 8 --prompt short --limit 1 \
+  --budget 64 --output "$out/eval/controls64/$model"
+.venv/bin/python -m "$module.sweep" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --budget 64 \
+  --output "$out/eval/sweep-dev64/$model"
+```
+
+逐层干预按训练题估计各类信号，用完整 dev 上每个单层轮换造成的降分和回答变化检验排名。相关性用所有层计算，抽样单位仍是问题簇。软记忆迁移将相同基座和 #23 的训练题按子问题连通分量分成两半，双向检验跨读者的层排序。前者需要四模型完成，后者需要 Qwen3 和软记忆校准。
+
+```bash
+for study in sweep transfer; do
+  .venv/bin/python -m "$module.layer_stats" --study "$study" --input "$out/eval" \
+    --output "$out/compare/layer-$study.json"
+done
+```
+
+### 段内置换、问题可见性与阅读阶段
+
+```bash
+.venv/bin/python -m "$module.paragraph" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --budget 64 --pair-seed 154003 \
+  --output "$out/eval/paragraph-dev/$model"
+.venv/bin/python -m "$module.budgets" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --seed 127613 --probe-batch 4 \
+  --profile "$profile" --output "$out/eval/budgets-dev/$model"
+.venv/bin/python -m "$module.phases" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/phases-dev/$model"
+for study in paragraph budgets phases; do
+  .venv/bin/python -m "$module.inference" --study "$study" --benchmark musique \
+    --input "$out/eval/$study-dev" --output "$out/compare/$study-dev-inference.json"
+done
+```
+
+- `paragraph` 在同一段内交换两个头各自独有的位置。保护条件固定所有支撑段、出现参考答案或分解答案的段落。后者仅为带标注诊断。
+- `budgets` 对 K 为 64、256 和 512 的逐头选择比较问题与复述评分，复述分块时单独使用 `--probe-batch`。每题每层对照保持位置副本数。随机无固定点置换在不同预算和评分间共用。
+- `phases` 将后缀拆成问题、固定指令与模板、最后一个词元及生成。三字母分别表示各段读取的文档，N 表示逐头选位，R 表示同层轮换，F 表示全部正文，Z 表示没有正文。每段继续读取较早的后缀状态。首次预测只在最后一段发生。三阶段的边际贡献取全部六种加入顺序的平均。
+
+`paragraph` 和 `phases` 的探索运行改用 `--source "$train" --split train --seed 100315 --count 256`，输出目录后缀为 `-train`。统计命令在所有相应模型完成后执行。
 
 ## 统计与看板
 

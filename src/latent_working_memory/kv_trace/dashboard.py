@@ -9,6 +9,7 @@ import streamlit as st
 from latent_working_memory.dashboard_charts import (
     dashboard_section,
     interactive_bar_chart_spec,
+    interactive_line_chart_spec,
     render_vega_chart,
 )
 from latent_working_memory.kv_trace.statistics import MODELS, completed
@@ -19,10 +20,12 @@ NAMES = dict(zip(MODELS, ("Qwen3 4B", "Qwen2.5 7B", "Llama 3 8B", "Mistral 7B"),
 STUDIES = {
     "alignment-dev64": "MuSiQue · 完整 dev · 问题选位 · K=64",
     "cycle-dev": "MuSiQue · 完整 dev · 同一组三头反向轮换 · K=64",
+    "paragraph-dev": "MuSiQue · 完整 dev · 段内置换 · K=64",
     "longbench-hotpotqa256": "LongBench · HotpotQA test · 问题选位 · K=256",
     "longbench-2wikimqa256": "LongBench · 2WikiMQA test · 问题选位 · K=256",
     "alignment-train": "MuSiQue · 训练题探索 · 问题选位 · K=64",
     "cycle-train": "MuSiQue · 训练题探索 · 同一组三头反向轮换 · K=64",
+    "paragraph-train": "MuSiQue · 训练题探索 · 段内置换 · K=64",
     "access-question256": "MuSiQue · 训练题探索 · 问题选位 · K=256",
     "access-replay256": "MuSiQue · 训练题探索 · 复述选位 · K=256",
 }
@@ -42,6 +45,21 @@ VIEWS = {
     "share_js": ("按散度保留三层", "#4B8372"),
     "share_mass": ("按注意力保留三层", "#948052"),
     "share_middle": ("保留中间三层", "#826497"),
+    "within": ("全部段内交换", "#BA5335"),
+    "support": ("仅支撑段", "#A4411E"),
+    "rest": ("仅其余段", "#7959AC"),
+    "protected": ("保护支撑与答案段", "#207BA1"),
+    "matched_support": ("等量换支撑段", "#D3744A"),
+    "matched_rest": ("等量换其余段", "#A28FBC"),
+}
+TOKEN = {
+    "stride": "等间隔原文",
+    "recent": "近期原文",
+    "head_raw": "逐头概率",
+    "head_pool": "逐头平滑",
+    "shared_pool": "层内共享平滑",
+    "depth_stride": "敏感层展开，其余层等间距",
+    "depth_pool": "敏感层展开，其余层逐头平滑",
 }
 SOFT = {
     "soft": "全软记忆",
@@ -105,8 +123,14 @@ def qa_overview(stage, summaries, comparisons):
         "共享选位": ("head", "layer", "share_js", "share_mass", "share_middle"),
     }
     cycle = stage.startswith("cycle-")
+    paragraph = stage.startswith("paragraph-")
     if cycle:
         chart_views = {"三头轮换": ("head", "head_control", "head_sensitive")}
+    if paragraph:
+        chart_views = {
+            "段内交换": ("head", "within", "support", "rest", "protected"),
+            "相同换位数": ("head", "matched_support", "matched_rest"),
+        }
     with dashboard_section(
         "回答 F1",
         caption="每层每个 KV 头保留 K 个正文位置，指令开头单独保留。轮换只改变选位索引，各层各头均从自己的原缓存读取。数值按 0 至 100 展示。",
@@ -117,6 +141,10 @@ def qa_overview(stage, summaries, comparisons):
                 "两个方向使用相同的三个头。每层每位置的副本数和改动数相同，高扰动方向保留的原始注意力与平滑分数更多。"
             )
         else:
+            if paragraph:
+                st.caption(
+                    "各头每段的配额相同。保护条件冻结支撑段及含有参考答案或分解答案的段落，仅用于机制诊断。"
+                )
             panel = st.segmented_control(
                 "对照",
                 list(chart_views),
@@ -197,10 +225,10 @@ def drilldown(directory, models, comparisons):
         )
         data = qa_rows(directory / model)
         plan = read(directory / model / "plan.json")
-        profile = plan["profile"]
         if "levels" in plan:
             st.caption(f"候选层 {plan['levels']}。没有满足方向约束的三元组时保留原始选位。")
-        else:
+        elif "profile" in plan:
+            profile = plan["profile"]
             st.caption(
                 f"敏感层 {profile['sensitive']}，对照层 {profile['control']}。层号从 0 开始。每个模型使用同一份训练题校准结果。"
             )
@@ -242,6 +270,10 @@ def drilldown(directory, models, comparisons):
                 f"实际轮换 {row['active']} 层。逐头选位输出  "
                 + (row["results"]["head"]["prediction"] or "（空输出）")
             )
+        elif "unprotected" in row:
+            st.caption(
+                f"标注支撑段 {row['support']}。最严格保护下允许交换的段落 {row['unprotected']}。编号从 0 开始。"
+            )
         else:
             st.caption("完整缓存输出  " + (row["results"]["full"]["prediction"] or "（空输出）"))
 
@@ -259,9 +291,13 @@ def natural():
     directory = ROOT / "eval" / stage
     models = studies[stage]
     summaries = {m: read(directory / m / "summary.json") for m in models}
-    comparisons = (
-        {"f1": ("head_control", "head_sensitive")} if stage.startswith("cycle-") else HYPOTHESES
-    )
+    if stage.startswith("paragraph-"):
+        comparisons = {name: ("head", name) for name in ("within", "protected", "support", "rest")}
+        comparisons["matched_difference"] = ("matched_rest", "matched_support")
+    elif stage.startswith("cycle-"):
+        comparisons = {"f1": ("head_control", "head_sensitive")}
+    else:
+        comparisons = HYPOTHESES
     qa_overview(stage, summaries, comparisons)
     drilldown(directory, models, comparisons)
 
@@ -384,6 +420,13 @@ def soft_memory():
     data = summary["means"]
     report = ROOT / "compare" / f"{stage}-inference.json"
     inference = read(report)[plan["model"]] if report.is_file() else {}
+    token_stage = stage.replace("soft-", "tokens-")
+    token_report = ROOT / "compare" / f"{token_stage}-inference.json"
+    controls = {}
+    if token_report.is_file():
+        controls = read(ROOT / "eval" / token_stage / "summary.json")["means"]
+        inference.update(read(token_report)[plan["model"]])
+    names = SOFT | (TOKEN if controls else {})
     with dashboard_section(
         "Qwen3 4B · 冻结的 v3.3.1 读者",
         caption="使用 #23 保存的路由，不附加 latent。展开视图读取选中块的原文，其余层使用全软视图。KV 仅计作答前的逻辑前缀，未统计预填、路由、padding、问题和生成。",
@@ -401,29 +444,35 @@ def soft_memory():
         caption="差值为敏感层展开减去本行策略。逐块展开按每题的实际槽数对相邻两个路由前缀做随机混合，表中为解析期望。配对区间来自按簇抽样。",
     ):
         rows = []
-        for key, label in SOFT.items():
-            measure = data[key]
+        for key, label in names.items():
+            measure = controls[key] if key in TOKEN else data[key]
             d = inference.get(key)
             rows.append(
                 {
                     "展开策略": label,
                     "F1": 100 * measure["f1"],
                     "EM": 100 * measure["em"],
-                    "KV 平均 MiB": measure["prefix_mib"],
+                    "KV 平均 MiB": data["sensitive"]["prefix_mib"]
+                    if key in TOKEN
+                    else measure["prefix_mib"],
                     "KV 槽数/层/头": measure["slots"],
                     "ΔF1": d["mean"] * 100 if d else None,
                     "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]" if d else "—",
                 }
             )
         st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+        if controls:
+            st.caption(
+                "原文对照沿用相同路由和批次。每题的 KV 槽数与敏感层展开相同，末尾两项只在其余层用原文子集替代软槽。"
+            )
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])
         other = cols[0].selectbox(
             "对照",
-            [k for k in SOFT if k not in ("sensitive", "block_matched")],
+            [k for k in names if k not in ("sensitive", "block_matched")],
             index=1,
-            format_func=SOFT.get,
+            format_func=names.get,
         )
         i = cols[1].selectbox(
             "问题与编号",
@@ -437,11 +486,108 @@ def soft_memory():
             f"共 {item['chunks']} 块，原路由选中的块按激活顺序为 {item['activation_order']}。"
         )
         for col, key in zip(st.columns(2), ("sensitive", other), strict=True):
-            r = item["results"][key]
+            r = (
+                qa_rows(ROOT / "eval" / token_stage)[i]["results"][key]
+                if key in TOKEN
+                else item["results"][key]
+            )
+            size = item["results"]["sensitive"]["prefix_mib"] if key in TOKEN else r["prefix_mib"]
             with col.container(border=True):
-                st.markdown(f"**{SOFT[key]}**")
+                st.markdown(f"**{names[key]}**")
                 st.text(r["prediction"] or "（空输出）")
-                st.caption(f"F1 {100 * r['f1']:.2f} · 前缀 KV {r['prefix_mib']:.2f} MiB")
+                st.caption(f"F1 {100 * r['f1']:.2f} · 前缀 KV {size:.2f} MiB")
+
+
+SIGNALS = {
+    "js": "轮换首词散度",
+    "mass_loss": "注意力损失",
+    "score_loss": "平滑分数损失",
+    "changed": "替换比例",
+    "flip": "首词翻转率",
+    "local": "局部输出 RMS",
+    "relative": "相对输出误差",
+    "last": "末位置 RMS",
+    "no_attention": "移除注意力残差",
+    "no_mlp": "移除 MLP 残差",
+    "shift_v": "打乱 K/V 配对",
+    "noise_003": "V 噪声 0.03",
+    "noise_010": "V 噪声 0.10",
+}
+
+
+def layers():
+    base = ROOT / "compare"
+    sources = {"transfer": "Qwen3 基座 → #23 软记忆", "sweep": "逐层轮换 → 完整问答"}
+    available = [k for k in sources if (base / f"layer-{k}.json").is_file()]
+    if not available:
+        st.info("尚无完整的层间分析。")
+        return
+    stage = st.selectbox("评估设置", available, format_func=sources.get)
+    result = read(base / f"layer-{stage}.json")
+    if stage == "transfer":
+        target = "软槽替换散度"
+        observed = result["soft_damage"]
+        ranks = result["full_rho"]
+        stat = result["a_to_b"]["rank"]
+        other = result["b_to_a"]["rank"]
+    else:
+        model = st.selectbox("模型", list(result), format_func=NAMES.get)
+        result = result[model]
+        outcomes = {"f1": "F1 降幅", "answer_changed": "回答改变率", "first_changed": "首词翻转率"}
+        metric = st.radio("读出", list(outcomes), horizontal=True, format_func=outcomes.get)
+        target = "留出" + outcomes[metric]
+        observed = result["observed"][metric]
+        stat = result["rank"][metric]
+        ranks = {k: v["rho"] for k, v in stat.items() if k in SIGNALS}
+    with dashboard_section(
+        "逐层排序",
+        caption="层号从 0 开始。每条曲线按本序列的层间排名换算成百分位，数值越高表示该层干预越强。悬停可看原值。",
+    ):
+        series = {
+            target: observed,
+            **{SIGNALS[k]: result["signals"][k] for k in ("js", "mass_loss", "flip")},
+        }
+        colors = dict(zip(series, ("#192F48", "#146456", "#BA5335", "#8E75B1"), strict=True))
+        data = [
+            {"序列": name, "层": j, "百分位": 100 * rank, "原值": values[j]}
+            for name, values in series.items()
+            for j, rank in enumerate(pd.Series(values).rank(pct=True))
+        ]
+        spec = interactive_line_chart_spec(
+            x={"field": "层", "type": "quantitative", "axis": {"title": None, "tickMinStep": 1}},
+            y={
+                "field": "百分位",
+                "type": "quantitative",
+                "scale": {"domain": [0, 100]},
+                "axis": {"title": None},
+            },
+            colors=colors,
+            tooltip=[{"field": k, "type": "nominal"} for k in ("序列", "层")]
+            + [
+                {"field": "百分位", "format": ".1f", "type": "quantitative"},
+                {"field": "原值", "format": ".5f", "type": "quantitative"},
+            ],
+        )
+        spec["description"] = "按层比较各校准信号与" + target + "的百分位"
+        render_vega_chart(data, spec)
+    with dashboard_section(
+        "层间 Spearman 相关",
+        caption="按问题簇抽样，完整保留各层。双向迁移时将无重合的两半校准题交换，A 与 B 按子问题簇拆分。",
+    ):
+        rows = []
+        for key, rho in ranks.items():
+            d = stat[key]
+            row = {"训练题信号": SIGNALS[key], "全部题 ρ": rho}
+            if stage == "transfer":
+                for name, values in (("A → B", d), ("B → A", other[key])):
+                    row[name] = (
+                        f"{values['rho']:.3f}  [{values['joint_lo']:.3f}, {values['joint_hi']:.3f}]"
+                    )
+            else:
+                row["校准固定 95% 区间"] = f"[{d['lo']:.3f}, {d['hi']:.3f}]"
+                row["两侧重抽 95% 区间"] = f"[{d['joint_lo']:.3f}, {d['joint_hi']:.3f}]"
+            rows.append(row)
+        st.dataframe(pd.DataFrame(rows).round(3), hide_index=True, width="stretch")
 
 
 def main():
@@ -449,12 +595,14 @@ def main():
     st.title("KV 选择与读出")
     view = st.radio(
         "实验",
-        ["真实问答", "两表组合", "软记忆展开"],
+        ["真实问答", "逐层定位", "两表组合", "软记忆展开"],
         horizontal=True,
         label_visibility="collapsed",
     )
     if view == "真实问答":
         natural()
+    elif view == "逐层定位":
+        layers()
     elif view == "两表组合":
         composition()
     else:

@@ -45,9 +45,27 @@ def encode(builder, sample):
     return row, enc.input_ids[:cut], enc.input_ids[cut:]
 
 
+def run_longbench(args, study, evaluate_batch):
+    t0 = time.monotonic()
+    inputs = load_longbench_qa(args.source, [args.subset])
+    args.limit = SUBSET_MAX_NEW_TOKENS[args.subset]
+    settings = {
+        "study": study,
+        **{k: v for k, v in vars(args).items() if k not in ("source", "output")},
+        "source": str(args.source.resolve()),
+        "split": "test",
+        "questions": len(inputs),
+        "system_prompt": SYSTEM_PROMPT,
+        "question_format": SUBSET_QUESTION_FORMATS[args.subset],
+    }
+    tokenizer, model = start(args.output, settings)
+    builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
+    data = sorted((encode(builder, x) for x in inputs), key=lambda item: item[0]["length"])
+    run_batches(args, tokenizer, model, data, evaluate_batch, t0)
+
+
 @torch.inference_mode()
 def main():
-    t0 = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--source", type=Path, required=True)
@@ -60,29 +78,12 @@ def main():
     args.profile = json.loads(args.profile.read_text())
     if args.model != args.profile["model"] or args.budget < 1:
         raise ValueError("校准模型或预算错误")
-    inputs = load_longbench_qa(args.source, [args.subset])
-    args.limit = SUBSET_MAX_NEW_TOKENS[args.subset]
-    settings = {
-        "study": "longbench-alignment",
-        **{k: v for k, v in vars(args).items() if k not in ("source", "output")},
-        "source": str(args.source.resolve()),
-        "split": "test",
-        "questions": len(inputs),
-        "system_prompt": SYSTEM_PROMPT,
-        "question_format": SUBSET_QUESTION_FORMATS[args.subset],
-    }
-    tokenizer, model = start(args.output, settings)
-    builder = QAInputBuilder(tokenizer, qa_input_format(tokenizer), SYSTEM_PROMPT)
-    data = sorted((encode(builder, x) for x in inputs), key=lambda item: item[0]["length"])
-    run_batches(
+    run_longbench(
         args,
-        tokenizer,
-        model,
-        data,
+        "longbench-alignment",
         partial(
             evaluate, seed=None, budget=args.budget, profile=args.profile, selection="question"
         ),
-        t0,
     )
 
 
