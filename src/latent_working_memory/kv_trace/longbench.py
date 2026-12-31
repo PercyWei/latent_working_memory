@@ -79,7 +79,9 @@ def main():
         tokenizer,
         model,
         data,
-        partial(evaluate, seed=None, budget=args.budget, profile=args.profile),
+        partial(
+            evaluate, seed=None, budget=args.budget, profile=args.profile, selection="question"
+        ),
         t0,
     )
 

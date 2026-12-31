@@ -143,11 +143,11 @@ def measure_coverage(rows, name, score, indices, offsets, expected):
             stats[role + "_density"] = float(inside.float().mean()) / (layers * heads)
 
 
-def prepare(model, batch):
+def prepare_prefix(model, batch):
     rows, contexts, queries = zip(*batch, strict=True)
     ids, mask = padded(contexts)
     q, qm = padded(queries)
-    b, n = ids.shape
+    n = ids.size(1)
     lengths = mask.sum(1)
     offsets = n - lengths
     header = rows[0]["starts"][0]
@@ -155,11 +155,16 @@ def prepare(model, batch):
         raise ValueError("同一批的指令长度不同")
     cache = encode_prefix(model, ids, mask, position_ids(mask))
     eligible = torch.arange(n, device=ids.device)[None, :] >= offsets[:, None] + header
-    raw, score = question_scores(model, cache, mask, q, qm, eligible)
-    layers, _, heads, _ = score.shape
+    layers, heads = len(cache), cache[0][0].size(1)
     start = (offsets[:, None] + torch.arange(header, device=ids.device))[None, :, None, :].expand(
         layers, -1, heads, -1
     )
+    return rows, cache, mask, q, qm, lengths, start, eligible
+
+
+def prepare(model, batch):
+    rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
+    raw, score = question_scores(model, cache, mask, q, qm, eligible)
     return rows, cache, mask, q, qm, lengths, start, eligible, raw, score
 
 

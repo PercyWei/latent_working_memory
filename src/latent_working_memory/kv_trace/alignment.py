@@ -7,9 +7,10 @@ from pathlib import Path
 import torch
 
 from .decoding import greedy
-from .demand import gather_heads, measure_coverage, prepare
+from .demand import gather_heads, measure_coverage, prepare_prefix, question_scores
 from .localize import index_sets, retained
 from .musique import qa_parser, record, run_qa
+from .replay import replay_scores
 
 
 def policies(head, rotated, shared, profile):
@@ -34,11 +35,19 @@ def policies(head, rotated, shared, profile):
     yield "share_middle", mix(shared, head, [layers // 2 - 1, layers // 2, layers // 2 + 1])
 
 
-def evaluate(tokenizer, model, batch, limit, seed, budget, profile):
-    rows, cache, mask, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
+def evaluate(tokenizer, model, batch, limit, seed, budget, profile, selection):
+    rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     if not torch.all(eligible.sum(1) >= budget):
         raise ValueError("正文短于选位预算")
+    if selection == "replay":
+        contexts = [ctx for _, ctx, _ in batch]
+        score = replay_scores(tokenizer, model, cache, mask, contexts, start.size(-1))
+    else:
+        raw, score = question_scores(model, cache, mask, q, qm, eligible)
     head, rotated, shared = index_sets(score, eligible, budget)
+    if selection == "replay":
+        # 选位已完成。额外的真实问题注意力只供成本比较，不进入任何索引。
+        raw, _ = question_scores(model, cache, mask, q, qm, eligible)
     if len(profile["share_js_rank"]) != len(head):
         raise ValueError("校准层数不一致")
     pred, done = greedy(model, tokenizer, cache, mask, q, qm, lengths, limit)
@@ -77,11 +86,16 @@ def main():
     parser = qa_parser()
     parser.add_argument("--budget", type=int, required=True)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--selection", choices=("question", "replay"), default="question")
     args = parser.parse_args()
     args.profile = json.loads(args.profile.read_text())
     if args.profile["model"] != args.model or args.prompt != "short" or args.budget < 1:
         raise ValueError("校准模型、提示或预算错误")
-    run_qa(args, "alignment", partial(evaluate, budget=args.budget, profile=args.profile))
+    run_qa(
+        args,
+        "alignment",
+        partial(evaluate, budget=args.budget, profile=args.profile, selection=args.selection),
+    )
 
 
 if __name__ == "__main__":
