@@ -1,6 +1,7 @@
 """从完整前缀上的一次问题前向取得分数，只把选择出来的前缀 KV 交给实际答题。"""
 
 from functools import partial
+import random
 
 import torch
 import torch.nn.functional as F
@@ -64,7 +65,7 @@ def gather_heads(cache, indices):
     ]
 
 
-def allocations(score, eligible, budget):
+def allocations(score, eligible, budget, seeds):
     layers, batch, heads, n = score.shape
     if layers % 2 or (eligible.sum(1) < budget * 2).any():
         raise ValueError("配对分配要求偶数层，且正文不少于两倍预算")
@@ -72,6 +73,14 @@ def allocations(score, eligible, budget):
     def ranked(x, k):
         return x.masked_fill(~eligible[None, :, None, :], -torch.inf).topk(k, dim=-1).indices
 
+    recent = torch.arange(n - budget, n, device=score.device)
+    yield "recent", recent.expand(layers, batch, heads, -1)
+    draws = []
+    for seed in seeds:
+        generator = torch.Generator(device=score.device).manual_seed(seed)
+        draws.append(torch.rand((layers, heads, n), device=score.device, generator=generator))
+    yield "random", ranked(torch.stack(draws, 1), budget)
+    del draws
     head = ranked(score, budget)
     yield "head", head
     yield "head_reverse", head.flip(0)
@@ -79,6 +88,8 @@ def allocations(score, eligible, budget):
     yield "head_swap", head.roll(1, 2)
     by_layer = score.mean(2, keepdim=True)
     yield "layer", ranked(by_layer, budget).expand(-1, -1, heads, -1)
+    middle = by_layer[layers // 3 : 2 * layers // 3].mean(0, keepdim=True)
+    yield "middle", ranked(middle, budget).expand(layers, -1, heads, -1)
     shared = by_layer.mean(0, keepdim=True)
     pool = ranked(shared, budget * 2)
     yield "global", pool[..., :budget].expand(layers, -1, heads, -1)
@@ -151,7 +162,8 @@ def evaluate(tokenizer, model, batch, limit, seed, budget):
     slots = [header + budget] * b
     visible = mask.new_ones((b, slots[0]))
     expected = {}
-    for name, indices in allocations(score, eligible, budget):
+    seeds = [random.Random(f"{seed}-{row['id']}").getrandbits(63) for row in rows]
+    for name, indices in allocations(score, eligible, budget, seeds):
         keep = torch.cat((start, indices.sort(-1).values), -1)
         if (keep[..., 1:] <= keep[..., :-1]).any():
             raise ValueError("选择了重复位置或进入模板区")
