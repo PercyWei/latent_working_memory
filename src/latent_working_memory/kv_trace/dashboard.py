@@ -800,8 +800,11 @@ def mechanisms():
                     ("raw", "概率"),
                     ("pooled", "平滑分数"),
                     ("removed", "移出原配概率"),
+                    ("question", "移出概率 · 题干"),
+                    ("template", "移出概率 · 固定指令"),
+                    ("last", "移出概率 · 首次预测"),
                 ):
-                    if signal == "removed" and name != "native":
+                    if signal not in ("raw", "pooled") and name != "native":
                         continue
                     d = r[f"{name}_{signal}"]
                     trajectories.append(

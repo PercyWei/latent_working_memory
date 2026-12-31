@@ -15,6 +15,7 @@ from .decoding import padded, position_ids
 from .demand import gather_heads, prepare, prefix_attention, question_mask
 from .localize import index_sets
 from .musique import qa_parser, run_qa
+from .phases import instruction_ids
 
 
 @contextmanager
@@ -38,21 +39,32 @@ def observe_read(name, profile):
         ALL_ATTENTION_FUNCTIONS[backend] = original
 
 
-def trace_cost(name, records, cache, masks, qm, eligible, native, rotated, raw, score, profile):
+def visible_loss(records, compact, parts, native, rotated, profile):
+    """同一原配前向，按查询阶段统计被移出的位置在原文上占多少概率。"""
+    result = {}
+    for part, valid in parts.items():
+        total = 0
+        document = {}
+        for i, (module, q, k) in records.items():
+            weight = prefix_attention(module, q, k, compact, valid)
+            document[i] = weight[:, :, -native.size(-1) :]
+            total = total + document[i].sum((1, 2))
+        for role in ("control", "sensitive"):
+            removed = 0
+            for i in profile[role]:
+                kept = (native[i].unsqueeze(-1) == rotated[i].unsqueeze(-2)).any(-1)
+                removed = removed + (document[i] * ~kept).sum((1, 2))
+            result[role + "_" + part] = removed / total
+    return result
+
+
+def trace_cost(records, cache, dense, qm, eligible, native, rotated, raw, score, profile):
     if not records:
         return {}
-    dense, compact = masks
     losses = {}
-    visible = {}
-    if name == "head":
-        for i, (module, q, k) in records.items():
-            weight = prefix_attention(module, q, k, compact, qm)
-            visible[i] = weight[:, :, -native.size(-1) :]
-        normal = torch.stack(list(visible.values())).sum((0, 2, 3))
     for role in ("control", "sensitive"):
         levels = profile[role]
         deltas = []
-        removed = []
         for i in levels:
             module, q, k = records[i]
             full = torch.cat((cache[i][0], k[:, :, -qm.size(1) :]), 2)
@@ -67,16 +79,9 @@ def trace_cost(name, records, cache, masks, qm, eligible, native, rotated, raw, 
                 for w in (weight, pooled)
             ]
             deltas.append(torch.stack(delta))
-            if name == "head":
-                remaining = torch.zeros_like(weight, dtype=torch.bool).scatter_(
-                    -1, rotated[i], True
-                )
-                removed.append((visible[i] * ~remaining.gather(-1, native[i])).sum((1, 2)))
         a, b = torch.stack(deltas).sum(0)
         losses[role + "_raw"] = a / raw.sum((0, 2, 3))
         losses[role + "_pooled"] = b / score.sum((0, 2, 3))
-        if name == "head":
-            losses[role + "_removed"] = torch.stack(removed).sum(0) / normal
     return losses
 
 
@@ -137,7 +142,17 @@ def evaluate(tokenizer, model, batch, limit, seed, profile, budget):
     for row, s in zip(rows, ids, strict=True):
         row["answer_tokens"] = len(s)
     visible = mask.new_ones((len(rows), start.size(-1) + budget))
-    masks = (question_mask(mask, qm), question_mask(visible, qm))
+    dense, compact = question_mask(mask, qm), question_mask(visible, qm)
+    tail = torch.tensor(instruction_ids(tokenizer), device=q.device)
+    if (q[:, -len(tail) :] != tail).any() or (qm.sum(1) <= len(tail)).any():
+        raise ValueError("问题阶段或末尾固定指令与预期不同")
+    j = torch.arange(qm.size(1), device=q.device) - qm.size(1)
+    parts = {
+        "removed": qm,
+        "question": qm * (j < -len(tail)),
+        "template": qm * ((j >= -len(tail)) & (j < -1)),
+        "last": qm * (j == -1),
+    }
     for key in ["full", *assignments]:
         past = (
             cache
@@ -158,9 +173,9 @@ def evaluate(tokenizer, model, batch, limit, seed, profile, budget):
         )
         for r, x, y, z in zip(rows, *(x.tolist() for x in metrics), strict=True):
             r["results"][key] = {"mean_logp": x, "first_logp": y, "first_correct": z}
-        costs = trace_cost(
-            key, observed, cache, masks, qm, eligible, head, shift, raw, score, profile
-        )
+        costs = trace_cost(observed, cache, dense, qm, eligible, head, shift, raw, score, profile)
+        if key == "head":
+            costs.update(visible_loss(observed, compact, parts, head, shift, profile))
         for field, data in costs.items():
             if not torch.isfinite(data).all():
                 raise ValueError("反事实评分非有限")

@@ -167,9 +167,12 @@ def likelihood_effects(path):
             out[name + "_" + kind] = compare(
                 values(rows, c, "control_" + kind), values(rows, s, "sensitive_" + kind), groups
             )
-    out["native_removed"] = compare(
-        values(rows, "head", "control_removed"), values(rows, "head", "sensitive_removed"), groups
-    )
+    for part in ("removed", "question", "template", "last"):
+        out["native_" + part] = compare(
+            values(rows, "head", "control_" + part),
+            values(rows, "head", "sensitive_" + part),
+            groups,
+        )
     return out
 
 
