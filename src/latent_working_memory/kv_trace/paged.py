@@ -34,20 +34,51 @@ class Pages:
 
 
 def build(model, prompts, memories, expanded, chosen):
-    layers = len(chosen)
     heads = model.decoder.config.num_key_value_heads
-    b = len(prompts)
     views = {}
     for raw in (True, False):
         active = [i for i, ids in enumerate(chosen) if (len(ids) if raw else heads - len(ids))]
         if active:
             groups = expanded if raw else [set() for _ in prompts]
             prompt, views[raw], _ = assemble_view(model, prompts, memories, groups, active)
+    lengths = {raw: view[1] for raw, view in views.items()}
+    state, useful, stored = allocate(model, prompts, prompt, lengths, chosen)
+    for i, use in enumerate(chosen):
+        for raw, view in views.items():
+            if view[0][i] is None:
+                continue
+            ks, vs = view[0][i]
+            for j, length in enumerate(view[1]):
+                place(state[1][i], j, use, raw, ks[j, :, -length:], vs[j, :, -length:])
+    return state, views, useful, stored
+
+
+def place(pages, sample, selected, raw, keys, values):
+    heads, length, dim = keys.shape
+    ids = [h for h in range(heads) if (h in selected) == raw]
+    if not ids:
+        return
+    head_index = torch.tensor(ids, device=keys.device)
+    # 页号按样本和头连续分配，左侧填充不进入页。
+    begin = (
+        pages.table[sample * heads : (sample + 1) * heads, 0].index_select(0, head_index).long()
+        * PAGE
+    )
+    target = (begin[:, None] + torch.arange(length, device=keys.device)).flatten()
+    for dst, source in ((pages.keys, keys), (pages.values, values)):
+        picked = source.index_select(0, head_index)
+        dst.view(-1, dim).index_copy_(0, target, picked.reshape(-1, dim))
+
+
+def allocate(model, prompts, prompt, lengths, chosen):
+    layers = len(chosen)
+    heads = model.decoder.config.num_key_value_heads
+    dim = model.decoder.layers[0].self_attn.head_dim
+    b = len(prompts)
     device = prompt.device
     width = prompt.size(1)
     qlen = np.asarray([len(q) for q in prompts])
     qflat = np.repeat(qlen, heads)
-    lengths = {raw: np.array(view[1]) for raw, view in views.items()}
     layout = np.array([[h in selected for h in range(heads)] for selected in chosen])
     if int(layout.sum()) != sum(map(len, chosen)):
         raise ValueError("头号超界或重复")
@@ -64,7 +95,7 @@ def build(model, prompts, memories, expanded, chosen):
     stored = 0
     useful = 0
     # 每个样本只给真实前缀、有效问题和生成分配页，最后一页允许有空槽。
-    for i, use in enumerate(layout):
+    for use in layout:
         src = np.arange(b)[:, None] + (~use[None, :]) * b
         n = seq[src].reshape(-1)
         prefill = n + qflat
@@ -74,24 +105,9 @@ def build(model, prompts, memories, expanded, chosen):
         table[table >= counts.sum()] = 0
         starts = PAGE * offsets
         qdest = starts[:, None] + prefill[:, None] - width + np.arange(width)
-        reference = next(v[0][i][0] for v in views.values() if v[0][i] is not None)
-        dim = reference.size(-1)
         size = (int(counts.sum()), PAGE, 1, dim)
-        keys = reference.new_empty(size)
+        keys = prompt.new_empty(size)
         values = torch.empty_like(keys)
-        for raw, view in views.items():
-            if view[0][i] is None:
-                continue
-            ks, vs = view[0][i]
-            head_ids = np.flatnonzero(use == raw)
-            # 左填充不进入页。批内每个头的目标区间互不重叠。
-            head_index = torch.as_tensor(head_ids, device=device)
-            for j, length in enumerate(view[1]):
-                begin = torch.as_tensor(starts[j * heads + head_ids], device=device)
-                target = (begin[:, None] + torch.arange(length, device=device)).flatten()
-                for dst, source in ((keys, ks), (values, vs)):
-                    picked = source[j, :, -length:].index_select(0, head_index)
-                    dst.view(-1, dim).index_copy_(0, target, picked.reshape(-1, dim))
         stored += 2 * keys.untyped_storage().nbytes()
         useful += 2 * n.sum() * dim * keys.element_size()
         cache.append(
@@ -109,10 +125,10 @@ def build(model, prompts, memories, expanded, chosen):
         or len({t.data_ptr() for p in cache for t in (p.keys, p.values)}) != 2 * layers
     ):
         raise ValueError("页缓存有缺失或重复")
-    return (prompt, cache, rotary, qsrc), views, int(useful), stored
+    return (prompt, cache, rotary, qsrc), int(useful), stored
 
 
-def grouped(layer, projections, pages, rotary, qsrc, step):
+def grouped(layer, projections, pages, rotary, qsrc, offset):
     q, k, v = projections
     b, heads, w, dim = k.shape
     g = q.size(1) // heads
@@ -122,7 +138,7 @@ def grouped(layer, projections, pages, rotary, qsrc, step):
     angles = [x.index_select(0, pages.rotary_rows) for x in rotary]
     q, k = apply_rotary_pos_emb(q, k, *angles)
     k = k.transpose(1, 2)
-    if step == 0:
+    if offset is None:
         for dest, data in ((pages.keys, k), (pages.values, v)):
             dest.view(-1, dim).index_copy_(
                 0, pages.question_dest, data.reshape(-1, dim).index_select(0, qsrc)
@@ -130,7 +146,7 @@ def grouped(layer, projections, pages, rotary, qsrc, step):
         k = v = None
         lengths = pages.lengths
     else:
-        lengths = pages.lengths + (step - 1)
+        lengths = pages.lengths + offset
     # FA2 的因果掩码右下对齐。问题无效的左填充行不占 K/V，也不参与最终读出。
     out = flash_attn_with_kvcache(
         q.transpose(1, 2),
@@ -160,7 +176,7 @@ def decode(model, state, limit, eos, verify=None):
         angles = tuple(x[:, a : a + hidden.size(1)] for x in rotary)
         for i, (layer, pages) in enumerate(zip(d.layers, cache, strict=True)):
             projections = project(layer, hidden)
-            output = grouped(layer, projections, pages, angles, qsrc, step)
+            output = grouped(layer, projections, pages, angles, qsrc, step - 1 if step else None)
             if verify is not None and step == 0:
                 views, chosen = verify
                 h = projections[1].size(1)

@@ -714,6 +714,32 @@ def soft_memory():
                     }
                 )
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+    graph = ROOT / "compare" / (stage.replace("soft-", "graph-") + "-inference.json")
+    if graph.is_file():
+        result = read(graph)[plan["model"]]
+        with dashboard_section(
+            "直接写页和 CUDA 图重放",
+            caption="32 批实测。读题产生首词，随后重放 15 次单词元解码。首次合计含准备、暖机、录图及冷启动解码。固定步数解码中位数取五次重复。",
+        ):
+            table = []
+            for key, label in (("routed", "36 层"), ("global", "144 头"), ("quarter", "72 头")):
+                d = result["global"] if key == "routed" else result[key]
+                side = "b" if key == "routed" else "a"
+                table.append(
+                    {
+                        "配置": label,
+                        "实存页 MiB": d["stored_mib"][side],
+                        "准备峰值增量 MiB": d["prepare_peak_mib"][side],
+                        "解码峰值增量 MiB": d["decode_peak_mib"][side],
+                        "准备 ms": d["prepare_ms"][side],
+                        "暖机与录图 ms": d["capture_ms"][side],
+                        "首次合计 ms": d["one_use_ms"][side],
+                        "首词 ms": d["first_ms"][side],
+                        "15 步重放 ms": d["replay_ms"][side],
+                        "16 步合计 ms": d["decode_ms"][side],
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])

@@ -549,7 +549,24 @@ def packed_effects(path):
         "batches": len(rows),
         "questions": sum(len(r["questions"]) for r in rows),
     }
-    if plan["study"] == "paged":
+    if plan["study"] == "graph":
+        original = completed(path.parent / Path(plan["source"]).name)
+        pair(rows, original)
+        for a, b in zip(rows, original, strict=True):
+            if a["questions"] != b["questions"] or any(
+                a["results"][k]["matched"] != len(a["questions"])
+                or a["results"][k]["stored_mib"] != b["results"][k]["stored_mib"]
+                for k in plan["settings"]
+            ):
+                raise ValueError("录图重放与逐步解码的批次或页数不同")
+        out["eager"] = {
+            k: {
+                field: compare(values(rows, k, field), values(original, k, field))
+                for field in ("decode_ms", "prepare_ms", "prepare_peak_mib")
+            }
+            for k in plan["settings"]
+        }
+    elif plan["study"] == "paged":
         original = completed(path.parent / ("packed-" + plan["subset"]))
         pair(rows, original)
         if any(a["questions"] != b["questions"] for a, b in zip(rows, original, strict=True)):
@@ -569,6 +586,11 @@ def packed_effects(path):
     else:
         out["routed_native_ms"] = float(values(rows, "routed", "native_ms").mean())
     samples = np.random.default_rng(73191).integers(0, len(rows), size=(10000, len(rows)))
+    more = (
+        ("capture_ms", "capture_peak_mib", "first_ms", "replay_ms", "one_use_ms", "cold_decode_ms")
+        if plan["study"] == "graph"
+        else ()
+    )
     for method in plan["settings"]:
         if method == "routed":
             continue
@@ -581,6 +603,7 @@ def packed_effects(path):
             "decode_peak_mib",
             "prepare_ms",
             "decode_ms",
+            *more,
         ):
             x, y = values(rows, method, field), values(rows, "routed", field)
             r = compare(x, y)
@@ -970,6 +993,7 @@ def main():
             "alternatives",
             "packed",
             "paged",
+            "graph",
         ),
         default="alignment",
     )
@@ -988,6 +1012,7 @@ def main():
         "content",
         "packed",
         "paged",
+        "graph",
         "alternatives",
         "unrouted",
         "soft-pairs",
@@ -1007,7 +1032,7 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
-        elif args.study in ("packed", "paged"):
+        elif args.study in ("packed", "paged", "graph"):
             if plan["study"] != args.study or (plan["subset"] == "hotpotqa") != (
                 args.benchmark == "longbench"
             ):
