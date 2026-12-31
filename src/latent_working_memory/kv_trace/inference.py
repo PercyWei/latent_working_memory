@@ -415,6 +415,71 @@ def crossed_effects(rows, groups, k):
     return out
 
 
+def edit_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    stage, policy = (
+        ("alignment-dev64", "head")
+        if plan["split"] == "dev"
+        else ("budgets-train", "question_64_head")
+    )
+    original = completed(path.parents[1] / stage / path.name)
+    pair(rows, original)
+    groups = clusters(rows)
+    for row, prior in zip(rows, original, strict=True):
+        all_results = row["results"]
+        native = all_results["native"]
+        if any(native[k] != prior["results"][policy][k] for k in ("prediction", "done", "slots")):
+            raise ValueError(f"原配与原始读出不一致 {row['id']}")
+        for key, count in (("one", 1), ("four", 4), ("sixteen", 16)):
+            record = all_results[key]
+            if len(record["moves"]) > count or record["changed"] != 2 * len(record["moves"]):
+                raise ValueError("实际改动条目数与交换次数不符")
+            if record["predicted"] > 0:
+                raise ValueError("应略过预测没有下降的层")
+            if count > 4:
+                continue
+            for tag in ("_high", "_random"):
+                other = all_results[key + tag]
+                if [x[:3] for x in record["moves"]] != [x[:3] for x in other["moves"]]:
+                    raise ValueError("没有在相同层的相同头对比较")
+                if other["predicted"] + 1e-6 < record["predicted"]:
+                    raise ValueError("同头对中存在更优干预")
+        best = min(("native", "one", "four", "sixteen"), key=lambda k: all_results[k]["kl"])
+        if all_results["selected"] != dict(all_results[best], policy=best):
+            raise ValueError("多候选的选择依据不符")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "policies": dict(Counter(r["results"]["selected"]["policy"] for r in rows)),
+        "means": {},
+    }
+    for key in rows[0]["results"]:
+        fields = ["f1", "em", "done"]
+        if key != "first":
+            fields += ["kl", "js", "attention", "predicted", "same_full", "same_native", "changed"]
+        out["means"][key] = {f: float(values(rows, key, f).mean()) for f in fields}
+    contrasts = {k: (k, "native") for k in out["means"] if k != "native"}
+    for name in ("one", "four"):
+        contrasts[name + "_vs_high"] = name, name + "_high"
+        contrasts[name + "_vs_random"] = name, name + "_random"
+    contrasts["selected_vs_first"] = "selected", "first"
+    for name, (a, b) in contrasts.items():
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        add_diagnostics(d, rows, a, b, x, y, groups)
+        d["same"] = sum(
+            r["results"][a]["prediction"] == r["results"][b]["prediction"] for r in rows
+        )
+        if name in ("one_vs_random", "selected"):
+            d["p"] = sign_test(x - y, groups)
+        if "first" not in (a, b):
+            for k in ("kl", "js", "same_full", "attention"):
+                d[k] = compare(values(rows, a, k), values(rows, b, k), groups)
+        out[name] = d
+    return out
+
+
 def factor_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -1341,6 +1406,7 @@ def main():
             "tokens",
             "budgets",
             "factors",
+            "edits",
             "phases",
             "recipient",
             "orientation",
@@ -1500,6 +1566,10 @@ def main():
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
             stats[model] = phase_effects(path)
+        elif args.study == "edits":
+            if plan["study"] != "two-position" or args.benchmark != "musique":
+                raise ValueError("需要相同模型的两位置交换")
+            stats[model] = edit_effects(path)
         elif args.study == "factors":
             if plan["study"] != "three-factors" or args.benchmark != "musique":
                 raise ValueError("需要三因素交叉实验")
@@ -1531,6 +1601,7 @@ def main():
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
+            "edits": ("one_vs_random", "selected"),
             "paragraph": ("within", "protected"),
         }
         for key in families[args.study]:

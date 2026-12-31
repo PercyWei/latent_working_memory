@@ -25,7 +25,7 @@ def encode_prefix(model, ids, mask, positions):
     return [(layer.keys, layer.values) for layer in output.past_key_values.layers]
 
 
-def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
+def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit, first=None):
     eos = model.generation_config.eos_token_id
     stops = torch.tensor(eos if isinstance(eos, list) else [eos], device=query.device)
     positions = original_lengths[:, None] + position_ids(query_mask)
@@ -42,7 +42,8 @@ def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
             use_cache=True,
             logits_to_keep=1,
         ).logits[:, -1]
-        next_id = logits.argmax(-1).masked_fill(done, stops[0])
+        next_id = first if not generated and first is not None else logits.argmax(-1)
+        next_id = next_id.masked_fill(done, stops[0])
         generated.append(next_id)
         done |= torch.isin(next_id, stops)
         if done.all():
