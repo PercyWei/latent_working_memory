@@ -139,13 +139,34 @@ def oracle(root, model):
     return out
 
 
+def demand(root, model):
+    data = completed(root / model)
+    out = {}
+    for name in (
+        "head_reverse",
+        "head_shift",
+        "head_swap",
+        "layer",
+        "global",
+        "middle",
+        "full",
+        "recent",
+        "random",
+        "paired",
+    ):
+        for key in ("f1", "em"):
+            out[f"head_{name}_{key}"] = compare(values(data, "head", key), values(data, name, key))
+    out["paired_delta"] = compare(values(data, "paired", "f1"), values(data, "paired_swap", "f1"))
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--study", choices=["binding", "depth", "oracle"], required=True)
+    parser.add_argument("--study", choices=["binding", "depth", "oracle", "demand"], required=True)
     args = parser.parse_args()
-    evaluate = {"binding": binding, "depth": depth, "oracle": oracle}[args.study]
+    evaluate = {"binding": binding, "depth": depth, "oracle": oracle, "demand": demand}[args.study]
     results = {model: evaluate(args.input, model) for model in MODELS}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
