@@ -25,7 +25,14 @@ from .localize import js_divergence
 from .musique import SHORT, examples, record
 from .runtime import finish, plan_run
 from .soft import read_layers
-from .soft_heads import calibrate, check as check_heads, evaluate_heads, schedules, pair_policies
+from .soft_heads import (
+    calibrate,
+    check as check_heads,
+    evaluate_heads,
+    schedules,
+    pair_policies,
+    factor_policies,
+)
 from .soft_tokens import select_view
 from .static import system_view
 
@@ -251,9 +258,14 @@ def main():
         if args.split != "dev" or not args.calibration:
             parser.error("基座逐头迁移需要完整 dev 与 --calibration")
         settings = pair_policies(args.calibration, model, n)
+        factor = args.calibration.parents[1] / "factor-fit" / model
+        settings.update(factor_policies(factor, model, n))
         seed = None
         meta.update(
-            study="reader-pairs", policies=settings, calibration=str(args.calibration.resolve())
+            study="reader-pairs",
+            policies=settings,
+            calibration=str(args.calibration.resolve()),
+            factor=str(factor.resolve()),
         )
     else:
         if args.split != "dev" or not args.calibration or (not icae and not args.transfer):

@@ -168,6 +168,39 @@ def pair_policies(path, model, layers):
     return out
 
 
+def factor_policies(path, model, layers):
+    """整体轮换估计一层的总分，逐头局部输出误差分配这一层的分数。"""
+    plan = json.loads((path / "plan.json").read_text())
+    fit = json.loads((path / "summary.json").read_text())
+    if (plan["study"], plan["model"], plan["budget"], fit["pairs"]) != (
+        "factor-calibration",
+        model,
+        64,
+        128,
+    ):
+        raise ValueError("需要相同基座的逐层轮换与逐头局部误差校准")
+    scores = fit["means"]
+    ranking = {}
+    for i in range(layers):
+        energy = [scores[f"{i}_{h}"]["local"] for h in range(8)]
+        total = sum(energy)
+        js = scores[str(i)]["js"]
+        if total <= 0 or js <= 0:
+            raise ValueError(f"第 {i} 层没有正的局部误差或 JS")
+        for h, e in enumerate(energy):
+            ranking[f"{i}_{h}"] = {"damage": js * e / total, "local": e}
+    masks = schedules(ranking, layers, 8)
+    out = {"factor_" + k: masks[k] for k in ("global", "mirror", "quarter", "within")}
+    by_mass = []
+    for i, active in enumerate(masks["global"]):
+        ordered = sorted(range(8), key=lambda h: -scores[f"{i}_{h}"]["mass"])
+        by_mass.append(sorted(ordered[: len(active)]))
+    out["factor_mass"] = by_mass
+    selected = sorted(range(layers), key=lambda i: -scores[str(i)]["js"])[: layers // 2]
+    out["factor_layer"] = [list(range(8)) if i in selected else [] for i in range(layers)]
+    return out
+
+
 def matched_policies(path, calibration, source):
     """先固定每层原文头数，再改变选哪些头。每个名单对所有题和任务相同。"""
     layers, heads = 36, 8
@@ -364,11 +397,14 @@ def main():
         if train:
             parser.error("成对交换只在完整评估集迁移")
         policies = pair_policies(args.calibration, source["model"], layers)
+        factor = args.calibration.parents[1] / "factor-fit" / source["model"]
+        policies.update(factor_policies(factor, source["model"], layers))
         if args.pairs == "full":
             chosen = source["raw_layers"]["head_js"]
             policies["base_js"] = [list(range(heads)) if i in chosen else [] for i in range(layers)]
         plan.update(
             study="soft-pairs",
+            factor=str(factor.resolve()),
             expansion=args.pairs,
             calibration=str(args.calibration.resolve()),
             policies=policies,

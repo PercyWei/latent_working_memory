@@ -1,5 +1,6 @@
-"""在未微调的基座上逐层交换一对头的选位，以加性投影估计头的贡献。"""
+"""以逐对交换或层整体轮换及局部误差估计基座对原文的需求。"""
 
+from functools import partial
 from itertools import combinations
 
 import torch
@@ -10,18 +11,31 @@ from .musique import qa_parser, run_qa
 from .orientation import losses, response_matrix
 
 
-def calibrate(tokenizer, model, batch, limit, seed):
+def calibrate(tokenizer, model, batch, limit, seed, factor):
     rows, cache, _, q, qm, lengths, start, eligible, raw, score = prepare(model, batch)
-    head = index_sets(score, eligible, 64)[0]
+    head, shift, _ = index_sets(score, eligible, 64)
     levels, b, h, k = head.shape
-    pairs = torch.combinations(torch.arange(h, device=q.device))
-    incidence = torch.eye(h, device=q.device, dtype=torch.float64)[pairs].sum(1)
     base = gather_heads(cache, torch.cat((start, head), -1))
     read = first_token_reader(model, q, qm, lengths, qm.new_ones((b, start.size(-1) + k)))
     ref = read(base)
     # 同一组接收头与供体，各计一次。矩阵对角线（原配）为零。
     mass = losses(raw, head).sum(-1) / (h - 1)
     local = response_matrix(read, base, cache, head, range(levels), qm).double().sum(-1) / (h - 1)
+    if factor:
+        rotated = gather_heads(cache, torch.cat((start, shift), -1))
+        for i, layer in enumerate(rotated):
+            changed = read([*base[:i], layer, *base[i + 1 :]])
+            damage = js_divergence(ref, changed)
+            stats = torch.stack((local[i], mass[i]), -1)
+            if not (torch.isfinite(damage).all() and torch.isfinite(stats).all()):
+                raise ValueError("非有限的轮换或局部输出统计")
+            for item, js, values in zip(rows, damage.tolist(), stats.tolist(), strict=True):
+                item["results"][str(i)] = {"js": js}
+                for j, (mse, loss) in enumerate(values):
+                    item["results"][f"{i}_{j}"] = {"local": mse, "mass": loss}
+        return rows
+    pairs = torch.combinations(torch.arange(h, device=q.device))
+    incidence = torch.eye(h, device=q.device, dtype=torch.float64)[pairs].sum(1)
     identity = torch.arange(h, device=q.device)
     orders = identity.repeat(len(pairs), 1).scatter_(1, pairs, pairs.flip(1))
     if h != 8 or not torch.equal(orders.gather(1, orders), identity.expand_as(orders)):
@@ -49,7 +63,9 @@ def calibrate(tokenizer, model, batch, limit, seed):
 
 @torch.inference_mode()
 def main():
-    args = qa_parser().parse_args()
+    parser = qa_parser()
+    parser.add_argument("--factor", action="store_true")
+    args = parser.parse_args()
     if (args.split, args.count, args.seed, args.prompt, args.limit) != (
         "train",
         128,
@@ -59,7 +75,8 @@ def main():
     ):
         raise ValueError("使用固定 128 道两跳训练题做首词校准")
     args.budget = 64
-    run_qa(args, "pair-calibration", calibrate)
+    study = "factor-calibration" if args.factor else "pair-calibration"
+    run_qa(args, study, partial(calibrate, factor=args.factor))
 
 
 if __name__ == "__main__":

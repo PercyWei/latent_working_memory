@@ -511,6 +511,32 @@ def hybrid_table(r):
                 "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
             }
         )
+    if "factor" in r:
+        for key, label in {
+            "mass": "基座注意力损失",
+            "local": "基座局部均方差",
+            "factor_mass": "按该层配额取高注意力损失",
+            "factor_mirror": "按该层配额取低局部误差",
+            "factor_within": "每层局部误差最高的四头",
+            "factor_layer": "按基座 JS 选半数整层",
+            "global": "基座成对交换",
+            "target": "在当前压缩器上校准",
+            "full": "全部原文",
+            "target_quarter": "当前压缩器前四分之一头",
+        }.items():
+            d = r["factor"][key]
+            rows.append(
+                {
+                    "策略": "分层四分之一头" if key == "target_quarter" else "分层半数头",
+                    "对照": label,
+                    "策略 F1": 100 * d["a"],
+                    "对照 F1": 100 * d["b"],
+                    "ΔF1": 100 * d["mean"],
+                    "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                    "ΔEM": 100 * d["em"]["mean"],
+                    "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                }
+            )
     return rows
 
 
@@ -678,8 +704,8 @@ def soft_memory():
         if transfer.is_file():
             result = read(transfer)[plan["model"]]
             with dashboard_section(
-                f"从基座上的两头交换迁移 · {name}",
-                caption="只用基座在 128 道训练题上的首词分布变化选择原文头。每次交换固定所有头的槽数和所有位置的副本数。",
+                f"从基座迁移头分配 · {name}",
+                caption="基座上 128 道训练题。半数头按成对交换的首词分布变化选择，分层方案用整层轮换的 JS 分配层间权重，再按局部输出均方差分给各头。",
             ):
                 st.dataframe(
                     pd.DataFrame(hybrid_table(result)).round(2), hide_index=True, width="stretch"
@@ -1083,7 +1109,7 @@ def mechanisms():
                         }
                     )
     elif stage == "bridge-pairs":
-        caption = "LatentPress 使用 Qwen3，ICAE 使用 Mistral。按各自基座上的成对交换估计原文需求，差值为前半数头展开减所在行的方法。"
+        caption = "LatentPress 使用 Qwen3，ICAE 使用 Mistral。图中按各自基座上的成对交换估计原文需求。表中另列分层方案，按层轮换的 JS 和各头局部输出均方差分配原文。"
         colors = {
             "同配额低分头": "#BA5335",
             "基座注意力损失": "#207BA1",

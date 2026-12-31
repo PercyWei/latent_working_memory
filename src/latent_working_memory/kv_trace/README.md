@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:43:28 Asia/Shanghai
+最后修订时间：20270101 05:49:49 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -477,9 +477,11 @@ done
 
 先固定全前缀下选出的索引，以同一后缀求首词分布，然后在参考主答案的真实前文下累计自然对数概率，每题按词元数归一化。首尾空白和结束符不计入分数。逐层保留完整、原配和干预后相应的查询与后缀键，用完整文档重算注意力损失。对实际可见的原配缓存，统计仅移出、不扣除换入的概率占原文总概率的比例，分别报告全部查询、题干、固定指令和首次预测位置。统计时与 `alignment-dev64` 的注意力和逐题生成交叉核对。
 
-## 把基座的成对交换排序迁移给软压缩器
+## 从基座的层与头排序迁移给软压缩器
 
 在 Qwen3 和 Mistral 的原始模型上，对每层 8 个 KV 头分别遍历 28 个无序对。交换一次该层两个头保留的位置，测量首词分布的 JS 散度。用最小二乘把每个对的响应分解成两个头的加性贡献与残差。两种基座都用训练题 128 道。基座、压缩器和问题模板都无需训练。
+
+分层排序用同一批 128 道题独立校准。每层整体轮换一次，测首词散度均值 J。该层每头轮流换入另外七头的选位，测拼接和输出投影前的局部输出均方差 E，按有效问题位置和供体平均。以 J 乘以该头 E 占该层八头 E 之和的比例作为全局分数。两个信号都先按题等权平均。分层排序与基座注意力损失、局部均方差全局排序及相同逐层配额下的注意力损失排序做三项主比较，独立校正。
 
 ```bash
 for base in Qwen3-4B-Instruct-2507 Mistral-7B-Instruct-v0.2; do
@@ -488,6 +490,9 @@ for base in Qwen3-4B-Instruct-2507 Mistral-7B-Instruct-v0.2; do
   .venv/bin/python -m "$module.incidence" --model "$base" --source "$train" --split train \
     --seed 91301 --count 128 --batch "$batch" --prompt short --limit 1 \
     --output "$out/eval/pair-fit/$base"
+  .venv/bin/python -m "$module.incidence" --factor --model "$base" --source "$train" --split train \
+    --seed 91301 --count 128 --batch "$batch" --prompt short --limit 1 \
+    --output "$out/eval/factor-fit/$base"
 done
 for sub in musique_dev hotpotqa 2wikimqa; do
   bench=longbench

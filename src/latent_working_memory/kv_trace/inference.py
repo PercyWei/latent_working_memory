@@ -769,14 +769,18 @@ def pair_effects(path):
             continue
         budget = (
             values(rows, "target_quarter", "slots")
-            if name in ("quarter", "target_quarter")
+            if name in ("quarter", "target_quarter", "factor_quarter")
             else target
         )
         if not np.array_equal(values(rows, name, "slots"), budget):
             raise ValueError(f"迁移时的逐题预算有误 {name}")
     if list(map(len, plan["policies"]["global"])) != list(map(len, plan["policies"]["mirror"])):
         raise ValueError("层配额不一致")
-    effects = {k: ("global", k) for k in rows[0]["results"] if k != "global"}
+    effects = {
+        k: ("global", k)
+        for k in rows[0]["results"]
+        if k != "global" and not k.startswith("factor_")
+    }
     effects["target_quarter"] = ("quarter", "target_quarter")
     effects["within_opposite"] = ("within", "opposite")
     tests = ("mirror", "mass", "local")
@@ -788,6 +792,29 @@ def pair_effects(path):
             measure["p"] = sign_test(x - y, groups)
         out[name] = measure
     holm(out[name] for name in tests)
+    masks = plan["policies"]
+    counts = list(map(len, masks["factor_global"]))
+    if any(list(map(len, masks[k])) != counts for k in ("factor_mass", "factor_mirror")):
+        raise ValueError("层内选头对照的配额不同")
+    factor = out["factor"] = {}
+    primary = ("mass", "local", "factor_mass")
+    for key in (
+        *primary,
+        "factor_mirror",
+        "factor_within",
+        "factor_layer",
+        "global",
+        "target",
+        "full",
+        "target_quarter",
+    ):
+        i = "factor_quarter" if key == "target_quarter" else "factor_global"
+        x, y = values(rows, i, "f1"), values(rows, key, "f1")
+        m = factor[key] = compare(x, y, groups)
+        add_diagnostics(m, rows, i, key, x, y, groups)
+        if key in primary:
+            m["p"] = sign_test(x - y, groups)
+    holm(factor[key] for key in primary)
     out["fraction_saved"] = float(1 - target.sum() / values(rows, "full", "slots").sum())
     return out
 
