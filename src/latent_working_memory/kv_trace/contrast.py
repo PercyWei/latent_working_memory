@@ -64,10 +64,10 @@ def paired(rows, high, low, target="color"):
     return out
 
 
-def analyze(path, match):
+def analyze(path, match, target):
     plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
-    if plan["seed"] == 97601:
+    if plan["seed"] in (97601, 120501):
         raise ValueError("确认分析不能复用筛选集")
     stats = {
         "model": plan["model"],
@@ -83,7 +83,7 @@ def analyze(path, match):
     }
     for label in ("matched", "dominated"):
         if label in match:
-            stats[label] = paired(rows, match[label]["high"], match[label]["low"])
+            stats[label] = paired(rows, match[label]["high"], match[label]["low"], target)
     return stats
 
 
@@ -92,12 +92,13 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--match", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--target", choices=("color", "mascot"), default="color")
     args = parser.parse_args()
     out = {}
     for summary in sorted(args.input.glob("*/*/summary.json")):
         model, kind = summary.parts[-3:-1]
         selected = json.loads((args.match / f"{model}.json").read_text())
-        out.setdefault(model, {})[kind] = analyze(summary.parent, selected)
+        out.setdefault(model, {})[kind] = analyze(summary.parent, selected, args.target)
     if not out:
         raise ValueError("没有完整结果")
     args.output.parent.mkdir(parents=True, exist_ok=True)
