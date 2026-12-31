@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:49:49 Asia/Shanghai
+最后修订时间：20270101 05:52:21 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -402,12 +402,16 @@ for subset in musique_dev hotpotqa; do
     --output "$out/eval/graph-$subset"
   .venv/bin/python -m "$module.inference" --study graph --benchmark "$bench" \
     --input "$out/eval/graph-$subset" --output "$out/compare/graph-$subset-inference.json"
+  .venv/bin/python -m "$module.capacity" --graph "$out/eval/graph-$subset" \
+    --output "$out/eval/capacity-$subset"
 done
 ```
 
 `paged` 需要先完成同一子集的 `soft`、`soft_heads` 和 `packed`。它把同一层的每个样本、每个 KV 头作为一个变长序列，每个序列的页数由自己的前缀、问题长度和生成预留决定。每层每步一次 `flash_attn_with_kvcache`，页大小 256，剩余缓存原地追加。用相同的 32 个完整批次核对有效容量、回答及结束状态，另记真实分配页、峰值与时间。正式任务得分使用上面的逐层及逐头路径。
 
 `graph` 在同样的批次上按题旋转 KV 并直接写入各头的目标页。先核对分页答案和停止状态，再核对固定 16 个生成词元的录图与逐步输出。录图时只捕获单个解码步，重放时设备上的计数器决定对应的旋转坐标和缓存追加位置。首词来自读题，后续重放 15 次。分别报告准备、3 次暖机与录图、第一次解码、随后 5 次解码中位数及各自的显存分配增量。重放要求数据地址和形状固定。
+
+`capacity` 按原批次读取问题得到首词，把实际的 KV 页暂存主机。依次在 4、8、12 GiB KV 页预算下按原题序装入能容纳的最长请求序列，每题继续解码 15 步。另用固定并发量对照，MuSiQue 32 题，HotpotQA 8 题。每批只把要读出的页装入 GPU，逐步解码与录图重放必须一致。统计重组批次后与原批次的 16 词元一致率。吞吐量用总词元数除以各批耗时之和，稳态取各批五次重放的中位数，单次调用另计暖机和录图时间。两者都不计主机搬运、路由和预填，装入耗时单列。
 
 ## 逐层定位与补充对照
 

@@ -30,7 +30,7 @@ class Pages:
     table: torch.Tensor
     lengths: torch.Tensor
     rotary_rows: torch.Tensor
-    question_dest: torch.Tensor
+    question_dest: torch.Tensor | None
 
 
 def build(model, prompts, memories, expanded, chosen):

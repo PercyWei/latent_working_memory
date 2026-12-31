@@ -798,6 +798,30 @@ def soft_memory():
                     }
                 )
             st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+    capacity = ROOT / "eval" / stage.replace("soft-", "capacity-")
+    if (capacity / "summary.json").is_file():
+        with dashboard_section(
+            "固定 KV 页预算的解码吞吐",
+            caption="按原题序逐题装入，每题从已得到的首词开始固定解码 15 步。吞吐不计预填和主机搬运。单次吞吐另计每批的录图和首次调用。",
+        ):
+            table = []
+            for row in completed(capacity):
+                for key, label in (("routed", "288 头"), ("global", "144 头")):
+                    d = row["results"][key]
+                    table.append(
+                        {
+                            "上限": "固定批量" if row["id"] == "fixed" else row["id"],
+                            "配置": label,
+                            "批数": d["count"],
+                            "题/批": d["requests"],
+                            "最高页占用 MiB": d["stored_mib"],
+                            "峰值增量 MiB": d["peak_mib"],
+                            "重放词元/秒": d["throughput"],
+                            "单次词元/秒": d["one_use_throughput"],
+                            "与原批次逐词一致": f"{d['matched']} / {len(row['questions'])}",
+                        }
+                    )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     with dashboard_section("相同路由下的逐题读出"):
         items = qa_rows(folder)
         cols = st.columns([1, 3])
