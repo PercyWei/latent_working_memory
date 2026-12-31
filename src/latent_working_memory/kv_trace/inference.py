@@ -976,19 +976,38 @@ def bridge_effects(path):
 
 def static_effects(path, subset):
     rows = completed(path)
-    ref = completed(path.parent / (("tokens-" if subset == "train" else "soft-") + subset))
+    other = path.parent / (("tokens-" if subset == "train" else "soft-") + subset)
+    ref = completed(other)
+    plan, origin = [json.loads((p / "plan.json").read_text()) for p in (path, other)]
+    if any(plan[k] != origin[k] for k in ("model", "checkpoint", "batch")):
+        raise ValueError("静态读者或分批不一致")
     pair(rows, ref)
     groups = clusters(rows)
     out = {"questions": len(rows), "clusters": len(set(groups))}
-    for sample, old in zip(rows, ref, strict=True):
-        for key in ("soft", "full"):
-            if key == "full" and subset != "train" and len(old["expanded"]) != sample["chunks"]:
-                continue
-            if (
-                sample["results"][key]["prediction"]
-                != old["results"]["routed" if key == "full" else key]["prediction"]
+    # s_chain 将同一批的展开块共同预填。单题选块相同仍可能改变内核尺寸。
+    batch = plan["batch"]
+    out.update(identical_full_batch=0, full_in_mixed=0, mixed_changed=0)
+    for i in range(0, len(rows), batch):
+        group = list(zip(rows[i : i + batch], ref[i : i + batch], strict=True))
+        full = [(a, b) for a, b in group if subset == "train" or len(b["expanded"]) == a["chunks"]]
+        for a, b in group:
+            if any(
+                a["results"]["soft"][k] != b["results"]["soft"][k]
+                for k in ("prediction", "done", "slots")
             ):
-                raise ValueError(f"相同预填下的输出有差异 {key}")
+                raise ValueError("全软视图的相同批次出现变化")
+        for a, b in full:
+            x, y = a["results"]["full"], b["results"]["routed"]
+            if x["slots"] != y["slots"]:
+                raise ValueError("相同题目展开相同块时槽数不同")
+            changed = x["prediction"] != y["prediction"] or x["done"] != y["done"]
+            if len(full) == len(group):
+                out["identical_full_batch"] += 1
+                if changed:
+                    raise ValueError("整批展开块均相同时全原文生成变化")
+            else:
+                out["full_in_mixed"] += 1
+                out["mixed_changed"] += int(changed)
     size = values(rows, "quarter", "slots")
     for key in ("quarter_recent", "quarter_stride", "transfer"):
         if not np.array_equal(size, values(rows, key, "slots")):
