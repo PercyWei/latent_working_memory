@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:01:33 Asia/Shanghai
+最后修订时间：20270101 05:07:02 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -312,6 +312,20 @@ for subset in train musique_dev hotpotqa 2wikimqa; do
 done
 ```
 
+### 不用路由的逐头展开
+
+把原文视图固定为展开全部块，软视图仍覆盖全部块。沿用原逐头训练校准和同一读者。仅 `head_pool` 使用目标问题在原文上的额外评分。其他配置的内容与头分配在提问前确定。仅系统对照使用原来软槽长度上的提问坐标，等间距原文对照沿用原文坐标。
+
+```bash
+for subset in musique_dev hotpotqa 2wikimqa; do
+  if [[ $subset == musique_dev ]]; then bench=musique; else bench=longbench; fi
+  .venv/bin/python -m "$module.unrouted" --reference "$out/eval/static-$subset" \
+    --selection "$out/eval/heads-$subset" --output "$out/eval/unrouted-$subset"
+  .venv/bin/python -m "$module.inference" --study unrouted --benchmark "$bench" \
+    --input "$out/eval/unrouted-$subset" --output "$out/compare/unrouted-$subset-inference.json"
+done
+```
+
 ### 比较基座选层信号
 
 先完成下文的 `controls` 和前面的 `localize`。两组结果使用同一基座和相同的训练样本。在 #23 上复用已保存的路由，半数层读取带有展开原文的视图，逐题核对基座轮换散度选层后的答案。跨头轮换散度与同头 V 平移、相对 RMS、首词翻转三个对照组成一家族，在每个读者和数据集内校正。另测注意力消融、V 加噪、直接残差 KL 和自生成答案的损失。
@@ -347,11 +361,25 @@ for split in train dev; do
     .venv/bin/python -m "$module.bridge" --reader "$method" --checkpoint "$weights" \
       --split "$split" --source "$source" --batch "$batch" --calibration "$out/eval/localize64/$base" \
       --controls "$out/eval/controls64/$base" --output "$out/eval/bridge-$split/$base"
+    if [[ $split == train ]]; then
+      .venv/bin/python -m "$module.bridge" --study fit --reader "$method" --checkpoint "$weights" \
+        --split train --source "$train" --batch "$batch" --output "$out/eval/bridge-fit/$base"
+    else
+      extra=()
+      if [[ $method == latentpress ]]; then extra=(--transfer "$out/eval/heads-train"); fi
+      .venv/bin/python -m "$module.bridge" --study heads --reader "$method" --checkpoint "$weights" \
+        --split dev --source "$dev" --batch "$batch" --calibration "$out/eval/bridge-fit/$base" \
+        "${extra[@]}" --output "$out/eval/bridge-heads/$base"
+    fi
   done
   .venv/bin/python -m "$module.inference" --study bridge --benchmark musique \
     --input "$out/eval/bridge-$split" --output "$out/compare/bridge-$split-inference.json"
 done
+.venv/bin/python -m "$module.inference" --study bridge-heads --benchmark musique \
+  --input "$out/eval/bridge-heads" --output "$out/compare/bridge-heads-inference.json"
 ```
+
+默认运行测量基座定位的层排序。`fit` 用 256 个训练问题在各自的压缩器上估计换掉整层和单头的分布变化，`heads` 将同一预算交给这些排序。在一半头读原文的配置上比较敏感整层、相同层配额的低分头等策略。LatentPress 另用 #23 在相同基座上校准的 144 个头。两种路径都重新读取全原文、全软槽并逐题核对。
 
 ### 单份缓存的显存与时间
 

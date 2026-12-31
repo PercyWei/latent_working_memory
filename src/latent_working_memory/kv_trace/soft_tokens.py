@@ -101,8 +101,7 @@ def select_view(routed, targets, qm, valid, eligible, scores, levels):
     return result, targets, None if mask.all() else mask, positions, ids
 
 
-def assess(model, tokenizer, prompt, views, rows, candidates, sensitive):
-    valid, eligible, qm, raw, score = candidates
+def score_policies(model, tokenizer, prompt, views, rows, valid, eligible, qm, policies):
     soft, routed = views[False][1], views[True][1]
     total = [a + b for a, b in zip(soft, routed, strict=True)]
     goal = [s / 2 for s in total]
@@ -110,16 +109,6 @@ def assess(model, tokenizer, prompt, views, rows, candidates, sensitive):
     if any(a > b for a, b in zip(soft, routed, strict=True)):
         raise ValueError("原文视图短于全软视图")
     layers = len(model.decoder.layers)
-    odd = list(range(1, layers, 2))
-    policies = [
-        ("stride", "stride", odd),
-        ("recent", "recent", odd),
-        ("head_raw", raw, odd),
-        ("head_pool", score, odd),
-        ("shared_pool", score.mean(2, keepdim=True), odd),
-        ("depth_stride", "stride", sensitive),
-        ("depth_pool", score, sensitive),
-    ]
     for method, scores, high in policies:
         mixed = method.startswith("depth_")
         lower_levels = [i for i in range(layers) if i not in high]
@@ -205,8 +194,19 @@ def main():
                 sizes = [(a + b) / 2 for a, b in zip(views[False][1], views[True][1], strict=True)]
                 record(items, "sensitive", [s.strip() for s in answers], done.tolist(), sizes)
             fields = candidates(model, memories, selected, views[True], prompt)
-            assess(model, tokenizer, prompt, views, items, fields, sensitive)
-            del views, prompts, prompt, memories, fields
+            valid, eligible, qm, raw, score = fields
+            odd = list(range(1, len(model.decoder.layers), 2))
+            policies = [
+                ("stride", "stride", odd),
+                ("recent", "recent", odd),
+                ("head_raw", raw, odd),
+                ("head_pool", score, odd),
+                ("shared_pool", score.mean(2, keepdim=True), odd),
+                ("depth_stride", "stride", sensitive),
+                ("depth_pool", score, sensitive),
+            ]
+            score_policies(model, tokenizer, prompt, views, items, valid, eligible, qm, policies)
+            del views, prompts, prompt, memories, fields, raw, score, policies
             for r in items:
                 out.write(json.dumps(r, ensure_ascii=False) + "\n")
             out.flush()

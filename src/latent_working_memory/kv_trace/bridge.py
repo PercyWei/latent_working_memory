@@ -21,9 +21,11 @@ from reproductions.latentpress.evaluation.locomo_adapter import (
 from reproductions.latentpress.modeling import LatentPressCompressor, load_decoder
 from .alternatives import rankings
 from .decoding import encode_prefix, padded, position_ids
+from .localize import js_divergence
 from .musique import SHORT, examples, record
 from .runtime import finish, plan_run
 from .soft import read_layers
+from .soft_heads import calibrate, check as check_heads, evaluate_heads, schedules
 from .soft_tokens import select_view
 from .static import system_view
 
@@ -86,7 +88,49 @@ def compare_native(model, prompt, view, vocab, tokens):
         raise ValueError("与纯视图原生首次预测不符")
 
 
-def run_batch(reader, tok, icae, batch, settings, check):
+def fit_heads(decoder, output, stops, prompt, views, rows):
+    calibrate(decoder, output, stops, prompt, views, rows)
+    levels = set(range(len(decoder.layers)))
+    reference = read_layers(decoder, output, stops, prompt, views, levels, 1)[0]
+    for i in range(len(decoder.layers)):
+        changed = read_layers(decoder, output, stops, prompt, views, levels - {i}, 1)[0]
+        for row, value in zip(rows, js_divergence(reference, changed).tolist(), strict=True):
+            row["results"][str(i)] = {"damage": value}
+
+
+def head_settings(args, model, n):
+    plan = json.loads((args.calibration / "plan.json").read_text())
+    fit = json.loads((args.calibration / "summary.json").read_text())
+    if (plan["study"], plan["model"], plan["seed"], fit["pairs"], plan["checkpoint"]) != (
+        "reader-head-calibration",
+        model,
+        91301,
+        256,
+        str(args.checkpoint.resolve()),
+    ):
+        raise ValueError("逐头校准与当前压缩器不符")
+    scores = fit["means"]
+    out = schedules(scores, n, 8)
+    del out["eighth"]
+    selected = sorted(range(n), key=lambda i: -scores[str(i)]["damage"])[: n // 2]
+    out["layer"] = [list(range(8)) if i in selected else [] for i in range(n)]
+    out["full"] = [list(range(8)) for _ in range(n)]
+    out["soft"] = [[] for _ in range(n)]
+    if args.reader == "latentpress":
+        other = json.loads((args.transfer / "plan.json").read_text())
+        data = json.loads((args.transfer / "summary.json").read_text())
+        if (other["study"], other["model"], other["subset"], data["pairs"]) != (
+            "soft-heads",
+            model,
+            "train",
+            256,
+        ):
+            raise ValueError("需要 #23 的基座同源逐头校准")
+        out["transfer"] = schedules(data["means"], n, 8)["global"]
+    return out
+
+
+def run_batch(reader, tok, icae, batch, settings, check, study):
     rows, texts, raw, queries = zip(*batch, strict=True)
     model = reader.decoder
     d = model.model
@@ -119,11 +163,31 @@ def run_batch(reader, tok, icae, batch, settings, check):
     stops = torch.tensor(eos if isinstance(eos, list) else [eos], device=device)
     with scope:
         full = prefix_view(encode_prefix(model, ids, valid, position_ids(valid)), valid, qm)
+        views = {True: full, False: small}
+        if check and study != "layers":
+            check_heads(d, output, stops, prompt, views, len(d.layers), 8)
+        if study == "fit":
+            fit_heads(d, output, stops, prompt, views, rows)
+            return rows
         header = len(reader.prefix_ids)
         empty = system_view([header] * len(rows), small, qm)
         eligible = valid.cumsum(1) > header
-        levels = settings["complement"]
+        levels = settings["complement"] if study == "layers" else list(range(len(d.layers)))
         stride = select_view(full, small[1], qm, valid.bool(), eligible, "stride", levels)
+        if study == "heads":
+            evaluate_heads(d, output, stops, tok, prompt, views, rows, settings)
+            for key, low in (("empty", empty), ("stride", stride)):
+                evaluate_heads(
+                    d,
+                    output,
+                    stops,
+                    tok,
+                    prompt,
+                    {True: full, False: low},
+                    rows,
+                    {key: settings["global"]},
+                )
+            return rows
         for name, chosen in (
             settings | {"empty": settings["js"], "stride": settings["js"]}
         ).items():
@@ -150,8 +214,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reader", choices=("latentpress", "icae"), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--calibration", type=Path, required=True)
-    parser.add_argument("--controls", type=Path, required=True)
+    parser.add_argument("--study", choices=("layers", "fit", "heads"), default="layers")
+    parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--controls", type=Path)
+    parser.add_argument("--transfer", type=Path)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--split", choices=("train", "dev"), required=True)
     parser.add_argument("--batch", type=int, required=True)
@@ -160,25 +226,51 @@ def main():
     icae = args.reader == "icae"
     model = "Mistral-7B-Instruct-v0.2" if icae else "Qwen3-4B-Instruct-2507"
     n = 32 if icae else 36
-    settings = policies(rankings(model, n, args.calibration, args.controls), n)
-    seed = 100315 if args.split == "train" else None
+    meta = {}
+    if args.study == "layers":
+        if not args.calibration or not args.controls:
+            parser.error("按层排序需要 --calibration 和 --controls")
+        settings = policies(rankings(model, n, args.calibration, args.controls), n)
+        seed = 100315 if args.split == "train" else None
+        meta.update(
+            study="reader-transfer",
+            raw_layers=settings,
+            calibration=str(args.calibration.resolve()),
+            controls=str(args.controls.resolve()),
+        )
+    elif args.study == "fit":
+        if args.split != "train":
+            parser.error("校准仅可使用训练题")
+        settings = {}
+        seed = 91301
+        meta.update(study="reader-head-calibration")
+    else:
+        if args.split != "dev" or not args.calibration or (not icae and not args.transfer):
+            parser.error("逐头读出需要完整 dev、--calibration，LatentPress 还需 --transfer")
+        settings = head_settings(args, model, n)
+        seed = None
+        meta.update(
+            study="reader-heads",
+            policies=settings,
+            calibration=str(args.calibration.resolve()),
+            random_seed=190903,
+        )
+        if args.transfer:
+            meta.update(transfer=str(args.transfer.resolve()))
     data = examples(args.source, args.split, seed, 256 if seed else None)
     base = plan_run(
         args.output,
         dict(
-            study="reader-transfer",
+            **meta,
             model=model,
             reader=args.reader,
             checkpoint=str(args.checkpoint.resolve()),
-            raw_layers=settings,
-            calibration=str(args.calibration.resolve()),
-            controls=str(args.controls.resolve()),
             source=str(args.source.resolve()),
             seed=seed,
             questions=len(data),
             split=args.split,
             batch=args.batch,
-            limit=32,
+            limit=1 if args.study == "fit" else 32,
             compression=8,
         ),
     )
@@ -203,7 +295,13 @@ def main():
     with path.open("a") as out:
         for start in range(offset, len(items), args.batch):
             records = run_batch(
-                reader, tok, icae, items[start : start + args.batch], settings, start == offset
+                reader,
+                tok,
+                icae,
+                items[start : start + args.batch],
+                settings,
+                start == offset,
+                args.study,
             )
             for row in records:
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")

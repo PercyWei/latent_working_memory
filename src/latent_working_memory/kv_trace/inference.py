@@ -590,6 +590,75 @@ def packed_effects(path):
     return out
 
 
+def hybrid_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    rows = completed(path)
+    static = plan["study"] == "unrouted"
+    if static:
+        ref = completed(path.parent / ("static-" + plan["subset"]))
+    else:
+        ref = completed(path.parents[1] / "bridge-dev" / plan["model"])
+    pair(rows, ref)
+    groups = clusters(rows)
+    for a, b in zip(rows, ref, strict=True):
+        for key in ("full", "soft"):
+            for field in ("prediction", "done", "slots"):
+                if a["results"][key][field] != b["results"][key][field]:
+                    raise ValueError(f"纯视图结果不同 {a['id']} {key} {field}")
+    source = values(rows, "full", "slots")
+    low = values(rows, "soft", "slots")
+    half = (source + low) / 2
+    for key in rows[0]["results"]:
+        if key.endswith("empty"):
+            continue
+        fraction = {
+            "full": 1.0,
+            "soft": 0.0,
+            "three_quarters": 0.75,
+            "eighth": 0.125,
+            "quarter": 0.25,
+            "quarter_stride": 0.25,
+        }.get(key, 0.5)
+        if not np.array_equal(values(rows, key, "slots"), fraction * source + (1 - fraction) * low):
+            raise ValueError(f"KV 预算不符 {key}")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "fraction_saved": float(1 - half.sum() / source.sum()),
+        "means": {
+            k: {f: float(values(rows, k, f).mean()) for f in ("f1", "em", "done", "slots")}
+            for k in rows[0]["results"]
+        },
+    }
+    # 将同一批次的独立逐层参照放入配对记录，以共用结束与 EM 估计。
+    for a, b in zip(rows, ref, strict=True):
+        if static:
+            a["results"]["layer"] = b["results"]["half"]
+            a["results"]["layer_quarter"] = b["results"]["quarter"]
+        else:
+            a["results"]["base_js"] = b["results"]["js"]
+    endpoints = {k: ("global", k) for k in rows[0]["results"] if k != "global"}
+    endpoints["within_opposite"] = ("within", "opposite")
+    if static:
+        endpoints["quarter_stride"] = ("quarter", "quarter_stride")
+        endpoints["quarter_empty"] = ("quarter", "quarter_empty")
+        endpoints["layer_quarter"] = ("quarter", "layer_quarter")
+    tests = (
+        ("layer", "mirror", "global_stride", "quarter_stride") if static else ("layer", "mirror")
+    )
+    for name, (a, b) in endpoints.items():
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        add_diagnostics(d, rows, a, b, x, y, groups)
+        if name in tests:
+            d["p"] = sign_test(x - y, groups)
+        out[name] = d
+    if static:
+        holm(out[name] for name in tests)
+    out["within_two_f1"] = out["full"]["lo"] > -0.02
+    return out
+
+
 def bridge_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
@@ -834,6 +903,8 @@ def main():
             "static",
             "content",
             "bridge",
+            "bridge-heads",
+            "unrouted",
             "alternatives",
             "packed",
             "paged",
@@ -845,7 +916,7 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study == "bridge":
+    if args.study in ("bridge", "bridge-heads"):
         models = [MODELS[0], MODELS[3]]
     single = args.study in (
         "soft",
@@ -856,6 +927,7 @@ def main():
         "packed",
         "paged",
         "alternatives",
+        "unrouted",
     )
     if single:
         models = MODELS[:1]
@@ -884,6 +956,16 @@ def main():
             ) != (args.benchmark == "longbench"):
                 raise ValueError("需要软记忆的同预算校准对照")
             stats[model] = bridge_effects(path)
+        elif args.study == "bridge-heads":
+            if plan["study"] != "reader-heads" or args.benchmark != "musique":
+                raise ValueError("需要两种压缩器在 MuSiQue 上的逐头答案")
+            stats[model] = hybrid_effects(path)
+        elif args.study == "unrouted":
+            if plan["study"] != "unrouted" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("无路由的逐头输入不符")
+            stats[model] = hybrid_effects(path)
         elif args.study == "bridge":
             if plan["study"] != "reader-transfer" or args.benchmark != "musique":
                 raise ValueError("需要两种软压缩器的基座迁移结果")
@@ -955,6 +1037,7 @@ def main():
             "alignment": ("H1", "H2"),
             "likelihood": ("H1", "H2"),
             "bridge": ("complement", "mass"),
+            "bridge-heads": ("layer", "mirror"),
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
             "recipient": ("free", "strict"),

@@ -1,4 +1,4 @@
-"""在冻结的 Qwen3 读者中，每个 KV 头独立选择路由原文或软槽。"""
+"""在冻结的 Qwen3 和 Mistral 读者中，每个 KV 头独立选择原文或软槽。"""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 from .localize import js_divergence
 from .musique import record
 from .runtime import finish, plan_run
-from .soft import paired_batches, read
+from .soft import paired_batches, read_layers
 from .statistics import completed
 
 
@@ -22,8 +22,12 @@ def project(layer, hidden):
     a = layer.self_attn
     x = layer.input_layernorm(hidden)
     shape = (*hidden.shape[:2], -1, a.head_dim)
-    q = a.q_norm(a.q_proj(x).view(shape))
-    k = a.k_norm(a.k_proj(x).view(shape))
+    q = a.q_proj(x).view(shape)
+    k = a.k_proj(x).view(shape)
+    if a.config.model_type == "qwen3":
+        q, k = a.q_norm(q), a.k_norm(k)
+    elif a.config.model_type != "mistral":
+        raise ValueError("逐头读出只支持 Qwen3 和 Mistral")
     v = a.v_proj(x).view(shape)
     return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
@@ -36,7 +40,16 @@ def attend(layer, projections, past, inputs):
     v = torch.cat((past[1], v), 2)
     a = layer.self_attn
     output, _ = ALL_ATTENTION_FUNCTIONS["flash_attention_2"](
-        a, q, k, v, mask, dropout=0.0, scaling=a.scaling, sliding_window=a.sliding_window
+        a,
+        q,
+        k,
+        v,
+        mask,
+        dropout=0.0,
+        scaling=a.scaling,
+        sliding_window=a.config.sliding_window
+        if a.config.model_type == "mistral"
+        else a.sliding_window,
     )
     return output, (k, v)
 
@@ -46,9 +59,8 @@ def finish_layer(layer, hidden, output):
     return residual + layer.mlp(layer.post_attention_layernorm(residual))
 
 
-def calibrate(model, prompt, views, items):
+def calibrate(decoder, lm_head, eos, prompt, views, items):
     """同一隐状态分别算两种注意力。替换一组输出后，重新前向所有剩余层。"""
-    decoder = model.decoder
     full = views[True][0]
     g = decoder.layers[0].self_attn.num_key_value_groups
     inputs = {raw: (v[2], decoder.rotary_emb(prompt, v[4])) for raw, v in views.items()}
@@ -58,7 +70,7 @@ def calibrate(model, prompt, views, items):
         if mask is not None
         else prompt.new_ones(prompt.shape[:2], dtype=torch.bool)
     )
-    reference = read(model, prompt, views, set(range(len(full))), 1)[0]
+    reference = read_layers(decoder, lm_head, eos, prompt, views, set(range(len(full))), 1)[0]
     hidden = prompt
     measurements = []
     for i, layer in enumerate(decoder.layers):
@@ -88,12 +100,12 @@ def calibrate(model, prompt, views, items):
                     cache_position=views[True][3],
                     position_embeddings=inputs[True][1],
                 )
-            logp = model.lm_head(decoder.norm(x)[:, -1]).float().log_softmax(-1)
+            logp = lm_head(decoder.norm(x)[:, -1]).float().log_softmax(-1)
             divergence.append(js_divergence(reference, logp))
             del past
         measurements.append(torch.stack((torch.stack(divergence, 1), rms), dim=-1))
         hidden = finish_layer(layer, hidden, raw)
-    baseline = model.lm_head(decoder.norm(hidden)[:, -1]).float().log_softmax(-1)
+    baseline = lm_head(decoder.norm(hidden)[:, -1]).float().log_softmax(-1)
     if not torch.equal(baseline, reference):
         raise ValueError("逐头干预的全原文起点与逐层实现不同")
     records = torch.stack(measurements, 1)
@@ -168,14 +180,12 @@ def pack(views, chosen, g):
     return cache, sizes, padded
 
 
-def mixed_read(model, prompt, views, chosen, limit, verify=False):
-    decoder = model.decoder
+def mixed_read(decoder, lm_head, eos, prompt, views, chosen, limit, verify=False):
     g = decoder.layers[0].self_attn.num_key_value_groups
     cache, sizes, padded = pack(views, chosen, g)
     state = {raw: (v[2], v[4]) for raw, v in views.items()}
     generated = []
     done = torch.zeros(len(prompt), device=prompt.device, dtype=torch.bool)
-    eos = torch.tensor(sorted(model._stop_token_ids()), device=prompt.device)
     hidden = prompt
     for step in range(limit):
         inputs = {}
@@ -204,7 +214,7 @@ def mixed_read(model, prompt, views, chosen, limit, verify=False):
                         raise ValueError(f"分组 FA2 与全头参照不符，层 {i}")
                 assembled.index_copy_(2, queries, output)
             hidden = finish_layer(layer, hidden, assembled)
-        logits = model.lm_head(decoder.norm(hidden)[:, -1])
+        logits = lm_head(decoder.norm(hidden)[:, -1])
         nxt = logits.argmax(-1).masked_fill(done, eos[0])
         generated.append(nxt)
         done |= torch.isin(nxt, eos)
@@ -214,11 +224,13 @@ def mixed_read(model, prompt, views, chosen, limit, verify=False):
     return torch.stack(generated, 1), done, sizes, padded
 
 
-def check(model, prompt, views, layers, heads):
+def check(decoder, lm_head, eos, prompt, views, layers, heads):
     for raw in (False, True):
         choice = [list(range(heads)) if raw else [] for _ in range(layers)]
-        tokens, ended, sizes, _ = mixed_read(model, prompt, views, choice, 8)
-        _, reference, done = read(model, prompt, views, range(layers) if raw else (), 8)
+        tokens, ended, sizes, _ = mixed_read(decoder, lm_head, eos, prompt, views, choice, 8)
+        _, reference, done = read_layers(
+            decoder, lm_head, eos, prompt, views, range(layers) if raw else (), 8
+        )
         if (
             not torch.equal(tokens, reference)
             or not torch.equal(ended, done)
@@ -226,8 +238,22 @@ def check(model, prompt, views, layers, heads):
         ):
             raise ValueError(f"单一前缀端点不一致 {raw}")
     groups = [list(range(heads // 2)) for _ in range(layers)]
-    mixed_read(model, prompt, views, groups, 1, True)
+    mixed_read(decoder, lm_head, eos, prompt, views, groups, 1, True)
     print("同批次两端点和逐层分组注意力一致", flush=True)
+
+
+def evaluate_heads(decoder, lm_head, eos, tokenizer, prompt, views, items, policies):
+    k = views[True][0][0][0]
+    unit_mib = 2 * len(decoder.layers) * k.size(1) * k.size(-1) * k.element_size() / 2**20
+    del k
+    for name, chosen in policies.items():
+        tokens, done, sizes, padded = mixed_read(decoder, lm_head, eos, prompt, views, chosen, 32)
+        pred = tokenizer.batch_decode(tokens.tolist(), skip_special_tokens=True)
+        record(items, name, [x.strip() for x in pred], done.tolist(), sizes)
+        for row, size in zip(items, sizes, strict=True):
+            row["results"][name].update(
+                prefix_mib=unit_mib * size, padded_mib=padded / len(items) / 2**20
+            )
 
 
 @torch.inference_mode()
@@ -275,23 +301,18 @@ def main():
         for model, tokenizer, memories, _, _, items, prompts, prompt, views in paired_batches(
             source, reference, len(rows)
         ):
+            reader = (
+                model.decoder,
+                model.lm_head,
+                torch.tensor(sorted(model._stop_token_ids()), device=prompt.device),
+            )
             if first:
-                check(model, prompt, views, layers, heads)
+                check(*reader, prompt, views, layers, heads)
                 first = False
             if train:
-                calibrate(model, prompt, views, items)
+                calibrate(*reader, prompt, views, items)
             else:
-                k = views[True][0][0][0]
-                unit_mib = 2 * layers * heads * k.size(-1) * k.element_size() / 2**20
-                del k
-                for name, chosen in policies.items():
-                    tokens, done, sizes, padded = mixed_read(model, prompt, views, chosen, 32)
-                    pred = tokenizer.batch_decode(tokens.tolist(), skip_special_tokens=True)
-                    record(items, name, [x.strip() for x in pred], done.tolist(), sizes)
-                    for row, size in zip(items, sizes, strict=True):
-                        row["results"][name].update(
-                            prefix_mib=unit_mib * size, padded_mib=padded / len(items) / 2**20
-                        )
+                evaluate_heads(*reader, tokenizer, prompt, views, items, policies)
             del views, memories, prompts, prompt
             for row in items:
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
