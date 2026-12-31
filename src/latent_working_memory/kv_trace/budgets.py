@@ -44,7 +44,20 @@ def variants(head, shift, order, profile):
             yield name, idx
 
 
-def crossed(native, scores, solve):
+def assignment_solver(path):
+    solve = ctypes.CDLL(path).assign_positions
+    solve.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        *([ctypes.c_int] * 4),
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    solve.restype = ctypes.c_int
+    return solve
+
+
+def crossed(native, scores, solve, support=False):
     # 每个位置最多可分给一个头一次。C++ 求解器按列数、行数和对偶势核对最优性。
     layers, batch, h, n = scores.shape
     k = native.size(-1)
@@ -52,7 +65,9 @@ def crossed(native, scores, solve):
     counts = copies.sum(2, dtype=torch.int32).cpu().contiguous()
     weight = scores.float().cpu().contiguous()
     result = torch.empty(native.shape, dtype=torch.long, device="cpu")
-    failed = solve(weight.data_ptr(), counts.data_ptr(), layers * batch, h, n, k, result.data_ptr())
+    failed = solve(
+        weight.data_ptr(), counts.data_ptr(), layers * batch, h, n, k, result.data_ptr(), support
+    )
     if failed:
         raise ValueError(f"分配的可行性或最优性核对失败 {failed}")
     idx = result.to(native.device)
@@ -144,9 +159,7 @@ def main():
     if args.split == "train" and (args.seed, args.count) != (82201, 192):
         raise ValueError("探索须沿用问题可见性的 192 道训练题")
     args.budgets = [64, 256] if args.split == "train" else [64, 256, 512]
-    solve = ctypes.CDLL(args.solver).transport
-    solve.argtypes = [ctypes.c_void_p, ctypes.c_void_p, *([ctypes.c_int] * 4), ctypes.c_void_p]
-    solve.restype = ctypes.c_int
+    solve = assignment_solver(args.solver)
     run_qa(
         args,
         "budget-visibility",

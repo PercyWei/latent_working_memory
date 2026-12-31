@@ -160,7 +160,7 @@ def calibrate(tokenizer, model, batch, limit, seed):
     return rows
 
 
-def run_qa(args, study, evaluate, annotate=None):
+def run_qa(args, study, evaluate, annotate=None, prepare_queries=None):
     t0 = time.monotonic()
     inputs = examples(args.source, args.split, args.seed, args.count)
     formats = ("standard", "short", "lead") if args.prompt == "calibrate" else (args.prompt,)
@@ -182,6 +182,8 @@ def run_qa(args, study, evaluate, annotate=None):
             annotate(item[0], x)
         data.append(item)
     data.sort(key=lambda item: item[0]["length"])
+    if prepare_queries is not None:
+        prepare_queries(builder, data)
     run_batches(args, tokenizer, model, data, partial(evaluate, seed=args.seed), t0)
 
 

@@ -1,0 +1,160 @@
+"""用同一注意力评分规则交叉位置集合、各位置的副本数和头间分配。"""
+
+from collections import defaultdict
+from functools import partial
+import json
+from pathlib import Path
+import random
+
+import torch
+
+from .budgets import assignment_solver, crossed
+from .decoding import greedy, padded
+from .demand import gather_heads, prepare_prefix, question_scores
+from .localize import index_sets, retained
+from .musique import QUESTION_FORMAT, SHORT, qa_parser, record, run_qa
+
+
+def distractors(builder, data, path, seed):
+    # 用模板中问题前后的固定文字做相同切分，逐题核对与真实渲染相同。
+    start = "Context."
+    suffix = builder.parts().suffix
+
+    def query_ids(text):
+        s = start + QUESTION_FORMAT.format(question=text) + SHORT + suffix
+        enc = builder.tokenizer(s, add_special_tokens=False, return_offsets_mapping=True)
+        return enc.input_ids[enc.char_to_token(len(start) + 2) :]
+
+    pool = defaultdict(list)
+    with Path(path).open() as f:
+        for line in f:
+            x = json.loads(line)
+            ids = query_ids(x["question"])
+            pool[len(ids)].append((x["id"], x["question"], ids))
+    rng = random.Random(seed)
+    for group in pool.values():
+        rng.shuffle(group)
+    hits = 0
+    for row, _, q in data:
+        if q != query_ids(row["question"]):
+            raise ValueError("替代问题边界与真实问题渲染不一致")
+        parts = set(row["id"].split("__")[1].split("_"))
+        for n in sorted(pool, key=lambda k: (abs(k - len(q)), k)):
+            group = pool[n]
+            found = next(
+                (
+                    i
+                    for i in range(len(group) - 1, -1, -1)
+                    if group[i][1] != row["question"]
+                    and parts.isdisjoint(group[i][0].split("__")[1].split("_"))
+                ),
+                None,
+            )
+            if found is None:
+                continue
+            row["donor_id"], _, row["donor_tokens"] = group.pop(found)
+            row["donor_length"] = n
+            hits += n == len(q)
+            break
+        else:
+            raise ValueError("缺少与原始问题分开的替代题")
+    print(f"同长替代问题 {hits}/{len(data)}", flush=True)
+
+
+def counts(idx, width):
+    shape = (*idx.shape[:2], width)
+    t = idx.flatten(2)
+    return idx.new_zeros(shape, dtype=torch.int32).scatter_add_(
+        -1, t, torch.ones_like(t, dtype=torch.int32)
+    )
+
+
+def evaluate(tokenizer, model, batch, limit, seed, solve):
+    rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
+    d, dm = padded([r.pop("donor_tokens") for r in rows])
+    if (lengths + dm.sum(1) > model.config.max_position_embeddings).any():
+        raise ValueError("替代问题超过模型窗口")
+    raw_d, score_d = question_scores(model.model, cache, mask, dm, eligible, input_ids=d)
+    del raw_d
+    raw, score_q = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
+    native = {k: index_sets(s, eligible, 64)[0] for k, s in (("D", score_d), ("Q", score_q))}
+    width = mask.size(1)
+    slots = start.size(-1) + 64
+    visible = mask.new_ones((len(rows), slots))
+    for a, b, own, other in [("D", "Q", score_d, score_q), ("Q", "D", score_q, score_d)]:
+        # a 固定每层的位置集合。中间字母选择列和，最后字母确定读者。
+        orig = native[a]
+        fixed, _ = crossed(orig, other, solve)
+        changed, _ = crossed(orig, other, solve, support=True)
+        restored, _ = crossed(changed, own, solve)
+        base = counts(orig, width)
+        alt = counts(changed, width)
+        if (
+            not torch.equal(base > 0, alt > 0)
+            or not torch.equal(counts(fixed, width), base)
+            or not torch.equal(counts(restored, width), alt)
+        ):
+            raise ValueError("列集合或各列配额改变")
+        source = torch.zeros_like(raw, dtype=torch.bool).scatter_(-1, orig, True)
+        for name, idx in [
+            (a + a + a, orig),
+            (a + a + b, fixed),
+            (a + b + b, changed),
+            (a + b + a, restored),
+        ]:
+            keep = torch.cat((start, idx), -1)
+            if (keep[..., 1:] <= keep[..., :-1]).any():
+                raise ValueError("位置列表出现重复或越界")
+            past = gather_heads(cache, keep)
+            pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)
+            del past
+            record(rows, name, pred, done, [slots] * len(rows))
+            c = base if name[0] == name[1] else alt
+            measures = torch.stack(
+                (
+                    retained(raw, idx).sum(0),
+                    retained(score_q, idx).sum(0),
+                    retained(score_d, idx).sum(0),
+                    (~source.gather(-1, idx)).float().mean((0, 2, 3)),
+                    (c > 0).float().sum(-1).mean(0),
+                    (base - c).clamp_min_(0).sum((0, 2)) / (idx.numel() // len(rows)),
+                ),
+                1,
+            )
+            for row, nums in zip(rows, measures.tolist(), strict=True):
+                row["results"][name].update(
+                    zip(
+                        ("attention", "q_score", "d_score", "changed", "support", "copies_changed"),
+                        nums,
+                        strict=True,
+                    )
+                )
+    return rows
+
+
+@torch.inference_mode()
+def main():
+    parser = qa_parser()
+    parser.add_argument("--donors", required=True)
+    parser.add_argument("--solver", required=True)
+    args = parser.parse_args()
+    if (args.prompt, args.limit, Path(args.donors).name) != (
+        "short",
+        32,
+        "musique_ans_v1.0_train.jsonl",
+    ):
+        parser.error("须使用训练集替代问题及短答案协议")
+    if args.split == "train" and (args.count, args.seed) != (192, 82201):
+        parser.error("初筛使用同一批 192 道训练题")
+    args.budget = 64
+    args.donor_seed = 472901
+    run_qa(
+        args,
+        "three-factors",
+        partial(evaluate, solve=assignment_solver(args.solver)),
+        prepare_queries=partial(distractors, path=args.donors, seed=args.donor_seed),
+    )
+
+
+if __name__ == "__main__":
+    main()
