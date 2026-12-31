@@ -43,12 +43,12 @@ def sign_test(diff, groups):
     return float((ge + 1) / 100001)
 
 
-def holm(results, field):
-    ranks = sorted((stats[field]["p"], model) for model, stats in results.items())
+def holm(measures):
+    ranks = sorted(measures, key=lambda d: d["p"])
     prev = 0.0
-    for i, (p, name) in enumerate(ranks):
-        prev = min(1.0, max(prev, p * (len(ranks) - i)))
-        results[name][field]["holm"] = prev
+    for i, measure in enumerate(ranks):
+        prev = min(1.0, max(prev, measure["p"] * (len(ranks) - i)))
+        measure["holm"] = prev
 
 
 def add_diagnostics(measure, rows, a, b, x, y, groups):
@@ -411,6 +411,55 @@ def token_effects(path, subset):
     return out
 
 
+def head_effects(path, subset):
+    heads = completed(path)
+    soft = completed(path.parent / ("soft-" + subset))
+    tokens = completed(path.parent / ("tokens-" + subset))
+    pair(heads, soft)
+    pair(heads, tokens)
+    groups = clusters(heads)
+    target = values(heads, "global", "f1")
+    goal = values(soft, "sensitive", "slots")
+    baseline = values(soft, "routed", "slots")
+    out = {
+        "questions": len(heads),
+        "clusters": len(set(groups)),
+        "fraction_saved": float(1 - goal.sum() / baseline.sum()),
+    }
+    for policy in heads[0]["results"]:
+        used = values(heads, policy, "slots")
+        if policy == "eighth":
+            expected = (baseline + 7 * values(soft, "soft", "slots")) / 8
+        elif policy in ("quarter", "three_quarters"):
+            expected = values(soft, policy, "slots")
+        else:
+            expected = goal
+        if not np.array_equal(used, expected):
+            raise ValueError(f"逐头预算偏差 {policy}")
+        if policy != "global":
+            out[policy] = compare(target, values(heads, policy, "f1"), groups)
+        if policy in ("quarter", "three_quarters"):
+            out[policy + "_layer"] = compare(
+                values(heads, policy, "f1"), values(soft, policy, "f1"), groups
+            )
+    for policy in ("sensitive", "routed", "soft", "block_matched", "head_js", "head_mass"):
+        out[policy] = compare(target, values(soft, policy, "f1"), groups)
+    for policy in tokens[0]["results"]:
+        if policy in ("soft", "routed"):
+            continue
+        if not np.array_equal(values(tokens, policy, "slots"), goal):
+            raise ValueError("与按词选择预算不一致")
+        out[policy] = compare(target, values(tokens, policy, "f1"), groups)
+    a, b = values(heads, "within", "f1"), values(heads, "opposite", "f1")
+    out["within_opposite"] = compare(a, b, groups)
+    out["within_opposite"]["p"] = sign_test(a - b, groups)
+    out["sensitive"]["p"] = sign_test(target - values(soft, "sensitive", "f1"), groups)
+    out["mirror"]["p"] = sign_test(target - values(heads, "mirror", "f1"), groups)
+    holm([out[k] for k in ("sensitive", "mirror", "within_opposite")])
+    out["within_two_f1"] = out["routed"]["lo"] > -0.02
+    return out
+
+
 def soft_effects(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -466,6 +515,7 @@ def main():
             "budgets",
             "phases",
             "recipient",
+            "heads",
         ),
         default="alignment",
     )
@@ -474,10 +524,11 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study in ("soft", "tokens"):
+    single = args.study in ("soft", "tokens", "heads")
+    if single:
         models = MODELS[:1]
     for model in models:
-        path = args.input if args.study in ("soft", "tokens") else args.input / model
+        path = args.input if single else args.input / model
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
@@ -495,6 +546,14 @@ def main():
             ):
                 raise ValueError("按词对照输入有误")
             stats[model] = token_effects(path, plan["subset"])
+        elif args.study == "heads":
+            if (
+                plan["study"] != "soft-heads"
+                or plan["subset"] == "train"
+                or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (args.benchmark == "longbench")
+            ):
+                raise ValueError("逐头软记忆实验输入有误")
+            stats[model] = head_effects(path, plan["subset"])
         elif args.study == "paragraph":
             if plan["study"] != "paragraph" or args.benchmark != "musique":
                 raise ValueError("段内置换需要 MuSiQue")
@@ -523,22 +582,17 @@ def main():
             ):
                 raise ValueError("需要对齐干预结果")
             stats[model] = analyze(path)
-    if args.study == "alignment":
-        for key in ("H1", "H2"):
-            holm(stats, key)
-    elif args.study == "cycles":
-        holm(stats, "f1")
-    elif args.study == "phases":
-        holm(stats, "early_minus_answer")
-    elif args.study == "recipient":
-        for key in ("free", "strict"):
-            holm(stats, key)
-    elif args.study == "budgets":
-        for key in ("question_256", "replay_256"):
-            holm(stats, key)
-    elif args.study == "paragraph":
-        for key in ("within", "protected"):
-            holm(stats, key)
+    if not single:
+        families = {
+            "alignment": ("H1", "H2"),
+            "cycles": ("f1",),
+            "phases": ("early_minus_answer",),
+            "recipient": ("free", "strict"),
+            "budgets": ("question_256", "replay_256"),
+            "paragraph": ("within", "protected"),
+        }
+        for key in families[args.study]:
+            holm(s[key] for s in stats.values())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n")
     print(args.benchmark, len(stats), "models", args.output)
