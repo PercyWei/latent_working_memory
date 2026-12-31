@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:41:34 Asia/Shanghai
+最后修订时间：20270101 04:46:28 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -127,6 +127,15 @@ done
 ```
 
 统计时使用 `--study recipient --benchmark "$bench"`，输入为对应的 `"$out/eval/recipient-$subset"`，输出为 `"$out/compare/recipient-$subset-inference.json"`。训练题使用固定的 256 题，正式统计用完整的 MuSiQue 与两套 LongBench，Llama 仅使用 MuSiQue。MuSiQue 的每头预算为 64，LongBench 为 256。
+
+### 三元组的方向差能否由头对代价预测
+
+四个模型都完成三循环校准后，使用相同的 128 道题，按问题簇分半，并留出受试三元组的两个方向。投影使用所有三元组构成的三角边界矩阵。零方向差是预测基准，每个方向反转后计分等价。前两列为全体问题的投影和留出三元组的 R²，后面两组各为完整查表、头对投影、额外留出三元组，在另一半问题上的 R²。
+
+```bash
+.venv/bin/python -m "$module.triangles" --input "$out/eval/cycle-fit" \
+  --output "$out/compare/triangle-projection.json"
+```
 
 ### 枚举同层逆置换
 

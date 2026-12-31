@@ -25,7 +25,7 @@ def components(response, inclusion):
     return beta, centered, fit, interaction, orientation
 
 
-def decompose(path):
+def cycle_table(path):
     plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
     if (plan["study"], plan["seed"], len(rows)) != ("cycle-calibration", 91301, 128):
@@ -42,6 +42,15 @@ def decompose(path):
             for r in rows
         ]
     ).reshape(len(rows), len(levels), -1, 2)
+    groups = np.asarray(clusters(rows))
+    unique = np.unique(groups)
+    np.random.default_rng(181121).shuffle(unique)
+    first = np.isin(groups, unique[::2])
+    return plan, inclusion, data, groups, first
+
+
+def decompose(path):
+    plan, inclusion, data, groups, first = cycle_table(path)
     beta, y, fit, interaction, orientation = components(data.mean(0), inclusion)
     pieces = np.column_stack([(x**2).mean((1, 2)) for x in (fit, interaction, orientation)])
     total = (y**2).mean((1, 2))
@@ -50,18 +59,14 @@ def decompose(path):
     result = {
         "model": plan["model"],
         "calibration_commit": plan["commit"],
-        "calibration_questions": len(rows),
-        "levels": levels,
+        "calibration_questions": len(data),
+        "levels": plan["levels"],
         "beta": beta.tolist(),
         "parts": ["heads", "triples", "directions"],
         "layer_variance": total.tolist(),
         "layer_fraction": (pieces / total[:, None]).tolist(),
         "fraction": (pieces.sum(0) / total.sum()).tolist(),
     }
-    groups = np.asarray(clusters(rows))
-    unique = np.unique(groups)
-    np.random.default_rng(181121).shuffle(unique)
-    first = np.isin(groups, unique[::2])
     for name, train in [("a_to_b", first), ("b_to_a", ~first)]:
         _, source, add, triple, _ = components(data[train].mean(0), inclusion)
         target = components(data[~train].mean(0), inclusion)[1]
