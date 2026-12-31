@@ -13,11 +13,10 @@ from .soft_tokens import layout, select_view
 from .statistics import completed
 
 
-def system_view(memories, soft, qm):
+def system_view(kept, soft, qm):
     """仅系统前缀可见。物理长度缩短，提问坐标仍使用原来的软前缀长度。"""
     cache, lengths, _, _, ids = soft
     device = qm.device
-    kept = [sum(kv[0][0].size(2) for kv in m.system_kv) for m in memories]
     width = max(kept)
     columns = torch.arange(width, device=device)
     valid = columns[None] >= width - torch.tensor(kept, device=device)[:, None]
@@ -39,7 +38,8 @@ def assess(model, tokenizer, memories, chosen, rows, prompt, views, settings):
     evaluate(model, tokenizer, prompt, views, rows, settings)
     valid, eligible, qm = layout(model, memories, chosen, full, prompt)
     quarter, half = settings["quarter"], settings["half"]
-    system = system_view(memories, soft, qm)
+    kept = [sum(kv[0][0].size(2) for kv in m.system_kv) for m in memories]
+    system = system_view(kept, soft, qm)
     evaluate(
         model,
         tokenizer,

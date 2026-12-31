@@ -49,13 +49,17 @@ def prepare_views(model, batch, memories, selected):
 
 
 def read(model, prompt, views, raw_layers, limit):
+    eos = torch.tensor(sorted(model._stop_token_ids()), device=prompt.device)
+    return read_layers(model.decoder, model.lm_head, eos, prompt, views, raw_layers, limit)
+
+
+def read_layers(decoder, lm_head, eos, prompt, views, raw_layers, limit):
     """两种紧凑前缀长度各自决定每层的 RoPE 位置、padding 和物理缓存长度。"""
-    use = [i in raw_layers for i in range(len(model.decoder.layers))]
+    use = [i in raw_layers for i in range(len(decoder.layers))]
     past = DynamicCache(views[raw][0][i] for i, raw in enumerate(use))
     state = {raw: views[raw][2:] for raw in set(use)}
     generated = []
     done = torch.zeros(len(prompt), dtype=torch.bool, device=prompt.device)
-    eos = torch.tensor(sorted(model._stop_token_ids()), device=prompt.device)
     hidden = prompt
     for step in range(limit):
         inputs = {}
@@ -70,11 +74,11 @@ def read(model, prompt, views, raw_layers, limit):
                 attention_mask=mask,
                 position_ids=ids,
                 cache_position=positions,
-                position_embeddings=model.decoder.rotary_emb(hidden, ids),
+                position_embeddings=decoder.rotary_emb(hidden, ids),
             )
-        for layer, raw in zip(model.decoder.layers, use, strict=True):
+        for layer, raw in zip(decoder.layers, use, strict=True):
             hidden = layer(hidden, past_key_values=past, use_cache=True, **inputs[raw])
-        logits = model.lm_head(model.decoder.norm(hidden)[:, -1])
+        logits = lm_head(decoder.norm(hidden)[:, -1])
         if step == 0:
             first = logits.float().log_softmax(-1)
         next_id = logits.argmax(-1).masked_fill(done, eos[0])
@@ -82,7 +86,7 @@ def read(model, prompt, views, raw_layers, limit):
         done |= torch.isin(next_id, eos)
         if done.all():
             break
-        hidden = model.decoder.embed_tokens(next_id[:, None])
+        hidden = decoder.embed_tokens(next_id[:, None])
     return first, torch.stack(generated, 1), done
 
 
