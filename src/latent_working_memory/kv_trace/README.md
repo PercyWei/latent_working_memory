@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 07:04:30 Asia/Shanghai
+最后修订时间：20270101 07:06:44 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -567,15 +567,19 @@ done
 
 ```bash
 .venv/bin/python -m "$module.gates" --reference "$out/eval/soft-train" --output "$out/eval/gates-train"
+# 正式读出使用下文训练暴露复核产生的分组。
 for sub in musique_dev hotpotqa 2wikimqa; do
   bench=longbench
   if [[ $sub == musique_dev ]]; then bench=musique; fi
   .venv/bin/python -m "$module.gates" --reference "$out/eval/soft-$sub" \
-    --calibration "$out/eval/gates-train" --output "$out/eval/gates-$sub"
+    --calibration "$out/eval/gates-train" --exposure "$out/compare/reader-exposure.json" \
+    --output "$out/eval/gates-$sub"
   .venv/bin/python -m "$module.inference" --study gates --benchmark "$bench" \
     --input "$out/eval/gates-$sub" --output "$out/compare/gates-$sub-inference.json"
 done
 ```
+
+按末阶段监督 QA 是否已抽到该校准题分组。两侧以较小一组的题数为准，seed 528913，各用相同数量的题估计逐头替换 JS 和四投影 Fisher，按全局排名选择 144 头。推断中对两种打分的未见减已见两项单独做 Holm 校正。
 
 ## 一份文档缓存回答多个问题
 

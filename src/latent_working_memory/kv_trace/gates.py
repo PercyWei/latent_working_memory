@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import random
 import time
 
 import torch
@@ -13,7 +14,7 @@ from .decoding import position_ids
 from .runtime import finish, plan_run
 from .soft import paired_batches, read
 from .soft_heads import attend, evaluate_heads, finish_layer, project, schedules
-from .statistics import completed
+from .statistics import completed, pair
 
 
 def gated_hidden(decoder, prompt, views):
@@ -89,7 +90,7 @@ def supervised(model, prompt, views, labels):
     return torch.autograd.grad(total, gates)[0].abs()
 
 
-def gate_policies(path, checkpoint):
+def gate_policies(path, checkpoint, exposure):
     source = json.loads((path / "plan.json").read_text())
     if (source["study"], source["checkpoint"], source["subset"]) != (
         "gate-fit",
@@ -115,7 +116,30 @@ def gate_policies(path, checkpoint):
                 sorted([h for j, h in ranked if j == i][: len(active)])
                 for i, active in enumerate(reference)
             ]
-    return result
+    # 两个子集取相同题量。直接使用逐题保存的原批次分数，不重新分批。
+    single = completed(path.parent / "heads-train")
+    probes = completed(path)
+    pair(single, probes)
+    ids = {r["id"] for r in single}
+    seen = {
+        qid for group in json.loads(exposure.read_text()).values() for qid in group["calibration"]
+    }
+    if not seen or not seen < ids:
+        raise ValueError("末阶段的监督 QA 暴露应将校准题分成两个非空子集")
+    rng = random.Random(528913)
+    n = min(len(seen), len(ids - seen))
+    samples = {}
+    for label, pool in (("seen", seen), ("unseen", ids - seen)):
+        selected = set(rng.sample(sorted(pool), n))
+        samples[label] = sorted(selected)
+        for method, field, rows in (("js", "damage", single), ("fisher", "four", probes)):
+            records = [r["results"] for r in rows if r["id"] in selected]
+            pairs = [(i, h) for i in range(36) for h in range(8)]
+            pairs.sort(key=lambda item: -sum(r[f"{item[0]}_{item[1]}"][field] for r in records))
+            result[f"{method}_{label}"] = [
+                [h for j, h in sorted(pairs[:144]) if i == j] for i in range(36)
+            ]
+    return result, samples
 
 
 @torch.no_grad()
@@ -124,12 +148,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--exposure", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     source = json.loads((args.reference / "plan.json").read_text())
     reference = completed(args.reference)
     fit = source["subset"] == "train"
-    if source["study"] != "soft-depth" or fit != (args.calibration is None):
+    if (
+        source["study"] != "soft-depth"
+        or fit != (args.calibration is None)
+        or fit != (args.exposure is None)
+    ):
         parser.error("需逐层实验对应的输入，训练题校准，正式题加载校准表")
     plan = {k: source[k] for k in ("model", "subset", "checkpoint", "batch", "questions")}
     plan.update(
@@ -142,8 +171,10 @@ def main():
         plan.update(seed=461503, projections=4)
         generator = torch.Generator(device="cuda").manual_seed(plan["seed"])
     else:
-        policies = gate_policies(args.calibration, source["checkpoint"])
-        plan.update(calibration=str(args.calibration.resolve()), policies=policies)
+        policies, samples = gate_policies(args.calibration, source["checkpoint"], args.exposure)
+        plan.update(
+            calibration=str(args.calibration.resolve()), policies=policies, exposure_samples=samples
+        )
     plan_run(args.output, plan)
     rows = []
     with (args.output / "details.jsonl").open("x") as out:

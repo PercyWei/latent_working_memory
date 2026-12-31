@@ -1028,14 +1028,18 @@ def gate_effects(path):
             raise ValueError("逐层配额改变")
     groups = clusters(rows)
     out = {"questions": len(rows), "clusters": len(set(groups))}
-    for key in (*[k for k in policies if k != "global"], "four_gold"):
-        left, right = ("four", "gold") if key == "four_gold" else (key, "global")
+    contrasts = {k: (k, "global") for k in policies if k != "global"}
+    contrasts["four_gold"] = "four", "gold"
+    for method in ("js", "fisher"):
+        contrasts[method + "_exposure"] = method + "_unseen", method + "_seen"
+    for key, (left, right) in contrasts.items():
         x, y = values(rows, left, "f1"), values(rows, right, "f1")
         result = compare(x, y, groups)
         add_diagnostics(result, rows, left, right, x, y, groups)
         result["p"] = sign_test(x - y, groups)
         out[key] = result
     holm(out[k] for k in ("four", "gold", "four_gold"))
+    holm(out[k] for k in ("js_exposure", "fisher_exposure"))
     return out
 
 

@@ -662,7 +662,7 @@ def soft_memory():
         r = read(gates)[plan["model"]]
         with dashboard_section(
             "用门梯度选择原文头",
-            caption="均为 144 头展开。ΔF1 为对应方法减去单头替换 JS，最后一行比较四投影和监督。固定配额时沿用 JS 选择的各层头数。",
+            caption="均为 144 头展开。前七行相对单头替换 JS，其余按表中顺序相减。已见和未见指校准题是否曾进入读者末阶段的问答训练，两组样本量相等。",
         ):
             table = []
             for key, label in {
@@ -674,6 +674,8 @@ def soft_memory():
                 "fixed_four": "四投影 · 固定配额",
                 "fixed_gold": "答案监督 · 固定配额",
                 "four_gold": "四投影 − 监督",
+                "js_exposure": "单头 JS · 未见 − 已见",
+                "fisher_exposure": "四投影 · 未见 − 已见",
             }.items():
                 d = r[key]
                 table.append(
