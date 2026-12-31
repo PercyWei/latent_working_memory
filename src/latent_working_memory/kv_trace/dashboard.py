@@ -91,6 +91,15 @@ SOFT = {
     "block_before": "逐块展开（短前缀）",
     "block_after": "逐块展开（长前缀）",
 }
+RANKING = {
+    "shift_v": "同头内 V 平移",
+    "relative": "相对 RMS",
+    "flip": "首词翻转",
+    "no_attention": "移除注意力",
+    "noise_010": "V 加噪 0.10",
+    "direct_kl": "直接残差 KL",
+    "answer_nll": "自生成答案 NLL",
+}
 STATIC = {
     "full": "36 层原文",
     "soft": "36 层软记忆",
@@ -515,6 +524,29 @@ def soft_memory():
             st.caption(
                 "原文对照沿用相同路由和批次。每题的 KV 槽数与敏感层展开相同，末尾两项只在其余层用原文子集替代软槽。"
             )
+    alt_stage = stage.replace("soft-", "alternatives-")
+    alt_report = ROOT / "compare" / f"{alt_stage}-inference.json"
+    if alt_report.is_file():
+        ranked = read(alt_report)[plan["model"]]
+        with dashboard_section(
+            "用不同基座信号选层",
+            caption="同一批 256 道训练题，各取 18 层展开。差值为跨头轮换 JS 减去所在行。对前三个比较在当前评估集内做 Holm 校正。",
+        ):
+            table = []
+            for key, label in RANKING.items():
+                d = ranked[key]
+                table.append(
+                    {
+                        "选层信号": label,
+                        "相同层数": d["overlap"],
+                        "F1": d["b"] * 100,
+                        "ΔF1": d["mean"] * 100,
+                        "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
+                        "ΔEM": d["em"]["mean"] * 100,
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     heads_stage = stage.replace("soft-", "heads-")
     head_report = ROOT / "compare" / f"{heads_stage}-inference.json"
     if head_report.is_file():
@@ -857,7 +889,7 @@ def mechanisms():
         others = {
             "full": "全原文",
             "soft": "全软槽",
-            "flip": "按首词翻转",
+            **RANKING,
             "even": "偶数层",
             "middle": "中间层",
             "quarter": "原文 1/4 层",
@@ -875,6 +907,7 @@ def mechanisms():
                         "模型": NAMES[m],
                         "对照": name,
                         "基座排序 F1": 100 * d["a"],
+                        "相同层数": d.get("overlap"),
                         "对照 F1": 100 * d["b"],
                         "ΔF1": 100 * d["mean"],
                         "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",

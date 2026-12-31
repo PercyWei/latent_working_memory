@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 04:33:20 Asia/Shanghai
+最后修订时间：20270101 04:41:34 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -303,6 +303,21 @@ for subset in train musique_dev hotpotqa 2wikimqa; do
 done
 ```
 
+### 比较基座选层信号
+
+先完成下文的 `controls` 和前面的 `localize`。两组结果使用同一基座和相同的训练样本。在 #23 上复用已保存的路由，半数层读取带有展开原文的视图，逐题核对基座轮换散度选层后的答案。跨头轮换散度与同头 V 平移、相对 RMS、首词翻转三个对照组成一家族，在每个读者和数据集内校正。另测注意力消融、V 加噪、直接残差 KL 和自生成答案的损失。
+
+```bash
+for subset in musique_dev hotpotqa 2wikimqa; do
+  if [[ $subset == musique_dev ]]; then bench=musique; else bench=longbench; fi
+  .venv/bin/python -m "$module.alternatives" --reference "$out/eval/soft-$subset" \
+    --calibration "$out/eval/localize64/$model" --controls "$out/eval/controls64/$model" \
+    --output "$out/eval/alternatives-$subset"
+  .venv/bin/python -m "$module.inference" --study alternatives --benchmark "$bench" \
+    --input "$out/eval/alternatives-$subset" --output "$out/compare/alternatives-$subset-inference.json"
+done
+```
+
 ### 在独立压缩器上使用基座排序
 
 两种压缩器分别使用同基座的 K=64 定位结果。LatentPress 使用项目已有的 SourceQA CR8 复现权重，ICAE 使用公开的 v2 微调权重。各自的模板、编码器和输入分词保持固定。高分层读原文，其余层读软槽。两者都需要原文预填，比较的是后续问题可复用的 KV 容量。
@@ -322,7 +337,7 @@ for split in train dev; do
     fi
     .venv/bin/python -m "$module.bridge" --reader "$method" --checkpoint "$weights" \
       --split "$split" --source "$source" --batch "$batch" --calibration "$out/eval/localize64/$base" \
-      --output "$out/eval/bridge-$split/$base"
+      --controls "$out/eval/controls64/$base" --output "$out/eval/bridge-$split/$base"
   done
   .venv/bin/python -m "$module.inference" --study bridge --benchmark musique \
     --input "$out/eval/bridge-$split" --output "$out/compare/bridge-$split-inference.json"

@@ -19,6 +19,7 @@ from reproductions.latentpress.evaluation.locomo_adapter import (
     latentpress_input_format,
 )
 from reproductions.latentpress.modeling import LatentPressCompressor, load_decoder
+from .alternatives import rankings
 from .decoding import encode_prefix, padded, position_ids
 from .musique import SHORT, examples, record
 from .runtime import finish, plan_run
@@ -27,19 +28,15 @@ from .soft_tokens import select_view
 from .static import system_view
 
 
-def policies(data, n):
-    def rank(field):
-        return sorted(range(n), key=lambda i: -data[f"shift_{i}"][field])
-
-    js = rank("js")
+def policies(ranks, n):
+    js = ranks["js"]
     half = n // 2
     return {
         "full": list(range(n)),
         "soft": [],
-        "js": js[:half],
+        **{k: v[:half] for k, v in ranks.items() if k != "mass_loss"},
         "complement": js[half:],
-        "mass": rank("mass_loss")[:half],
-        "flip": rank("flip")[:half],
+        "mass": ranks["mass_loss"][:half],
         "last": list(range(half, n)),
         "middle": list(range(half // 2, half + half // 2)),
         "even": list(range(0, n, 2)),
@@ -154,6 +151,7 @@ def main():
     parser.add_argument("--reader", choices=("latentpress", "icae"), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--calibration", type=Path, required=True)
+    parser.add_argument("--controls", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--split", choices=("train", "dev"), required=True)
     parser.add_argument("--batch", type=int, required=True)
@@ -162,17 +160,7 @@ def main():
     icae = args.reader == "icae"
     model = "Mistral-7B-Instruct-v0.2" if icae else "Qwen3-4B-Instruct-2507"
     n = 32 if icae else 36
-    plan = json.loads((args.calibration / "plan.json").read_text())
-    fit = json.loads((args.calibration / "summary.json").read_text())
-    if (plan["study"], plan["model"], plan["seed"], plan["budget"], fit["pairs"]) != (
-        "single-layer-alignment",
-        model,
-        91301,
-        64,
-        256,
-    ):
-        raise ValueError("需要对应基座的冻结校准")
-    settings = policies(fit["means"], n)
+    settings = policies(rankings(model, n, args.calibration, args.controls), n)
     seed = 100315 if args.split == "train" else None
     data = examples(args.source, args.split, seed, 256 if seed else None)
     base = plan_run(
@@ -184,6 +172,7 @@ def main():
             checkpoint=str(args.checkpoint.resolve()),
             raw_layers=settings,
             calibration=str(args.calibration.resolve()),
+            controls=str(args.controls.resolve()),
             source=str(args.source.resolve()),
             seed=seed,
             questions=len(data),

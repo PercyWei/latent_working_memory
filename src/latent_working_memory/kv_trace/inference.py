@@ -515,12 +515,21 @@ def packed_effects(path):
 
 
 def bridge_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
     groups = clusters(rows)
     out = {"questions": len(rows), "clusters": len(set(groups))}
-    raw = values(rows, "full", "slots")
-    soft = values(rows, "soft", "slots")
+    if plan["study"] == "soft-alternatives":
+        reference = completed(path.parent / f"soft-{plan['subset']}")
+        pair(rows, reference)
+        raw = values(reference, "routed", "slots")
+        soft = values(reference, "soft", "slots")
+    else:
+        raw = values(rows, "full", "slots")
+        soft = values(rows, "soft", "slots")
     target = values(rows, "js", "f1")
+    layers = plan["raw_layers"]
+    controls = ("shift_v", "relative", "flip")
     out["fraction_saved"] = float(1 - values(rows, "js", "slots").sum() / raw.sum())
     for key in rows[0]["results"]:
         if key != "empty":
@@ -534,9 +543,12 @@ def bridge_effects(path):
         y = values(rows, key, "f1")
         d = compare(target, y, groups)
         add_diagnostics(d, rows, "js", key, target, y, groups)
-        if key in ("complement", "mass"):
+        if key in layers:
+            d["overlap"] = len(set(layers[key]) & set(layers["js"]))
+        if key in ("complement", "mass", *controls):
             d["p"] = sign_test(target - y, groups)
         out[key] = d
+    holm(out[k] for k in controls)
     return out
 
 
@@ -746,6 +758,7 @@ def main():
             "static",
             "content",
             "bridge",
+            "alternatives",
             "packed",
         ),
         default="alignment",
@@ -757,7 +770,15 @@ def main():
     stats = {}
     if args.study == "bridge":
         models = [MODELS[0], MODELS[3]]
-    single = args.study in ("soft", "tokens", "heads", "static", "content", "packed")
+    single = args.study in (
+        "soft",
+        "tokens",
+        "heads",
+        "static",
+        "content",
+        "packed",
+        "alternatives",
+    )
     if single:
         models = MODELS[:1]
     for model in models:
@@ -779,6 +800,12 @@ def main():
             ):
                 raise ValueError("需要单份缓存的实测批次")
             stats[model] = packed_effects(path)
+        elif args.study == "alternatives":
+            if plan["study"] != "soft-alternatives" or (
+                plan["subset"] in ("hotpotqa", "2wikimqa")
+            ) != (args.benchmark == "longbench"):
+                raise ValueError("需要软记忆的同预算校准对照")
+            stats[model] = bridge_effects(path)
         elif args.study == "bridge":
             if plan["study"] != "reader-transfer" or args.benchmark != "musique":
                 raise ValueError("需要两种软压缩器的基座迁移结果")
