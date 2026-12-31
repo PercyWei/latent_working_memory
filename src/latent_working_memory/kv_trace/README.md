@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 03:37:37 Asia/Shanghai
+最后修订时间：20270101 03:52:30 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -245,6 +245,23 @@ for subset in musique_dev hotpotqa 2wikimqa; do
     --input "$out/eval/heads-$subset" --output "$out/compare/heads-$subset-inference.json"
 done
 ```
+
+### 不使用路由的全文预填
+
+只复用同一题目的样本、分块、读者和批次，原文视图统一展开全部块。原文层使用完整文档，其他层分别读取软记忆、系统前缀或等长的稀疏原文。仅系统保留软视图的提问起始坐标，`quarter_empty_raw_pos` 改用完整文档的起始坐标。对照和实验的预填均在读问题前完成。训练题仅检查实现。
+
+```bash
+for subset in train musique_dev hotpotqa 2wikimqa; do
+  .venv/bin/python -m "$module.static" --reference "$out/eval/soft-$subset" \
+    --profile "$profile" --calibration "$out/eval/soft-train" \
+    --output "$out/eval/static-$subset"
+  case $subset in train|musique_dev) bench=musique ;; *) bench=longbench ;; esac
+  .venv/bin/python -m "$module.inference" --study static --benchmark "$bench" \
+    --input "$out/eval/static-$subset" --output "$out/compare/static-$subset-inference.json"
+done
+```
+
+统计使用同批次的端点检查。训练题复用 `tokens-train`，正式题核对 `soft-<子集>` 的全软端点和原路由展开全部块的样本。
 
 ## 逐层定位与补充对照
 

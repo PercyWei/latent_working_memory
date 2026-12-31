@@ -91,6 +91,19 @@ SOFT = {
     "block_before": "逐块展开（短前缀）",
     "block_after": "逐块展开（长前缀）",
 }
+STATIC = {
+    "full": "36 层原文",
+    "soft": "36 层软记忆",
+    "no_doc": "36 层仅系统",
+    "quarter": "9 层原文 + 软记忆",
+    "quarter_empty": "9 层原文 + 仅系统",
+    "quarter_empty_raw_pos": "9 层原文 + 仅系统（原文坐标）",
+    "quarter_stride": "9 层原文 + 等间距原文",
+    "quarter_recent": "9 层原文 + 最近原文",
+    "transfer": "基座选 9 层原文 + 软记忆",
+    "half": "18 层原文 + 软记忆",
+    "half_empty": "18 层原文 + 仅系统",
+}
 HYPOTHESES = {
     "H1": ("head", "head_swap"),
     "H2": ("head_swap_control", "head_swap_sensitive"),
@@ -542,6 +555,34 @@ def soft_memory():
                 st.markdown(f"**{names[key]}**")
                 st.text(r["prediction"] or "（空输出）")
                 st.caption(f"F1 {100 * r['f1']:.2f} · 前缀 KV {size:.2f} MiB")
+    static = stage.replace("soft-", "static-")
+    static_report = ROOT / "compare" / f"{static}-inference.json"
+    if static_report.is_file():
+        with dashboard_section(
+            "不使用路由的全文预填",
+            caption="每个原文层都读所有原文块。表中以 9 层原文加软记忆减去对应行，18 层移除仅与 18 层加软记忆比较。保留系统时默认仍从原软记忆坐标开始提问。",
+        ):
+            base = ROOT / "eval" / static
+            results = read(base / "summary.json")["means"]
+            subs = read(static_report)[plan["model"]]
+            sample = qa_rows(base)[i]["results"]
+            table = []
+            for key, label in STATIC.items():
+                q = results[key]
+                d = subs.get(key)
+                table.append(
+                    {
+                        "设置": label,
+                        "F1": 100 * q["f1"],
+                        "EM": 100 * q["em"],
+                        "KV 平均 MiB": q["prefix_mib"],
+                        "ΔF1": 100 * d["mean"] if d else None,
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]" if d else "—",
+                        "校正 p": f"{d['holm']:.4g}" if d and "holm" in d else "—",
+                        "当前问题的答案": sample[key]["prediction"],
+                    }
+                )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
 
 
 SIGNALS = {
