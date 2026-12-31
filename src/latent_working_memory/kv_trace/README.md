@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 05:07:02 Asia/Shanghai
+最后修订时间：20270101 05:18:16 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -468,6 +468,33 @@ done
 ```
 
 先固定全前缀下选出的索引，以同一后缀求首词分布，然后在参考主答案的真实前文下累计自然对数概率，每题按词元数归一化。首尾空白和结束符不计入分数。逐层保留完整、原配和干预后相应的查询与后缀键，用完整文档重算注意力损失。对实际可见的原配缓存，统计仅移出、不扣除换入的概率占原文总概率的比例，分别报告全部查询、题干、固定指令和首次预测位置。统计时与 `alignment-dev64` 的注意力和逐题生成交叉核对。
+
+## 把基座的成对交换排序迁移给软压缩器
+
+在 Qwen3 和 Mistral 的原始模型上，对每层 8 个 KV 头分别遍历 28 个无序对。交换一次该层两个头保留的位置，测量首词分布的 JS 散度。用最小二乘把每个对的响应分解成两个头的加性贡献与残差。两种基座都用训练题 128 道。基座、压缩器和问题模板都无需训练。
+
+```bash
+for base in Qwen3-4B-Instruct-2507 Mistral-7B-Instruct-v0.2; do
+  batch=14
+  if [[ $base == Mistral* ]]; then batch=12; fi
+  .venv/bin/python -m "$module.incidence" --model "$base" --source "$train" --split train \
+    --seed 91301 --count 128 --batch "$batch" --prompt short --limit 1 \
+    --output "$out/eval/pair-fit/$base"
+done
+for sub in musique_dev hotpotqa 2wikimqa; do
+  bench=longbench
+  if [[ $sub == musique_dev ]]; then bench=musique; fi
+  for scope in routed full; do
+    run=pair-$scope-$sub
+    .venv/bin/python -m "$module.soft_heads" --reference "$out/eval/soft-$sub" \
+      --pairs "$scope" --calibration "$out/eval/pair-fit/Qwen3-4B-Instruct-2507" --output "$out/eval/$run"
+    .venv/bin/python -m "$module.inference" --study soft-pairs --benchmark "$bench" \
+      --input "$out/eval/$run" --output "$out/compare/$run-inference.json"
+  done
+done
+```
+
+`routed` 保留原路由，需要对应的 `heads` 评估结果。`full` 预填全文，统计时读取 `static` 和 `unrouted`。上节的 `bridge` 命令中改用 `--study pairs --calibration "$out/eval/pair-fit/$base" --output "$out/eval/bridge-pairs/$base"`，去除 `--transfer`，即可对其他两个压缩器做相同的完整 dev 评估。生成结束后用 `inference --study bridge-pairs --benchmark musique` 汇总同名目录。主比较使用前半原文头减相同层配额的低分组、按原文注意力损失选择的前半组以及按头局部均方误差选择的前半组，在每个读者和数据集内做 Holm 校正。
 
 ## 统计与看板
 

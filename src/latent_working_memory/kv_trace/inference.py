@@ -590,6 +590,66 @@ def packed_effects(path):
     return out
 
 
+def pair_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    rows = completed(path)
+    if plan["study"] == "reader-pairs":
+        model = plan["model"]
+        layer = path.parents[1] / "bridge-dev" / model
+        heads = path.parents[1] / "bridge-heads" / model
+        full, depth = "full", "js"
+    elif plan["study"] == "soft-pairs":
+        sub = plan["subset"]
+        routed = plan["expansion"] == "routed"
+        layer = path.parent / (("soft-" if routed else "static-") + sub)
+        heads = path.parent / (("heads-" if routed else "unrouted-") + sub)
+        full, depth = ("routed", "head_js") if routed else ("full", None)
+    else:
+        raise ValueError("需要成对交换排序的逐头迁移")
+    a, b = completed(layer), completed(heads)
+    for other, folder in [(a, layer), (b, heads)]:
+        pair(rows, other)
+        old = json.loads((folder / "plan.json").read_text())
+        if any(plan[k] != old[k] for k in ("model", "batch", "checkpoint")):
+            raise ValueError("读者或生成配置不一致")
+    for r, raw, tuned in zip(rows, a, b, strict=True):
+        d = r["results"]
+        d["target"] = tuned["results"]["global"]
+        d["target_quarter"] = tuned["results"]["quarter"]
+        d["full"] = raw["results"][full]
+        if depth:
+            d["base_js"] = raw["results"][depth]
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    target = values(rows, "target", "slots")
+    for name in rows[0]["results"]:
+        if name == "full":
+            continue
+        budget = (
+            values(rows, "target_quarter", "slots")
+            if name in ("quarter", "target_quarter")
+            else target
+        )
+        if not np.array_equal(values(rows, name, "slots"), budget):
+            raise ValueError(f"迁移时的逐题预算有误 {name}")
+    if list(map(len, plan["policies"]["global"])) != list(map(len, plan["policies"]["mirror"])):
+        raise ValueError("层配额不一致")
+    effects = {k: ("global", k) for k in rows[0]["results"] if k != "global"}
+    effects["target_quarter"] = ("quarter", "target_quarter")
+    effects["within_opposite"] = ("within", "opposite")
+    tests = ("mirror", "mass", "local")
+    for name, (i, j) in effects.items():
+        x, y = values(rows, i, "f1"), values(rows, j, "f1")
+        measure = compare(x, y, groups)
+        add_diagnostics(measure, rows, i, j, x, y, groups)
+        if name in tests:
+            measure["p"] = sign_test(x - y, groups)
+        out[name] = measure
+    holm(out[name] for name in tests)
+    out["fraction_saved"] = float(1 - target.sum() / values(rows, "full", "slots").sum())
+    return out
+
+
 def hybrid_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     rows = completed(path)
@@ -904,6 +964,8 @@ def main():
             "content",
             "bridge",
             "bridge-heads",
+            "bridge-pairs",
+            "soft-pairs",
             "unrouted",
             "alternatives",
             "packed",
@@ -916,7 +978,7 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study in ("bridge", "bridge-heads"):
+    if args.study in ("bridge", "bridge-heads", "bridge-pairs"):
         models = [MODELS[0], MODELS[3]]
     single = args.study in (
         "soft",
@@ -928,6 +990,7 @@ def main():
         "paged",
         "alternatives",
         "unrouted",
+        "soft-pairs",
     )
     if single:
         models = MODELS[:1]
@@ -956,6 +1019,12 @@ def main():
             ) != (args.benchmark == "longbench"):
                 raise ValueError("需要软记忆的同预算校准对照")
             stats[model] = bridge_effects(path)
+        elif args.study in ("bridge-pairs", "soft-pairs"):
+            if (args.study == "bridge-pairs") != (plan["study"] == "reader-pairs") or (
+                (plan.get("subset") in ("hotpotqa", "2wikimqa")) != (args.benchmark == "longbench")
+            ):
+                raise ValueError("迁移评估集或读者不一致")
+            stats[model] = pair_effects(path)
         elif args.study == "bridge-heads":
             if plan["study"] != "reader-heads" or args.benchmark != "musique":
                 raise ValueError("需要两种压缩器在 MuSiQue 上的逐头答案")
@@ -1038,6 +1107,7 @@ def main():
             "likelihood": ("H1", "H2"),
             "bridge": ("complement", "mass"),
             "bridge-heads": ("layer", "mirror"),
+            "bridge-pairs": (),
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
             "recipient": ("free", "strict"),

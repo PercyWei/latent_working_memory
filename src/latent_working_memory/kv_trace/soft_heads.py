@@ -149,6 +149,25 @@ def schedules(scores, layers, heads):
     }
 
 
+def pair_policies(path, model, layers):
+    plan = json.loads((path / "plan.json").read_text())
+    result = json.loads((path / "summary.json").read_text())
+    if (plan["study"], plan["model"], plan["budget"], result["pairs"]) != (
+        "pair-calibration",
+        model,
+        64,
+        128,
+    ):
+        raise ValueError("需要相同基座的逐层成对交换校准")
+    scores = result["means"]
+    masks = schedules(scores, layers, 8)
+    out = {k: masks[k] for k in ("global", "mirror", "local", "within", "opposite", "quarter")}
+    ids = [(i, h) for i in range(layers) for h in range(8)]
+    chosen = sorted(ids, key=lambda x: -scores[f"{x[0]}_{x[1]}"]["mass"])[: 4 * layers]
+    out["mass"] = [[h for j, h in sorted(chosen) if j == i] for i in range(layers)]
+    return out
+
+
 def pack(views, chosen, g):
     """每层按实际需要的头物化两个子缓存，顺序由查询头编号还原。"""
     cache = []
@@ -263,6 +282,7 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--pairs", choices=("routed", "full"))
     args = parser.parse_args()
     source = json.loads((args.reference / "plan.json").read_text())
     train = source["subset"] == "train"
@@ -279,7 +299,20 @@ def main():
         heads=heads,
         max_new_tokens=1 if train else 32,
     )
-    if not train:
+    if args.pairs:
+        if train:
+            parser.error("成对交换只在完整评估集迁移")
+        policies = pair_policies(args.calibration, source["model"], layers)
+        if args.pairs == "full":
+            chosen = source["raw_layers"]["head_js"]
+            policies["base_js"] = [list(range(heads)) if i in chosen else [] for i in range(layers)]
+        plan.update(
+            study="soft-pairs",
+            expansion=args.pairs,
+            calibration=str(args.calibration.resolve()),
+            policies=policies,
+        )
+    elif not train:
         fit = json.loads((args.calibration / "plan.json").read_text())
         stats = json.loads((args.calibration / "summary.json").read_text())
         if (fit["study"], fit["checkpoint"], fit["subset"], stats["pairs"]) != (
@@ -299,7 +332,7 @@ def main():
     first = True
     with path.open("a") as out:
         for model, tokenizer, memories, _, _, items, prompts, prompt, views in paired_batches(
-            source, reference, len(rows)
+            source, reference, len(rows), expand_all=args.pairs == "full"
         ):
             reader = (
                 model.decoder,

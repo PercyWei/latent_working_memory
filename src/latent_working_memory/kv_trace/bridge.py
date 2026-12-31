@@ -25,7 +25,7 @@ from .localize import js_divergence
 from .musique import SHORT, examples, record
 from .runtime import finish, plan_run
 from .soft import read_layers
-from .soft_heads import calibrate, check as check_heads, evaluate_heads, schedules
+from .soft_heads import calibrate, check as check_heads, evaluate_heads, schedules, pair_policies
 from .soft_tokens import select_view
 from .static import system_view
 
@@ -169,6 +169,9 @@ def run_batch(reader, tok, icae, batch, settings, check, study):
         if study == "fit":
             fit_heads(d, output, stops, prompt, views, rows)
             return rows
+        if study == "pairs":
+            evaluate_heads(d, output, stops, tok, prompt, views, rows, settings)
+            return rows
         header = len(reader.prefix_ids)
         empty = system_view([header] * len(rows), small, qm)
         eligible = valid.cumsum(1) > header
@@ -214,7 +217,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reader", choices=("latentpress", "icae"), required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--study", choices=("layers", "fit", "heads"), default="layers")
+    parser.add_argument("--study", choices=("layers", "fit", "heads", "pairs"), default="layers")
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--controls", type=Path)
     parser.add_argument("--transfer", type=Path)
@@ -244,6 +247,14 @@ def main():
         settings = {}
         seed = 91301
         meta.update(study="reader-head-calibration")
+    elif args.study == "pairs":
+        if args.split != "dev" or not args.calibration:
+            parser.error("基座逐头迁移需要完整 dev 与 --calibration")
+        settings = pair_policies(args.calibration, model, n)
+        seed = None
+        meta.update(
+            study="reader-pairs", policies=settings, calibration=str(args.calibration.resolve())
+        )
     else:
         if args.split != "dev" or not args.calibration or (not icae and not args.transfer):
             parser.error("逐头读出需要完整 dev、--calibration，LatentPress 还需 --transfer")
