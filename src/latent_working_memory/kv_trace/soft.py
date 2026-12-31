@@ -21,26 +21,42 @@ from .musique import examples, record
 from .runtime import finish, plan_run
 
 
+def assemble_view(model, prompts, memories, expanded, levels):
+    """先按层切出需要的预填状态，再对其拼接、旋转和补齐。"""
+    contexts = model._prefill_views([m.without_expanded() for m in memories], expanded)
+    sizes = [
+        [unit[0][0].size(2) for unit in view.units[len(memory.system_kv) :]]
+        for view, memory in zip(contexts, memories, strict=True)
+    ]
+    depth = len(model.decoder.layers)
+    if len(levels) < depth:
+        for view in contexts:
+            view.units[:] = [tuple(unit[i] for i in levels) for unit in view.units]
+    cache, lengths = model._pad_contexts(contexts)
+    if len(levels) < depth:
+        selected = [None] * depth
+        for i, pair in zip(levels, cache, strict=True):
+            selected[i] = pair
+        cache = selected
+    prompt, mask = model._pad_prompts(prompts, lengths)
+    width = prompt.size(1)
+    positions = torch.arange(max(lengths), max(lengths) + width, device=model.device)
+    if mask is None or mask.all():
+        mask = None
+        ids = positions[None]
+    else:
+        ids = position_ids(mask.long())[:, -width:]
+    return prompt, (cache, lengths, mask, positions, ids), sizes
+
+
 def prepare_views(model, batch, memories, selected):
     prompts = [model._question(sample["question_ids"]) for _, _, sample in batch]
     views = {}
     sizes = {}
     for use_raw, expanded in [(False, [set() for _ in batch]), (True, selected)]:
-        contexts = model._prefill_views([m.without_expanded() for m in memories], expanded)
-        sizes[use_raw] = [
-            [unit[0][0].size(2) for unit in view.units[len(memory.system_kv) :]]
-            for view, memory in zip(contexts, memories, strict=True)
-        ]
-        cache, lengths = model._pad_contexts(contexts)
-        prompt, mask = model._pad_prompts(prompts, lengths)
-        width = prompt.size(1)
-        positions = torch.arange(max(lengths), max(lengths) + width, device=model.device)
-        if mask is None or mask.all():
-            mask = None
-            ids = positions[None]
-        else:
-            ids = position_ids(mask.long())[:, -width:]
-        views[use_raw] = (cache, lengths, mask, positions, ids)
+        prompt, views[use_raw], sizes[use_raw] = assemble_view(
+            model, prompts, memories, expanded, range(len(model.decoder.layers))
+        )
     growth = [
         [b - a for a, b in zip(soft, raw, strict=True)]
         for soft, raw in zip(sizes[False], sizes[True], strict=True)
