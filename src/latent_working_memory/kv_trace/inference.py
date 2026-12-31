@@ -432,6 +432,32 @@ def paragraph_effects(path):
     return result
 
 
+def bridge_effects(path):
+    rows = completed(path)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    raw = values(rows, "full", "slots")
+    soft = values(rows, "soft", "slots")
+    target = values(rows, "js", "f1")
+    out["fraction_saved"] = float(1 - values(rows, "js", "slots").sum() / raw.sum())
+    for key in rows[0]["results"]:
+        if key != "empty":
+            share = {"quarter": 0.25, "three_quarters": 0.75, "full": 1.0, "soft": 0.0}.get(
+                key, 0.5
+            )
+            if not np.array_equal(share * raw + (1 - share) * soft, values(rows, key, "slots")):
+                raise ValueError(f"实际缓存与预期不一致 {key}")
+        if key == "js":
+            continue
+        y = values(rows, key, "f1")
+        d = compare(target, y, groups)
+        add_diagnostics(d, rows, "js", key, target, y, groups)
+        if key in ("complement", "mass"):
+            d["p"] = sign_test(target - y, groups)
+        out[key] = d
+    return out
+
+
 def static_effects(path, subset):
     rows = completed(path)
     ref = completed(path.parent / (("tokens-" if subset == "train" else "soft-") + subset))
@@ -599,6 +625,7 @@ def main():
             "heads",
             "likelihood",
             "static",
+            "bridge",
         ),
         default="alignment",
     )
@@ -607,6 +634,8 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
+    if args.study == "bridge":
+        models = [MODELS[0], MODELS[3]]
     single = args.study in ("soft", "tokens", "heads", "static")
     if single:
         models = MODELS[:1]
@@ -623,6 +652,10 @@ def main():
             ):
                 raise ValueError("需要软记忆正式评估结果")
             stats[model] = soft_effects(path)
+        elif args.study == "bridge":
+            if plan["study"] != "reader-transfer" or args.benchmark != "musique":
+                raise ValueError("需要两种软压缩器的基座迁移结果")
+            stats[model] = bridge_effects(path)
         elif args.study == "static":
             if plan["study"] != "static-memory" or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (
                 args.benchmark == "longbench"
@@ -679,6 +712,7 @@ def main():
         families = {
             "alignment": ("H1", "H2"),
             "likelihood": ("H1", "H2"),
+            "bridge": ("complement", "mass"),
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
             "recipient": ("free", "strict"),
