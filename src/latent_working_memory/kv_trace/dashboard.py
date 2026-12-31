@@ -1527,6 +1527,24 @@ def mechanisms():
                 for name, d in r["cells"].items()
             ]
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
+        with dashboard_section(
+            "固定集合与副本数后，问题分数还剩多少差异",
+            caption="随机重排包含固定点。Q 和 D 的优势是各自分配保留的真实问题平滑分数减去随机重排期望，单位为总分的百分点。分数期望只评价选位规则。",
+        ):
+            table = [
+                {
+                    "模型": NAMES[m],
+                    "集合与副本": key,
+                    "Q 优势": 100 * d["q_advantage"],
+                    "D 优势": 100 * d["d_advantage"],
+                    "优势比 D/Q %": 100 * d["d_fraction"],
+                    "两者差异槽 %": 100 * d["change"],
+                    "随机改动槽 %": 100 * d["random_change"],
+                }
+                for m, r in results.items()
+                for key, d in r["margins"].items()
+            ]
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     if stage.startswith("budgets-"):
         with dashboard_section(
             "问题选位相对复述选位的收益",

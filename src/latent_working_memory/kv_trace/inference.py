@@ -560,8 +560,29 @@ def factor_effects(path):
     factors = ("support", "copies", "assignment")
     coefficients = dict(zip(factors, marginal, strict=True))
     coefficients["total"] = eye["QQQ"] - eye["DDD"]
+    out["margins"] = {}
     for start in ("DD", "DQ", "QD", "QQ"):
         coefficients["on_" + start] = eye[start + "Q"] - eye[start + "D"]
+        random_score, random_change, change = np.array(
+            [
+                [r["margins"][start][k] for k in ("random_score", "random_change", "change")]
+                for r in rows
+            ]
+        ).T
+        q = values(rows, start + "Q", "q_score")
+        d = values(rows, start + "D", "q_score")
+        if (q + 1e-5 < np.maximum(random_score, d)).any():
+            raise ValueError("固定配额下的问题分数低于随机重排或替代分配")
+        if (change > 2 * random_change + 1e-6).any():
+            raise ValueError("实际改动条目数超过固定配额下的几何上界")
+        out["margins"][start] = dict(
+            random_score=float(random_score.mean()),
+            q_advantage=float((q - random_score).mean()),
+            d_advantage=float((d - random_score).mean()),
+            d_fraction=float((d - random_score).sum() / (q - random_score).sum()),
+            random_change=float(random_change.mean()),
+            change=float(change.mean()),
+        )
     for subset in ((0, 1), (0, 2), (1, 2), (0, 1, 2)):
         name = "_".join(factors[i] for i in subset)
         coefficients[name] = np.array(

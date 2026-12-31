@@ -81,12 +81,16 @@ def evaluate(tokenizer, model, batch, limit, seed, solve):
     width = mask.size(1)
     slots = start.size(-1) + 64
     visible = mask.new_ones((len(rows), slots))
+    head_mean = score_q.mean(2)
+    total = score_q.sum((0, 2, 3))
+    for row in rows:
+        row["margins"] = {}
     for a, b, own, other in [("D", "Q", score_d, score_q), ("Q", "D", score_q, score_d)]:
         # a 固定每层的位置集合。中间字母选择列和，最后字母确定读者。
         orig = native[a]
-        fixed, _ = crossed(orig, other, solve)
+        fixed, displaced = crossed(orig, other, solve)
         changed, _ = crossed(orig, other, solve, support=True)
-        restored, _ = crossed(changed, own, solve)
+        restored, alt_displaced = crossed(changed, own, solve)
         base = counts(orig, width)
         alt = counts(changed, width)
         if (
@@ -95,6 +99,15 @@ def evaluate(tokenizer, model, batch, limit, seed, solve):
             or not torch.equal(counts(restored, width), alt)
         ):
             raise ValueError("列集合或各列配额改变")
+        # 随机打乱各层的行（含固定点）有封闭形式的分数与改动数期望。
+        for tag, c, actual in ((a + a, base, displaced), (a + b, alt, alt_displaced)):
+            expected = (c * head_mean).sum((0, 2)) / total
+            distance = (c * (1 - c / orig.size(2))).sum((0, 2)) / (orig.numel() // len(rows))
+            metrics = torch.stack((expected, distance, actual), 1)
+            for row, (score, random_change, change) in zip(rows, metrics.tolist(), strict=True):
+                row["margins"][tag] = dict(
+                    random_score=score, random_change=random_change, change=change
+                )
         source = torch.zeros_like(raw, dtype=torch.bool).scatter_(-1, orig, True)
         for name, idx in [
             (a + a + a, orig),
