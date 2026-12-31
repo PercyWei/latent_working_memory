@@ -11,15 +11,19 @@ from .inference import clusters
 from .statistics import MODELS, bootstrap, completed, pair, values
 
 
-SIGNALS = ("js", "mass_loss", "score_loss", "changed", "flip")
+POLICY = ("js", "mass_loss", "score_loss", "changed", "flip")
+CONTROLS = ("local", "relative", "last", "no_attention", "no_mlp", "shift_v")
+SIGNALS = (*POLICY, *CONTROLS)
 
 
-def calibration(rows):
+def calibration(rows, controls):
+    pair(rows, controls)
     layers = len(rows[0]["results"]) // 2
     return np.array(
         [
-            [[r["results"][f"shift_{i}"][key] for i in range(layers)] for key in SIGNALS]
-            for r in rows
+            [[r["results"][f"shift_{i}"][key] for i in range(layers)] for key in POLICY]
+            + [[c["results"][str(i)][key] for i in range(layers)] for key in CONTROLS]
+            for r, c in zip(rows, controls, strict=True)
         ]
     )
 
@@ -54,7 +58,7 @@ def estimate(x, xgroups, y, ygroups, local=False):
 
     def effects(a, b):
         rho = a @ b.swapaxes(-1, -2)
-        return np.concatenate([rho, rho[..., :1, :] - rho[..., 1:2, :]], axis=-2)
+        return np.concatenate([rho, rho[..., :1, :] - rho[..., 1:, :]], axis=-2)
 
     point = effects(base, ranks(y.mean(0), local))
     fixed, both = [], []
@@ -65,6 +69,7 @@ def estimate(x, xgroups, y, ygroups, local=False):
         both.append(effects(ranks(train, local), target))
     lo, hi = np.quantile(np.concatenate(fixed), [0.025, 0.975], axis=0)
     lo_all, hi_all = np.quantile(np.concatenate(both), [0.025, 0.975], axis=0)
+    names = [*SIGNALS, *("js_minus_" + key for key in SIGNALS[1:])]
     return [
         {
             key: {
@@ -74,7 +79,7 @@ def estimate(x, xgroups, y, ygroups, local=False):
                 "joint_lo": float(lo_all[j, i]),
                 "joint_hi": float(hi_all[j, i]),
             }
-            for j, key in enumerate((*SIGNALS, "js_minus_mass"))
+            for j, key in enumerate(names)
         }
         for i in range(point.shape[1])
     ]
@@ -86,7 +91,8 @@ def cross_reader(root):
     pair(hard, soft)
     if any(a["question"] != b["question"] for a, b in zip(hard, soft, strict=True)):
         raise ValueError("不同读者的校准问题不匹配")
-    x = calibration(hard)
+    controls = sorted(completed(root / "controls64" / MODELS[0]), key=lambda r: r["id"])
+    x = calibration(hard, controls)
     y = np.array([[r["results"][str(i)]["damage"] for i in range(x.shape[-1])] for r in soft])
     groups = np.array(clusters(hard))
     g = np.unique(groups)
@@ -134,7 +140,7 @@ def layer_sweep(root, model):
             if k in ("prediction", "slots", "f1", "done")
         ):
             raise ValueError(f"两次逐头基线不一致 {model} {row['id']}")
-    x = calibration(train)
+    x = calibration(train, completed(root / "controls64" / model))
     depth = x.shape[-1]
     keys = ("f1", "answer_changed", "first_changed", "em", "done")
     measured = np.stack(
