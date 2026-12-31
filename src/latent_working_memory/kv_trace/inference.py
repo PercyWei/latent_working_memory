@@ -107,26 +107,111 @@ def analyze(path):
     return out
 
 
+def cycle_effects(path):
+    rows = completed(path)
+    groups = clusters(rows)
+    active = np.array([row["active"] for row in rows])
+    out = {
+        "clusters": len(set(groups)),
+        "questions": len(rows),
+        "mean_active": float(active.mean()),
+        "no_change": int(sum(active == 0)),
+    }
+    for key in ("f1", "em", "done", "attention", "score_mass", "changed"):
+        left = values(rows, "head_control", key)
+        right = values(rows, "head_sensitive", key)
+        if key == "changed" and (left != right).any():
+            raise ValueError("轮换位置数未匹配")
+        if key in ("attention", "score_mass"):
+            baseline = values(rows, "head", key)
+            if (baseline - left + 1.0e-6 < 1.02 * (baseline - right)).any():
+                raise ValueError("轮换损失的顺序与预设不一致")
+        out[key] = compare(left, right, groups)
+        if key == "f1":
+            out[key]["p"] = sign_test(left - right, groups)
+    return out
+
+
+def soft_effects(path):
+    rows = completed(path)
+    groups = clusters(rows)
+    target = values(rows, "sensitive", "f1")
+    original = values(rows, "routed", "slots")
+    used = values(rows, "sensitive", "slots")
+    soft = values(rows, "soft", "slots")
+    if not np.array_equal(2 * used, original + soft):
+        raise ValueError("半数层的实际预算不符")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "fraction_saved": float(1 - used.sum() / original.sum()),
+        "logical_prefix_mib": float(values(rows, "sensitive", "prefix_mib").mean()),
+        "both_views_s_per_question": float(
+            np.mean([r["prepare_both_views_s_per_question"] for r in rows])
+        ),
+    }
+    for policy in rows[0]["results"]:
+        if policy == "sensitive":
+            continue
+        if policy not in (
+            "soft",
+            "routed",
+            "quarter",
+            "three_quarters",
+            "block_before",
+            "block_after",
+        ):
+            if not np.allclose(used, values(rows, policy, "slots"), rtol=0, atol=1e-6):
+                raise ValueError(f"对照超出目标预算 {policy}")
+        other = values(rows, policy, "f1")
+        out[policy] = compare(target, other, groups)
+        if policy in ("control", "block_matched", "routed"):
+            out[policy]["p"] = sign_test(target - other, groups)
+    out["within_two_f1"] = out["routed"]["lo"] > -0.02
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--benchmark", choices=("musique", "longbench"), required=True)
+    parser.add_argument("--study", choices=("alignment", "cycles", "soft"), default="alignment")
     args = parser.parse_args()
     models = MODELS.copy()
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
+    if args.study == "soft":
+        models = MODELS[:1]
     for model in models:
-        path = args.input / model
+        path = args.input if args.study == "soft" else args.input / model
         plan = json.loads((path / "plan.json").read_text())
-        if plan["model"] != model or (plan["study"] == "longbench-alignment") != (
-            args.benchmark == "longbench"
-        ):
+        if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        stats[model] = analyze(path)
-    for key in ("H1", "H2"):
-        holm(stats, key)
+        if args.study == "soft":
+            if (
+                plan["study"] != "soft-depth"
+                or plan["subset"] == "train"
+                or (plan["subset"] in ("hotpotqa", "2wikimqa")) != (args.benchmark == "longbench")
+            ):
+                raise ValueError("需要软记忆正式评估结果")
+            stats[model] = soft_effects(path)
+        elif args.study == "cycles":
+            if plan["study"] != "cycle-evaluation" or args.benchmark != "musique":
+                raise ValueError("需要三循环评估结果")
+            stats[model] = cycle_effects(path)
+        else:
+            if plan["study"] != (
+                "longbench-alignment" if args.benchmark == "longbench" else "alignment"
+            ):
+                raise ValueError("需要对齐干预结果")
+            stats[model] = analyze(path)
+    if args.study == "alignment":
+        for key in ("H1", "H2"):
+            holm(stats, key)
+    elif args.study == "cycles":
+        holm(stats, "f1")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(stats, ensure_ascii=False, indent=2) + "\n")
     print(args.benchmark, len(stats), "models", args.output)
