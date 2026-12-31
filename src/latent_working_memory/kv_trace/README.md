@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 02:12:26 Asia/Shanghai
+最后修订时间：20270101 02:34:49 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -79,6 +79,19 @@ MuSiQue-Ans v1.0 使用有标签的完整 dev（2,417 题）。LongBench 分别�
 
 各条件只重新分配**索引**，K 与 V 始终取本层、本头的原始缓存。同层置换还逐题检查每层的位置多重集。共享选位改变独立索引集合的数量，KV 向量总数不变。
 
+### 改变可见问题的时间
+
+```bash
+for method in question replay; do
+  .venv/bin/python -m "$module.alignment" --model "$model" --source "$train" \
+    --split train --seed 82201 --count 192 --batch 4 --prompt short --limit 32 \
+    --budget 256 --selection "$method" --profile "$profile" \
+    --output "$out/eval/access-${method}256/$model"
+done
+```
+
+同一批题、相同预算和固定的层分组，先后用问题和复述指令选位。复述每段最多 2,048 个 token，下一段带上上一段末 8 个 token，沿组内查询头和有效位置取最大概率。两种策略的完整对照应当生成相同文本。
+
 ### 同一组头的两个方向
 
 ```bash
@@ -120,6 +133,66 @@ done
 ```
 
 上例在 Bash 执行。发现集只用 AB 表序，筛选单跳两候选判断相近、组合判断差异明显的层序。留出复用固定层序，用 `label` 的全词表贪心首词衡量自由读出。句式提示 `sentence` 的两候选判断按四个世界均通过计。固定前表对后表的预填影响用 `--anchor 0` 或 `--anchor 1`，每种用 128 个四元组，分别写入 `eval/anchor/<模型>/<表序>_<锚点>_label`。切换前表后，后表状态仍来自同一前表版本，原文 token 逐一相同。估计条件效应时两方案都必须答对子问题，分母随方案而变，需同时查看未筛选结果。
+
+### 单次互换的留出
+
+```bash
+base=$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["matched"]["high"])' "$out/compare/match/$model.json")
+fit="$out/eval/exchange-fit/$model"
+pair="$out/compare/exchange/$model.json"
+.venv/bin/python -m "$module.scan" --model "$model" --output "$fit" --order ab \
+  --anchor joint --readout label --records 24 --seed 120501 --quartets 64 \
+  --batch 16 --pairs 0 --neighbor-of "$base"
+.venv/bin/python -m "$module.exchange" --input "$fit" --output "$pair"
+```
+
+在基准层序及其所有互换一对 A/B 层的邻居中，选择只相差两个位置、两组单跳表现相近的层序对。没有匹配时保持缺失。有匹配时用下列命令复验。主比较为两组在单跳交集中的直接正确数之差除以全部世界数。
+
+```bash
+read -r high low <<< "$(.venv/bin/python - "$pair" <<'PY'
+import json, sys
+pair = json.load(open(sys.argv[1]))["matched"]
+print(pair["high"], pair["low"])
+PY
+)"
+for target in color mascot; do
+  if [[ $target == color ]]; then seed=130501; records=24; else seed=131501; records=40; fi
+  for order in ab ba; do
+    if [[ $order == ab ]]; then n=512; else n=256; fi
+    .venv/bin/python -m "$module.scan" --model "$model" --order "$order" --anchor joint \
+      --readout label --target "$target" --records "$records" --seed "$seed" \
+      --quartets "$n" --batch 20 --pairs 0 --masks "$high" "$low" \
+      --output "$out/eval/exchange-$target/$model/${order}_joint_label"
+  done
+  .venv/bin/python -m "$module.contrast" --input "$out/eval/exchange-$target" \
+    --match "$out/compare/exchange" --target "$target" --output "$out/compare/exchange-$target.json"
+done
+```
+
+## 软记忆与原文
+
+使用 v3.3.1 的 #23 读者和已保存的逐题路由。下面的 `$profile` 使用 Qwen3-4B-Instruct-2507 的训练题定位结果。两种预填端点都在首批与原生读者核对生成。按层混合时，问题在各层使用与该前缀长度相匹配的位置编码和可见掩码。无标签校准按从原文退回软记忆的首词分布变化降序选择敏感层。
+
+```bash
+reader=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600_stage-b_continuous-gain_s-chain_20261228
+routes=$reader/eval/global_step_1600
+.venv/bin/python -m "$module.soft" --source "$train" --subset train --batch-size 8 \
+  --checkpoint "$reader/train/checkpoints/global_step_1600/state.pt" \
+  --output "$out/eval/soft-train"
+for subset in musique_dev hotpotqa 2wikimqa; do
+  if [[ $subset == musique_dev ]]; then
+    input=$routes/musique_dev; batch=8; bench=musique
+  else
+    input=$routes/longbench_qa; batch=2; bench=longbench
+  fi
+  .venv/bin/python -m "$module.soft" --source "$input" --subset "$subset" --batch-size "$batch" \
+    --calibration "$out/eval/soft-train" --profile "$profile" --output "$out/eval/soft-$subset"
+  .venv/bin/python -m "$module.inference" --benchmark "$bench" --study soft \
+    --input "$out/eval/soft-$subset" --output "$out/compare/soft-$subset-inference.json"
+done
+```
+
+展开层沿用已选原文块，未展开层只看软记忆。按块对照按激活顺序取相邻两个前缀，在每题用槽位数计算等期望存储的权重，比较随机策略的解析期望。`prefix_mib` 只统计去掉 padding 后答案前缀的 BF16 KV，不计问题、生成、双视图预填和路由开销。此运行会同时构造多种读法，不能据此估算单个策略的峰值显存。
 
 ## 统计与看板
 

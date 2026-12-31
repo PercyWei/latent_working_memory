@@ -18,9 +18,11 @@ ROOT = Path(__file__).resolve().parents[3] / "artifacts" / "kv-trace"
 NAMES = dict(zip(MODELS, ("Qwen3 4B", "Qwen2.5 7B", "Llama 3 8B", "Mistral 7B"), strict=True))
 STUDIES = {
     "alignment-dev64": "MuSiQue · 完整 dev · 问题选位 · K=64",
+    "cycle-dev": "MuSiQue · 完整 dev · 同一组三头反向轮换 · K=64",
     "longbench-hotpotqa256": "LongBench · HotpotQA test · 问题选位 · K=256",
     "longbench-2wikimqa256": "LongBench · 2WikiMQA test · 问题选位 · K=256",
     "alignment-train": "MuSiQue · 训练题探索 · 问题选位 · K=64",
+    "cycle-train": "MuSiQue · 训练题探索 · 同一组三头反向轮换 · K=64",
     "access-question256": "MuSiQue · 训练题探索 · 问题选位 · K=256",
     "access-replay256": "MuSiQue · 训练题探索 · 复述选位 · K=256",
 }
@@ -33,11 +35,32 @@ VIEWS = {
     "layer": ("层内共享", "#207BA1"),
     "head_swap_sensitive": ("轮换敏感层", "#A4411E"),
     "head_swap_control": ("轮换对照层", "#E8995B"),
+    "head_sensitive": ("高扰动方向", "#A4411E"),
+    "head_control": ("低扰动方向", "#E8995B"),
     "head_restore_sensitive": ("恢复敏感层", "#19617B"),
     "head_restore_control": ("恢复对照层", "#73B8C8"),
     "share_js": ("按散度保留三层", "#4B8372"),
     "share_mass": ("按注意力保留三层", "#948052"),
     "share_middle": ("保留中间三层", "#826497"),
+}
+SOFT = {
+    "soft": "全软记忆",
+    "routed": "全部层展开",
+    "sensitive": "敏感层展开",
+    "control": "互补层展开",
+    "gain": "按引入原文的收益",
+    "first": "前半层",
+    "last": "后半层",
+    "middle": "中间层",
+    "even": "偶数层",
+    "odd": "奇数层",
+    "head_js": "按基座轮换散度",
+    "head_mass": "按基座注意力损失",
+    "quarter": "敏感层前 1/4",
+    "three_quarters": "敏感层前 3/4",
+    "block_matched": "逐块展开（等期望预算）",
+    "block_before": "逐块展开（短前缀）",
+    "block_after": "逐块展开（长前缀）",
 }
 HYPOTHESES = {
     "H1": ("head", "head_swap"),
@@ -68,7 +91,7 @@ def plot(data, metric, colors, caption):
     render_vega_chart(data, spec)
 
 
-def qa_overview(stage, summaries):
+def qa_overview(stage, summaries, comparisons):
     chart_views = {
         "选位与置换": ("full", "head", "head_swap", "head_reverse", "head_shift", "layer"),
         "三层干预和恢复": (
@@ -81,17 +104,26 @@ def qa_overview(stage, summaries):
         ),
         "共享选位": ("head", "layer", "share_js", "share_mass", "share_middle"),
     }
+    cycle = stage.startswith("cycle-")
+    if cycle:
+        chart_views = {"三头轮换": ("head", "head_control", "head_sensitive")}
     with dashboard_section(
         "回答 F1",
         caption="每层每个 KV 头保留 K 个正文位置，指令开头单独保留。轮换只改变选位索引，各层各头均从自己的原缓存读取。数值按 0 至 100 展示。",
     ):
-        panel = st.segmented_control(
-            "对照",
-            list(chart_views),
-            default=next(iter(chart_views)),
-            selection_mode="single",
-            label_visibility="collapsed",
-        )
+        panel = None
+        if cycle:
+            st.caption(
+                "两个方向使用相同的三个头。每层每位置的副本数和改动数相同，高扰动方向保留的原始注意力与平滑分数更多。"
+            )
+        else:
+            panel = st.segmented_control(
+                "对照",
+                list(chart_views),
+                default=next(iter(chart_views)),
+                selection_mode="single",
+                label_visibility="collapsed",
+            )
         labels = chart_views[panel or next(iter(chart_views))]
         data = [
             {"模型": NAMES[m], "序列": VIEWS[v][0], "F1": 100 * s["means"][v]["f1"]}
@@ -104,10 +136,10 @@ def qa_overview(stage, summaries):
         inference = read(report)
         with dashboard_section(
             "配对差与 95% 区间",
-            caption="MuSiQue 按共享子问题的连通分量抽样，LongBench 按文档抽样。每次抽中同一组的所有题，按总题数加权。Holm 校正分别在两项主比较的模型之间进行。",
+            caption="MuSiQue 按共享子问题的连通分量抽样，LongBench 按文档抽样。每次抽中同一组的所有题，按总题数加权。Holm 校正按每个主比较分别跨模型进行。",
         ):
             rows = []
-            for key, (left, right) in HYPOTHESES.items():
+            for key, (left, right) in comparisons.items():
                 for m, stats in inference.items():
                     d = stats[key]
                     rows.append(
@@ -154,21 +186,24 @@ def qa_rows(path):
     return completed(path)
 
 
-def drilldown(directory, models):
+def drilldown(directory, models, comparisons):
     with dashboard_section("逐题比较"):
         col1, col2 = st.columns(2)
         model = col1.selectbox("模型", models, format_func=NAMES.get)
         pair = col2.selectbox(
             "比较条件",
-            list(HYPOTHESES.values()),
+            list(comparisons.values()),
             format_func=lambda x: " / ".join(VIEWS[v][0] for v in x),
         )
         data = qa_rows(directory / model)
         plan = read(directory / model / "plan.json")
         profile = plan["profile"]
-        st.caption(
-            f"敏感层 {profile['sensitive']}，对照层 {profile['control']}。层号从 0 开始。每个模型使用同一份训练题校准结果。"
-        )
+        if "levels" in plan:
+            st.caption(f"候选层 {plan['levels']}。没有满足方向约束的三元组时保留原始选位。")
+        else:
+            st.caption(
+                f"敏感层 {profile['sensitive']}，对照层 {profile['control']}。层号从 0 开始。每个模型使用同一份训练题校准结果。"
+            )
 
         def delta(row):
             return row["results"][pair[0]]["f1"] - row["results"][pair[1]]["f1"]
@@ -202,7 +237,13 @@ def drilldown(directory, models):
                 st.caption(
                     f"F1 {100 * item['f1']:.1f} · {stop} · 注意力保留 {100 * item['attention']:.2f}% · 换位 {100 * item['changed']:.2f}%"
                 )
-        st.caption("完整缓存输出  " + (row["results"]["full"]["prediction"] or "（空输出）"))
+        if "active" in row:
+            st.caption(
+                f"实际轮换 {row['active']} 层。逐头选位输出  "
+                + (row["results"]["head"]["prediction"] or "（空输出）")
+            )
+        else:
+            st.caption("完整缓存输出  " + (row["results"]["full"]["prediction"] or "（空输出）"))
 
 
 def natural():
@@ -218,14 +259,19 @@ def natural():
     directory = ROOT / "eval" / stage
     models = studies[stage]
     summaries = {m: read(directory / m / "summary.json") for m in models}
-    qa_overview(stage, summaries)
-    drilldown(directory, models)
+    comparisons = (
+        {"f1": ("head_control", "head_sensitive")} if stage.startswith("cycle-") else HYPOTHESES
+    )
+    qa_overview(stage, summaries, comparisons)
+    drilldown(directory, models, comparisons)
 
 
 def composition():
     available = {
         k: v
         for k, v in (
+            ("exchange-color", "互换两层 · 24 行颜色"),
+            ("exchange-mascot", "互换两层 · 40 行吉祥物"),
             ("readout", "原始联合预填"),
             ("anchor", "后表预填时固定前表版本"),
             ("confirm", "句式提示 · 候选对比"),
@@ -237,10 +283,11 @@ def composition():
         return
     col1, col2 = st.columns(2)
     stage = col1.selectbox("读出设置", list(available), format_func=available.get)
+    target = "吉祥物" if stage == "exchange-mascot" else "颜色"
     order = col2.radio(
         "原文表序",
         ["ab", "ba"],
-        format_func=lambda x: "人物 → 办公室表在前" if x == "ab" else "办公室 → 颜色表在前",
+        format_func=lambda x: "人物 → 办公室表在前" if x == "ab" else f"办公室 → {target}表在前",
         horizontal=True,
     )
     anchor = st.radio("前表固定版本", ["0", "1"], horizontal=True) if stage == "anchor" else "joint"
@@ -283,6 +330,7 @@ def composition():
             if sub not in d:
                 continue
             pair = d[sub]
+            joint = d["joint_contribution"]
             items.append(
                 {
                     "模型": NAMES[m],
@@ -293,28 +341,124 @@ def composition():
                     "低组 %": round(100 * pair["b"], 1),
                     "相差百分点": round(100 * pair["mean"], 1),
                     "95% 区间": f"[{100 * pair['lo']:.1f}, {100 * pair['hi']:.1f}]",
+                    **(
+                        {}
+                        if contrast
+                        else {
+                            "全体贡献百分点": round(100 * joint["mean"], 1),
+                            "贡献 95% 区间": f"[{100 * joint['lo']:.1f}, {100 * joint['hi']:.1f}]",
+                        }
+                    ),
                 }
             )
         st.dataframe(items, width="stretch", hide_index=True)
+        if not contrast:
+            st.caption(
+                "全体贡献以全部世界为分母。分子只统计两组在两个单跳上都正确的世界中，直接答案正确数之差。"
+            )
 
     with dashboard_section(
         "各层可见的原表",
-        caption="从左到右为模型第 0 层到最后一层。A 表包含人物到办公室的映射，B 表包含办公室到颜色的映射。",
+        caption=f"从左到右为模型第 0 层到最后一层。A 表包含人物到办公室的映射，B 表包含办公室到{target}的映射。",
     ):
         for m in selected:
-            masks = read(ROOT / "compare" / "match" / f"{m}.json")["matched"]
+            folder = "exchange" if stage.startswith("exchange-") else "match"
+            masks = read(ROOT / "compare" / folder / f"{m}.json")["matched"]
             st.markdown(f"**{NAMES[m]}**")
             st.code(f"高组  {masks['high']}\n低组  {masks['low']}", language=None)
+
+
+def soft_memory():
+    subjects = {
+        "soft-musique_dev": "MuSiQue · 完整 dev",
+        "soft-hotpotqa": "LongBench · HotpotQA test",
+        "soft-2wikimqa": "LongBench · 2WikiMQA test",
+    }
+    active = [k for k in subjects if (ROOT / "eval" / k / "summary.json").is_file()]
+    if not active:
+        st.info("尚无完整的软记忆评估。")
+        return
+    stage = st.selectbox("评估设置", active, format_func=subjects.get)
+    folder = ROOT / "eval" / stage
+    plan, summary = read(folder / "plan.json"), read(folder / "summary.json")
+    data = summary["means"]
+    report = ROOT / "compare" / f"{stage}-inference.json"
+    inference = read(report)[plan["model"]] if report.is_file() else {}
+    with dashboard_section(
+        "Qwen3 4B · 冻结的 v3.3.1 读者",
+        caption="使用 #23 保存的路由，不附加 latent。展开视图读取选中块的原文，其余层使用全软视图。KV 仅计作答前的逻辑前缀，未统计预填、路由、padding、问题和生成。",
+    ):
+        cols = st.columns(4)
+        cols[0].metric("题数", summary["pairs"])
+        cols[1].metric("敏感层展开 F1", f"{data['sensitive']['f1'] * 100:.2f}")
+        cols[2].metric("前缀 KV 平均 MiB", f"{data['sensitive']['prefix_mib']:.1f}")
+        saved = 1 - data["sensitive"]["slots"] / data["routed"]["slots"]
+        cols[3].metric("相对全部层展开节省", f"{saved:.1%}")
+        st.caption("敏感层编号从 0 开始，按训练集测得的散度降序排列。")
+        st.code("  ".join(map(str, plan["raw_layers"]["sensitive"])), language=None)
+    with dashboard_section(
+        "预算与答案表现",
+        caption="差值为敏感层展开减去本行策略。逐块展开按每题的实际槽数对相邻两个路由前缀做随机混合，表中为解析期望。配对区间来自按簇抽样。",
+    ):
+        rows = []
+        for key, label in SOFT.items():
+            measure = data[key]
+            d = inference.get(key)
+            rows.append(
+                {
+                    "展开策略": label,
+                    "F1": 100 * measure["f1"],
+                    "EM": 100 * measure["em"],
+                    "KV 平均 MiB": measure["prefix_mib"],
+                    "KV 槽数/层/头": measure["slots"],
+                    "ΔF1": d["mean"] * 100 if d else None,
+                    "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]" if d else "—",
+                }
+            )
+        st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+    with dashboard_section("相同路由下的逐题读出"):
+        items = qa_rows(folder)
+        cols = st.columns([1, 3])
+        other = cols[0].selectbox(
+            "对照",
+            [k for k in SOFT if k not in ("sensitive", "block_matched")],
+            index=1,
+            format_func=SOFT.get,
+        )
+        i = cols[1].selectbox(
+            "问题与编号",
+            range(len(items)),
+            format_func=lambda j: f"{items[j]['id']} · {items[j]['question']}",
+        )
+        item = items[i]
+        st.write(item["question"])
+        st.caption("参考答案  " + " / ".join(item["references"]))
+        st.caption(
+            f"共 {item['chunks']} 块，原路由选中的块按激活顺序为 {item['activation_order']}。"
+        )
+        for col, key in zip(st.columns(2), ("sensitive", other), strict=True):
+            r = item["results"][key]
+            with col.container(border=True):
+                st.markdown(f"**{SOFT[key]}**")
+                st.text(r["prediction"] or "（空输出）")
+                st.caption(f"F1 {100 * r['f1']:.2f} · 前缀 KV {r['prefix_mib']:.2f} MiB")
 
 
 def main():
     st.set_page_config(page_title="KV 选择与读出", layout="wide")
     st.title("KV 选择与读出")
-    view = st.radio("实验", ["真实问答", "两表组合"], horizontal=True, label_visibility="collapsed")
+    view = st.radio(
+        "实验",
+        ["真实问答", "两表组合", "软记忆展开"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
     if view == "真实问答":
         natural()
-    else:
+    elif view == "两表组合":
         composition()
+    else:
+        soft_memory()
 
 
 if __name__ == "__main__":
