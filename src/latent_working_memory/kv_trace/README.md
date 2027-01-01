@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 15:53:24 Asia/Shanghai
+最后修订时间：20270101 16:01:25 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -958,6 +958,8 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 .venv/bin/python -m "$module.projection" --model "$model" \
   --source "$data/benchmarks/qasper" --solver "$out/bin/coverage.so" \
   --transport "$out/bin/transport.so" --output "$out/eval/projection/$model"
+.venv/bin/python -m "$module.inference" --study projection --benchmark qasper \
+  --input "$out/eval/projection" --output "$out/compare/projection-inference.json"
 ```
 
 主对照为 `matched` 和 `home` 各自相对 Z 的首问与后问差，二模型共八项联合 Holm。重复的静态复述和保全输出应与 `future` 逐题一致。

@@ -2119,13 +2119,12 @@ def same_paper_effects(path):
     return out
 
 
-def future_effects(path):
+def two_question_rows(path, labels, additional):
     rows = completed(path)
     refs = {r["id"]: r for r in completed(path.parents[1] / "same-paper" / path.name)}
     all_docs = {r["document_id"] for r in rows}
     if len(rows) != 1451 or len(all_docs) != 416 or refs.keys() != {r["id"] for r in rows}:
         raise ValueError("应当覆盖完整 QASPER test")
-    labels = ("static", "free", "half", "anchor", "drop10", "drop0")
     fields = ("f1", "done", "abstain")
     for r in rows:
         ref = refs[r["id"]]
@@ -2150,16 +2149,9 @@ def future_effects(path):
             raise ValueError("静态复述在首问和后问的同一道题上答案不同")
         if (
             len({q[k]["kv_bytes"] for k in labels}) != 1
-            or q["free"]["kv_bytes"] >= r["store_bytes"]
+            or q["static"]["kv_bytes"] >= r["store_bytes"]
         ):
             raise ValueError("各条件 KV 字节不匹配")
-        a, b, c, d = [q[k]["retained"] for k in ("free", "drop10", "drop0", "anchor")]
-        if b > a + 1e-5 or c > b + 1e-5 or max(d, q["static"]["retained"]) > c + 1e-5:
-            raise ValueError("预存候选上的选位分数不满足最优性")
-        if q["drop10"]["loss"] > 0.100001 or any(
-            q[k]["loss"] for k in ("static", "anchor", "drop0")
-        ):
-            raise ValueError("旧位置丢失超限")
         q["full"] = ref["results"]["full"]
     first = [r for r in rows if r["later"]]
     # 同一个目标题的后问记录已还原到该题所在行。首问和后问各自只用一次。
@@ -2179,7 +2171,10 @@ def future_effects(path):
         store_bytes=float(np.mean([r["store_bytes"] for r in first])),
         read_bytes=float(values(first, "static", "kv_bytes").mean()),
         choices={
-            k: {f: float(values(first, k, f).mean()) for f in ("loss", "extra", "retained")}
+            k: {
+                f: float(values(first, k, f).mean())
+                for f in ("loss", "extra", "retained", *additional)
+            }
             for k in labels
         },
     )
@@ -2195,6 +2190,76 @@ def future_effects(path):
                 k: {f: float(values(later, k, f)[idx].mean()) for f in fields} for k in all_keys
             },
         )
+    return rows, first, later, docs, out
+
+
+def request_contrast(part, docs, a, b, targets):
+    x, y = values(part, a, "f1"), values(part, b, "f1")
+    da, db = [values(part, k, "done").astype(bool) for k in (a, b)]
+    effect = compare(x, y, docs)
+    effect["p"] = sign_test(x - y, docs)
+    effect["adverse"] = bootstrap(np.where(da, x, 0) - np.where(db, y, 1), docs)[0]
+    effect["abstain"] = compare(values(part, a, "abstain"), values(part, b, "abstain"), docs)
+    if targets is not None:
+        for group in ("answerable", "unanswerable", "mixed"):
+            idx = np.array([r["group"] == group for r in targets])
+            effect[group] = compare(x[idx], y[idx], docs[idx])
+    return effect
+
+
+def projection_effects(path):
+    labels = ("static", "drop0", "matched", "earlier", "home", "quarter", "equal")
+    rows, first, later, docs, out = two_question_rows(
+        path, labels, ("original", "changed", "replay")
+    )
+    repeats = {r["id"]: r for r in completed(path.parents[1] / "future" / path.name)}
+    for r in rows:
+        ref = repeats[r["id"]]
+        if ref["next_id"] != r["next_id"] or ref["store_bytes"] != r["store_bytes"]:
+            raise ValueError("题对或候选库大小不一致")
+        q = r["results"]
+        for k in ("static", "drop0"):
+            if any(q[k][f] != v for f, v in ref["results"][k].items()) or (
+                r["later"] and r["later"][k] != ref["later"][k]
+            ):
+                raise ValueError(f"复测与原作答不符 {r['id']} {k}")
+        z = q["drop0"]
+        if (
+            z["changed"]
+            or q["home"]["loss"]
+            or q["home"]["extra"] != z["extra"]
+            or q["home"]["original"] < z["original"] - 1e-6
+            or q["home"]["retained"] > z["retained"] + 1e-5
+            or q["matched"]["retained"] < z["retained"] - 1e-5
+            or any(abs(q[k]["original"] - z["original"]) > 1e-6 for k in ("matched", "earlier"))
+        ):
+            raise ValueError("匹配的原投影数、保留的旧位置或选位分数不符合约束")
+    out["replay_bytes"] = first[0]["results"]["static"]["replay_bytes"]
+    out["total"] = {}
+    row = {q["id"]: i for i, q in enumerate(first)}
+    following = [row[q["next_id"]] for q in first]
+    for k in ("matched", "home", "earlier", "quarter", "equal"):
+        x = values(first, k, "f1") - values(first, "drop0", "f1")
+        y = values(later, k, "f1") - values(later, "drop0", "f1")
+        out["total"][k] = bootstrap(x + y[following], docs)[0]
+        for label, part in (("first", first), ("later", later)):
+            effect = request_contrast(part, docs, k, "drop0", first if label == "later" else None)
+            out[f"{label}_{k}"] = effect
+    return out
+
+
+def future_effects(path):
+    labels = ("static", "free", "half", "anchor", "drop10", "drop0")
+    rows, first, later, docs, out = two_question_rows(path, labels, ())
+    for r in rows:
+        q = r["results"]
+        a, b, c, d = [q[k]["retained"] for k in ("free", "drop10", "drop0", "anchor")]
+        if b > a + 1e-5 or c > b + 1e-5 or max(d, q["static"]["retained"]) > c + 1e-5:
+            raise ValueError("预存候选上的选位分数不满足最优性")
+        if q["drop10"]["loss"] > 0.100001 or any(
+            q[k]["loss"] for k in ("static", "anchor", "drop0")
+        ):
+            raise ValueError("旧位置丢失超限")
     for key, part, a, b in (
         ("first0", first, "drop0", "free"),
         ("first10", first, "drop10", "free"),
@@ -2202,17 +2267,7 @@ def future_effects(path):
         ("later10", later, "drop10", "free"),
         ("anchor", later, "drop0", "anchor"),
     ):
-        x, y = values(part, a, "f1"), values(part, b, "f1")
-        da, db = [values(part, k, "done").astype(bool) for k in (a, b)]
-        effect = compare(x, y, docs)
-        effect["p"] = sign_test(x - y, docs)
-        effect["adverse"] = bootstrap(np.where(da, x, 0) - np.where(db, y, 1), docs)[0]
-        effect["abstain"] = compare(values(part, a, "abstain"), values(part, b, "abstain"), docs)
-        if part is later:
-            for group in out["groups"]:
-                idx = np.array([r["group"] == group for r in first])
-                effect[group] = compare(x[idx], y[idx], docs[idx])
-        out[key] = effect
+        out[key] = request_contrast(part, docs, a, b, first if part is later else None)
     noninferiority_bounds(first, docs, ((out["first0"], "drop0"), (out["first10"], "drop10")), 4)
 
     # 每篇论文内后问题号构成一个置换。只在整篇重抽，不按还原后的行计算逐题胜负。
@@ -3171,6 +3226,7 @@ def main():
             "paper-hard",
             "same-paper",
             "future",
+            "projection",
             "joint",
             "storage",
             "indexed",
@@ -3186,6 +3242,7 @@ def main():
             "paper-hard",
             "same-paper",
             "future",
+            "projection",
             "joint",
             "storage",
             "indexed",
@@ -3200,7 +3257,7 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study in ("same-paper", "future", "joint", "storage", "indexed"):
+    if args.study in ("same-paper", "future", "projection", "joint", "storage", "indexed"):
         models = MODELS[:2]
     if args.study == "scale":
         models = ["Qwen3-32B"]
@@ -3230,12 +3287,13 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study in ("same-paper", "future", "joint", "storage", "indexed"):
+        if args.study in ("same-paper", "future", "projection", "joint", "storage", "indexed"):
             if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
             stats[model] = {
                 "same-paper": same_paper_effects,
                 "future": future_effects,
+                "projection": projection_effects,
                 "joint": joint_effects,
                 "storage": storage_effects,
                 "indexed": indexed_effects,
@@ -3458,6 +3516,7 @@ def main():
             "spare": ("assignment", "counts", "positions"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
+            "projection": ("first_matched", "later_matched", "first_home", "later_home"),
             "future": ("first0", "first10", "later0", "later10", "anchor"),
             "joint": ("fair", "split"),
             "storage": ("shared", "pool", "uniform"),
@@ -3487,6 +3546,7 @@ def main():
             "removal",
             "coverage",
             "future",
+            "projection",
         ):
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)

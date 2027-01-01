@@ -1130,6 +1130,7 @@ EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "future": "首问压缩与未知后问 · QASPER test",
+    "projection": "旧位置与原投影 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
     "storage": "相同读取量下的部分共享 · QASPER test",
     "indexed": "双题投影去重与实存 · QASPER test",
@@ -1325,9 +1326,108 @@ def future_report(results):
             hide_index=True,
             width="stretch",
         )
+    two_question_examples("future", results, labels)
+
+
+def projection_report(results):
+    labels = {
+        "static": "静态复述",
+        "drop0": "保全旧位置",
+        "matched": "逐头固定原投影数",
+        "home": "逐位置固定份数并优先原头",
+        "earlier": "逐头固定原投影数再按复述选",
+        "quarter": "首问加 0.25 倍复述",
+        "equal": "首问加 1 倍复述",
+    }
+    with dashboard_section(
+        "保留位置和保留原投影有何区别",
+        caption="每模型 384 篇论文、1,419 个有向题对。逐头固定原投影数允许旧位置消失。逐位置固定份数时只改变分配。两次回答的对照均为保全旧位置。",
+    ):
+        contrasts = {
+            "first_matched": "固定原投影数 · 首问",
+            "later_matched": "固定原投影数 · 后问",
+            "first_home": "优先原头 · 首问",
+            "later_home": "优先原头 · 后问",
+        }
+        colors = dict(
+            zip(contrasts.values(), ("#146456", "#72B5A6", "#225A98", "#7EA9D7"), strict=True)
+        )
+        plot(
+            [
+                {"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[k]["mean"]}
+                for m, r in results.items()
+                for k, label in contrasts.items()
+            ],
+            "ΔF1",
+            colors,
+            "与保全旧位置相比的首问和后问 F1 差",
+        )
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "比较": label,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "八项联合 p": f"{d['all_holm']:.4g}",
+                        "弃答率差 pp": 100 * d["abstain"]["mean"],
+                        "截断最不利": 100 * d["adverse"]["mean"],
+                        **{
+                            title: 100 * d[g]["mean"] if k.startswith("later") else None
+                            for g, title in (
+                                ("answerable", "后问可答"),
+                                ("unanswerable", "后问不可答"),
+                                ("mixed", "后问有分歧"),
+                            )
+                        },
+                    }
+                    for m, r in results.items()
+                    for k, label in contrasts.items()
+                    for d in (r[k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section(
+        "质量与缓存内容",
+        caption="原投影按复述原配计，换位按与保全解不同的头和位置组合计。首问与复述的分数分别在候选内归一化。两问总分假定后问一定发生。带复述排序的三项只作描述性对照。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "选择": label,
+                        "首问 F1": 100 * r["first"][k]["f1"],
+                        "后问 F1": 100 * r["later"][k]["f1"],
+                        "后问弃答 %": 100 * r["later"][k]["abstain"],
+                        "总分差": 100 * r["total"][k]["mean"] if k in r["total"] else None,
+                        "旧位置丢失 %": 100 * s["loss"],
+                        "原投影 %": 100 * s["original"],
+                        "相对保全换位 %": 100 * s["changed"],
+                        "首问分数 %": 100 * s["retained"],
+                        "复述分数 %": 100 * s["replay"],
+                        "复述分数 KiB": r["replay_bytes"] / 1024
+                        if k in ("earlier", "quarter", "equal")
+                        else 0,
+                    }
+                    for m, r in results.items()
+                    for k, label in labels.items()
+                    for s in (r["choices"][k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    two_question_examples("projection", results, labels)
+
+
+def two_question_examples(stage, results, labels):
     with dashboard_section("逐题对照", caption="同一道题作为首问和作为后问的两份回答。"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
-        items = [r for r in qa_rows(ROOT / "eval" / "future" / m) if r["later"]]
+        items = [r for r in qa_rows(ROOT / "eval" / stage / m) if r["later"]]
         idx = st.selectbox(
             "问题与编号",
             range(len(items)),
@@ -1362,8 +1462,8 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
-    if stage == "future":
-        future_report(results)
+    if stage in ("future", "projection"):
+        (future_report if stage == "future" else projection_report)(results)
         return
     if stage.startswith("ruler-"):
         labels = {
