@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 11:06:33 Asia/Shanghai
+最后修订时间：20270101 11:16:43 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -529,6 +529,20 @@ g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp
   --solver "$out/bin/minimax.so" --output "$out/eval/minimax-dev/$model"
 .venv/bin/python -m "$module.inference" --study minimax --benchmark musique \
   --input "$out/eval/minimax-dev" --output "$out/compare/minimax-dev-inference.json"
+```
+
+### 在问题到来前用作答模板分配复述副本
+
+按前节同时编译两份源码。使用与 `budgets` 相同的 MuSiQue 样本、分批、种子和分段复述。T 只含 `Question:`、简答指令和模型聊天模板的后缀，不提供实际问题或问题长度。R 为复述分数，RT 用 R 决定每层每位置的副本数，再按 T 的平滑分数最大化分配，所有条件每头均留 256 个正文位置。RR 和 TT 是单独使用两种分数的逐头 top-K。Mix 对 R 的头内排名分数和 T 分别归一化后等权混合再选位。额外对照只改变分配，分别用未平滑的模板注意力、平滑后的复述分数、模板排名和模板排名最小亏空。前缀生成和实际选位不使用答案或题面，读者接着按正常提示回答真实问题。
+
+先完成 `budgets-dev`。固定模板下的 RR 必须逐题复现其 256 槽复述原配。正式比较 RT 分别减 RR、TT、Mix，对每组的四模型和全部十二项分别作 Holm 校正。KV 字节数只统计实际收集的答题前缀。复述、模板和 RT 求解的墙钟时间分别统计，未含原始预填和解码，求解时间包括传输。两个 Qwen 批量为 14，其他为 12。
+
+```bash
+.venv/bin/python -m "$module.template" --model "$model" --source "$dev" \
+  --split dev --seed 127613 --batch 14 --prompt short --limit 32 \
+  --solver "$out/bin/minimax.so" --output "$out/eval/template-dev/$model"
+.venv/bin/python -m "$module.inference" --study template --benchmark musique \
+  --input "$out/eval/template-dev" --output "$out/compare/template-dev-inference.json"
 ```
 
 ### 三项分解对供题分组和答案上限的敏感性

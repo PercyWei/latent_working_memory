@@ -15,6 +15,13 @@ from .localize import retained
 from .musique import qa_parser, record, run_qa
 
 
+def bound_solver(path):
+    bound = ctypes.CDLL(path).minimax_positions
+    bound.argtypes = [ctypes.c_void_p, *([ctypes.c_int] * 4), *([ctypes.c_void_p] * 3)]
+    bound.restype = ctypes.c_int
+    return bound
+
+
 def minimize(ranked, scores, solve):
     layers, batch, heads, width = scores.shape
     lookup = scores.cpu().contiguous()
@@ -102,15 +109,17 @@ def main():
         parser.error("训练题固定为相同的 192 道")
     if args.split == "dev" and args.count is not None:
         parser.error("正式验证只使用完整开发集")
-    bound = ctypes.CDLL(args.solver).minimax_positions
-    bound.argtypes = [ctypes.c_void_p, *([ctypes.c_int] * 4), *([ctypes.c_void_p] * 3)]
-    bound.restype = ctypes.c_int
     args.donor_seed = 472901
     args.budget = 64
     run_qa(
         args,
         "minimax",
-        partial(evaluate, solve=assignment_solver(args.solver), bound=bound, budget=args.budget),
+        partial(
+            evaluate,
+            solve=assignment_solver(args.solver),
+            bound=bound_solver(args.solver),
+            budget=args.budget,
+        ),
         prepare_queries=partial(distractors, path=args.donors, seed=args.donor_seed),
     )
 

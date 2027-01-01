@@ -1146,6 +1146,8 @@ EXTRA = {
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
     "factors-rank": "头内排名与原始分数 · MuSiQue dev",
+    "template-train": "在问题之前用模板重排 · 训练题探索",
+    "template-dev": "在问题之前用模板重排 · MuSiQue dev",
     "minimax-train": "最小化最大排名亏空 · 训练题探索",
     "minimax-dev": "最小化最大排名亏空 · MuSiQue dev",
     "extended-dev": "128 词元与 32 词元 · MuSiQue dev",
@@ -1334,6 +1336,39 @@ def mechanisms():
                         "ΔF1": d["mean"] * 100,
                         "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
                         "ΔEM": r["em"][key]["mean"] * 100,
+                    }
+                )
+    elif stage.startswith("template-"):
+        caption = "只用空白作答模板 T 重新分配复述 R 选定的各层位置副本，再读取真实问题。下表为 RT 减各方案。RQ 和 QQ 使用真实题面。"
+        labels = {"RR": "复述", "TT": "单独模板", "mix": "分数等权混合", "RQ": "按本题重排"}
+        colors = dict(
+            zip(labels.values(), ("#146456", "#207BA1", "#BA5335", "#8560A4"), strict=True)
+        )
+        for m, r in results.items():
+            for key, name in (
+                labels
+                | {
+                    "raw": "模板未平滑",
+                    "smooth": "复述平滑",
+                    "rank": "模板排名",
+                    "minimax": "模板最小亏空",
+                    "QQ": "本题直接选位",
+                    "full": "全缓存",
+                }
+            ).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "RT F1": 100 * d["a"],
+                        "对照 F1": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                        "联合校正 p": f"{d['all_holm']:.4g}" if "holm" in d else "—",
                     }
                 )
     elif stage.startswith("minimax-"):
@@ -1766,6 +1801,25 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("template-"):
+        with dashboard_section(
+            "问题到来前的缓存构建",
+            caption="每题作答缓存只统计物化的前缀 K、V。时间为整组输入的总秒数，未计预填，RT 分配含求解和跨设备传输。",
+        ):
+            stats = [
+                {
+                    "模型": NAMES[m],
+                    "模板词元": r["probe_length"],
+                    "KV MiB": r["kv_bytes"] / 2**20,
+                    "复述": r["seconds"]["replay"],
+                    "模板": r["seconds"]["template"],
+                    "RT 分配": r["seconds"]["assignment"],
+                    "RT 重排 %": 100 * r["means"]["RT"]["changed"],
+                    "RT 正常停止 %": 100 * r["means"]["RT"]["done"],
+                }
+                for m, r in results.items()
+            ]
+            st.dataframe(pd.DataFrame(stats).round(2), hide_index=True, width="stretch")
     if stage.startswith("minimax-"):
         with dashboard_section(
             "每层最坏排名亏空",

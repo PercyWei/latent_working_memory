@@ -76,21 +76,22 @@ def crossed(native, scores, solve, support=False):
     return idx, (~copies.gather(-1, idx)).float().mean((0, 2, 3))
 
 
+def batch_replay(tokenizer, model, cache, mask, contexts, header, probe_batch):
+    # 复述的长后缀单独分批。每条使用自己的正文起点和分块边界。
+    by_part = []
+    for a in range(0, len(contexts), probe_batch):
+        sl = slice(a, a + probe_batch)
+        part = [(k[sl], v[sl]) for k, v in cache]
+        by_part.append(replay_scores(tokenizer, model, part, mask[sl], contexts[sl], header))
+    return torch.cat(by_part, dim=1)
+
+
 def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch, solve):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     if (eligible.sum(-1) < max(budgets)).any():
         raise ValueError("正文短于最大预算")
-    # 复述的长后缀单独分批。每条使用自己的正文起点和分块边界。
     contexts = [x for _, x, _ in batch]
-    by_part = []
-    for a in range(0, len(rows), probe_batch):
-        sl = slice(a, a + probe_batch)
-        part = [(k[sl], v[sl]) for k, v in cache]
-        by_part.append(
-            replay_scores(tokenizer, model, part, mask[sl], contexts[sl], start.size(-1))
-        )
-    replay = torch.cat(by_part, dim=1)
-    del by_part
+    replay = batch_replay(tokenizer, model, cache, mask, contexts, start.size(-1), probe_batch)
     unseen = {k: index_sets(replay, eligible, k)[:2] for k in budgets}
     # 只有在固定了所有问题不可见选位后，才运行真实问题的评分前向。
     raw, question = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)

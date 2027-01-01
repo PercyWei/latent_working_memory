@@ -272,6 +272,63 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def template_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    anchor = completed(path.parents[1] / ("budgets-" + plan["split"]) / path.name)
+    pair(rows, anchor)
+    groups = clusters(rows)
+    sizes = set()
+    lengths = set()
+    for row, orig in zip(rows, anchor, strict=True):
+        rec = row["results"]
+        lengths.add(row["probe_length"])
+        same = orig["results"]["replay_256_head"]
+        if any(rec["RR"][k] != same[k] for k in ("prediction", "slots", "done", "f1", "em")):
+            raise ValueError(f"复述原配未复现 {row['id']}")
+        for name, r in rec.items():
+            sizes.add(r["kv_bytes"])
+            if (
+                r["slots"] != same["slots"]
+                or r["replay"] > rec["RR"]["replay"] + 1e-5
+                or r["template"] > rec["TT"]["template"] + 1e-5
+            ):
+                raise ValueError("原配目标或配额异常")
+            if name not in ("TT", "mix") and r["template"] > rec["RT"]["template"] + 1e-5:
+                raise ValueError("重分配超过给定副本下的目标最优值")
+    if len(sizes) != 1 or len(lengths) != 1:
+        raise ValueError("作答缓存开销或模板长度随问题变化")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "probe_length": lengths.pop(),
+        "kv_bytes": sizes.pop(),
+        "means": {},
+    }
+    out["seconds"] = {
+        k: sum(r["selection_seconds"][k] for r in rows) for k in rows[0]["selection_seconds"]
+    }
+    for name in rows[0]["results"]:
+        out["means"][name] = {
+            k: float(values(rows, name, k).mean())
+            for k in ("f1", "em", "done", "replay", "template", "changed")
+        }
+    a = values(rows, "RT", "f1")
+    for name in ("RR", "TT", "mix", "raw", "smooth", "rank", "minimax"):
+        b = values(rows, name, "f1")
+        d = compare(a, b, groups)
+        add_diagnostics(d, rows, "RT", name, a, b, groups)
+        if name in ("RR", "TT", "mix"):
+            d["p"] = sign_test(a - b, groups)
+        out[name] = d
+    for title, key in (("RQ", "replay_256_cross"), ("QQ", "question_256_head"), ("full", "full")):
+        out[title] = compare(a, values(anchor, key, "f1"), groups)
+        out["means"][title] = {
+            k: float(values(anchor, key, k).mean()) for k in ("f1", "em", "done")
+        }
+    return out
+
+
 def minimax_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2040,6 +2097,7 @@ def main():
             "budgets",
             "factors",
             "rank-factors",
+            "template",
             "minimax",
             "edits",
             "dominated",
@@ -2246,6 +2304,10 @@ def main():
             ):
                 raise ValueError("延长至 128 词元的三项分解需要完整的 MuSiQue 读出")
             stats[model] = factor_effects(path)
+        elif args.study == "template":
+            if plan["study"] != "template" or args.benchmark != "musique":
+                raise ValueError("需要固定模板评估")
+            stats[model] = template_effects(path)
         elif args.study == "minimax":
             if plan["study"] != "minimax" or args.benchmark != "musique":
                 raise ValueError("需要最小亏空分配")
@@ -2289,6 +2351,7 @@ def main():
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
             "rank-factors": ("assignment", "on_DD"),
+            "template": ("RR", "TT", "mix"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
@@ -2299,6 +2362,12 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
+        if args.study == "template":
+            tests = [s[k] for s in stats.values() for k in families["template"]]
+            joint = [{"p": d["p"]} for d in tests]
+            holm(joint)
+            for d, x in zip(tests, joint, strict=True):
+                d["all_holm"] = x["holm"]
         if args.study == "rank-factors":
             holm(s["assignment"]["change"] for s in stats.values())
         if args.study == "budgets":
