@@ -1216,7 +1216,10 @@ def factor_effects(path):
     groups = clusters(rows)
     extend = plan["study"] == "extended-factors"
     ranked = plan["study"] == "rank-factors"
-    if extend or ranked:
+    scale = plan["study"] == "scale"
+    if scale:
+        stage = "factors-" + plan["split"]
+    elif extend or ranked:
         stage = f"factors-{plan['subset']}" if plan["split"] == "test" else "factors-dev"
     elif plan["split"] == "test":
         stage, check = f"longbench-{plan['subset']}256", "head"
@@ -1224,11 +1227,18 @@ def factor_effects(path):
         stage, check = "alignment-dev64", "head"
     else:
         stage, check = "budgets-train", "question_64_head"
-    anchor = completed(path.parents[1] / stage / path.name)
+    anchor = completed(path.parents[1] / stage / (MODELS[0] if scale else path.name))
     pair(rows, anchor)
     if len({r["donor_id"] for r in rows}) != len(rows):
         raise ValueError("重复使用替代问题")
     for a, b in zip(rows, anchor, strict=True):
+        if scale:
+            if a["donor_id"] != b["donor_id"] or any(
+                a["results"]["QQQ"][k] != a["results"]["repeat"][k]
+                for k in ("prediction", "done", "slots")
+            ):
+                raise ValueError("32B 供体与 4B 不符或重复作答不一致")
+            continue
         if ranked:
             if a["donor_id"] != b["donor_id"] or any(
                 a["results"][key][field] != b["results"][key][field]
@@ -1388,6 +1398,19 @@ def factor_effects(path):
             out[key]["change"]["p"] = sign_test((scores - before) @ coefficients[key], groups)
         if key in ("assignment", "on_DD"):
             out[key]["p"] = sign_test(delta[:, j], groups)
+    if scale:
+        for name, a, b in (
+            ("rotation", "QQQ", "question_rotation"),
+            ("donor_rotation", "DDD", "donor_rotation"),
+            ("full", "QQQ", "full"),
+        ):
+            x, y = values(rows, a, "f1"), values(rows, b, "f1")
+            d = compare(x, y, groups)
+            add_diagnostics(d, rows, a, b, x, y, groups)
+            if name == "rotation":
+                d["p"] = sign_test(x - y, groups)
+            out[name] = d
+        holm([out["assignment"], out["rotation"]])
     return out
 
 
@@ -2488,6 +2511,7 @@ def main():
             "candidate",
             "visibility-path",
             "spare",
+            "scale",
             "minimax",
             "edits",
             "dominated",
@@ -2536,6 +2560,8 @@ def main():
         models = [MODELS[0], MODELS[3]]
     if args.study in ("same-paper", "joint"):
         models = MODELS[:2]
+    if args.study == "scale":
+        models = ["Qwen3-32B"]
     single = args.study in (
         "soft",
         "tokens",
@@ -2699,6 +2725,10 @@ def main():
             ):
                 raise ValueError("128 词元的三项分解需要对应基准的完整读出")
             stats[model] = factor_effects(path)
+        elif args.study == "scale":
+            if plan["study"] != "scale" or args.benchmark != "musique":
+                raise ValueError("需要双卡 32B 复核")
+            stats[model] = factor_effects(path)
         elif args.study == "spare":
             if plan["study"] != "spare" or args.benchmark != "musique":
                 raise ValueError("需要各头独立预存和释放完整前缀后的重分配")
@@ -2757,6 +2787,7 @@ def main():
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
+            "scale": (),
             "rank-factors": ("assignment", "on_DD"),
             "template": ("RR", "TT", "mix"),
             "candidate": ("fixed", "pool", "constraint"),

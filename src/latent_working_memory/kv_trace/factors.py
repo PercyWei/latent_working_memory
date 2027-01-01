@@ -119,16 +119,7 @@ def paired_scores(model, batch, budget, rank_only):
     return rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native
 
 
-def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
-    rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native = paired_scores(
-        model, batch, budget, rank_only
-    )
-    width = mask.size(1)
-    slots = start.size(-1) + budget
-    visible = mask.new_ones((len(rows), slots))
-    long_extension = limit == 128 and "longbench_subset" in rows[0]
-    decode = short_read.greedy_ids if long_extension else greedy_ids
-    verify_batch = long_extension and not short_read.capture.cache_info().misses
+def factor_masks(rows, width, raw, score_d, score_q, native, solve, rank_only):
     head_mean = score_q.mean(2)
     total = score_q.sum((0, 2, 3))
     for row in rows:
@@ -166,27 +157,6 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=Fals
             (a + b + b, changed),
             (a + b + a, restored),
         ]:
-            keep = torch.cat((start, idx), -1)
-            if (keep[..., 1:] <= keep[..., :-1]).any():
-                raise ValueError("位置列表出现重复或越界")
-            past = gather_heads(cache, keep)
-            ids, done = decode(model, past, visible, q, qm, lengths, limit)
-            if verify_batch and (ids, done) != greedy_ids(
-                model, past, visible, q, qm, lengths, limit
-            ):
-                raise ValueError(f"延长生成时 CUDA 图与原生解码不同 {name}")
-            del past
-            texts = tokenizer.batch_decode(ids, skip_special_tokens=True)
-            record(rows, name, [s.strip() for s in texts], done, [slots] * len(rows))
-            if limit == 128:
-                eos = model.generation_config.eos_token_id
-                stops = set(eos if isinstance(eos, list) else [eos])
-                short = [tokens[:32] for tokens in ids]
-                decoded = tokenizer.batch_decode(short, skip_special_tokens=True)
-                for r, tokens, answer in zip(rows, short, decoded, strict=True):
-                    r["results"][name].update(
-                        short=answer.strip(), short_done=not stops.isdisjoint(tokens)
-                    )
             c = base if name[0] == name[1] else alt
             measures = torch.stack(
                 (
@@ -199,14 +169,53 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=Fals
                 ),
                 1,
             )
-            for row, nums in zip(rows, measures.tolist(), strict=True):
-                row["results"][name].update(
-                    zip(
-                        ("attention", "q_score", "d_score", "changed", "support", "copies_changed"),
-                        nums,
-                        strict=True,
-                    )
+            yield name, idx, measures
+
+
+def record_measures(rows, name, measures):
+    for row, nums in zip(rows, measures.tolist(), strict=True):
+        row["results"][name].update(
+            zip(
+                ("attention", "q_score", "d_score", "changed", "support", "copies_changed"),
+                nums,
+                strict=True,
+            )
+        )
+
+
+def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
+    rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native = paired_scores(
+        model, batch, budget, rank_only
+    )
+    width = mask.size(1)
+    slots = start.size(-1) + budget
+    visible = mask.new_ones((len(rows), slots))
+    long_extension = limit == 128 and "longbench_subset" in rows[0]
+    decode = short_read.greedy_ids if long_extension else greedy_ids
+    verify_batch = long_extension and not short_read.capture.cache_info().misses
+    for name, idx, measures in factor_masks(
+        rows, width, raw, score_d, score_q, native, solve, rank_only
+    ):
+        keep = torch.cat((start, idx), -1)
+        if (keep[..., 1:] <= keep[..., :-1]).any():
+            raise ValueError("位置列表出现重复或越界")
+        past = gather_heads(cache, keep)
+        ids, done = decode(model, past, visible, q, qm, lengths, limit)
+        if verify_batch and (ids, done) != greedy_ids(model, past, visible, q, qm, lengths, limit):
+            raise ValueError(f"延长生成时 CUDA 图与原生解码不同 {name}")
+        del past
+        texts = tokenizer.batch_decode(ids, skip_special_tokens=True)
+        record(rows, name, [s.strip() for s in texts], done, [slots] * len(rows))
+        if limit == 128:
+            eos = model.generation_config.eos_token_id
+            stops = set(eos if isinstance(eos, list) else [eos])
+            short = [tokens[:32] for tokens in ids]
+            decoded = tokenizer.batch_decode(short, skip_special_tokens=True)
+            for r, tokens, answer in zip(rows, short, decoded, strict=True):
+                r["results"][name].update(
+                    short=answer.strip(), short_done=not stops.isdisjoint(tokens)
                 )
+        record_measures(rows, name, measures)
     return rows
 
 

@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:18:37 Asia/Shanghai
+最后修订时间：20270101 13:24:16 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -31,7 +31,7 @@ profile=$out/compare/profile64/$model.json
 | 5 | Meta-Llama-3-8B-Instruct | 6 | 12 |
 | 7 | Mistral-7B-Instruct-v0.2 | 6 | 12 |
 
-单进程只绑定一张卡。其他模型替换设备、模型名与表中的 batch。模型权重为 BF16，关闭 autocast，标准前向使用 FlashAttention 2。所有压缩条件都在层内按原始顺序收紧缓存，问题从原始位置开始，保留原来的旋转位置编码。完整历史、诊断和多个条件在评估时共存，记录的显存峰值不能解释为压缩后单独部署的显存。
+表中模型单进程绑定一张卡。运行时替换设备、模型名与表中的 batch。32B 的双卡设置见下文。模型权重为 BF16，关闭 autocast，标准前向使用 FlashAttention 2。所有压缩条件都在层内按原始顺序收紧缓存，问题从原始位置开始，保留原来的旋转位置编码。完整历史、诊断和多个条件在评估时共存，记录的显存峰值不能解释为压缩后单独部署的显存。
 
 ## 真实问答
 
@@ -542,6 +542,20 @@ g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp
 .venv/bin/python -m "$module.inference" --study minimax --benchmark musique \
   --input "$out/eval/minimax-dev" --output "$out/compare/minimax-dev-inference.json"
 ```
+
+### 32B 分卡复核
+
+`scale` 固定使用物理卡 1、3。Qwen3-32B 的词嵌入及第 0 至 31 层放在第一张卡，其余层和语言模型头在第二张。模型按自己的对话模板关闭思考，使用与 4B 同一批 MuSiQue 题和同一份供题。K=64。完整预填只算一次，每个头按原顺序读取自己在指定位置的投影。八份分解、两份循环置换及重复端点在同一批量的独立行中解码。每批核对 QQQ 及重复端点的所有生成词元，首批校准额外反转顺序核对。统计时还需同划分 Qwen3-4B 的 `factors` 结果核对供题编号。
+
+```bash
+CUDA_VISIBLE_DEVICES=1,3 .venv/bin/python -m "$module.scale" --model Qwen3-32B \
+  --source "$dev" --split dev --batch 3 --seed 127613 --prompt short --limit 32 \
+  --donors "$train" --solver "$out/bin/transport-support.so" --output "$out/eval/scale-dev/Qwen3-32B"
+.venv/bin/python -m "$module.inference" --study scale --benchmark musique \
+  --input "$out/eval/scale-dev" --output "$out/compare/scale-dev-inference.json"
+```
+
+校准运行使用 `--source "$train" --split train --seed 82201 --count 192`，输出到 `scale-train`。
 
 ### 在问题到来前用作答模板分配复述副本
 

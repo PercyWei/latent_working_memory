@@ -1,4 +1,4 @@
-"""独立推理。每个进程只用一张物理卡，原始 RoPE 位置与实际缓存长度解耦。"""
+"""独立推理。常规进程使用一张卡，32B 单进程分两卡。位置与实际缓存长度解耦。"""
 
 from collections import defaultdict
 import json
@@ -14,7 +14,10 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
 def plan_run(directory, settings):
     gpu = os.environ["CUDA_VISIBLE_DEVICES"]
-    if gpu not in {"1", "3", "5", "7"} or torch.cuda.device_count() != 1:
+    if settings["study"] == "scale":
+        if settings["model"] != "Qwen3-32B" or gpu != "1,3" or torch.cuda.device_count() != 2:
+            raise ValueError("32B 复核使用物理卡 1、3")
+    elif gpu not in {"1", "3", "5", "7"} or torch.cuda.device_count() != 1:
         raise ValueError(f"单进程须绑定物理卡 1、3、5 或 7，实际值 {gpu}")
     directory.mkdir(parents=True, exist_ok=True)
     model_path = Path.home() / "models" / settings["model"]
@@ -46,13 +49,29 @@ def plan_run(directory, settings):
 def start(directory, settings):
     model_path = plan_run(directory, settings)
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    placement = {"": 0}
+    if settings["study"] == "scale":
+        placement = {"model.embed_tokens": 0, "model.rotary_emb": 0, "model.norm": 1, "lm_head": 1}
+        placement.update({f"model.layers.{i}": i // 32 for i in range(64)})
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         dtype=torch.bfloat16,
         attn_implementation="flash_attention_2",
-        device_map={"": 0},
+        device_map=placement,
         local_files_only=True,
     ).eval()
+    if settings["study"] == "scale":
+        for name, param in model.named_parameters():
+            module = (
+                ".".join(name.split(".")[:3])
+                if name.startswith("model.layers.")
+                else name.rsplit(".", 1)[0]
+            )
+            if (
+                param.device != torch.device("cuda", placement[module])
+                or param.dtype != torch.bfloat16
+            ):
+                raise ValueError(f"双卡放置或权重精度不符 {name}")
     return tokenizer, model
 
 
@@ -104,6 +123,8 @@ def finish(directory, rows, count, start_time):
     peak = torch.cuda.max_memory_allocated()
     if "batch_peak_bytes" in rows[0]:
         peak = max(r["batch_peak_bytes"] for r in rows)
+    if torch.cuda.device_count() == 2:
+        peak = max(peak, torch.cuda.max_memory_allocated(1))
     summary = {
         "pairs": count,
         "means": means,
@@ -111,6 +132,8 @@ def finish(directory, rows, count, start_time):
         "peak_allocated_gib": peak / 2**30,
     }
     path = directory / "summary.json"
+    if torch.cuda.device_count() == 2:
+        summary["peak_gib_by_device"] = [torch.cuda.max_memory_allocated(i) / 2**30 for i in (0, 1)]
     path.with_suffix(".tmp").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     path.with_suffix(".tmp").replace(path)
     if len(views) > 100:

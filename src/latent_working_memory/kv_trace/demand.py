@@ -43,8 +43,9 @@ def observed_attention(decoder, cache, mask, qm, eligible, lengths, audit=None, 
 
     def observe(module, query, key, value, attention_mask, **settings):
         # 此处截取实际使用的 post-RoPE Q、K；模型前向仍调用原始 FlashAttention 2。
-        weight = prefix_attention(module, query, key, allowed, qm)
-        weight.masked_fill_(~eligible[:, None], 0.0)
+        device = query.device
+        weight = prefix_attention(module, query, key, allowed.to(device), qm.to(device))
+        weight = weight.to(mask.device).masked_fill_(~eligible[:, None], 0.0)
         scores.append(weight)
         if audit is not None:
             audit(len(scores) - 1, module, query, key)
@@ -78,7 +79,9 @@ def question_scores(decoder, cache, mask, qm, eligible, **inputs):
 def gather_heads(cache, indices):
     # indices [layers,batch,kv_heads,slots]，所有层和头实际缩减到相同槽数。
     return [
-        tuple(z.gather(2, idx[..., None].expand(-1, -1, -1, z.size(-1))) for z in layer)
+        tuple(
+            z.gather(2, idx.to(z.device)[..., None].expand(-1, -1, -1, z.size(-1))) for z in layer
+        )
         for layer, idx in zip(cache, indices, strict=True)
     ]
 
