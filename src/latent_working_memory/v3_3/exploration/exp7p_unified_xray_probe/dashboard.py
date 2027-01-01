@@ -211,12 +211,15 @@ def _run_child_label(run, label, method):
 
 def _series_color(c):
     method, comp, d = c["method"], c["compression"], c["distractors"]
-    if method in ("lclm", "latentpress", "sdcc", "gmsa", "cocom", "pisco"):
+    if method in ("lclm", "latentpress", "sdcc", "gmsa", "cocom", "pisco", "icae"):
         if method == "sdcc":
             hue = 0.08
             lightness = {
                 "dynamic": 0.28, "ratio0.25": 0.38, "ratio0.125": 0.49, "ratio0.0625": 0.60,
             }.get(comp, 0.45)
+        elif method == "icae":
+            hue = 0.62 if "mistral" in c["checkpoint"].lower() else 0.83
+            lightness = {"cr4": 0.35, "cr8": 0.48, "cr16": 0.60}.get(comp.partition("_w")[0], 0.45)
         elif method == "gmsa":
             hue = 0.72
             lightness = {

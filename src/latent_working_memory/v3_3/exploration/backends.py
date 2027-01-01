@@ -106,7 +106,9 @@ class ICAEBackend:
     @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
         if ratio is not None:
-            raise ValueError("ICAE-ft uses mem=128, cr=4")
+            raise ValueError(
+                f"ICAE-ft uses mem={self.model.mem_size}, cr={self.model.mean_compression_rate}"
+            )
         missing = {key: sessions[key] for key in order if key not in cache}
         if missing:
             self._encode_sessions(missing, cache)
@@ -486,11 +488,13 @@ class FullContextBackend:
 
 
 def backend_kwargs(settings):
-    return {k: settings[k] for k in ("merge_size", "lora_alpha") if k in settings}
+    return {
+        k: settings[k] for k in ("merge_size", "lora_alpha", "icae_compression_rate") if k in settings
+    }
 
 
 def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None, *,
-                 merge_size=None, lora_alpha=None):
+                 merge_size=None, lora_alpha=None, icae_compression_rate=None):
     if method not in METHOD_ORDER:
         raise ValueError(f"unknown diagnostic method: {method}")
     if method == "full_context":
@@ -526,7 +530,8 @@ def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_win
         backend = PISCOBackend if method == "pisco" else COCOMBackend
         return backend(model.load_adapter(settings))
     if method == "icae":
-        return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", 4, 128))
+        rate = 4 if icae_compression_rate is None else icae_compression_rate
+        return ICAEBackend(model.load_adapter(model_path, checkpoint, "finetuned", rate, 128))
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     settings = {

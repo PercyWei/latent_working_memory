@@ -111,6 +111,7 @@ class DiagnosticParser(argparse.ArgumentParser):
                           help="编码窗长，LatentPress 默认 512，GMSA 默认 0（整篇），COCOM 和 PISCO 默认 128")
         self.add_argument("--merge-size", type=int, help="GMSA 每组 token 数，默认 16")
         self.add_argument("--gmsa-lora-alpha", type=float, help="GMSA 编码器 LoRA 的 alpha")
+        self.add_argument("--icae-compression-rate", type=int, help="ICAE 目标压缩率，默认 4")
         add_longmemeval_pool_args(self)
         self.add_argument("--ratio", type=float, help="SDCC 固定保留比例，省略时动态预测")
 
@@ -139,6 +140,10 @@ class DiagnosticParser(argparse.ArgumentParser):
         alpha = args.gmsa_lora_alpha
         if alpha is not None and (args.method != "gmsa" or not math.isfinite(alpha) or alpha <= 0):
             self.error("--gmsa-lora-alpha requires --method gmsa and a finite positive value")
+        if args.icae_compression_rate is not None and (
+            args.method != "icae" or args.icae_compression_rate < 1
+        ):
+            self.error("--icae-compression-rate requires --method icae and a positive integer")
         return args
 
 
@@ -200,7 +205,12 @@ def diagnostic_settings(args):
         settings.update(compr_rate=compr_rate, enc_window=enc_window)
         compression = f"cr{compr_rate}" if enc_window == 128 else f"cr{compr_rate}_w{enc_window}"
     elif args.method == "icae":
-        compression = "cr4"
+        rate = getattr(args, "icae_compression_rate", None)
+        if rate is not None:
+            if type(rate) is not int or rate < 1:
+                raise ValueError("--icae-compression-rate must be a positive integer")
+            settings["icae_compression_rate"] = rate
+        compression = f"cr{4 if rate is None else rate}"
     else:
         compression = "dynamic" if args.ratio is None else f"ratio{args.ratio:g}"
     settings["compression"] = compression
