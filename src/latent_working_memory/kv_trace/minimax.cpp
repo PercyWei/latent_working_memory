@@ -87,11 +87,11 @@ int bounded(std::vector<Column> &cols, int h, int k, const Heads &high, int r) {
                 }
                 best[a][b] = q.empty() ? Edge{inf, -1} : q.top();
             }
-            if (a % 3 < 2) {
+            // 本行建好后再写出边，避免下一行初始化时覆盖反向边。
+            if (a % 3 < 2)
                 best[a][a + 1] = {0, -2};
-                if (flow[a])
-                    best[a + 1][a] = {0, -2};
-            }
+            if (a % 3 > 0 && flow[a - 1])
+                best[a][a - 1] = {0, -2};
         }
         // 保持无负环。平衡后从所有组出发，核对全部转移和组内边的约化费用。
         for (int a = 0; a < n; ++a)
