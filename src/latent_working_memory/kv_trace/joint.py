@@ -98,8 +98,8 @@ def masks(score, eligible, header, pairs, solve, storage):
     return {"native": native, "split": private, **shared, "individual": adjusted}, bounds
 
 
-def evaluate(model, tokenizer, entry, solve, reference, first, storage):
-    paper, (context, header, queries, donors), pairs = entry
+def prepare_masks(model, tokens, pairs, solve, storage):
+    context, header, queries, _ = tokens
     batch, n = len(queries), len(context)
     q, qm = padded(queries)
     source = prefill(model, torch.tensor([context], device=q.device))
@@ -112,6 +112,16 @@ def evaluate(model, tokenizer, entry, solve, reference, first, storage):
     choices, bounds = masks(score, eligible, header, pairs, solve, storage)
     layers, _, heads, _ = choices["native"].shape
     prefix = torch.arange(header, device=q.device).expand(layers, batch, heads, -1)
+    return q, qm, lengths, states, raw, score, choices, bounds, prefix
+
+
+def evaluate(model, tokenizer, entry, solve, reference, first, storage):
+    paper, tokens, pairs = entry
+    donors = tokens[3]
+    q, qm, lengths, states, raw, score, choices, bounds, prefix = prepare_masks(
+        model, tokens, pairs, solve, storage
+    )
+    batch = len(q)
     rows = {}
     for i in sorted(bounds):
         item = paper.questions[i]
@@ -211,6 +221,8 @@ def evaluate(model, tokenizer, entry, solve, reference, first, storage):
                 change=change,
                 quota=indices.size(-1),
             )
+            if storage:
+                row["results"][key]["first_token"] = ids[i][0]
         del incidence
     if not storage:
         check_bounds(rows, pairs, bounds)
@@ -229,6 +241,23 @@ def check_bounds(rows, pairs, bounds):
             raise ValueError("最大亏空未复现")
         if min(worst.values()) < bounds[i]["lower"] - 1e-11:
             raise ValueError("共享策略违反下界")
+
+
+def paired_entries(tok, source):
+    builder = QAInputBuilder(tok, qa_input_format(tok), SYSTEM_PROMPT)
+    entries = []
+    for paper in load_qasper("test", source):
+        tokens = encode(builder, paper)
+        _, header, queries, perm = tokens
+        pairs = [(i, j) for i, j in enumerate(perm) if i < j and perm[j] == i]
+        if pairs:
+            if header + BUDGET + max(map(len, queries)) + LIMIT - 1 > CAPACITY[LIMIT]:
+                raise ValueError(f"短缓存容量不足 {paper.id}")
+            entries.append((paper, tokens, pairs))
+    entries.sort(key=lambda e: (-len(e[0].questions), -len(e[1][0])))
+    if (len(entries), sum(len(e[2]) for e in entries)) != (263, 420):
+        raise ValueError("需要 QASPER test 的全部互供题")
+    return entries
 
 
 @torch.inference_mode()
@@ -262,20 +291,7 @@ def main():
             questions=840,
         ),
     )
-    builder = QAInputBuilder(tok, qa_input_format(tok), SYSTEM_PROMPT)
-    entries = []
-    for paper in load_qasper("test", args.source):
-        tokens = encode(builder, paper)
-        context, header, queries, perm = tokens
-        pairs = [(i, j) for i, j in enumerate(perm) if i < j and perm[j] == i]
-        if pairs:
-            if header + BUDGET + max(map(len, queries)) + LIMIT - 1 > CAPACITY[LIMIT]:
-                raise ValueError(f"短缓存容量不足 {paper.id}")
-            entries.append((paper, tokens, pairs))
-    # 同一篇的完整问题批次与参考运行一致，相同批量的文档连续读出。
-    entries.sort(key=lambda e: (-len(e[0].questions), -len(e[1][0])))
-    if (len(entries), sum(len(e[2]) for e in entries)) != (263, 420):
-        raise ValueError("需要 QASPER test 的全部互供题")
+    entries = paired_entries(tok, args.source)
     rows = []
     with (args.output / "details.jsonl").open("x") as out:
         for n, entry in enumerate(entries, 1):

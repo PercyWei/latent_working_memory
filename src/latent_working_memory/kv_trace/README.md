@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:56:33 Asia/Shanghai
+最后修订时间：20270101 14:01:54 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -876,6 +876,20 @@ c++ -std=c++17 -O3 -shared -fPIC src/latent_working_memory/kv_trace/shared_stora
 ```
 
 `pool` 按两题分数之和多选备选，再按各题独立取 256。`core` 按和选出公共核心，各自补齐。`uniform` 对每个头精确求解受并集限制的两份阅读清单，`global` 在所有层和头之间按增量收益分配同一总额。后缀给出额外预算。以 `global64` 分别减去 `sum`、`pool64` 与 `uniform64` 作为三项主比较。程序核对联合选位的 `native` 和 `sum` 两个端点。并集统计按不同投影个数计，不包含内核、寻址、预填及重读的开销。
+
+### 两份阅读清单的实存与解码
+
+沿用同一题对参考。两个模型都跑完后做配对统计。
+
+```bash
+.venv/bin/python -m "$module.indexed" --model "$model" \
+  --source "$data/benchmarks/qasper" --solver "$out/bin/shared_storage.so" \
+  --reference "$out/eval/storage/$model" --output "$out/eval/indexed/$model"
+.venv/bin/python -m "$module.inference" --study indexed --benchmark qasper \
+  --input "$out/eval/indexed" --output "$out/compare/indexed-inference.json"
+```
+
+从 263 篇有互供问题的论文抽取 64 篇，每篇一对。按完整问答批次核对首个词元，再固定每次两条请求。连续格式按两题各自的投影实存，索引格式合并同头同层相同位置，包含固定提示。问题缓存与后续 16 步空间各自独立。实存包含索引和预留空间。每个条件分别录制 CUDA 图，预热后保留五次定长读出的中位数。计时从两个问题都已读入且缓存就绪开始。生成到停止词元后继续执行相同步数，只用来比较两种布局的词元和耗时。问答质量以 `storage` 的正式读出为准。
 
 ## 复核读者的训练暴露
 

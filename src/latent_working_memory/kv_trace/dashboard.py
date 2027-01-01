@@ -1131,6 +1131,7 @@ EXTRA = {
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
     "storage": "相同读取量下的部分共享 · QASPER test",
+    "indexed": "双题投影去重与实存 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
     "margin-dev": "同一对头逐项限制注意力损失 · MuSiQue dev",
     "margin-hotpotqa": "同一对头逐项限制注意力损失 · HotpotQA test",
@@ -1186,6 +1187,51 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
+    if stage == "indexed":
+        with dashboard_section(
+            "固定读取量时能省多少",
+            caption="每模型 64 篇论文各一对问题。每项以各自选位且已去重的存储为基线，正数表示节省。",
+        ):
+            labels = {"sum": "共用清单", "small": "额外 16", "storage": "额外 64"}
+            colors = {"共用清单": "#146456", "额外 16": "#207BA1", "额外 64": "#BA5335"}
+            for field, metric in (
+                ("storage_bytes", "实存节省 %"),
+                ("decode_peak_bytes", "解码峰值节省 %"),
+                ("ms", "16 步耗时节省 %"),
+            ):
+                st.caption(metric)
+                plot(
+                    [
+                        {"模型": NAMES[m], "序列": label, metric: 100 * r[key][field]["mean"]}
+                        for m, r in results.items()
+                        for key, label in labels.items()
+                    ],
+                    metric,
+                    colors,
+                    metric,
+                )
+        with dashboard_section(
+            "投影、索引和工作空间",
+            caption="持续存储包括问题缓存和生成预留。录图峰值与后续 16 步的解码峰值均按模型常驻量以上的增量计。",
+        ):
+            cells = []
+            for m, r in results.items():
+                for name, d in r["means"].items():
+                    cells.append(
+                        {
+                            "模型": NAMES[m],
+                            "策略与布局": name,
+                            "KV MiB": d["kv_bytes"] / 2**20,
+                            "索引 MiB": d["index_bytes"] / 2**20,
+                            "实存 MiB": d["storage_bytes"] / 2**20,
+                            "分配 MiB": d["resident_bytes"] / 2**20,
+                            "录图峰值 MiB": d["capture_peak_bytes"] / 2**20,
+                            "解码峰值 MiB": d["decode_peak_bytes"] / 2**20,
+                            "16 步 ms": d["ms"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(cells).round(3), hide_index=True, width="stretch")
+        return
     data = []
     rows = []
     likelihood = stage == "likelihood-dev64"

@@ -2040,6 +2040,70 @@ def storage_effects(path):
     return out
 
 
+def indexed_effects(path):
+    rows = completed(path)
+    if len(rows) != 64 or len({r["id"] for r in rows}) != 64:
+        raise ValueError("需要 64 篇独立文档的双题实存记录")
+    ref = {r["id"]: r for r in completed(path.parents[1] / "storage" / path.name)}
+    keys = ("native", "sum", "global16", "global64")
+    out = {"pairs": len(rows), "means": {}}
+    for row in rows:
+        a, b = (ref[q] for q in row["questions"])
+        if (
+            a["donor_id"] != b["id"]
+            or b["donor_id"] != a["id"]
+            or a["document_id"] != row["id"]
+            or b["document_id"] != row["id"]
+        ):
+            raise ValueError("实存复核题对不匹配")
+        for key in keys:
+            x, y = (row["results"][key + "_" + layout] for layout in ("dense", "indexed"))
+            if x["tokens"] != y["tokens"] or [seq[0] for seq in y["tokens"]] != [
+                q["results"][key]["first_token"] for q in (a, b)
+            ]:
+                raise ValueError("实存读出没有逐词复现")
+            if x["index_bytes"] != 0 or y["index_bytes"] * 128 != x["kv_bytes"]:
+                raise ValueError("实存没有使用 32 位索引与 BF16 的两组 128 维投影")
+            for v in (x, y):
+                if (
+                    v["storage_bytes"] != v["kv_bytes"] + v["index_bytes"]
+                    or v["resident_bytes"] < v["storage_bytes"]
+                    or v["decode_peak_bytes"] < v["resident_bytes"]
+                ):
+                    raise ValueError("KV 或索引计费错误")
+                if (
+                    len(v["rounds"]) != 5
+                    or np.median(v["rounds"]) != v["ms"]
+                    or any(len(seq) != 17 for seq in v["tokens"])
+                ):
+                    raise ValueError("解码次数、步数或计时中位数不符")
+    for key in sorted(rows[0]["results"]):
+        out["means"][key] = {
+            f: float(values(rows, key, f).mean())
+            for f in (
+                "ms",
+                "kv_bytes",
+                "index_bytes",
+                "storage_bytes",
+                "resident_bytes",
+                "capture_peak_bytes",
+                "decode_peak_bytes",
+            )
+        }
+    for label, denom, numer in (
+        ("storage", "native_indexed", "global64_indexed"),
+        ("dense", "native_dense", "global64_indexed"),
+        ("layout", "global64_dense", "global64_indexed"),
+        ("small", "native_indexed", "global16_indexed"),
+        ("sum", "native_indexed", "sum_indexed"),
+    ):
+        out[label] = {}
+        for field in ("storage_bytes", "resident_bytes", "decode_peak_bytes", "ms"):
+            savings = 1 - values(rows, numer, field) / values(rows, denom, field)
+            out[label][field] = bootstrap(savings)[0]
+    return out
+
+
 def capacity_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     records = completed(path)
@@ -2708,13 +2772,15 @@ def main():
             "same-paper",
             "joint",
             "storage",
+            "indexed",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study in ("papers", "cascade", "paper-hard", "same-paper", "joint", "storage")) != (
-        args.benchmark == "qasper"
-    ):
+    if (
+        args.study
+        in ("papers", "cascade", "paper-hard", "same-paper", "joint", "storage", "indexed")
+    ) != (args.benchmark == "qasper"):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
     if args.benchmark == "longbench":
@@ -2724,7 +2790,7 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study in ("same-paper", "joint", "storage"):
+    if args.study in ("same-paper", "joint", "storage", "indexed"):
         models = MODELS[:2]
     if args.study == "scale":
         models = ["Qwen3-32B"]
@@ -2754,13 +2820,14 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study in ("same-paper", "joint", "storage"):
+        if args.study in ("same-paper", "joint", "storage", "indexed"):
             if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
             stats[model] = {
                 "same-paper": same_paper_effects,
                 "joint": joint_effects,
                 "storage": storage_effects,
+                "indexed": indexed_effects,
             }[args.study](path)
         elif args.study == "soft":
             if (
@@ -2965,6 +3032,7 @@ def main():
             "same-paper": ("assignment", "on_donor"),
             "joint": ("fair", "split"),
             "storage": ("shared", "pool", "uniform"),
+            "indexed": (),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
             "margin": ("f1", "flip"),
