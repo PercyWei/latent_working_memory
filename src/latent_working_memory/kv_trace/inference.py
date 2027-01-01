@@ -608,6 +608,35 @@ def edit_effects(path):
     return out
 
 
+def donor_reweighting(rows, groups, effects):
+    donors = clusters([{"id": r["donor_id"]} for r in rows])
+    combined = clusters(
+        [{"id": r["id"] + "_D" + r["donor_id"].split("__")[1].replace("_", "_D")} for r in rows]
+    )
+    rng = np.random.default_rng(620311)
+    target, supply = [np.unique(items, return_inverse=True)[1] for items in (groups, donors)]
+
+    def weights(index):
+        count = int(index.max()) + 1
+        return rng.multinomial(count, np.full(count, 1 / count), size=100)[:, index]
+
+    values = np.column_stack(list(effects.values()))
+    samples = []
+    for _ in range(100):
+        w = weights(target) * weights(supply)
+        samples.append(w @ values / w.sum(1, keepdims=True))
+    bounds = np.quantile(np.concatenate(samples), [0.025, 0.975], axis=0).T
+    out = {
+        "groups": len(set(donors)),
+        "largest": max(Counter(donors).values()),
+        "joint_groups": len(set(combined)),
+        "largest_joint": max(Counter(combined).values()),
+    }
+    for k, (lo, hi) in zip(effects, bounds, strict=True):
+        out[k] = {"mean": float(effects[k].mean()), "lo": float(lo), "hi": float(hi)}
+    return out
+
+
 def factor_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -736,6 +765,10 @@ def factor_effects(path):
     delta, lower, upper = bounded_contrasts(scores, done, weight)
     if not np.allclose(delta[:, :3].sum(1), delta[:, 3], rtol=0, atol=1e-12):
         raise ValueError("三项边际贡献不等于总差")
+    if plan["split"] == "dev" and not extend:
+        out["donor_reweighting"] = donor_reweighting(
+            rows, groups, {k: scores @ coefficients[k] for k in ("assignment", "on_DD", "on_QQ")}
+        )
     # 对负权重的触顶答案按可保留前缀的最高分计，对正权重的触顶答案取零。
     bounds = []
     for discard in (1, 3):
