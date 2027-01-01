@@ -3,7 +3,6 @@
 import argparse
 from itertools import batched
 import json
-import os
 from pathlib import Path
 import random
 from statistics import fmean
@@ -19,7 +18,7 @@ from benchmarks.qa_extension.bm25 import BM25Text
 from latent_working_memory.baselines.dense_rag.retriever import DenseRetriever
 
 from ..backends import load_backend
-from . import ROOT
+from . import ROOT, require_single_gpu
 from .analyze import holm, paired
 from .calibration import calibrate, probe_ranks, reference_queries, static_groups
 from .memory import _tokenizer, encode_blocks, encode_queries
@@ -165,8 +164,7 @@ def main():
         compare()
         return
     method = args.action
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     directory = ROOT / "eval" / f"musique-{method}8"
     directory.mkdir(parents=True, exist_ok=False)
     items = list(candidates())
@@ -184,6 +182,7 @@ def main():
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),

@@ -3,7 +3,6 @@
 import argparse
 from itertools import islice
 import json
-import os
 from statistics import median, quantiles
 import subprocess
 from time import perf_counter
@@ -16,7 +15,7 @@ from benchmarks.locomo.reader import read_prefixes
 from ..backends import load_backend
 from ..probe import prefill
 from ..soft_inputs import SoftHistory
-from . import ROOT
+from . import ROOT, require_single_gpu
 from .data import documents
 from .memory import _tokenizer, encode_document, fine_queries
 from .retrieval import maxima_by_block
@@ -101,8 +100,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("method", choices=("sdcc", "lclm"))
     args = parser.parse_args()
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     directory = ROOT / "timing" / args.method
     directory.mkdir(parents=True, exist_ok=False)
     pilot = ROOT / "eval" / f"pilot-{args.method}8" / "details.jsonl"
@@ -134,6 +132,7 @@ def main():
     result = {
         "method": args.method,
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
         "checkpoint": str(checkpoint),
         "native": native,

@@ -1,6 +1,5 @@
 """LoCoMo 原文读出参照。匹配解码器输入长度，或复用 LCLM 选中的原文区间。"""
 
-import os
 from statistics import fmean
 import subprocess
 from time import perf_counter
@@ -10,6 +9,7 @@ import torch
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.qa_extension.bm25 import BM25Text
 from ..backends import load_backend
+from . import require_single_gpu
 from .analyze import ROOT, paired, read_run
 from .data import documents
 from .memory import Memory
@@ -63,8 +63,7 @@ def evaluate(backend, text, questions, source):
 
 
 def main():
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     directory = ROOT / "text/locomo"
     directory.mkdir(parents=True, exist_ok=False)
     plan, _, old = read_run("locomo-lclm8-native")
@@ -75,6 +74,7 @@ def main():
         {
             "model": str(model),
             "device": torch.cuda.get_device_name(),
+            "cuda_visible_devices": cuda_visible_devices,
             "torch": torch.__version__,
             "dtype": "bfloat16",
             "attention": "flash_attention_2",

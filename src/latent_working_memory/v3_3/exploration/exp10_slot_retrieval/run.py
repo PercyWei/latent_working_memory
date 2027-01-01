@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 from statistics import fmean
 import subprocess
@@ -14,7 +13,7 @@ from benchmarks.io import run_lock, write_json, write_jsonl
 from latent_working_memory.baselines.dense_rag.retriever import DenseRetriever
 
 from ..backends import load_backend
-from . import ROOT
+from . import ROOT, decode_batch_size, require_single_gpu
 from .data import documents, evidence_blocks
 from .memory import encode_document, encode_queries
 from .retrieval import baselines, slot_ranks
@@ -113,7 +112,7 @@ def evaluate(backend, dense, key, text, questions, args):
             chosen,
             args.split == "locomo",
             "full" in args.decode,
-            sparse_batch_size=32,
+            sparse_batch_size=args.sparse_batch_size,
         )
     return rows
 
@@ -128,9 +127,11 @@ def main():
     parser.add_argument("--width", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--decode", nargs="+", default=[])
+    parser.add_argument("--sparse-batch-size", type=int)
     parser.add_argument("--primary", default="fine")
     parser.add_argument("--k", type=int, choices=(1, 2, 4, 8), default=4)
     args = parser.parse_args()
+    args.sparse_batch_size = decode_batch_size(args.method, args.sparse_batch_size)
     if args.method == "latentpress" and (not args.native or args.factor != 4):
         parser.error("LatentPress requires --native --factor 4")
     if len(set(args.decode)) != len(args.decode):
@@ -139,8 +140,7 @@ def main():
         parser.error("no evidence supervision for guards")
     if args.limit is not None and args.limit <= 0:
         parser.error("limit must be positive")
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     targets = list(documents(args.split))[: args.limit]
     base, checkpoint, embedding = model_paths(args.method, args.factor)
     ids = [q.qid for _, _, questions in targets for q in questions]
@@ -153,6 +153,7 @@ def main():
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "generation_budget": 50 if args.split == "locomo" else 128,
         "torch": torch.__version__,
         "transformers": transformers.__version__,

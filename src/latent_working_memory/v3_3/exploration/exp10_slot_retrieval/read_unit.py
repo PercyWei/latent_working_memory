@@ -3,7 +3,6 @@
 import argparse
 from itertools import batched, pairwise
 import json
-import os
 import random
 from statistics import fmean
 import subprocess
@@ -16,6 +15,7 @@ from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.scoring import score_locomo
 
 from ..backends import SDCCBackend, load_backend
+from . import require_single_gpu
 from .aligned import local_memory
 from .analyze import ROOT, LOCOMO, paired, holm, read_run
 from .data import documents, evidence_blocks
@@ -231,8 +231,7 @@ def main():
     if name == "compare":
         compare()
         return
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     plan, _, old = read_run(name)
     base = {r["id"]: r for r in old}
     directory = ROOT / "read_unit" / name
@@ -249,6 +248,7 @@ def main():
         "seed": 42,
         "batch_size": 128,
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
         "dtype": "bfloat16",
         "attention": "flash_attention_2",

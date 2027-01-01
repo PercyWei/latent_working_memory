@@ -4,7 +4,6 @@ import argparse
 from bisect import bisect_right
 from itertools import batched, islice
 import json
-import os
 import random
 from statistics import fmean
 import subprocess
@@ -14,6 +13,7 @@ import torch
 from benchmarks.io import run_lock, write_json, write_jsonl
 
 from ..backends import LCLMBackend, load_backend
+from . import require_single_gpu
 from .aligned import causal_slots
 from .analyze import ROOT, holm, paired, read_run
 from .calibration import reference_queries
@@ -192,8 +192,7 @@ def main():
     if method == "compare":
         compare()
         return
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     directory = ROOT / "position" / f"target-{method}"
     parts = directory / "docs"
     parts.mkdir(parents=True, exist_ok=True)
@@ -210,6 +209,7 @@ def main():
         "method": method,
         "base": str(base) if method == "sdcc" else None,
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "dtype": "bfloat16",
         "attention": "flash_attention_2",
         "torch": torch.__version__,

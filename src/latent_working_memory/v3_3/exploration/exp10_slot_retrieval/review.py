@@ -4,7 +4,6 @@ import argparse
 from collections import Counter, defaultdict
 from itertools import batched
 import json
-import os
 from pathlib import Path
 import random
 from statistics import fmean
@@ -16,6 +15,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.vendor.locomo import normalize_answer
 from benchmarks.vendor.longmemeval import get_anscheck_prompt
+from . import require_single_gpu
 from .analyze import GUARDS, LME, ROOT, paired, read_run, recall
 from .data import documents
 
@@ -114,8 +114,7 @@ def prepare(root):
 
 @torch.inference_mode()
 def judge(inputs, directory):
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     model_path = Path.home() / "models/Qwen3-4B-Instruct-2507"
     tokenizer = AutoTokenizer.from_pretrained(
         model_path, padding_side="left", local_files_only=True
@@ -152,6 +151,7 @@ def judge(inputs, directory):
             "do_sample": False,
             "use_model_defaults": False,
             "device": torch.cuda.get_device_name(),
+            "cuda_visible_devices": cuda_visible_devices,
             "dtype": "bfloat16",
             "attention": "flash_attention_2",
             "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),

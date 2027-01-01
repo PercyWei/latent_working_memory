@@ -5,7 +5,6 @@ from collections import defaultdict
 from copy import copy
 from itertools import batched, combinations
 import json
-import os
 from statistics import fmean
 import subprocess
 from time import perf_counter
@@ -15,6 +14,7 @@ from benchmarks.io import run_lock, write_json, write_jsonl
 
 from ..backends import LCLMBackend, load_backend
 from ..soft_inputs import session_tokenization
+from . import decode_batch_size, require_single_gpu
 from .analyze import LOCOMO, ROOT, holm, paired, read_run, recall
 from .data import documents
 from .memory import Memory, _sdcc, encode_document, encode_queries
@@ -224,11 +224,12 @@ def compare(rows, source, method):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("method", choices=("sdcc", "lclm"), nargs="?", default="sdcc")
-    method = parser.parse_args().method
+    parser.add_argument("--sparse-batch-size", type=int)
+    args = parser.parse_args()
+    method = args.method
     name = LOCOMO[1] if method == "lclm" else LOCOMO[0]
-    batch_size = 128 if method == "lclm" else 64
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    batch_size = decode_batch_size(method, args.sparse_batch_size)
+    cuda_visible_devices = require_single_gpu()
     plan, _, old = read_run(name)
     source = {r["id"]: r for r in old}
     directory = ROOT / "aligned" / name
@@ -240,6 +241,7 @@ def main():
         "source": name,
         "windows": list(WINDOWS),
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
         "factor": 8,
         "k": 4,

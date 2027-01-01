@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import random
 from statistics import fmean
 import subprocess
@@ -13,6 +12,7 @@ from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.qa_extension.bm25 import BM25Text
 
 from ..backends import load_backend
+from . import decode_batch_size, require_single_gpu
 from .analyze import LME, LOCOMO, ROOT, paired, read_run
 from .calibration import reference_queries
 from .data import documents
@@ -88,7 +88,7 @@ def evaluate(backend, text, questions, base, plan, references):
         choices,
         plan["split"] == "locomo",
         False,
-        sparse_batch_size=64,
+        sparse_batch_size=plan["sparse_batch_size"],
     )
     return rows
 
@@ -168,9 +168,9 @@ def summarize(rows, base, locomo):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", choices=(*LOCOMO, *LME))
+    parser.add_argument("--sparse-batch-size", type=int)
     args = parser.parse_args()
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     source, _, old = read_run(args.source)
     base = {r["id"]: r for r in old}
     directory = ROOT / "budget" / args.source
@@ -178,7 +178,7 @@ def main():
     parts.mkdir(parents=True, exist_ok=True)
     plan = {
         "source": args.source,
-        "sparse_batch_size": 64,
+        "sparse_batch_size": decode_batch_size(source["method"], args.sparse_batch_size),
         "source_commit": source["commit"],
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "method": source["method"],
@@ -186,6 +186,7 @@ def main():
         "split": source["split"],
         "question_ids": list(base),
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
     }
     with run_lock(directory):

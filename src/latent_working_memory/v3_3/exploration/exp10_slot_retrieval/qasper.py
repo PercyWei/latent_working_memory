@@ -4,7 +4,6 @@ import argparse
 from importlib import import_module
 from itertools import batched, product
 import json
-import os
 from pathlib import Path
 from statistics import fmean
 import subprocess
@@ -28,7 +27,7 @@ from reproductions.sdcc.evaluation.locomo_adapter import sdcc_input_format
 from ..backends import LCLMBackend, SDCCBackend
 from ..probe import prefill
 from ..soft_inputs import SoftHistory
-from . import ROOT
+from . import ROOT, decode_batch_size, require_single_gpu
 from .aligned import write_windows
 from .analyze import holm, paired, read_run, recall, recall_by_half
 from .data import evidence_blocks
@@ -40,7 +39,6 @@ from .timing import select
 DATA = Path("data/benchmarks/qasper/qasper-test-v0.3.json")
 METHODS = ("sdcc", "lclm")
 CONDITIONS = [a + b for a, b in product("GLB", "GL")]
-BATCH_SIZE = 128
 MAX_TOKENS = 128
 
 
@@ -75,7 +73,7 @@ def evidence(spans, qa):
 
 
 @torch.inference_mode()
-def evaluate(backend, papers):
+def evaluate(backend, papers, decode_batch=32):
     # 在一个批次中共享不含正文的系统前缀。选块和问题编码仍独立进行。
     sink = None
     rows, requests = [], []
@@ -129,7 +127,7 @@ def evaluate(backend, papers):
                 outputs[name] = out
                 requests.append((inputs, q, out))
     cache = prefill(backend.decoder, sink)
-    for batch in batched(requests, BATCH_SIZE):
+    for batch in batched(requests, decode_batch):
 
         def complete(i, item):
             _, q, result = batch[i]
@@ -228,12 +226,13 @@ def compare():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("method", choices=(*METHODS, "compare"))
-    method = parser.parse_args().method
+    parser.add_argument("--decode-batch", type=int)
+    args = parser.parse_args()
+    method = args.method
     if method == "compare":
         compare()
         return
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        raise ValueError("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     papers = list(iter_qasper_papers(DATA))
     directory = ROOT / "eval" / f"qasper-{method}8"
     parts = directory / "parts"
@@ -245,6 +244,7 @@ def main():
         "base": str(base) if method == "sdcc" else None,
         "checkpoint": str(checkpoint),
         "device": torch.cuda.get_device_name(),
+        "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "dtype": "bfloat16",
@@ -254,7 +254,7 @@ def main():
         "k": 4,
         "conditions": CONDITIONS,
         "paper_batch": 32,
-        "decode_batch": BATCH_SIZE,
+        "decode_batch": decode_batch_size(method, args.decode_batch),
         "max_new_tokens": MAX_TOKENS,
         "system_prompt": SYSTEM_PROMPT,
         "question_format": QUESTION_FORMAT,
@@ -273,7 +273,7 @@ def main():
         for i, batch in enumerate(batched(papers, plan["paper_batch"])):
             path = parts / f"{i:02}.json"
             if not path.exists():
-                write_json(path, evaluate(backend, batch))
+                write_json(path, evaluate(backend, batch, plan["decode_batch"]))
             rows.extend(json.loads(path.read_text()))
             print(f"{len(rows)}/{len(plan['question_ids'])} · {perf_counter() - start:.1f}s")
         if [r["id"] for r in rows] != plan["question_ids"]:

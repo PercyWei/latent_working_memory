@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter
 import json
-import os
 from statistics import fmean
 import subprocess
 
@@ -12,6 +11,7 @@ import torch.nn.functional as F
 from benchmarks.io import write_json, write_jsonl
 
 from ..backends import SDCCBackend, load_backend
+from . import require_single_gpu
 from .analyze import LME, LOCOMO, ROOT, holm, paired, read_run
 from .calibration import reference_queries
 from .data import documents
@@ -100,8 +100,7 @@ def main():
     if args.source == "compare":
         compare()
         return
-    if os.environ.get("CUDA_VISIBLE_DEVICES") != "0" or torch.cuda.device_count() != 1:
-        parser.error("use CUDA_VISIBLE_DEVICES=0 on zcy-memory4")
+    cuda_visible_devices = require_single_gpu()
     plan, _, base = read_run(args.source)
     directory = ROOT / "position" / args.source
     directory.mkdir(parents=True, exist_ok=False)
@@ -132,6 +131,7 @@ def main():
         "document": info,
         "source": args.source,
         "source_commit": plan["commit"],
+        "cuda_visible_devices": cuda_visible_devices,
         "matches": sum(r["fine"]["original"] == by_id[r["id"]]["rank"]["fine"][:4] for r in rows),
     }
     write_json(directory / "plan.json", meta)
