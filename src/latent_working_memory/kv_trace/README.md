@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:07:08 Asia/Shanghai
+最后修订时间：20270101 13:18:37 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -587,6 +587,21 @@ g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp
 .venv/bin/python -m "$module.inference" --study visibility-path --benchmark musique \
   --input "$out/eval/visibility-dev" --output "$out/compare/visibility-dev-inference.json"
 ```
+
+### 独立预存后能改变哪些归属
+
+`spare` 在同一个逐头独立缓存上依次放开限制。先保留每头复述前 256 个正文位置，再从复述前 512 中的其他位置按分数补齐 256 个。这样即使在边界有并列，原分配也必然可行。只保留这 512 个位置的投影和坐标、原归属标记及固定系统前缀。每项按原坐标读题评分，作答时只保留 256 项正文。需要同批的 `candidate` 答案作核对。
+
+```bash
+.venv/bin/python -m "$module.spare" --model "$model" --source "$dev" \
+  --split dev --seed 127613 --batch 14 --prompt short --limit 32 \
+  --baseline "$out/eval/candidate-dev/$model" --solver "$out/bin/transport-support.so" \
+  --output "$out/eval/spare-dev/$model"
+.venv/bin/python -m "$module.inference" --study spare --benchmark musique \
+  --input "$out/eval/spare-dev" --output "$out/compare/spare-dev-inference.json"
+```
+
+`RR` 读取复述原配。`fixed` 保持每层每位置副本数，`support` 保持入选位置的集合，`free` 在各头的独立候选中自由选择。`raw` 和 `far` 都与 `fixed` 同约束，分别最大化未平滑注意力、改动条数。`alternative` 是原配中其他头已有备用投影的比例，`reachable` 是存在某个守恒交换能改动的比例。`far` 给出同一次分配可改动的最大比例。训练校准用 `--source "$train" --split train --seed 82201 --count 192`，核对 `candidate-train`，输出到 `spare-train`。
 
 ### 同一问题、相同副本下的单调预测误差
 

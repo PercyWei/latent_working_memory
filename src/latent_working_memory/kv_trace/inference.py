@@ -272,6 +272,115 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def spare_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    anchor = completed(path.parents[1] / ("candidate-" + plan["split"]) / path.name)
+    pair(rows, anchor)
+    groups = clusters(rows)
+    for row, ref in zip(rows, anchor, strict=True):
+        r = row["results"]
+        cmp = ref["results"]
+        for key, original in (("RR", "RR"), ("free", "solo")):
+            if key == "free" and row["changed_store"]:
+                continue
+            if any(
+                r[key][f] != cmp[original][f] for f in ("prediction", "slots", "done", "em", "f1")
+            ):
+                raise ValueError("独立预存未复现原读取")
+        if row["store_kv_bytes"] != ref["candidate_bytes"]["solo_kv"] or any(
+            v["kv_bytes"] != cmp["RR"]["kv_bytes"] for v in r.values()
+        ):
+            raise ValueError("实存 KV 预算不一致")
+        if (
+            not max(r[k]["changed"] for k in ("fixed", "raw"))
+            <= r["far"]["changed"]
+            <= row["reachable"]
+            <= row["alternative"]
+            <= 1
+        ):
+            raise ValueError("改动量与投影可达性矛盾")
+        if (
+            any(r[k]["moved"] for k in ("RR", "fixed", "raw", "far"))
+            or r["RR"]["unique"] != r["support"]["unique"]
+        ):
+            raise ValueError("分配改变了指定的副本或位置集合")
+        for left, right in (
+            ("RR", "fixed"),
+            ("fixed", "support"),
+            ("support", "free"),
+            ("raw", "fixed"),
+            ("far", "fixed"),
+        ):
+            if r[left]["question_fraction"] > r[right]["question_fraction"] + 1e-5:
+                raise ValueError("扩大分配集合后目标值下降")
+    out = {
+        "questions": len(rows),
+        "clusters": len(set(groups)),
+        "changed_store": sum(r["changed_store"] for r in rows),
+        "means": {},
+    }
+    for key in (
+        "alternative",
+        "reachable",
+        "native_union",
+        "store_kv_bytes",
+        "positions_bytes",
+        "membership_bytes",
+        "store_seconds",
+        "score_seconds",
+        "assign_seconds",
+    ):
+        out[key] = float(np.mean([row[key] for row in rows]))
+    for name in rows[0]["results"]:
+        out["means"][name] = {
+            key: float(values(rows, name, key).mean())
+            for key in (
+                "f1",
+                "em",
+                "done",
+                "attention",
+                "question_fraction",
+                "changed",
+                "moved",
+                "unique",
+                "kv_bytes",
+            )
+        }
+    parts = []
+    for key, a, b in (
+        ("assignment", "fixed", "RR"),
+        ("counts", "support", "fixed"),
+        ("positions", "free", "support"),
+        ("total", "free", "RR"),
+        ("residual", "free", "fixed"),
+        ("raw", "fixed", "raw"),
+        ("far", "fixed", "far"),
+    ):
+        x = values(rows, a, "f1")
+        y = values(rows, b, "f1")
+        d = compare(x, y, groups)
+        if key in ("assignment", "counts", "positions"):
+            parts.append(x - y)
+            d["p"] = sign_test(x - y, groups)
+            add_diagnostics(d, rows, a, b, x, y, groups)
+        out[key] = d
+    if (
+        np.max(
+            np.abs(np.sum(parts, axis=0) - (values(rows, "free", "f1") - values(rows, "RR", "f1")))
+        )
+        > 1e-12
+    ):
+        raise ValueError("独立预存分解的总差不符")
+    for key, a, b in (
+        ("paired", "fixed", "paired"),
+        ("union", "support", "free_union"),
+        ("joint", "free", "free"),
+    ):
+        out[key] = compare(values(rows, a, "f1"), values(anchor, b, "f1"), groups)
+    return out
+
+
 def visibility_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2378,6 +2487,7 @@ def main():
             "template",
             "candidate",
             "visibility-path",
+            "spare",
             "minimax",
             "edits",
             "dominated",
@@ -2589,6 +2699,10 @@ def main():
             ):
                 raise ValueError("128 词元的三项分解需要对应基准的完整读出")
             stats[model] = factor_effects(path)
+        elif args.study == "spare":
+            if plan["study"] != "spare" or args.benchmark != "musique":
+                raise ValueError("需要各头独立预存和释放完整前缀后的重分配")
+            stats[model] = spare_effects(path)
         elif args.study == "visibility-path":
             if plan["study"] != "visibility-path" or args.benchmark != "musique":
                 raise ValueError("需要有限候选与完整读题的分解")
@@ -2647,6 +2761,7 @@ def main():
             "template": ("RR", "TT", "mix"),
             "candidate": ("fixed", "pool", "constraint"),
             "visibility-path": ("state", "norm", "pool", "scope"),
+            "spare": ("assignment", "counts", "positions"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "joint": ("fair", "split"),
@@ -2658,7 +2773,7 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
-        if args.study in ("template", "candidate", "visibility-path"):
+        if args.study in ("template", "candidate", "visibility-path", "spare"):
             tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
