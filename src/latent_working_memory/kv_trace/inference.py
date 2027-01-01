@@ -709,6 +709,8 @@ def candidate_effects(path):
         ("gain", "free", "RR"),
         ("store", "joint_all", "solo_all"),
         ("cost", "free", "joint_all"),
+        ("pair_read", "paired", "joint_all"),
+        ("solo_read", "solo", "solo_all"),
     ):
         x, y = values(rows, a, "f1"), values(rows, b, "f1")
         d = compare(x, y, groups)
