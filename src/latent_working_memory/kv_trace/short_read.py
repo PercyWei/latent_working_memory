@@ -1,4 +1,4 @@
-"""短前缀的重复实验。首个答案词元沿用原生路径，后续每步重放同一张 CUDA 图。"""
+"""短前缀的重复实验。首个答案词元用原生路径，之后按 FA2 的键分块重放 CUDA 图。"""
 
 from functools import lru_cache
 import time
@@ -33,7 +33,14 @@ def compact_indices(visible, capacity, limit):
     return ends, columns
 
 
-def step_attention(query, key, value, state, slot, idx, cu_q, cu_k, scale):
+def attention_bounds(visible, limit):
+    # FA2 2.8.3 的 128 维头按 ceil(max_seqlen_k / 128) 决定 split-K 的份数。
+    # 同一物理容量下，有效 KV 增长跨过边界时必须切换解码图。
+    n = int(visible.sum(-1).max())
+    return [((n + step + 127) // 128) * 128 for step in range(1, limit)]
+
+
+def step_attention(query, key, value, state, slot, idx, cu_q, cu_k, scale, bound):
     k, v = state.unbind()
     k.index_copy_(1, slot, key.transpose(1, 2))
     v.index_copy_(1, slot, value.transpose(1, 2))
@@ -44,7 +51,7 @@ def step_attention(query, key, value, state, slot, idx, cu_q, cu_k, scale):
         cu_q,
         cu_k,
         1,
-        k.size(1),
+        bound,
         softmax_scale=scale,
         causal=True,
     )
@@ -86,7 +93,7 @@ def capture(model, batch, limit):
     done = torch.zeros(batch, dtype=torch.bool, device="cuda")
     ids = torch.zeros((batch, limit), device="cuda", dtype=torch.long)
 
-    def advance():
+    def advance(bound):
         cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
         mask = torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.bool)
         idx = columns.index_select(0, step)[0]
@@ -94,7 +101,16 @@ def capture(model, batch, limit):
 
         def attend(module, query, key, value, attention_mask, **kwargs):
             return step_attention(
-                query, key, value, state[module.layer_idx], slot, idx, cu_q, cu_k, module.scaling
+                query,
+                key,
+                value,
+                state[module.layer_idx],
+                slot,
+                idx,
+                cu_q,
+                cu_k,
+                module.scaling,
+                bound,
             ), None
 
         backend = "flash_attention_2"
@@ -117,7 +133,9 @@ def capture(model, batch, limit):
         slot.add_(1)
         pos.add_(1)
 
-    graph = capture_step(advance)
+    graphs = {
+        bound: capture_step(lambda: advance(bound)) for bound in range(128, capacity + 1, 128)
+    }
 
     def generate(cache, visible, first, position):
         n = visible.size(1)
@@ -132,10 +150,10 @@ def capture(model, batch, limit):
         step.zero_()
         slot.fill_(n)
         done.copy_((token == stops).any(1))
-        for length in range(1, limit):
+        for length, bound in enumerate(attention_bounds(visible, limit), 1):
             if done.all():
                 return ids[:, :length].tolist(), done.tolist()
-            graph.replay()
+            graphs[bound].replay()
         return ids.tolist(), done.tolist()
 
     return generate

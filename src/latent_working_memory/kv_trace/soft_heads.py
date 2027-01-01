@@ -14,7 +14,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 from .localize import js_divergence
 from .musique import record
 from .runtime import finish, plan_run
-from .short_read import capture_step, compact_indices, step_attention
+from .short_read import attention_bounds, capture_step, compact_indices, step_attention
 from .soft import paired_batches, read_layers
 from .statistics import completed
 
@@ -317,9 +317,9 @@ class MatchedReplay:
                 )
                 groups.append((raw, h, q, kv))
             self.buffer.append(groups)
-        self.graph = capture_step(self.advance)
+        self.graphs = {}
 
-    def advance(self):
+    def advance(self, bounds):
         hidden = self.decoder.embed_tokens(self.ids.index_select(1, self.step))
         cu_q = torch.arange(self.batch + 1, device="cuda", dtype=torch.int32)
         schedule = {}
@@ -346,6 +346,7 @@ class MatchedReplay:
                     cu_q,
                     cu_k,
                     layer.self_attn.scaling,
+                    bounds[int(raw)],
                 )
                 out.index_copy_(2, queries, read)
             hidden = finish_layer(layer, hidden, out)
@@ -360,14 +361,30 @@ class MatchedReplay:
 
     def prepare(self, views, prompt):
         self.start = {}
+        masks = {}
         for raw, (past, _, visible, _, positions) in views.items():
             n = past[0][0].size(2) + prompt.size(1)
             if visible is None:
                 visible = torch.ones((self.batch, n), device="cuda", dtype=torch.bool)
+            masks[raw] = visible
+            self.start[raw] = n, positions[:, -1:] + 1
+        self.limits = list(
+            zip(attention_bounds(masks[False], 32), attention_bounds(masks[True], 32), strict=True)
+        )
+        # 同一批里的所有名单共用这几张图。每个视图至多跨过一次键分块边界。
+        self.graphs = {k: g for k, g in self.graphs.items() if k in self.limits}
+        for bounds in dict.fromkeys(self.limits):
+            if bounds in self.graphs:
+                continue
+            self.step.zero_()
+            for raw in self.capacity:
+                self.slot[raw].zero_()
+                self.ends[raw].copy_(torch.arange(self.batch + 1, device="cuda", dtype=torch.int32))
+            self.graphs[bounds] = capture_step(lambda: self.advance(bounds))
+        for raw, visible in masks.items():
             self.ends[raw][:, 1:], self.columns[raw][:] = compact_indices(
                 visible, self.capacity[raw], 32
             )
-            self.start[raw] = n, positions[:, -1:] + 1
 
     def complete(self, cache, token, done):
         for incoming, fixed in zip(cache, self.buffer, strict=True):
@@ -387,10 +404,10 @@ class MatchedReplay:
         self.step.zero_()
         self.ids[:, 0].copy_(token)
         self.done.copy_(done)
-        for length in range(1, 32):
+        for length, bounds in enumerate(self.limits, 1):
             if self.done.all():
                 return self.ids[:, :length], self.done
-            self.graph.replay()
+            self.graphs[bounds].replay()
         return self.ids, self.done
 
 
