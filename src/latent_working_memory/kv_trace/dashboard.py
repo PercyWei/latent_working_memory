@@ -1132,6 +1132,7 @@ EXTRA = {
     "future": "首问压缩与未知后问 · QASPER test",
     "projection": "旧位置与原投影 · QASPER test",
     "evidence": "后问证据段重叠 · QASPER test",
+    "external": "跨篇选位与弃答干预 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
     "storage": "相同读取量下的部分共享 · QASPER test",
     "indexed": "双题投影去重与实存 · QASPER test",
@@ -1361,7 +1362,249 @@ def future_report(results):
             hide_index=True,
             width="stretch",
         )
+    reply_changes(
+        results,
+        {
+            "transfer": "自由后问减静态",
+            "protection": "保全后问减自由后问",
+            "specific": "首问减后问",
+        },
+    )
     two_question_examples("future", results, labels)
+
+
+def reply_changes(results, labels):
+    with dashboard_section(
+        "回答与弃答分别贡献多少",
+        caption="同一目标题在两种缓存的分数差，按回答变化分为四项。贡献按全部入组目标题等权，相加为总差。作答分组只能描述变化。",
+    ):
+        target = st.radio(
+            "评分范围",
+            ("answerable", "all"),
+            horizontal=True,
+            format_func={"answerable": "一致可答", "all": "全部配对题"}.get,
+        )
+        rows = []
+        for m, r in results.items():
+            for key, label in labels.items():
+                d = r["decisions"][key][target]
+                rec = {"模型": NAMES[m], "比较": label, "题数": d["questions"]}
+                for k, name in (
+                    ("both", "都答"),
+                    ("opened", "开始作答"),
+                    ("closed", "转为弃答"),
+                    ("neither", "都弃答"),
+                ):
+                    rec[name + "题数"] = d[k]["count"]
+                    rec[name + "贡献"] = 100 * d[k]["mean"]
+                rec["开始作答中零分题数"] = d["zero"]
+                rec["开始作答中满分题数"] = d["perfect"]
+                rows.append(rec)
+        st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+
+
+def external_report(results):
+    labels = {"RR": "静态复述", "TT": "空模板", "UU": "外篇问题", "DD": "同篇问题", "QQ": "目标题"}
+    shifts = {"task": "空模板减静态", "question": "外篇减空模板", "paper": "同篇减外篇"}
+    effects = shifts | {
+        "template_assignment": "静态到模板的分配贡献",
+        "document_assignment": "外篇到同篇的分配贡献",
+    }
+    with dashboard_section(
+        "是哪一部分信息帮助了后问",
+        caption="1,419 个目标问题，外篇问题相对同篇首问有 1,416 个等长。四个相邻差加回本题选位相对静态复述的总变化。读全部候选需要每头 512 项，其余为 256 项。",
+    ):
+        series = shifts | {"specific": "目标题减同篇"}
+        plot(
+            [
+                {"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[k]["mean"]}
+                for m, r in results.items()
+                for k, label in series.items()
+            ],
+            "ΔF1",
+            dict(zip(series.values(), ("#146456", "#4B77A1", "#A05A35", "#776AA5"), strict=True)),
+            "逐步给出任务模板、外篇问题、同篇问题和目标题时的 F1 增量",
+        )
+        variants = labels | {
+            "RT": "静态份数，模板分配",
+            "TR": "模板份数，复述分配",
+            "UD": "外篇份数，同篇分配",
+            "DU": "同篇份数，外篇分配",
+            "store": "读全部候选",
+        }
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "读出": title,
+                        "F1": 100 * d["f1"],
+                        "弃答 %": 100 * d["abstain"],
+                        "正常结束 %": 100 * d["done"],
+                        "相同份数下换位 %": 100 * d["changed"]
+                        if k in ("RT", "TR", "UD", "DU")
+                        else None,
+                        "读取 MiB": d["kv_bytes"] / 2**20,
+                    }
+                    for m, r in results.items()
+                    for k, title in variants.items()
+                    for d in (r["means"][k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section(
+        "分配贡献与整体增量",
+        caption="每个分配贡献平均保持两端份数时换头的效果。十项联合校正。目标题减同篇的显著性见首问压缩与未知后问。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "比较": title,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "联合 p": f"{d['all_holm']:.4g}",
+                        **{
+                            label: 100 * d[g]["mean"]
+                            for g, label in (
+                                ("adverse", "截断最不利"),
+                                ("equal_length", "等长"),
+                                ("answerable", "可答"),
+                                ("unanswerable", "不可答"),
+                                ("mixed", "分歧"),
+                                ("abstain", "弃答率差 pp"),
+                            )
+                        },
+                    }
+                    for m, r in results.items()
+                    for k, title in effects.items()
+                    for d in (r[k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    reply_changes(results, shifts)
+    with dashboard_section(
+        "只改变回答开头的一个词元",
+        caption="在同一份前缀上降低首词 Un 的 logit。正无穷表示该词不能作为第一个回答词元。折线只连接预设的离散设置，横向间距不代表实际差值。",
+    ):
+        col1, col2, col3 = st.columns(3)
+        m = col1.selectbox("模型", list(results), format_func=NAMES.get)
+        groups = {
+            "answerable": "一致可答",
+            "unanswerable": "一致不可答",
+            "mixed": "标注有分歧",
+            "all": "全部配对题",
+        }
+        g = col2.selectbox("人工标注", list(groups), format_func=groups.get)
+        measures = {"f1": "F1", "abstain": "弃答率 %", "done": "自然结束 %"}
+        metric = col3.selectbox("指标", list(measures), format_func=measures.get)
+        name = measures[metric]
+        data = results[m]["intervention"]["policies"]
+        steps = ["0", "0.5", "1", "2", "4", "8", "∞"]
+        spec = interactive_line_chart_spec(
+            x={
+                "field": "惩罚",
+                "type": "ordinal",
+                "sort": steps,
+                "axis": {"title": None, "labelAngle": 0},
+            },
+            y={"field": name, "type": "quantitative", "axis": {"title": None}},
+            colors=dict(
+                zip(
+                    labels.values(),
+                    ("#687988", "#146456", "#4B77A1", "#A05A35", "#776AA5"),
+                    strict=True,
+                )
+            ),
+            legend_max_cols=5,
+            tooltip=[
+                {"field": "序列", "type": "nominal"},
+                {"field": "惩罚", "type": "ordinal"},
+                {"field": name, "type": "quantitative", "format": ".2f"},
+            ],
+        )
+        spec["description"] = "同一前缀上惩罚首词 Un 时的回答变化"
+        render_vega_chart(
+            [
+                {"序列": label, "惩罚": "∞" if p == "inf" else p, name: 100 * v[g][metric]}
+                for k, label in labels.items()
+                for p, v in data[k]["curve"].items()
+            ],
+            spec,
+        )
+        st.dataframe(
+            [
+                {
+                    "缓存": label,
+                    "首词 Un": data[k]["marker"],
+                    "判定弃答": data[k]["abstain"],
+                    "Un 开头但作答": data[k]["false_positive"],
+                    "其他开头但弃答": data[k]["missed"],
+                }
+                for k, label in labels.items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section(
+        "禁用 Un 开头后还有多少差距",
+        caption="主检验在一致可答的 1,182 题上进行，两模型合计六项联合校正。最后一项是同篇减静态的差在禁止前减去禁止后。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[model],
+                        "比较": title,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "联合 p": f"{d['holm']:.4g}",
+                        "全部题": 100 * v["all"]["mean"],
+                        "不可答题": 100 * v["unanswerable"]["mean"],
+                    }
+                    for model, r in results.items()
+                    for k, title in (
+                        ("transfer", "同篇减静态"),
+                        ("specific", "目标题减同篇"),
+                        ("attenuation", "同篇迁移收益缩小量"),
+                    )
+                    for v in (r["intervention"]["effects"][k],)
+                    for d in (v["answerable"],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section("逐题比较", caption="比较不同任务信息和首词决定在同一目标题上的影响。"):
+        records = {r["id"]: r for r in qa_rows(ROOT / "eval" / "external" / m)}
+        key = st.selectbox(
+            "目标题", list(records), format_func=lambda k: records[k]["question"] + " · " + k
+        )
+        r = records[key]
+        st.write("同篇首问", records[r["first_id"]]["question"])
+        st.write("外篇问题", records[r["external_id"]]["question"])
+        st.caption("参考答案  " + " / ".join(v["answer"] for v in r["references"]))
+        st.dataframe(
+            [
+                {
+                    "缓存": label,
+                    "原回答": d["prediction"],
+                    "原 F1": round(100 * d["f1"], 2),
+                    "禁用首词后": d["blocked"]["prediction"],
+                    "干预 F1": round(100 * d["blocked"]["f1"], 2),
+                    "首词分差": round(d["margin"], 3),
+                }
+                for k, label in labels.items()
+                for d in (r["results"][k],)
+            ],
+            hide_index=True,
+            width="stretch",
+        )
 
 
 def evidence_report(results):
@@ -1564,6 +1807,9 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
+    if stage == "external":
+        external_report(results)
+        return
     if stage == "evidence":
         evidence_report(results)
         return
