@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 12:42:42 Asia/Shanghai
+最后修订时间：20270101 12:44:42 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -771,6 +771,20 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 ```
 
 完整的 416 篇论文和 1,451 个问题都保留全原文和真实问题每头 256 槽的结果。384 篇多问题文档中一对一配对不同题面，使问题后缀长度的绝对差之和最小，同分按原始编号的字典序。当前问题记为 Q，同篇另一道问题记为 D。DD、DQ、QD、QQ 的第一位决定每层的位置与份数，第二位决定在约束下按哪套评分分配头的读取位置。每道题的最终作答都用当前问题，读出上限 128。主比较为 DQ 减 DD 以及两个次序的头分配平均贡献，按文档分簇，各自对两个模型做 Holm 校正。
+
+### 两道问题同时到达时的联合选位
+
+保留上一步的 420 对互供问题，两个模型各 840 题。每次用同一篇论文的原批量预填、读题和作答，两道题的选位只使用这两道题的评分。先跑完两个模型的联合选位，再一次性做配对推断。
+
+```bash
+.venv/bin/python -m "$module.joint" --model "$model" \
+  --source "$data/benchmarks/qasper" --solver "$out/bin/transport.so" \
+  --reference "$out/eval/same-paper/$model" --output "$out/eval/joint/$model"
+.venv/bin/python -m "$module.inference" --study joint --benchmark qasper \
+  --input "$out/eval/joint" --output "$out/compare/joint-inference.json"
+```
+
+两题各自对宽 5 的池化分数做总和归一化。在每层每头的 256 个正文位置上，`sum`、`max` 分别按两题份额之和、逐个条目的较大值选位。`ranks` 按较好名次、份额总和、原始位置排序。`fair` 用加权和二分 16 步，使两题相对各自最优的较大亏空尽量低，记录候选上界与加权和下界。`native` 每题单独选 256 个位置，`split` 每题单独选 128 个位置。`individual` 保持 `sum` 的逐层逐位置副本数，允许每道题各自求解头分配。后两份完整掩码的并集可能需要额外存储。所有比较都不含指令、问题和工作缓冲区的开销。此处测量质量和并集条目数，物理页字节见分页读出。
 
 ## 复核读者的训练暴露
 

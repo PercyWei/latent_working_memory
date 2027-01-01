@@ -1467,6 +1467,112 @@ def same_paper_effects(path):
     return out
 
 
+def joint_effects(path):
+    rows = completed(path)
+    original = completed(path.parents[1] / "same-paper" / path.name)
+    anchor = {r["id"]: r for r in original}
+    idx = {r["id"]: i for i, r in enumerate(rows)}
+    partner = np.array([idx[r["donor_id"]] for r in rows])
+    docs = np.array([r["document_id"] for r in rows])
+    ids = np.arange(len(rows))
+    if (
+        len(rows) != 840
+        or len(set(docs)) != 263
+        or (partner == ids).any()
+        or (partner[partner] != ids).any()
+        or (docs[partner] != docs).any()
+    ):
+        raise ValueError("同篇联合选位需要 420 个完整二元环")
+    previous = []
+    for i, r in enumerate(rows):
+        a = anchor[r["id"]]
+        if (r["document_id"], r["donor_id"], r["references"]) != (
+            a["document_id"],
+            a["donor_id"],
+            a["references"],
+        ) or r["bounds"] != rows[partner[i]]["bounds"]:
+            raise ValueError("题对或证书未配对")
+        for key in ("prediction", "f1", "done"):
+            if r["results"]["native"][key] != a["results"]["QQ"][key]:
+                raise ValueError("原配答案改变")
+        previous.append({"results": a["results"] | a["exchange"]})
+    labels = ("QQ", "QD", "DQ", "DD")
+    old = np.column_stack([values(previous, k, "f1") for k in labels])
+    mass = np.column_stack([values(previous, k, "score") for k in labels])
+    deficit = mass.max(1, keepdims=True) - mass
+    cost = np.maximum(deficit, deficit[partner, ::-1])
+    pick = cost == cost.min(1, keepdims=True)
+    current = {k: values(rows, k, "f1") for k in rows[0]["results"]}
+    current["menu"] = (old * pick).sum(1) / pick.sum(1)
+    current["random"] = (old[:, 0] + old[:, 3]) / 2
+    bounds = {
+        k: np.array([row["bounds"][k] for row in rows])
+        for k in ("lower", "upper", "depth", "weight")
+    }
+    gap = bounds["upper"] - bounds["lower"]
+    if gap.min() < -1e-11:
+        raise ValueError("亏空的下界大于上界")
+    out = dict(
+        questions=len(rows),
+        documents=len(set(docs)),
+        pairs=len(rows) // 2,
+        mean_gap=float(gap.mean()),
+        max_gap=float(gap.max()),
+        mean_depth=float(bounds["depth"].mean()),
+        mean_weight_gap=float(abs(bounds["weight"] - 0.5).mean()),
+        means={},
+    )
+    for k in rows[0]["results"]:
+        fields = {
+            f: values(rows, k, f)
+            for f in (
+                "f1",
+                "done",
+                "abstain",
+                "attention",
+                "score",
+                "loss",
+                "union",
+                "change",
+                "quota",
+            )
+        }
+        worst = np.maximum(fields["loss"], fields["loss"][partner])
+        if k == "fair" and not np.allclose(worst, bounds["upper"], atol=1e-11, rtol=0):
+            raise ValueError("实际分配的亏空和上界不同")
+        if k in ("sum", "fair", "max", "ranks") and (
+            np.any(fields["union"] != 1) or np.any(worst < bounds["lower"] - 1e-11)
+        ):
+            raise ValueError("共享掩码的存储或亏空下界不成立")
+        out["means"][k] = {name: float(v.mean()) for name, v in fields.items()} | {
+            "worst": float(worst.mean())
+        }
+    out["menu_f1"] = float(current["menu"].mean())
+    out["random_f1"] = float(current["random"].mean())
+    contrasts = {
+        "fair": ("fair", "sum"),
+        "split": ("sum", "split"),
+        "ranks": ("ranks", "sum"),
+        "max": ("max", "sum"),
+        "native": ("sum", "native"),
+        "individual": ("individual", "sum"),
+        "recovery": ("individual", "native"),
+        "menu": ("sum", "menu"),
+        "random": ("sum", "random"),
+    }
+    for name, (a, b) in contrasts.items():
+        effect = compare(current[a], current[b], docs)
+        if name in ("fair", "split"):
+            effect["p"] = sign_test(current[a] - current[b], docs)
+        if b in rows[0]["results"]:
+            da, db = [values(rows, k, "done").astype(bool) for k in (a, b)]
+            effect["adverse"] = bootstrap(
+                np.where(da, current[a], 0) - np.where(db, current[b], 1), docs
+            )[0]
+        out[name] = effect
+    return out
+
+
 def capacity_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     records = completed(path)
@@ -2129,11 +2235,12 @@ def main():
             "cascade",
             "paper-hard",
             "same-paper",
+            "joint",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study in ("papers", "cascade", "paper-hard", "same-paper")) != (
+    if (args.study in ("papers", "cascade", "paper-hard", "same-paper", "joint")) != (
         args.benchmark == "qasper"
     ):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
@@ -2145,7 +2252,7 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study == "same-paper":
+    if args.study in ("same-paper", "joint"):
         models = MODELS[:2]
     single = args.study in (
         "soft",
@@ -2173,10 +2280,12 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study == "same-paper":
-            if plan["study"] != "same-paper" or plan["split"] != "test":
+        if args.study in ("same-paper", "joint"):
+            if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
-            stats[model] = same_paper_effects(path)
+            stats[model] = (
+                same_paper_effects(path) if args.study == "same-paper" else joint_effects(path)
+            )
         elif args.study == "soft":
             if (
                 plan["study"] != "soft-depth"
@@ -2358,6 +2467,7 @@ def main():
             "template": ("RR", "TT", "mix"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
+            "joint": ("fair", "split"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
             "margin": ("f1", "flip"),

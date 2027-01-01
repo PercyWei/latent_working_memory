@@ -1127,6 +1127,7 @@ def layers():
 EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
+    "joint": "两题同时到达时联合选位 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
     "margin-dev": "同一对头逐项限制注意力损失 · MuSiQue dev",
     "margin-hotpotqa": "同一对头逐项限制注意力损失 · HotpotQA test",
@@ -1521,6 +1522,36 @@ def mechanisms():
                         "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
                         "ΔEM": 100 * d["em"]["mean"],
                         "逐字改变 %": 100 * (1 - d["same"] / r["questions"]),
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
+    elif stage == "joint":
+        caption = "同文 420 对互供问题。每层每头合用 256 个正文条目，分用则各读 128 个。按题重配固定联合副本数，但需要更多存储。"
+        names = {
+            "fair": "最小最大亏空 − 总和",
+            "split": "总和 − 分用",
+            "individual": "按题重配 − 总和",
+            "ranks": "名次 − 总和",
+            "max": "逐位置最大值 − 总和",
+            "native": "总和 − 各自原配",
+            "menu": "总和 − 四选一",
+            "random": "总和 − 随机共用",
+            "recovery": "按题重配 − 各自原配",
+        }
+        colors = dict(zip(list(names.values())[:3], ("#146456", "#207BA1", "#BA5335"), strict=True))
+        for m, r in results.items():
+            for key, label in names.items():
+                d = r[key]
+                if label in colors:
+                    data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": label,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "改善": d["gain"],
+                        "变差": d["loss"],
                         "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
@@ -2091,6 +2122,31 @@ def mechanisms():
                         )
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
             st.dataframe(pd.DataFrame(effects).round(2), hide_index=True, width="stretch")
+    if stage == "joint":
+        with dashboard_section(
+            "联合缓存和分用缓存",
+            caption="并集仅计逐层逐头、去重后的正文 KV，以一份每头 256 个位置的缓存为 100%。每道题保留份额相对本题原配的差为亏空。",
+        ):
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "条件": k,
+                    "F1": 100 * v["f1"],
+                    "停止 %": 100 * v["done"],
+                    "每题每头": int(v["quota"]),
+                    "并集 %": 100 * v["union"],
+                    "平均亏空 %": 100 * v["loss"],
+                    "题对较大亏空 %": 100 * v["worst"],
+                    "相对总和改动 %": 100 * v["change"],
+                }
+                for m, r in results.items()
+                for k, v in r["means"].items()
+            ]
+            st.dataframe(pd.DataFrame(cells).round(3), hide_index=True, width="stretch")
+            for m, r in results.items():
+                st.caption(
+                    f"{NAMES[m]} · Fair 全部题对的最优性差距上界最大为 {100 * r['max_gap']:.6f} 个百分点。Ranks 平均共同前缀深度 {r['mean_depth']:.1f}。"
+                )
     if stage == "same-paper":
         with dashboard_section(
             "同篇问题的四种组合",
@@ -2213,6 +2269,29 @@ def mechanisms():
                     }
                 )
             st.dataframe(display, hide_index=True, width="stretch")
+            return
+        if stage == "joint":
+            other = next(q for q in samples if q["id"] == row["donor_id"])
+            st.write("配对问题", other["question"])
+            for title, question in (("本题", row), ("另一题", other)):
+                st.caption(
+                    title + "参考答案  " + " / ".join(v["answer"] for v in question["references"])
+                )
+            st.dataframe(
+                [
+                    {
+                        "条件": key,
+                        "本题答案": rec["prediction"],
+                        "本题 F1": round(100 * rec["f1"], 2),
+                        "另一题答案": other["results"][key]["prediction"],
+                        "另一题 F1": round(100 * other["results"][key]["f1"], 2),
+                        "并集 %": round(100 * rec["union"], 2),
+                    }
+                    for key, rec in row["results"].items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
             return
         if stage == "same-paper":
             st.caption("参考答案  " + " / ".join(v["answer"] for v in row["references"]))
