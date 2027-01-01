@@ -28,8 +28,7 @@ def capture(model, batch):
         dtype=torch.bfloat16,
         device="cuda",
     )
-    cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
-    ends = cu_q.repeat(LIMIT - 1, 1)
+    ends = torch.arange(batch + 1, dtype=torch.int32, device="cuda").repeat(LIMIT - 1, 1)
     columns = torch.arange(batch * CAPACITY, device="cuda").repeat(LIMIT - 1, 1)
     token = torch.zeros((batch, 1), device="cuda", dtype=torch.long)
     pos = torch.zeros_like(token)
@@ -39,9 +38,10 @@ def capture(model, batch):
     stops = torch.tensor(eos if isinstance(eos, list) else [eos], device="cuda")
     done = torch.zeros(batch, dtype=torch.bool, device="cuda")
     ids = torch.zeros((batch, LIMIT), device="cuda", dtype=torch.long)
-    mask = torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.bool)
 
     def advance():
+        cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
+        mask = torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.bool)
         idx = columns.index_select(0, step)[0]
         cu_k = ends.index_select(0, step)[0]
 
@@ -75,8 +75,7 @@ def capture(model, batch):
             ).logits
         finally:
             ALL_ATTENTION_FUNCTIONS[backend] = original
-        token.copy_(logits.argmax(-1))
-        token[:, 0].masked_fill_(done, stops[0])
+        token.copy_(torch.where(done[:, None], stops[0], logits.argmax(-1)))
         done.logical_or_((token == stops).any(1))
         step.add_(1)
         ids.index_copy_(1, step, token)
