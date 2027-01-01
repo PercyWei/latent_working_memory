@@ -32,7 +32,7 @@ class ReadSpec:
     use_cross_basis: bool = False
 
 
-def build_presets(num_layers):
+def build_presets(num_layers: int) -> dict[str, ReadSpec]:
     split = min(7, num_layers)
     shallow = frozenset(range(split))
     deep = frozenset(range(split, num_layers))
@@ -60,6 +60,10 @@ def build_presets(num_layers):
         ReadSpec("TQB-all", prefix_kind="text", mask_layers=all_layers),
         ReadSpec("D0-slice", prefix_kind="d0"),
         ReadSpec("D0-pos", prefix_kind="d0_pos"),
+        ReadSpec("D0-Rec", prefix_kind="d0", k_debias_layers=shallow,
+                 k_mode="proj_top4_recenter", v_recenter_layers=shallow),
+        ReadSpec("D0-NoRec", prefix_kind="d0", k_debias_layers=shallow,
+                 k_mode="proj_top4", v_recenter_layers=shallow),
         ReadSpec("RefBan", ban_first_tokens=("No", "No information available.")),
         ReadSpec("RefPrompt", prompt_suffix=(
             " Always give your best concrete answer from the context; never refuse or say no "
@@ -67,6 +71,7 @@ def build_presets(num_layers):
         )),
         ReadSpec("QK-s-mean", k_debias_layers=shallow, k_mode="proj_mean"),
         ReadSpec("QK-s-top4", k_debias_layers=shallow, k_mode="proj_top4"),
+        ReadSpec("QK-s-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter"),
         ReadSpec("QK-s-top8", k_debias_layers=shallow, k_mode="proj_top8"),
         ReadSpec("QKV-s-top4", k_debias_layers=shallow, k_mode="proj_top4",
                  v_recenter_layers=shallow),

@@ -9,7 +9,7 @@ from transformers import AutoConfig, AutoTokenizer
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import read_prefixes
 from benchmarks.locomo.records import file_identity
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.icae.formatting import icae_input_format
 from .model import (
@@ -136,8 +136,16 @@ def load_longmemeval_adapter(settings):
     return load_adapter(settings)
 
 
+def _row_ecr(row):
+    context = row.get("context")
+    if isinstance(context, dict):
+        return context_ecr(row, context.get("memory_tokens"))
+    return None
+
+
 def summarize_metrics(records, conversations):
     metrics = generation_metrics(records)
+    metrics.update(ecr_metrics(records, _row_ecr))
     valid = [s for s in conversations.values() if s.get("context_tokens", 0) > 0]
     if valid:
         metrics.update(

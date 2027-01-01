@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+from statistics import fmean
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from benchmarks.babilong.evaluate import summarize_scores as babilong_scores
 from benchmarks.comparison_runs import run_identity
 from benchmarks.dashboard_data import file_signature
 from benchmarks.data import locomo_question_prompt
-from benchmarks.documents import QuestionInput, add_method_metrics, evaluate_documents
+from benchmarks.documents import QuestionInput, add_method_metrics, evaluate_documents, skipped_answer
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.locomo.records import file_identity
 from benchmarks.longbench_pro import data as pro
@@ -350,6 +351,7 @@ def test_bm25_cpu_generation_and_metrics(tiny, lora):
     assert metrics["mean_positive_hit_chunks"] == metrics["zero_hit_query_rate"] == 0.5
     assert metrics["mean_zero_score_filled_chunks"] == 2.5
     assert metrics["mean_total_chunks"] == 4
+    assert metrics["mean_ecr"] == pytest.approx(fmean(20 / r["selected_context_tokens"] for r in rows))
     assert metrics["mean_index_seconds"] == first["context"]["index_seconds"]
     assert metrics["mean_reader_seconds"] > 0 and metrics["mean_retrieval_seconds"] > 0
     # 分两次运行时计时会变化，文档的确定性统计仍须严格匹配。
@@ -359,6 +361,21 @@ def test_bm25_cpu_generation_and_metrics(tiny, lora):
     second["context"]["total_chunks"] += 1
     with pytest.raises(ValueError, match="inconsistent"):
         add_method_metrics(summary, rows, ["doc", "doc"], rag.summarize_rag_metrics)
+
+
+def test_rag_ecr_by_dataset_excludes_skipped_questions():
+    context = {"context_tokens": 24}
+    rows = [
+        {"dataset": "qasper", "context": context, "selected_context_tokens": 6},
+        {"dataset": "qasper", "context": context, "selected_context_tokens": 12},
+        {"dataset": "hotpotqa", "context": context, "selected_context_tokens": 3},
+        skipped_answer("budget_infeasible", dataset="musique", context=context),
+        skipped_answer("model_window_exceeded", dataset="qasper", context=context,
+                       selected_context_tokens=24),
+    ]
+    metrics = rag.summarize_rag_metrics(rows, {})
+    assert metrics["mean_ecr"] == pytest.approx((4 + 2 + 8) / 3)
+    assert metrics["ecr_by_dataset"] == {"qasper": 3, "hotpotqa": 8, "musique": None}
 
 
 def test_ratio_stops_at_first_overflow_and_reports_skips(tiny):

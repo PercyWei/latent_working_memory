@@ -127,18 +127,24 @@ class SeDeM(SeDeMModel):
         return self.normalize_memory(self.decompress_raw(bank, positions))
 
     def forward_training_injection(self, text_embs, decompressed_hs, inject_layer,
-                                   context_ids=None, tok_chunk_size=512):
-        """两段注入后，仅对上下文重构的词表投影和交叉熵分块重算。"""
+                                   context_ids=None, tok_chunk_size=512, logits_to_keep=None):
+        """Stage 2 逐层重算 Decoder，正文重构损失另按词表投影分块重算。"""
         layers, final_norm, lm_head, rotary_emb = self._get_decoder_internals()
+        recompute = self.training and torch.is_grad_enabled() and self.settings["stage"] == "stage2"
         recon = decompressed_hs.size(1)
         positions = torch.arange(recon + text_embs.size(1), device=text_embs.device)
         positions = positions[None].expand(text_embs.size(0), -1)
 
         def run_phase(hidden, blocks, pos):
-            mask = self._injection_mask(hidden)
-            rope = rotary_emb(hidden, pos) if rotary_emb is not None else None
+            kwargs = dict(
+                attention_mask=self._injection_mask(hidden), position_ids=pos,
+                position_embeddings=rotary_emb(hidden, pos) if rotary_emb is not None else None,
+            )
             for block in blocks:
-                out = block(hidden, attention_mask=mask, position_ids=pos, position_embeddings=rope)
+                if recompute:
+                    out = checkpoint(block, hidden, use_reentrant=False, **kwargs)
+                else:
+                    out = block(hidden, **kwargs)
                 hidden = out[0] if isinstance(out, tuple) else out
             return hidden
 
@@ -148,7 +154,9 @@ class SeDeM(SeDeMModel):
             text = run_phase(text, layers[:inject_layer], positions[:, recon:])
         hidden = torch.cat([decompressed_hs.to(text_embs.dtype), text], dim=1)
         hidden = run_phase(hidden, layers[inject_layer:], positions)
-        text_logits = lm_head(final_norm(hidden[:, recon:]))
+        # 问题参与注意力，但只有预测目标的位置需要词表投影。
+        text_hidden = hidden[:, recon:] if logits_to_keep is None else hidden[:, -logits_to_keep:]
+        text_logits = lm_head(final_norm(text_hidden))
         align = min(recon, len(context_ids)) if context_ids is not None else 0
         if align <= 1:
             return text_logits, None
@@ -203,13 +211,8 @@ def build_model(model_path, config, device):
 
 
 @torch.no_grad()
-def load_model(model_path, checkpoint, device, expected_stage="stage2"):
-    config = read_config(checkpoint)
-    if config["stage"] != expected_stage:
-        raise ValueError(f"expected a {expected_stage} checkpoint")
-    model = build_model(model_path, config, device)
-    weights = load_file(Path(checkpoint) / "model.safetensors")
-    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+def load_trainable_weights(path, trainable):
+    weights = load_file(path)
     if weights.keys() != trainable.keys():
         raise ValueError(f"SeDeM checkpoint key mismatch: {weights.keys() ^ trainable.keys()}")
     for name, p in trainable.items():
@@ -217,6 +220,16 @@ def load_model(model_path, checkpoint, device, expected_stage="stage2"):
         if weight.shape != p.shape or weight.dtype != torch.float32:
             raise ValueError(f"SeDeM checkpoint shape/dtype mismatch for {name}")
         p.copy_(weight)
+
+
+@torch.no_grad()
+def load_model(model_path, checkpoint, device, expected_stage="stage2"):
+    config = read_config(checkpoint)
+    if config["stage"] != expected_stage:
+        raise ValueError(f"expected a {expected_stage} checkpoint")
+    model = build_model(model_path, config, device)
+    trainable = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    load_trainable_weights(Path(checkpoint) / "model.safetensors", trainable)
     return model
 
 

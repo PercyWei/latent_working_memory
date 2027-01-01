@@ -13,7 +13,10 @@ from latent_working_memory.cli import positive_int
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
 from latent_working_memory.v3_3_1.chunking import Chunk, chunk_text
 
-from .reader import generation_metrics, load_model, parse_chat_evaluation, resolve_eos_token_ids
+from .reader import (
+    context_ecr, ecr_metrics, generation_metrics, load_model, parse_chat_evaluation,
+    resolve_eos_token_ids,
+)
 
 
 def budget_tag(top_k, budget_ratio, max_chunks, max_chunk_tokens):
@@ -237,6 +240,9 @@ def summarize_rag_metrics(records, contexts):
         "prompt_tokens", "generation_seconds", "retrieval_seconds", "reader_seconds",
         "selected_chunks", "selected_context_tokens", "retention_ratio",
         "budget_tokens", "unused_budget_tokens", "positive_hit_chunks", "zero_score_filled_chunks",
+    ))
+    metrics.update(ecr_metrics(
+        records, lambda row: context_ecr(row, row.get("selected_context_tokens")),
     ))
     if contexts:
         for field in ("context_tokens", "total_chunks", "index_seconds"):

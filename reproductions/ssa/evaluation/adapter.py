@@ -11,7 +11,7 @@ from transformers import DynamicCache
 
 from benchmarks.documents import PreparedConversation, document_id, skipped_answer
 from benchmarks.locomo.reader import _slice_cache
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder
 from ..source.ssa.attn_candidate import reset_attention_caches
@@ -254,6 +254,9 @@ def summarize_metrics(records, conversations):
     )
     if not metrics:
         return {}
+    metrics.update(ecr_metrics(
+        records, lambda row: context_ecr(row, row.get("total_accessed_kv_tokens")),
+    ))
     skipped, answered = set(), set()
     for row in records:
         if "context" in row:

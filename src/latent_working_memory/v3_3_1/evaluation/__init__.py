@@ -6,7 +6,7 @@ from benchmarks.musique.data import SPLIT_FILES
 
 
 FINE_PREFILL_TAGS = {"independent": "indep", "s_independent": "s-indep", "s_chain": "s-chain"}
-QA_BENCHMARK_IDS = {"locomo": "locomo", "qasper": "qasper_test"}
+QA_BENCHMARK_IDS = {"locomo": "locomo", "qasper": "qasper_test", "longbench_qa": "longbench_qa"}
 
 
 def qa_dataset_name(path: Path) -> str:

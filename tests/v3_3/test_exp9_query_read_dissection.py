@@ -1,4 +1,4 @@
-"""用原生 Qwen3 的前向与逐层 KV 对照检验只读干预。"""
+"""用原生 Qwen3 和 Mistral 的前向与逐层 KV 对照检验只读干预。"""
 
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -14,8 +14,10 @@ from peft import LoraConfig, get_peft_model
 from tokenizers import Tokenizer, models
 from transformers import (
     AutoModelForCausalLM, AutoTokenizer, GPT2Tokenizer,
-    DynamicCache, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM, Qwen3Model,
+    DynamicCache, MistralConfig, MistralForCausalLM, PreTrainedTokenizerFast,
+    Qwen3Config, Qwen3ForCausalLM, Qwen3Model,
 )
+from transformers.models.mistral.modeling_mistral import apply_rotary_pos_emb as mistral_rotary
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
 from benchmarks import answer_judge, judge_score
@@ -31,25 +33,29 @@ from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.decode import gr
 from latent_working_memory.v3_3.exploration.exp3_soft_token_geometry.probe import (
     assign_disjoint_session_spans,
 )
+from latent_working_memory.v3_3.exploration.exp9_query_read_dissection import summarize
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.cache import (
-    assign_stratified_folds, cache_fixed_histories, cache_sdcc_histories, extract_d0_prefix,
-    fit_oos_basis, load_cached_history, prefill_with_positions, prepare_prefixes, select_stratified_ids,
+    _FoldMoments, assign_stratified_folds, cache_fixed_histories, cache_sdcc_histories,
+    extract_d0_prefix, fit_oos_basis, load_cached_history, prefill_with_positions, prepare_prefixes,
+    select_stratified_ids,
 )
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.read_engine import (
-    ReadSpec, _Reader, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
+    ReadSpec, _Reader, _debias_keys, build_presets, greedy_decode_with_spec, prepare_rotary_prefix,
     score_teacher_forced,
 )
 from latent_working_memory.v3_3.exploration.exp9_query_read_dissection.run import (
     _load_cross_basis, _read_question, main, parse_args,
 )
 from latent_working_memory.v3_3.exploration.probe import eos_margin, prefill
+from latent_working_memory.v3_3.exploration.results import generation_metrics
 from reproductions.cocom.evaluation.locomo_adapter import COCOMLoCoMo
 from reproductions.cocom.modeling import COCOMModel
 from reproductions.icae.evaluation import model as icae_model
 from reproductions.sdcc.evaluation.locomo_adapter import SDCCLoCoMo, sdcc_input_format
 from reproductions.sdcc.evaluation.model import SDCCForEvaluation
 from test_lclm_exploration import tiny_tokenizer
-from test_subset import row, write_rows
+import test_pisco_exploration
+from test_subset import row, write_question_pool, write_rows
 
 
 REGIONS = {
@@ -59,6 +65,7 @@ REGIONS = {
     "question_suffix": [(13, 17)],
 }
 GOLD, REFUSAL = [5, 12, 1, 63], [41, 15, 8]
+pisco_checkpoint = test_pisco_exploration.tiny_checkpoint
 
 
 def _sample(sliding=False):
@@ -154,6 +161,52 @@ def _native_read(lm, cache, inputs, offset, bias):
     out = lm.model(inputs_embeds=inputs[None], past_key_values=cache, use_cache=True,
                    position_ids=positions[None], attention_mask=mask)
     return lm.lm_head(out.last_hidden_state[0])
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_mistral_gqa_reader_and_key_recenter_match_native() -> None:
+    torch.manual_seed(450)
+    lm = MistralForCausalLM(MistralConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=32, num_key_value_heads=8, head_dim=128,
+        sliding_window=None, attn_implementation="sdpa",
+    )).eval()
+    layer = lm.model.layers[0]
+    attn = layer.self_attn
+    assert not hasattr(attn, "q_norm") and not hasattr(attn, "k_norm")
+    prefix, suffix = lm.get_input_embeddings()(torch.arange(17)).split((13, 4))
+    cache = prefill(lm, prefix, chunk_size=3)
+    specs = build_presets(1)
+    reader = _Reader(lm, cache, suffix, REGIONS, specs["B"], None, None, 3)
+    expected = lm(torch.arange(17)[None]).logits[0, 13:]
+    torch.testing.assert_close(reader.advance(suffix, DynamicCache(), 0, None), expected)
+
+    rotary = prepare_rotary_prefix(lm, len(prefix), prefix.device, prefix.dtype)
+    for angle in prepare_rotary_prefix(lm, len(prefix), prefix.device, torch.bfloat16):
+        assert angle.shape == (13, 128) and angle.dtype == torch.bfloat16
+    stats = _FoldMoments(lm, prefix.device)
+    stats.update("soft", cache, torch.arange(2, 13), rotary, 3)
+    stats.update("text", cache, torch.arange(2), rotary, 3)
+    basis = stats.basis()
+    # 从原生 K 投影独立计算回正，再用 Mistral 的 RoPE 写入对照缓存。
+    k = attn.k_proj(layer.input_layernorm(prefix)).view(13, 8, 128).transpose(0, 1)
+    mean = k[:, 2:].mean(dim=1)
+    torch.testing.assert_close(basis["k_pre_mean_soft"][0], mean)
+    centered = k - mean[:, None]
+    u = basis["k_pre_top4_soft"][0]
+    edited = centered - torch.einsum("htd,hdc,hec->hte", centered, u, u)
+    edited += k[:, :2].mean(dim=1, keepdim=True)
+    angles = lm.model.rotary_emb(prefix, torch.arange(13)[None])
+    _, rotated = mistral_rotary(edited[None], edited[None], *angles)
+    spec = specs["QK-s-top4-recenter"]
+    actual = _debias_keys(cache.layers[0].keys[0], *rotary, basis, 0, spec)
+    torch.testing.assert_close(actual, rotated[0])
+    native = deepcopy(cache)
+    native.layers[0].keys[:, :, 2:] = rotated[:, :, 2:]
+    reader = _Reader(lm, cache, suffix, REGIONS, spec, basis, rotary, 3)
+    expected = _native_read(lm, native, suffix, len(prefix), 0)
+    torch.testing.assert_close(reader.advance(suffix, DynamicCache(), 0, None), expected)
 
 
 @torch.random.fork_rng(devices=[])
@@ -518,6 +571,17 @@ def test_fixed_cocom_histories_and_oos_basis(tmp_path):
     torch.testing.assert_close(text[start:end], expected.expand(end - start, -1))
 
 
+def test_d0_and_key_recenter_presets() -> None:
+    specs = build_presets(10)
+    shallow = frozenset(range(7))
+    for name, mode in (("D0-Rec", "proj_top4_recenter"), ("D0-NoRec", "proj_top4")):
+        assert specs[name] == ReadSpec(name, prefix_kind="d0", k_debias_layers=shallow,
+                                       k_mode=mode, v_recenter_layers=shallow)
+    assert specs["QK-s-top4-recenter"] == ReadSpec(
+        "QK-s-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter",
+    )
+
+
 def test_lclm_sufficiency_presets_and_multimethod_cli(tmp_path):
     specs = build_presets(10)
     shallow = frozenset(range(7))
@@ -815,3 +879,188 @@ def test_musique_ext_stages_share_prefill_and_export_judge_inputs(tmp_path, monk
     reply = {"finish_reason": "stop", "message": {"content": '{"correct":false,"reason":"No."}'}}
     monkeypatch.setattr(answer_judge, "chat_completion", lambda *a, **kw: {"choices": [reply]})
     assert judge_score.score_run(decode / cross)["metrics"]["samples"] == len(rows)
+
+
+def test_pisco_distractors_cache_and_decode(tmp_path, monkeypatch, pisco_checkpoint) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    model, checkpoint = pisco_checkpoint
+    core = ("core", "2023/04/02", "detail")
+    noise = [(f"other{i}", "2023/04/03", "noise") for i in range(33)]
+    kind = "single-session-user"
+    for source, sessions in (("oracle", [core]), ("s_cleaned", [core, *noise])):
+        write_rows(tmp_path / f"longmemeval_{source}.json", [row("q", kind, sessions, ["core"])])
+    entry = {"question_type": kind, "core": [0], "distractors": list(range(1, 34))}
+    alignment, pools = write_question_pool(tmp_path, "tiny", ["q"], {"q": entry})
+    argv = [
+        "--method", "pisco", "--model-path", str(model), "--checkpoint", str(checkpoint),
+        "--enc-window", "15", "--alignment", str(alignment), "--pools-dir", str(pools),
+        "--pool", "tiny", "--benchmark-data", str(tmp_path), "--output-root", str(tmp_path),
+        "--max-new-tokens", "2",
+    ]
+    parent = tmp_path / "decode/longmemeval/tiny/pisco" / checkpoint.name
+    root = tmp_path / "cache"
+    for options, count, label in (([], "all", "cr4_s"), (["--distractors", "32"], 32, "cr4_s_d32")):
+        args = [*argv, "--cache-dir", str(root), *options]
+        [cache] = main([*args, "--stage", "cache"])
+        assert cache == (root if count == "all" else root / "s_d32") / "cr4"
+        history, payload = load_cached_history(cache.parent, "cr4", "q")
+        assert history.metadata["mode"] == "pisco"
+        assert history.metadata["encoder_window_size"] == 15
+        assert payload["order"] == list(range(34 if count == "all" else 33))
+        [directory] = main([*args, "--stage", "decode"])
+        assert directory == parent / label
+        plan = json.loads((directory / "plan.json").read_text())
+        assert plan["compression_factor"] == 4 and plan["enc_window"] == 15
+        for settings in (plan, plan["conditions"]["B"]):
+            assert settings["source"] == "s" and settings["distractors"] == count
+        if count == "all":
+            # 显式 all 可直接沿用默认计划，续跑会逐项校验路径和计划。
+            assert main([*args, "--stage", "decode", "--distractors", "all", "--resume"]) == [directory]
+
+
+@torch.random.fork_rng(devices=[])
+@torch.inference_mode()
+def test_icae_cr16_whole_document_cli(tmp_path, monkeypatch) -> None:
+    model = _tiny_icae(tmp_path, monkeypatch)
+
+    def load_adapter(path, checkpoint, stage, rate, size, system_prompt):
+        assert (stage, rate, size, system_prompt) == ("finetuned", 16, 128, SYSTEM_PROMPT)
+        model.mean_compression_rate = rate
+        return icae_model.ICAELoCoMo(model, stage, system_prompt)
+
+    monkeypatch.setattr(icae_model, "load_adapter", load_adapter)
+    sample = _musique_row(2, 0)
+    write_jsonl(tmp_path / "musique_dev_ext.jsonl", [sample])
+    args = [
+        "--method", "icae", "--model-path", str(tmp_path), "--checkpoint", str(tmp_path),
+        "--benchmark", "musique_ext", "--benchmark-data", str(tmp_path),
+        "--icae-compression-rate", "16", "--max-new-tokens", "2",
+        "--cache-dir", str(tmp_path / "cache"), "--output-root", str(tmp_path),
+    ]
+    [cache] = main([*args, "--stage", "cache"])
+    history, _ = load_cached_history(cache.parent, "cr16", sample["id"])
+    assert history.metadata["mode"] == "icae_whole_doc"
+    assert history.metadata["compression_ratio"] == 16 and len(history.slots) == 128
+    [directory] = main([*args, "--stage", "decode"])
+    assert directory.name == "cr16_ext"
+    assert json.loads((directory / "plan.json").read_text())["compression_factor"] == 16
+
+
+@pytest.mark.parametrize("options", [
+    ["--distractors", "0"], ["--distractors", "-1"], ["--distractors", "2.5"],
+    ["--distractors", "32", "--benchmark", "musique_ext"],
+    ["--distractors", "32", "--benchmark", "squad_ext"],
+    ["--icae-compression-rate", "16"], ["--enc-window", "0"],
+])
+def test_pisco_rejects_invalid_options(options, capsys) -> None:
+    with pytest.raises(SystemExit):
+        parse_args(["--method", "pisco", "--model-path", "base", "--checkpoint", "tiny",
+                    "--stage", "cache", "--cache-dir", "cache", *options])
+    assert options[0] in capsys.readouterr().err
+
+
+def test_decode_paired_statistics() -> None:
+    assert summarize.mcnemar(0, 0) == summarize.mcnemar(5, 5) == 1
+    assert summarize.mcnemar(1, 5) == summarize.mcnemar(5, 1) == 14 / 64
+    assert summarize.holm([0.03, 0.02, 0.9, 0.01]) == pytest.approx([0.06, 0.06, 0.9, 0.04])
+    assert summarize.bootstrap_ci([0.25] * 3) == [0.25, 0.25]
+    assert summarize.bootstrap_ci([-0.5, 0.25]) == [-0.5, 0.25]
+
+
+def _record(qid, text="Paris", ids=(1, 2), reason="eos") -> dict:
+    return {
+        "question_id": qid, "hypothesis": text, "token_ids": list(ids),
+        **generation_metrics(ids, reason, text, "Paris"),
+    }
+
+
+def test_decode_summary_longmemeval_judgments_and_holm(tmp_path, capsys) -> None:
+    root, output = tmp_path / "decode", tmp_path / "report"
+    records = [
+        _record("a", "", [2]), _record("b", "loop", [3] * 10, "max_new_tokens"),
+        _record("c", "No information available."), _record("d", "I don't know."),
+        _record("e", ids=range(10)), _record("f"), _record("f_abs_1"),
+    ]
+    for model, count in (("m1", 6), ("m2", 4)):
+        directory = root / "longmemeval" / model / "cr4_s"
+        directory.mkdir(parents=True)
+        write_json(directory / "plan.json", {"benchmark": "longmemeval", "max_new_tokens": 10})
+        for name in ("B", "QKV-s-top4-recenter", "D0-Rec"):
+            path = directory / name
+            path.mkdir()
+            write_jsonl(path / "records.jsonl", records if name == "B" else reversed(records))
+            if name == "D0-Rec":
+                continue
+            write_jsonl(path / "details.jsonl", [
+                {"question_id": r["question_id"], "hypothesis": r["hypothesis"],
+                 "autoeval_label": {"label": name != "B" or "_abs" in r["question_id"]},
+                 "refusal_label": {"label": r["question_id"] in ("c", "f_abs_1")}}
+                for r in (records if name == "B" else records[:count])
+            ])
+    summarize.main(["--decode-root", str(root), "--output-dir", str(output)])
+    first, second = json.loads((output / "summary.json").read_text())["runs"]
+    assert "judge_acc" in capsys.readouterr().out
+    report = (output / "report.md").read_text()
+    assert "p_holm" in report and "QKV-s-top4-recenter" in report
+    conditions = first["conditions"]
+    assert conditions["B"]["answerable"] == {
+        "n": 6, "judge_n": 6, "judge_acc": 0, "semantic_refusal": 1 / 6,
+        "template_refusal": 1 / 6, "lexRef": 2 / 6, "abn": 2 / 6, "first_eos": 1 / 6,
+        "rep": 1 / 6, "trunc": 2 / 6,
+    }
+    assert conditions["B"]["guard"]["judge_acc"] == 1
+    missing = conditions["D0-Rec"]["answerable"]
+    assert missing["judge_n"] == 0 and missing["judge_acc"] is missing["semantic_refusal"] is None
+    assert missing["abn"] == 2 / 6
+    assert first["paired"]["answerable"]["judge_acc"] == {
+        "n": 6, "delta": 1, "n01": 6, "n10": 0, "p": 1 / 32, "p_holm": 1 / 16,
+    }
+    assert first["paired"]["answerable"]["abn"]["n01"] == 0
+    assert second["paired"]["answerable"]["judge_acc"]["n"] == 4
+    assert second["paired"]["answerable"]["judge_acc"]["p_holm"] == 1 / 8
+    stale = root / "longmemeval/m1/cr4_s/B"
+    write_jsonl(stale / "records.jsonl", [_record("a", "changed"), *records[1:]])
+    with pytest.raises(ValueError, match="mismatched hypothesis"):
+        summarize.main(["--run-dir", str(stale.parent), "--output-dir", str(output)])
+
+
+def test_decode_summary_musique_and_squad(tmp_path) -> None:
+    musique, squad, output = tmp_path / "music", tmp_path / "squad", tmp_path / "out"
+    for name, gain in (("base", 0), ("edit", 0.25)):
+        for directory in (musique, squad):
+            (directory / name).mkdir(parents=True)
+        hops = (2, 3, 4) if name == "base" else (4, 3, 2)
+        write_jsonl(musique / name / "records.jsonl", [
+            {"question_id": str(h), "hops": h, "musique_f1": (h - 1) / 4 + gain,
+             "musique_em": int(h == 4 and name == "edit")} for h in hops
+        ])
+        write_jsonl(musique / name / "judge_details.jsonl", [
+            {"question_id": str(h), "correct": h == 4 or name == "edit"} for h in hops
+        ])
+        write_jsonl(squad / name / "records.jsonl", [
+            {**_record("q"), "cohort": "answerable", "squad_f1": 0.5 + gain,
+             "squad_em": 0, "contains_answer": name == "edit"},
+            {**_record("g", "No information available."), "cohort": "guard",
+             "squad_f1": 1, "squad_em": 1, "contains_answer": None},
+        ])
+    meta = {"target_tokens": 3000, "position": "back", "source": "t3k"}
+    write_json(squad / "plan.json", {"benchmark": "squad_ext", **meta})
+    args = ["--run-dir", str(musique), str(squad), "--baseline", "base",
+            "--compare", "edit", "--output-dir", str(output)]
+    music, reading = summarize.main(args)["runs"]
+    assert music["benchmark"] == "musique_ext"
+    scores = music["conditions"]["edit"]
+    assert scores["all"] == {"n": 3, "musique_f1": 0.75, "musique_em": 1 / 3,
+                             "judge_n": 3, "judge_acc": 1}
+    assert [scores[f"{h}hop"]["musique_f1"] for h in (2, 3, 4)] == [0.5, 0.75, 1]
+    assert music["paired"]["all"]["musique_f1"]["ci95"] == [0.25, 0.25]
+    assert music["paired"]["all"]["judge_acc"]["p"] == 0.5
+    assert reading["plan"] == meta
+    groups = reading["conditions"]["base"]
+    assert groups["guard"]["lexRef"] == groups["guard"]["squad_em"] == 1
+    assert groups["guard"]["contains_answer"] is None
+    assert groups["answerable"]["squad_f1"] == 0.5 and groups["answerable"]["squad_em"] == 0
+    assert reading["paired"]["answerable"]["contains_answer"]["n01"] == 1
+    assert reading["paired"]["answerable"]["squad_f1"]["ci95"] == [0.25, 0.25]
+    assert "contains_answer" not in reading["paired"]["guard"]
+    assert summarize.main([*args, "--benchmark", "squad_ext"])["runs"] == [reading]

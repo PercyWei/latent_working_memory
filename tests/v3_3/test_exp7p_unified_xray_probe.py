@@ -641,11 +641,16 @@ def test_dashboard_colors_and_labels():
     assert "(4×)" in dashboard._run_labels([{"run": "run", "condition": sdcc}])["run"]
     for method, compressions in (
         ("lclm", ("cr4", "cr8", "cr16")),
+        ("icae", ("cr4", "cr8", "cr16")),
         ("sdcc", ("dynamic", "ratio0.25", "ratio0.125", "ratio0.0625")),
     ):
         colors = []
         for comp in compressions:
-            checkpoint = f"0.6b-4b-LCLM-{comp[2:]}x" if method == "lclm" else "sdcc"
+            checkpoint = (
+                f"0.6b-4b-LCLM-{comp[2:]}x" if method == "lclm"
+                else f"qwen3-4b-icae-{comp}" if method == "icae"
+                else "sdcc"
+            )
             c = dict(base, method=method, checkpoint=checkpoint, compression=comp)
             colors.append(_hls(dashboard._series_color(c)))
         hues, lightness, _ = zip(*colors, strict=True)

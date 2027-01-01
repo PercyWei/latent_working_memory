@@ -165,7 +165,7 @@ class ICAEBackend:
                           for i in body[a:b] if i not in self.special_ids]
         metadata = {
             "memory_tokens": len(slots), "encoder_tokens": len(ids),
-            "compression_ratio": 4, "mode": "icae_whole_doc",
+            "compression_ratio": self.model.mean_compression_rate, "mode": "icae_whole_doc",
             "session_token_spans": token_spans, "session_slot_spans": spans,
         }
         return SoftHistory(slots, {k: spans[k] for k in order if k in core},
@@ -174,7 +174,9 @@ class ICAEBackend:
     @torch.inference_mode()
     def encode(self, sessions, order, core, cache, ratio=None):
         if ratio is not None:
-            raise ValueError("ICAE-ft uses mem=128, cr=4")
+            raise ValueError(
+                f"ICAE-ft uses mem={self.model.mem_size}, cr={self.model.mean_compression_rate}"
+            )
         if self.whole_document:
             return self._encode_whole_document(sessions, order, core)
         missing = {key: sessions[key] for key in order if key not in cache}
@@ -556,12 +558,14 @@ class FullContextBackend:
 
 
 def backend_kwargs(settings):
-    return {k: settings[k] for k in ("merge_size", "lora_alpha") if k in settings}
+    return {
+        k: settings[k] for k in ("merge_size", "lora_alpha", "icae_compression_rate") if k in settings
+    }
 
 
 def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_window=None, *,
-                 merge_size=None, lora_alpha=None, system_prompt: str | None = None,
-                 whole_document: bool = False):
+                 merge_size=None, lora_alpha=None, icae_compression_rate=None,
+                 system_prompt: str | None = None, whole_document: bool = False):
     if method not in METHOD_ORDER:
         raise ValueError(f"unknown diagnostic method: {method}")
     if method == "full_context":
@@ -603,8 +607,9 @@ def load_backend(method, model_path, checkpoint, lclm_mode="compressed", enc_win
         backend = PISCOBackend if method == "pisco" else COCOMBackend
         return backend(load_adapter(settings))
     if method == "icae":
+        rate = 4 if icae_compression_rate is None else icae_compression_rate
         prompt = {} if system_prompt is None else {"system_prompt": system_prompt}
-        adapter = model.load_adapter(model_path, checkpoint, "finetuned", 4, 128, **prompt)
+        adapter = model.load_adapter(model_path, checkpoint, "finetuned", rate, 128, **prompt)
         return ICAEBackend(adapter, whole_document=whole_document)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)

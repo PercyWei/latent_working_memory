@@ -1,4 +1,4 @@
-"""从自包含的本地 LCLM checkpoint 加载压缩模型或同权重纯文本 decoder。"""
+"""从本地 LCLM checkpoint 加载压缩、Agent 或纯文本评估模型。"""
 
 import json
 from pathlib import Path
@@ -7,16 +7,24 @@ import torch
 from safetensors.torch import load_file as load_safetensors
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
+from benchmarks.comparison_runs import lclm_output_name as output_name
 from benchmarks.locomo.records import file_identity
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT
 from reproductions.lclm.source.lclm.latent_context import LCLM, LCLMProcessor
+from .agent_adapter import DEFAULT_MAX_CALLS, DEFAULT_TURN_MAX_TOKENS, SEGMENT_TOKENS, LCLMAgentLoCoMo
 from .locomo_adapter import LCLMLoCoMo, LCLMFullContextLoCoMo, lclm_input_format
 
 
 def add_arguments(parser):
     parser.add_argument("--checkpoint", type=Path, required=True, help="自包含的本地 LCLM checkpoint 目录")
-    parser.add_argument("--mode", choices=("compressed", "full_context"), default="compressed",
-                        help="使用记忆槽或直接读取完整正文，默认 compressed")
+    parser.add_argument("--mode", choices=("compressed", "full_context", "agent"), default="compressed",
+                        help="使用记忆槽、读取完整正文或按需展开原文，默认 compressed")
+    parser.add_argument("--agent-max-calls", type=int, default=DEFAULT_MAX_CALLS,
+                        help="每题最多调用 expand 的次数，默认 %(default)s")
+    parser.add_argument("--agent-segment-tokens", type=int, default=SEGMENT_TOKENS,
+                        help="每段最多包含的 encoder token 数，默认 %(default)s")
+    parser.add_argument("--agent-turn-max-tokens", type=int, default=DEFAULT_TURN_MAX_TOKENS,
+                        help="每轮生成上限，与任务生成上限取较大值，默认 %(default)s")
     parser.add_argument("--max-encode-batch-size", type=int, default=32,
                         help="编码器每批最多处理的窗口数，默认 32，0 表示不分批")
     parser.add_argument("--prefill-chunk-size", type=int, default=4096,
@@ -42,22 +50,31 @@ def validate_model_config(cfg):
         raise ValueError("LCLM adapter_type must be mlp, mlp_attn or attn_mlp")
 
 
-def checkpoint_settings(checkpoint, mode, max_encode_batch_size=32, prefill_chunk_size=4096):
+def checkpoint_settings(checkpoint, mode, max_encode_batch_size=32, prefill_chunk_size=4096,
+                        agent_max_calls=DEFAULT_MAX_CALLS, agent_segment_tokens=SEGMENT_TOKENS,
+                        agent_turn_max_tokens=DEFAULT_TURN_MAX_TOKENS):
     if max_encode_batch_size < 0:
         raise ValueError("--max-encode-batch-size must be nonnegative")
     if prefill_chunk_size < 1:
         raise ValueError("--prefill-chunk-size must be positive")
+    if mode == "agent":
+        if agent_max_calls < 1:
+            raise ValueError("--agent-max-calls must be positive")
+        if agent_segment_tokens < 2:
+            raise ValueError("--agent-segment-tokens must be at least 2")
+        if agent_turn_max_tokens < 1:
+            raise ValueError("--agent-turn-max-tokens must be positive")
     checkpoint = Path(checkpoint).expanduser().resolve()
     config_path = checkpoint / "model_config.json"
     decoder = checkpoint / "decoder"
     if not config_path.is_file() or not decoder.is_dir():
         raise ValueError(f"--checkpoint must contain model_config.json and decoder/: {checkpoint}")
     paths = [config_path, decoder]
-    if mode == "compressed":
+    if mode in ("compressed", "agent"):
         encoder = checkpoint / "encoder"
         adapter = checkpoint / "adapter/adapter.safetensors"
         if not encoder.is_dir() or not adapter.is_file():
-            raise ValueError(f"compressed mode requires encoder/ and adapter/adapter.safetensors: {checkpoint}")
+            raise ValueError(f"{mode} mode requires encoder/ and adapter/adapter.safetensors: {checkpoint}")
         paths.extend((encoder, adapter))
 
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
@@ -67,10 +84,10 @@ def checkpoint_settings(checkpoint, mode, max_encode_batch_size=32, prefill_chun
     for path in paths:
         checkpoint_files.update(file_identity(path))
     revision = (Path(__file__).resolve().parents[1] / "source/revision").read_text().strip()
-    return {
+    settings = {
         "checkpoint": str(checkpoint), "checkpoint_files": checkpoint_files,
         "upstream_revision": revision, "mode": mode,
-        "compression_ratio": cfg["compression_ratio"] if mode == "compressed" else 1,
+        "compression_ratio": 1 if mode == "full_context" else cfg["compression_ratio"],
         "checkpoint_compression_ratio": cfg["compression_ratio"],
         "encoder_window_size": cfg["encoder_window_size"], "pooling": cfg["pooling"],
         "encoder_mask_type": cfg["encoder_mask_type"], "boundary_overlap": cfg["boundary_overlap"],
@@ -79,17 +96,20 @@ def checkpoint_settings(checkpoint, mode, max_encode_batch_size=32, prefill_chun
         "input_format": lclm_input_format(tokenizer, mode),
         "dtype": "bfloat16", "attention_implementation": "flash_attention_2",
     }
+    if mode == "agent":
+        settings.update(agent_max_calls=agent_max_calls, agent_segment_tokens=agent_segment_tokens,
+                        agent_turn_max_tokens=agent_turn_max_tokens)
+    return settings
 
 
 def configuration(parser, args):
     try:
-        return checkpoint_settings(args.checkpoint, args.mode, args.max_encode_batch_size, args.prefill_chunk_size)
+        return checkpoint_settings(
+            args.checkpoint, args.mode, args.max_encode_batch_size, args.prefill_chunk_size,
+            args.agent_max_calls, args.agent_segment_tokens, args.agent_turn_max_tokens,
+        )
     except ValueError as error:
         parser.error(str(error))
-
-
-def output_name(settings):
-    return "full_context" if settings["mode"] == "full_context" else f"cr{settings['compression_ratio']}"
 
 
 def load_adapter(settings):
@@ -125,8 +145,14 @@ def load_adapter(settings):
     )
     model.adapter.load_state_dict(load_safetensors(checkpoint / "adapter/adapter.safetensors"), strict=True)
     model.adapter.to(device=decoder.device, dtype=torch.bfloat16)
-    return LCLMLoCoMo(model.requires_grad_(False).eval(), decoder_tokenizer, embed_tokenizer, input_format,
-                      settings["prefill_chunk_size"], system_prompt)
+    reader_args = (model.requires_grad_(False).eval(), decoder_tokenizer, embed_tokenizer, input_format,
+                   settings["prefill_chunk_size"], system_prompt)
+    if settings["mode"] == "agent":
+        return LCLMAgentLoCoMo(
+            *reader_args, max_calls=settings["agent_max_calls"], segment_tokens=settings["agent_segment_tokens"],
+            turn_max_tokens=settings["agent_turn_max_tokens"],
+        )
+    return LCLMLoCoMo(*reader_args)
 
 
 def load_longmemeval_adapter(settings):

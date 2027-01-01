@@ -91,7 +91,8 @@ def _save_history(path: Path, history: SoftHistory, sample: PreparedItem, item: 
 
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
-def cache_sdcc_histories(args, backend, items, ratios, cache_dir, benchmark_name: str = "longmemeval"):
+def cache_sdcc_histories(args, backend, items, ratios, cache_dir, benchmark_name: str = "longmemeval",
+                         distractors: int | str = "all") -> None:
     started = perf_counter()
     directories = {r: cache_dir / cache_tag(r) for r in ratios}
     for directory in directories.values():
@@ -104,7 +105,7 @@ def cache_sdcc_histories(args, backend, items, ratios, cache_dir, benchmark_name
             continue
         if load is None:
             load = get_benchmark(benchmark_name).build_loader({"args": vars(args), "items": items})
-        sample = load(item, "all")
+        sample = load(item, distractors)
         histories = backend.encode_ratios(sample.texts, sample.order, sample.core, missing)
         for ratio, history in zip(missing, histories, strict=True):
             _save_history(directories[ratio] / f"{qid}.pt", history, sample, item)
@@ -117,7 +118,7 @@ def cache_sdcc_histories(args, backend, items, ratios, cache_dir, benchmark_name
 @torch.inference_mode()
 @torch.autocast("cuda", enabled=False)
 def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, cache_dir: Path,
-                          benchmark_name: str = "longmemeval") -> None:
+                          benchmark_name: str = "longmemeval", distractors: int | str = "all") -> None:
     started = perf_counter()
     directory = cache_dir / tag
     directory.mkdir(parents=True, exist_ok=True)
@@ -129,7 +130,7 @@ def cache_fixed_histories(args, backend, items: list[BehaviorItem], tag: str, ca
             continue
         if load is None:
             load = get_benchmark(benchmark_name).build_loader({"args": vars(args), "items": items})
-        sample = load(item, "all")
+        sample = load(item, distractors)
         history = backend.encode(sample.texts, sample.order, sample.core, {}, None)
         _save_history(path, history, sample, item)
         log_progress(f"cache {tag}", index, len(items), qid, history.slots.device, started)

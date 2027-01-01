@@ -610,13 +610,31 @@ def test_metrics():
                 "decompressed_positions": 8}]
     assert summarize_metrics(records, conversations) == {
         "mean_memory_tokens": 6, "mean_retention_ratio": 0.375, "mean_selected_blocks": 1.5,
-        "mean_decompressed_positions": 20, "mean_generated_tokens": 2,
+        "mean_decompressed_positions": 20, "mean_generated_tokens": 2, "mean_ecr": None,
         "max_new_tokens_samples": 1, "max_new_tokens_rate": 0.5,
     }
     assert summarize_metrics([], {})["mean_memory_tokens"] is None
+    assert summarize_metrics([], {})["mean_ecr"] is None
     empty = summarize_metrics([skipped], conversations)
     assert empty["max_new_tokens_samples"] == 0 and empty["max_new_tokens_rate"] is None
     assert empty["mean_selected_blocks"] is empty["mean_generated_tokens"] is None
+    assert empty["mean_ecr"] is None
+
+
+def test_ecr_uses_decompressed_positions_per_question():
+    a = {"context_tokens": 24, "memory_tokens": 8}
+    b = {"context_tokens": 48, "memory_tokens": 12}
+    full = summarize_metrics([{"context": a, "decompressed_positions": 24}], {"a": a})
+    assert full["mean_ecr"] == 1.0
+
+    top_k = summarize_metrics([
+        {"dataset": "qasper", "context": a, "decompressed_positions": 16},
+        {"dataset": "qasper", "context": a, "decompressed_positions": 8},
+        {"dataset": "hotpotqa", "context": b, "decompressed_positions": 16},
+        {"dataset": "musique", "context": b, "decompressed_positions": 16, "status": "skipped"},
+    ], {"a": a, "b": b})
+    assert top_k["mean_ecr"] == (24 / 16 + 24 / 8 + 48 / 16) / 3
+    assert top_k["ecr_by_dataset"] == {"qasper": 2.25, "hotpotqa": 3.0, "musique": None}
 
 
 @pytest.mark.parametrize("name", BENCHMARKS)

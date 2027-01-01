@@ -2,7 +2,7 @@
 
 创建时间：20261019 20:16:32 Asia/Shanghai（UTC+08:00）
 
-最后修订时间：20261224 17:58:28 Asia/Shanghai
+最后修订时间：20261229 10:43:05 Asia/Shanghai
 
 Vanilla 基线使用原生基座或合并 LoRA 后的模型读取完整输入，贪心生成答案。支持 LoCoMo、LongMemEval（S 和 Oracle）、QASPER、MuSiQue-Ans、LongBench-QA、BABILong、LongBench Pro 和 RULER。[公共数据准备](../../../../benchmarks/README.md)
 
@@ -29,6 +29,7 @@ Vanilla 基线使用原生基座或合并 LoRA 后的模型读取完整输入，
 
 - **运行方式**：每张可见 GPU 加载一个模型副本。下列七个问答任务中，完整输入加回答预算超出模型位置窗口时逐题跳过，记录 `skip_reason="model_window_exceeded"`、`prompt_tokens`、`max_new_tokens` 和 `model_window`。整篇均超窗时跳过预填。已答题按原任务规则计分，汇总同时报告[覆盖率](../../../../benchmarks/README.md#问答适配器与覆盖率)。
 - **方法指标**：评估入口在评分后将已答题的平均输入长度（`mean_prompt_tokens`）、平均生成长度（`mean_generated_tokens`）、平均生成耗时（`mean_generation_seconds`，含分摊的预填时间），以及耗尽回答预算的题数和比例（`max_new_tokens_samples`、`max_new_tokens_rate`）写入 `summary.json` 的 `method_metrics`。全部跳过时省略该字段。
+- **有效压缩比**：`mean_ecr` 按已答题等权平均。Vanilla 读取完整正文，每题的有效压缩比均为 1。LongBench-QA 另用 `ecr_by_dataset` 记录各子集均值，全部跳过的子集记为 `null`。
 - **输入与解码**：使用基座模型的聊天模板和对应任务的系统提示，将完整会话历史或文档正文与问题放在同一条 user 消息中，从 assistant 起始标记贪心生成回答。Qwen Instruct 关闭 thinking。[输入构造](../../prompts.py)
 - **产物保存**：每次评估的配置、进度和结果统一写入 `<output_root>/eval/<model_name>/<output_id>/`。原生模型的 `<model_name>` 取 `--model-path` 指向的目录名。指定 `--lora-path` 时用 `<基座目录名>+<LoRA 目录名>`，并在计划中记录 LoRA 的绝对路径与文件指纹。`<task>` 标识评估任务，默认路径见各任务小节。
 

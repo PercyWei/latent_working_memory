@@ -20,10 +20,16 @@
     "max-length": 1536,
     "lr": 0.0003,
     "seed": 42,
-    "save-steps": 0,
+    "save-steps": 250,
+    "save-total-limit": 2,
     "swanlab-mode": "online"
   },
   "ddp_2gpu_override": null,
-  "resume": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
   "notes": "使用 SlimPajama-6B 训练 1 轮，按 4 倍压缩率将每 128 个 token 编码为 32 个记忆槽。"
 }

@@ -23,9 +23,9 @@ CASES = {
     "pisco/qwen3-0.6b-4b_finetune-e1_cr4.json": ("finetune", "P0", "planned"),
     "pisco/qwen3-0.6b-4b_pretrain-e1_cr16.json": ("pretrain", "P1", "planned"),
     "pisco/qwen3-0.6b-4b_finetune-e1_cr16.json": ("finetune", "P1", "planned"),
-    "icae/qwen3-4b-instruct-2507_pretrain_mem128-cr4.json": ("pretrained", "基线", "completed"),
+    "icae/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr4.json": ("pretrained", "基线", "completed"),
     "icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4.json": ("finetuned", "基线", "completed"),
-    "icae/qwen3-4b-instruct-2507_pretrain_mem128-cr16.json": ("pretrained", "P2", "backlog"),
+    "icae/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr16.json": ("pretrained", "P2", "backlog"),
     "icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr16.json": ("finetuned", "P2", "backlog"),
     "latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr4.json": ("sourceqa", "已新增", "completed"),
     "latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr8.json": ("sourceqa", "已新增", "completed"),
@@ -136,7 +136,7 @@ def test_config_contract(name):
         }
     else:
         assert override is None
-    if method in ("cocom", "pisco", "activation_beacon", "ssa"):
+    if method in ("cocom", "pisco", "activation_beacon", "sedem", "ssa"):
         assert cfg["resume"] == {"mode": "flag", "args": ["--resume"]}
     elif method == "icae":
         assert cfg["resume"] == {"mode": "rerun"}
@@ -208,7 +208,7 @@ def test_trainer_and_cli(name, local_paths, monkeypatch, capsys):
 @pytest.mark.parametrize(
     "name,flag",
     [(n, "--ddp-2gpu") for n in CASES if not n.startswith(("cocom/", "pisco/"))]
-    + [(n, "--resume") for n in CASES if n.startswith(("sedem/", "latentpress/", "gmsa/"))],
+    + [(n, "--resume") for n in CASES if n.startswith(("latentpress/", "gmsa/"))],
 )
 def test_unsupported_options(name, flag, capsys):
     with pytest.raises(SystemExit) as exc:

@@ -402,14 +402,15 @@ def _decode(args, backend, items, specs, bases, plan, directory, cross_bases=(No
             _export_musique(directory / name, plan["question_ids"])
 
 
-def _read_compression(args, backend, items, specs, bases, folds, settings, cross_bases=(None, None)):
+def _read_compression(args, backend, items, specs, bases, folds, settings, source_tag, cross_bases):
     compression = settings["compression"]
+    label = f"{compression}_{source_tag}"
     if args.stage == "screen":
-        directory = args.output_root / compression
+        directory = args.output_root / (compression if args.distractors == "all" else label)
         evaluate = _screen
     else:
         directory = (args.output_root / "decode" / settings["benchmark"] / settings["pool"]
-                     / args.method / settings["checkpoint"] / f"{compression}_{settings['source']}")
+                     / args.method / settings["checkpoint"] / label)
         evaluate = _decode
     conditions = {}
     for name, spec in specs.items():
@@ -441,6 +442,7 @@ def _read_compression(args, backend, items, specs, bases, folds, settings, cross
 @torch.autocast("cuda", enabled=False)
 def run(args):
     started = perf_counter()
+    args = argparse.Namespace(**vars(args))
     benchmark = get_benchmark(args.benchmark)
     args.benchmark_data = args.benchmark_data or benchmark.default_data_dir
     musique = benchmark.name == "musique_ext"
@@ -459,12 +461,17 @@ def run(args):
     else:
         label = "LongMemEval"
         source = args.source
+    # 判分仍按原始 source 选择数据划分。非全量历史及其跨折基按干扰数隔离。
+    source_tag = source
+    if args.distractors != "all":
+        source_tag = f"{args.source}_d{args.distractors}"
+        args.cache_dir /= source_tag
     if (musique or squad) and args.method == "icae":
         backend_options["whole_document"] = True
     settings = {
         "benchmark": benchmark.name, "method": args.method, "model": model_name(args.model_path),
         "checkpoint": checkpoint_name(args.method, args.checkpoint), "pool": args.pool,
-        "source": source, "position": args.position, "distractors": "all",
+        "source": source, "position": args.position, "distractors": args.distractors,
         "max_new_tokens": args.max_new_tokens, "chunk_size": args.chunk_size, "seed": args.seed,
     }
     items, pool = benchmark.plan_items(args, settings)
@@ -481,15 +488,17 @@ def run(args):
     if args.method == "sdcc":
         backend = load_backend(args.method, args.model_path, args.checkpoint, **backend_options)
         tags = [cache_tag(r) for r in args.ratios]
-    elif args.method in ("cocom", "latentpress"):
+    elif args.method in ("cocom", "latentpress", "pisco"):
         backend = load_backend(args.method, args.model_path, args.checkpoint,
                                enc_window=args.enc_window, **backend_options)
         tags = [f"cr{backend.factor}"]
         settings.update(compression_factor=backend.factor, enc_window=backend.adapter.enc_window)
     elif args.method == "icae":
-        backend = load_backend("icae", args.model_path, args.checkpoint, **backend_options)
-        tags = ["cr4"]
-        settings.update(compression_factor=4)
+        rate = 4 if args.icae_compression_rate is None else args.icae_compression_rate
+        backend = load_backend("icae", args.model_path, args.checkpoint,
+                               icae_compression_rate=rate, **backend_options)
+        tags = [f"cr{rate}"]
+        settings.update(compression_factor=rate)
     elif args.method == "gmsa":
         backend = load_backend("gmsa", args.model_path, args.checkpoint,
                                merge_size=16, enc_window=0, **backend_options)
@@ -504,17 +513,17 @@ def run(args):
         settings["include_guards"] = args.include_guards
     if args.donor_basis is not None:
         settings["donor_basis"] = str(args.donor_basis.expanduser().resolve())
-    print(f"{label} {settings['source']} | {pool['pool']} | {args.stage} | {len(ids)} 可答 + "
+    print(f"{label} {source_tag} | {pool['pool']} | {args.stage} | {len(ids)} 可答 + "
           f"{len(guards)} 护栏 | {', '.join(tags)} | cache={args.cache_dir}", flush=True)
     device = backend.decoder.get_input_embeddings().weight.device
     cache_items = items if args.stage == "cache" else guards
     if cache_items:
         if args.method == "sdcc":
             cache_sdcc_histories(args, backend, cache_items, args.ratios, args.cache_dir,
-                                 benchmark_name=benchmark.name)
+                                 benchmark_name=benchmark.name, distractors=args.distractors)
         else:
             cache_fixed_histories(args, backend, cache_items, tags[0], args.cache_dir,
-                                  benchmark_name=benchmark.name)
+                                  benchmark_name=benchmark.name, distractors=args.distractors)
     outputs = []
     if args.stage == "cache":
         outputs = [args.cache_dir / tag for tag in tags]
@@ -563,7 +572,7 @@ def run(args):
             if args.method == "sdcc":
                 base["ratio"] = args.ratios[index]
             outputs.append(_read_compression(
-                args, backend, items, selected, bases, read_folds, base, cross_bases,
+                args, backend, items, selected, bases, read_folds, base, source_tag, cross_bases,
             ))
     log_progress(args.stage, len(items), len(items), "完成", device, started)
     return outputs
@@ -574,19 +583,21 @@ def parse_args(argv=None):
     parser.add_argument("--stage", choices=("cache", "basis", "screen", "decode"), required=True)
     parser.add_argument("--benchmark", choices=("longmemeval", "musique_ext", "squad_ext"),
                         default="longmemeval")
-    parser.add_argument("--method", choices=("sdcc", "cocom", "icae", "latentpress", "lclm", "gmsa"),
-                        default="sdcc")
+    parser.add_argument("--method", default="sdcc",
+                        choices=("sdcc", "cocom", "icae", "latentpress", "lclm", "gmsa", "pisco"))
     parser.add_argument("--model-path", type=Path, help="LCLM 外的方法必填")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--ratios", type=float, nargs="+", help="SDCC 保留比例，支持多个值")
-    parser.add_argument("--enc-window", type=int, help="COCOM/LatentPress 编码窗长")
+    parser.add_argument("--enc-window", type=int, help="COCOM/LatentPress/PISCO 编码窗长")
+    parser.add_argument("--icae-compression-rate", type=int, help="ICAE 目标压缩率，默认 4")
     add_longmemeval_pool_args(parser)
     parser.set_defaults(pool="common-a120-g30", position="chronological", max_questions=None)
     parser.add_argument("--source", choices=("s", "oracle"), default="s")
+    parser.add_argument("--distractors", default="all", help="LongMemEval 干扰会话数，默认 all")
     parser.add_argument("--target-tokens", type=int, help="SQuAD-Ext 上下文 token 预算，默认 100000")
     parser.add_argument("--benchmark-data", type=Path)
     parser.add_argument("--cache-dir", type=Path, required=True,
-                        help="按模型、checkpoint、source 和编码窗长分开存放，倍率和子集可复用同一目录")
+                        help="按模型、checkpoint、source 和编码窗长分开存放。指定干扰数时自动追加如 s_d32 的子目录")
     parser.add_argument("--subset-size", type=int)
     parser.add_argument("--output-root", type=Path, default=EXPERIMENT_ARTIFACT_ROOT)
     parser.add_argument("--donor-basis", type=Path,
@@ -605,6 +616,16 @@ def parse_args(argv=None):
     args.max_guards = None if args.stage == "decode" and args.include_guards else 0
     if args.target_tokens is not None and args.target_tokens < 0:
         parser.error("--target-tokens must be nonnegative")
+    if args.distractors != "all":
+        if args.benchmark != "longmemeval":
+            parser.error("--distractors requires --benchmark longmemeval")
+        if not args.distractors.isdecimal() or int(args.distractors) < 1:
+            parser.error("--distractors must be all or a positive integer")
+        args.distractors = int(args.distractors)
+    if args.icae_compression_rate is not None and (
+        args.method != "icae" or args.icae_compression_rate < 1
+    ):
+        parser.error("--icae-compression-rate requires --method icae and a positive integer")
     if args.method == "sdcc":
         if not args.ratios:
             parser.error("--ratios is required for sdcc")
@@ -614,7 +635,7 @@ def parse_args(argv=None):
     else:
         if args.ratios is not None:
             parser.error(f"--ratios is not supported for {args.method}")
-        if (args.method in ("cocom", "latentpress") and args.enc_window is not None
+        if (args.method in ("cocom", "latentpress", "pisco") and args.enc_window is not None
                 and args.enc_window < 1):
             parser.error(f"--enc-window must be positive for {args.method}")
     if args.method == "lclm":

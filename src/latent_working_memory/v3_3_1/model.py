@@ -219,6 +219,9 @@ class MemoryCoupledLatentLoopModel(AdapterBackbone, GenerationMixin):
     def _activation_budget(self):
         if not self.training or not torch.is_grad_enabled():
             return None
+        override = self.config.compute.activation_budget
+        if override is not None:
+            return ActivationBudget(len(self.decoder.layers), override) if override > 0 else None
         if self.config.stage == "stage_a":
             # 单次阅读共享预算，粗块和原文预填各取至多一半剩余量，给作答留出空间。
             limit = 112_000

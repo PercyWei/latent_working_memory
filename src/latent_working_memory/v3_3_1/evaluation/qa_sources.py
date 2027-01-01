@@ -54,10 +54,18 @@ def _load_judgments(path, details, config):
 
 
 def _question_key(detail):
-    # QASPER 的每条参考答案还包含类型等结构化信息，LoCoMo 的类别参与 Judge 提示。
+    # QASPER 使用结构化参考答案，LoCoMo 类别和 LongBench 子集也参与 Judge 提示。
     references = json.dumps(detail["references"], ensure_ascii=False, sort_keys=True)
     category = detail.get("group") if detail["source"] == "locomo" else None
+    if detail["source"] == "longbench_qa":
+        category = detail.get("dataset")
     return detail["source"], detail["id"], detail["question"], references, category
+
+
+def _is_baseline(summary):
+    return summary.get("method") == "vanilla" or (
+        summary.get("benchmark") == "longbench_qa" and "method" in summary
+    )
 
 
 @dataclass
@@ -81,9 +89,9 @@ class ScoredRun:
             raise ValueError(f"{directory}: Judge predictions changed")
         details = [json.loads(line) for line in content.splitlines()]
         path = directory / "judge_details.jsonl"
-        if summary.get("method") == "vanilla":
+        if _is_baseline(summary):
             if summary["data"]["fingerprint"] != judge["data_fingerprint"]:
-                raise ValueError(f"{directory}: Vanilla data changed")
+                raise ValueError(f"{directory}: baseline data changed")
             source = benchmark
             if benchmark == "musique":
                 variant = summary["settings"]["input_variant"]
@@ -91,7 +99,7 @@ class ScoredRun:
             labels = list(read_qa_rows(path))
             by_id = {r["question_id"]: r for r in labels}
             if len(by_id) != len(labels) or len(labels) != len(details):
-                raise ValueError(f"{directory}: incomplete or duplicate Vanilla judgments")
+                raise ValueError(f"{directory}: incomplete or duplicate baseline judgments")
             judgments = {}
             for i, row in enumerate(details):
                 if benchmark == "locomo":
@@ -121,7 +129,7 @@ class ScoredRun:
                 continue
             label = self.judgments[i]
             key = _question_key(row)
-            if self.summary.get("method") == "vanilla":
+            if _is_baseline(self.summary):
                 yield key, row["prediction"], label["correct"], label["reason"]
             else:
                 for view in _question_views(self.judge, row):
