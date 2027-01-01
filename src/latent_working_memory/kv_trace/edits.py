@@ -19,7 +19,7 @@ def kl(reference, logp):
 
 
 @torch.enable_grad()
-def readout_gradient(model, base, visible, q, qm, lengths, target):
+def readout_gradient(model, base, visible, q, qm, lengths, objective):
     # 仅后缀隐状态需要梯度，前缀与权重保持冻结。
     backend = "flash_attention_2"
     attention = ALL_ATTENTION_FUNCTIONS[backend]
@@ -44,7 +44,7 @@ def readout_gradient(model, base, visible, q, qm, lengths, target):
             logits_to_keep=1,
         ).logits[:, -1]
         logp = logits.float().log_softmax(-1)
-        gradients = torch.autograd.grad(kl(target, logp).sum(), outputs)
+        gradients = torch.autograd.grad(objective(logp).sum(), outputs)
     finally:
         ALL_ATTENTION_FUNCTIONS[backend] = attention
     return logp.detach(), states, gradients
@@ -213,7 +213,9 @@ def evaluate(tokenizer, model, batch, limit, seed, move_seed):
     visible = mask.new_ones((len(rows), width))
     read = first_token_reader(model, q, qm, lengths, visible)
     target = first_token_reader(model, q, qm, lengths, mask)(cache)
-    baseline, states, gradients = readout_gradient(model, base, visible, q, qm, lengths, target)
+    baseline, states, gradients = readout_gradient(
+        model, base, visible, q, qm, lengths, partial(kl, target)
+    )
     if not torch.equal(baseline, read(base)):
         raise ValueError("带梯度和普通读出的首词分布不同")
     # 用已产生的首词分布分解有限改动的误差，不改变 BF16 的前向或反向。

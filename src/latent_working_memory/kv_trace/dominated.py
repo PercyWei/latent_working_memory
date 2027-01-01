@@ -16,10 +16,10 @@ POLICIES = ("joint", "heads", "rows", "random")
 METRICS = ("raw_drop", "pooled_drop", "common_drop", "group_drop", "logit_drop")
 
 
-def constraints(state, key, keep, valid, causal, raw, pooled, pairs):
-    """两个接收头中较小的损失，形状 [样本, 头对, 左列, 右列, 指标]。"""
+def common_scores(state, key, valid, causal):
+    """固定改变层的真实查询，用完整前缀与因果后缀归一化，保留各查询头。"""
     scale, q, keys, _ = state
-    b, h, k = keep.shape
+    b, h = key.shape[:2]
     g = q.size(1) // h
     width = valid.size(1)
     full = torch.cat((key, keys[:, :, -width:]), 2)
@@ -30,6 +30,14 @@ def constraints(state, key, keep, valid, causal, raw, pooled, pairs):
     weight = z.softmax(-1).mul_(valid[:, None, None, :, None]).sum(3)
     weight /= valid.sum(-1)[:, None, None, None]
     z.masked_fill_(~valid[:, None, None, :, None].bool(), 0)
+    return weight, z
+
+
+def constraints(state, key, keep, valid, causal, raw, pooled, pairs):
+    """两个接收头中较小的损失，形状 [样本, 头对, 左列, 右列, 指标]。"""
+    b, h, k = keep.shape
+    weight, z = common_scores(state, key, valid, causal)
+    g, width = z.shape[2:4]
     slot = keep.flatten(1)[:, None, None, :]
 
     def gather(value):
@@ -38,7 +46,7 @@ def constraints(state, key, keep, valid, causal, raw, pooled, pairs):
 
     per_head = gather(weight)
     per_row = gather(z.flatten(2, 3))
-    del weight, z, full
+    del weight, z
 
     def minimum(block, value, mask_padding=False):
         a, d = block.unbind(1)
@@ -99,6 +107,20 @@ def select_layer(state, grad, bank, keep, qm, visible, causal, pairs, raw, poole
     return selected, valid, recv, slot, losses, count, invalid
 
 
+def exchange(keep, layer, batch, pair, pos, offset):
+    idx = (layer[:, None], batch[:, None], pair, pos)
+    alt = keep.clone()
+    alt[idx] = keep[idx].flip(1)
+    alt = alt.sort(-1).values
+    if (
+        not torch.equal(alt.flatten(2).sort(-1).values, keep.flatten(2).sort(-1).values)
+        or (alt[..., 1:] <= alt[..., :-1]).any()
+    ):
+        raise ValueError("交换未保存逐位置副本或引入了头内重复")
+    moves = torch.cat((batch[:, None], layer[:, None], pair, keep[idx] - offset[batch, None]), 1)
+    return alt, moves
+
+
 def proposals(states, grads, bank, keep, rows, qm, visible, mask, raw, pooled, lengths, seed):
     layers, b, h, _ = keep.shape
     device = keep.device
@@ -129,18 +151,7 @@ def proposals(states, grads, bank, keep, rows, qm, visible, mask, raw, pooled, l
         layer = winner[batch, j]
         pair = heads[layer, batch, i]
         pos = slots[layer, batch, i]
-        idx = (layer[:, None], batch[:, None], pair, pos)
-        alt = keep.clone()
-        alt[idx] = keep[idx].flip(1)
-        alt = alt.sort(-1).values
-        if (
-            not torch.equal(alt.flatten(2).sort(-1).values, keep.flatten(2).sort(-1).values)
-            or (alt[..., 1:] <= alt[..., :-1]).any()
-        ):
-            raise ValueError("交换未保存逐位置副本或引入了头内重复")
-        moves = torch.cat(
-            (batch[:, None], layer[:, None], pair, keep[idx] - offset[batch, None]), 1
-        )
+        alt, moves = exchange(keep, layer, batch, pair, pos, offset)
         trace = [None] * b
         for (item, *move), values, score, size in zip(
             moves.tolist(),
@@ -172,7 +183,9 @@ def evaluate(tokenizer, model, batch, limit, seed, move_seed):
     visible = mask.new_ones((len(rows), width))
     target = first_token_reader(model, q, qm, lengths, mask)(bank)
     read = first_token_reader(model, q, qm, lengths, visible)
-    initial, states, grads = readout_gradient(model, base, visible, q, qm, lengths, target)
+    initial, states, grads = readout_gradient(
+        model, base, visible, q, qm, lengths, partial(kl, target)
+    )
     if not torch.equal(initial, read(base)):
         raise ValueError("梯度前向的首词分布与普通读出不符")
     target = target.double().log_softmax(-1)

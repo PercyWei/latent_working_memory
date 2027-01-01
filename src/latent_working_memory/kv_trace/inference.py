@@ -272,6 +272,114 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def margin_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    reference, key = {
+        "train": ("budgets-train", "question_64_head"),
+        "dev": ("alignment-dev64", "head"),
+        "test": ("longbench-" + str(plan.get("subset")) + "256", "head"),
+    }[plan["split"]]
+    anchor = completed(path.parents[1] / reference / path.name)
+    pair(rows, anchor)
+    groups = clusters(rows)
+    sizes = []
+    ratios = []
+    for row, base in zip(rows, anchor, strict=True):
+        rec = row["results"]
+        n = rec["native"]
+        if (
+            n["flip"]
+            or n["gap"] < 0
+            or any(n[k] != base["results"][key][k] for k in ("prediction", "done", "slots"))
+        ):
+            raise ValueError("首词或原配条件与预期不符")
+        for result in rec.values():
+            move = result["swap"]
+            if result["slots"] != n["slots"] or (result["gap"] < 0 and not result["flip"]):
+                raise ValueError("缓存长度或间距错误")
+            if move is None:
+                if result != n:
+                    raise ValueError("未交换的条件应保持原配")
+                continue
+            _, a, b, i, j = move["move"]
+            if a >= b or i == j or min(i, j) < row["starts"][0] or max(i, j) >= row["length"]:
+                raise ValueError("交换的头对或位置非法")
+        low, heavy, rnd, free, largest = (
+            rec[k]["swap"] for k in ("bounded", "heavy", "random", "margin", "mass")
+        )
+        if (free is None) != (largest is None):
+            raise ValueError("两个无约束策略的可行性不同")
+        if low is None:
+            if heavy is not None or rnd is not None:
+                raise ValueError("同头对的条件必须同时激活")
+            continue
+        if (
+            low["candidates"] < 1
+            or low["move"][:3] != heavy["move"][:3]
+            or low["move"][:3] != rnd["move"][:3]
+        ):
+            raise ValueError("交换不在同层同头对")
+        low_loss, heavy_loss, random_loss = (np.asarray(m["loss"]) for m in (low, heavy, rnd))
+        if not (
+            heavy_loss.min() >= np.float32(1e-6)
+            and (low_loss <= heavy_loss / 2).all()
+            and (random_loss <= heavy_loss / 2).all()
+            and np.min(largest["loss"]) >= heavy_loss.min()
+            and free["predicted"] <= low["predicted"] <= rnd["predicted"]
+        ):
+            raise ValueError("未满足分量约束或排序要求")
+        sizes.append(low["candidates"])
+        ratios.append(float((low_loss / heavy_loss).max()))
+    out = dict(questions=len(rows), clusters=len(set(groups)), active=len(sizes), means={})
+    if sizes:
+        out["median_options"] = float(np.median(sizes))
+        out["largest_ratio"] = max(ratios)
+    z = {}
+    for k in rows[0]["results"]:
+        d = {f: values(rows, k, f) for f in ("f1", "em", "done", "flip", "gap")}
+        d["changed"] = np.array(
+            [r["results"][k]["prediction"] != r["results"]["native"]["prediction"] for r in rows],
+            dtype=float,
+        )
+        d["score"] = (abs(d["f1"] - values(rows, "native", "f1")) > 1e-12).astype(float)
+        z[k] = d
+        record = {f: float(arr.mean()) for f, arr in d.items()}
+        active = [r["results"][k]["swap"] for r in rows if r["results"][k]["swap"] is not None]
+        record["active"] = len(active)
+        if active:
+            loss = np.asarray([r["loss"] for r in active])
+            record.update(
+                predicted=float(np.mean([r["predicted"] for r in active])),
+                raw_drop=float(loss[:, :, 0].mean()),
+                pooled_drop=float(loss[:, :, 1].mean()),
+                common_drop=float(loss[:, :, 2:].mean()),
+                min_drop=float(loss.min((1, 2)).mean()),
+                positive_all=int((loss.min((1, 2)) > 0).sum()),
+            )
+        out["means"][k] = record
+    for label, a, b, field in (
+        ("f1", "heavy", "bounded", "f1"),
+        ("flip", "bounded", "heavy", "flip"),
+        ("change", "bounded", "heavy", "changed"),
+        ("score", "bounded", "heavy", "score"),
+        ("random", "random", "bounded", "f1"),
+        ("random_flip", "bounded", "random", "flip"),
+        ("global", "mass", "margin", "f1"),
+        ("global_flip", "margin", "mass", "flip"),
+        ("bounded", "native", "bounded", "f1"),
+        ("heavy", "native", "heavy", "f1"),
+    ):
+        x, y = z[a][field], z[b][field]
+        effect = compare(x, y, groups)
+        if field == "f1":
+            add_diagnostics(effect, rows, a, b, x, y, groups)
+        if label in ("f1", "flip"):
+            effect["p"] = sign_test(x - y, groups)
+        out[label] = effect
+    return out
+
+
 def first_token_effects(path):
     rows = completed(path)
     base = completed(path.parents[1] / "alignment-dev64" / path.name)
@@ -1845,6 +1953,7 @@ def main():
             "factors",
             "edits",
             "dominated",
+            "margin",
             "extended",
             "phases",
             "first-token",
@@ -2025,6 +2134,12 @@ def main():
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
             stats[model] = phase_effects(path)
+        elif args.study == "margin":
+            if plan["study"] != "margin" or (plan["split"] == "test") != (
+                args.benchmark == "longbench"
+            ):
+                raise ValueError("需要同头对分量限制交换的对应输入")
+            stats[model] = margin_effects(path)
         elif args.study == "dominated":
             if plan["study"] != "dominated" or args.benchmark != "musique":
                 raise ValueError("需要逐头注意力下降的单次交换")
@@ -2078,6 +2193,7 @@ def main():
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
+            "margin": ("f1", "flip"),
             "extended": (),
             "paragraph": ("within", "protected"),
         }

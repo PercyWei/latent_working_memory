@@ -1128,6 +1128,10 @@ EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
+    "margin-dev": "同一对头逐项限制注意力损失 · MuSiQue dev",
+    "margin-hotpotqa": "同一对头逐项限制注意力损失 · HotpotQA test",
+    "margin-2wikimqa": "同一对头逐项限制注意力损失 · 2WikiMQA test",
+    "margin-train": "同一对头逐项限制注意力损失 · 训练题探索",
     "first-token-dev": "固定首个生成词元 · MuSiQue dev",
     "edits-train": "同层两位置交换 · 训练题探索",
     "dominated-dev": "每个查询头都损失注意力 · MuSiQue dev",
@@ -1328,6 +1332,39 @@ def mechanisms():
                         "ΔEM": r["em"][key]["mean"] * 100,
                     }
                 )
+    elif stage.startswith("margin-"):
+        caption = (
+            "H 最大化各项注意力损失中的最小值。B 与 H 每次都在同一层、同一对头互换两个位置，"
+            "B 的各项损失至多为 H 的一半，并尽量降低预测的首词间距。R 在该头对的合格集合里随机选择。"
+        )
+        labels = {"f1": "H − B", "random": "R − B", "bounded": "原配 − B", "heavy": "原配 − H"}
+        colors = dict(
+            zip(labels.values(), ("#BA5335", "#146456", "#225783", "#6E99BF"), strict=True)
+        )
+        for m, r in results.items():
+            for key, name in (labels | {"global": "全局注意力 − 全局间距"}).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "ΔEM": 100 * d["em"]["mean"],
+                        "截断最不利": 100 * d["cap_bounds"]["worst"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
+        policies = {
+            "native": "原配",
+            "bounded": "B",
+            "heavy": "H",
+            "random": "R",
+            "margin": "全局间距",
+            "mass": "全局注意力",
+        }
     elif stage == "first-token-dev":
         caption = (
             "F 为完整文档，N 为原配，R 为同层轮换。首字母指定首个生成词元的来源，"
@@ -1692,6 +1729,41 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("margin-"):
+        with dashboard_section(
+            "首词改变与完整答案",
+            caption="首词与答案均和原配比较。间距是原配前两名的 logit 之差，其他条件仍用原来两个词元。",
+        ):
+            changes = []
+            estimates = []
+            for m, r in results.items():
+                d = r["flip"]
+                estimates.append(
+                    {
+                        "模型": NAMES[m],
+                        "活跃题": r["active"],
+                        "首词改变率 B − H（百分点）": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}",
+                        "最大损失比": r.get("largest_ratio"),
+                    }
+                )
+                for k, name in policies.items():
+                    z = r["means"][k]
+                    changes.append(
+                        {
+                            "模型": NAMES[m],
+                            "条件": name,
+                            "F1": 100 * z["f1"],
+                            "首词改变 %": 100 * z["flip"],
+                            "回答改变 %": 100 * z["changed"],
+                            "F1 改变 %": 100 * z["score"],
+                            "正常结束 %": 100 * z["done"],
+                            "平均间距": z["gap"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(estimates).round(4), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame(changes).round(2), hide_index=True, width="stretch")
     if stage == "first-token-dev":
         with dashboard_section(
             "首词一致与差值来源",
@@ -1913,6 +1985,44 @@ def mechanisms():
             )
             return
         st.caption("参考答案  " + " / ".join(row["references"]))
+        if stage.startswith("margin-"):
+            table = []
+            scores = []
+            for k, name in policies.items():
+                d = row["results"][k]
+                table.append(
+                    {
+                        "条件": name,
+                        "首词改变": d["flip"],
+                        "间距": d["gap"],
+                        "答案": d["prediction"],
+                        "F1": 100 * d["f1"],
+                        "正常结束": d["done"],
+                    }
+                )
+                s = d["swap"]
+                if s:
+                    layer, a, b, i, j = s["move"]
+                    for head, source, target, loss in (
+                        (a, i, j, s["loss"][0]),
+                        (b, j, i, s["loss"][1]),
+                    ):
+                        scores.append(
+                            {
+                                "条件": name,
+                                "层": layer,
+                                "头": head,
+                                "换出": source,
+                                "换入": target,
+                                "原始": 1e6 * loss[0],
+                                "平滑": 1e6 * loss[1],
+                                **{f"查询头 {t}": 1e6 * v for t, v in enumerate(loss[2:])},
+                            }
+                        )
+            st.dataframe(pd.DataFrame(table).round(3), hide_index=True, width="stretch")
+            st.caption("各项注意力损失以百万分之一为单位。位置与层从 0 开始，查询头按组内顺序。")
+            st.dataframe(pd.DataFrame(scores).round(3), hide_index=True, width="stretch")
+            return
         if stage == "first-token-dev":
             st.dataframe(
                 [

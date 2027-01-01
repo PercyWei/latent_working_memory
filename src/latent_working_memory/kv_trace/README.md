@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 09:27:39 Asia/Shanghai
+最后修订时间：20270101 10:02:47 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -536,6 +536,24 @@ Llama 和 Mistral 批量 12。训练初筛与 `budgets-train` 的批量相同，
   --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/dominated-dev/$model"
 .venv/bin/python -m "$module.inference" --study dominated --benchmark musique \
   --input "$out/eval/dominated-dev" --output "$out/compare/dominated-dev-inference.json"
+```
+
+### 同一对头逐项限制注意力损失
+
+评估从选择器得到的原配和五种单次交换。每个头的特征包括完整读出的原始概率、平滑分数和固定该层实际输入时组内每个查询头的平均概率。H 在一个头对内最大化两头所有分量中的最小损失，阈值为 1e-6。B 要求每个分量的损失至多为 H 相应损失的一半，在全部合格交换中尽可能降低原配首个生成词元前两名的 logit 间距。打分使用一次反向，冻结两个候选词元的身份，未使用答案。比较时 H 和随机合格的 R 均跟随 B 的层与头对。没有合格交换的题三者都保留原配。另报全局最小预测间距变化、全局最大最小注意力损失。输出逐头记录交换的位置与每项损失。
+
+MuSiQue 批量与两位置交换相同。LongBench 使用相同的三个长窗口模型，另跑 `2wikimqa`。需先完成对应原配，训练题按 `budgets-train`，正式题按 `alignment-dev64` 和 `longbench-${subset}256` 读取。主比较为 H 减 B 的 F1 与 B 减 H 的首词改变率，均逐任务在模型间校正。
+
+```bash
+.venv/bin/python -m "$module.margin" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/margin-dev/$model"
+.venv/bin/python -m "$module.inference" --study margin --benchmark musique \
+  --input "$out/eval/margin-dev" --output "$out/compare/margin-dev-inference.json"
+subset=hotpotqa
+.venv/bin/python -m "$module.longbench" --model "$model" --source ../latent_working_memory/data/benchmarks/longbench_qa \
+  --subset "$subset" --batch 2 --budget 256 --margin --output "$out/eval/margin-$subset/$model"
+.venv/bin/python -m "$module.inference" --study margin --benchmark longbench \
+  --input "$out/eval/margin-$subset" --output "$out/compare/margin-$subset-inference.json"
 ```
 
 ### 固定第一个生成词元

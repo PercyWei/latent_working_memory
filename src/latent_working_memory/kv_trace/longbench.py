@@ -16,7 +16,7 @@ from benchmarks.longbench_qa.data import (
 from benchmarks.vendor.longbench import SUBSET_MAX_NEW_TOKENS
 from latent_working_memory.prompts import QAInputBuilder, qa_input_format
 
-from . import factors
+from . import factors, margin
 from .alignment import evaluate
 from .budgets import assignment_solver
 from .musique import run_batches
@@ -80,7 +80,22 @@ def main():
     experiment = parser.add_mutually_exclusive_group(required=True)
     experiment.add_argument("--profile", type=Path)
     experiment.add_argument("--solver")
+    experiment.add_argument("--margin", action="store_true")
     args = parser.parse_args()
+    use_margin = args.margin
+    del args.margin
+    if use_margin:
+        if args.budget != 256:
+            parser.error("LongBench 单次交换沿用每头 256 个位置")
+        del args.profile, args.solver
+        args.move_seed = 660181
+        with torch.inference_mode(False), torch.no_grad():
+            run_longbench(
+                args,
+                "margin",
+                partial(margin.evaluate, seed=None, budget=args.budget, move_seed=args.move_seed),
+            )
+        return
     if args.solver:
         if args.budget != 256:
             parser.error("LongBench 三因素对照沿用每头 256 个位置")
