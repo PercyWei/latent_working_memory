@@ -119,6 +119,22 @@ def paired_scores(model, batch, budget, rank_only):
     return rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native
 
 
+def fixed_support_masks(width, orig, own, other, solve):
+    """固定同一份位置集合，依次返回两种列配额和各自的两种分配。"""
+    fixed, displaced = crossed(orig, other, solve)
+    changed, _ = crossed(orig, other, solve, support=True)
+    restored, alt_displaced = crossed(changed, own, solve)
+    base = counts(orig, width)
+    alt = counts(changed, width)
+    if (
+        not torch.equal(base > 0, alt > 0)
+        or not torch.equal(counts(fixed, width), base)
+        or not torch.equal(counts(restored, width), alt)
+    ):
+        raise ValueError("列集合或各列配额改变")
+    return (orig, fixed, base, displaced), (restored, changed, alt, alt_displaced)
+
+
 def factor_masks(rows, width, raw, score_d, score_q, native, solve, rank_only):
     head_mean = score_q.mean(2)
     total = score_q.sum((0, 2, 3))
@@ -127,17 +143,9 @@ def factor_masks(rows, width, raw, score_d, score_q, native, solve, rank_only):
     for a, b, own, other in [("D", "Q", score_d, score_q), ("Q", "D", score_q, score_d)]:
         # a 固定每层的位置集合。中间字母选择列和，最后字母确定读者。
         orig = native[a]
-        fixed, displaced = crossed(orig, other, solve)
-        changed, _ = crossed(orig, other, solve, support=True)
-        restored, alt_displaced = crossed(changed, own, solve)
-        base = counts(orig, width)
-        alt = counts(changed, width)
-        if (
-            not torch.equal(base > 0, alt > 0)
-            or not torch.equal(counts(fixed, width), base)
-            or not torch.equal(counts(restored, width), alt)
-        ):
-            raise ValueError("列集合或各列配额改变")
+        (_, fixed, base, displaced), (restored, changed, alt, alt_displaced) = fixed_support_masks(
+            width, orig, own, other, solve
+        )
         # 随机打乱各层的行（含固定点）有封闭形式的分数与改动数期望。
         for tag, c, actual in ((a + a, base, displaced), (a + b, alt, alt_displaced)):
             expected = (c * head_mean).sum((0, 2)) / total

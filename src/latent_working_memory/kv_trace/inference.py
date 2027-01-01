@@ -1283,6 +1283,96 @@ def donor_reweighting(rows, groups, effects):
     return out
 
 
+def decision_weights(first, second):
+    cells = ["".join(name) for name in product((first, second), repeat=3)]
+    eye = dict(zip(cells, np.eye(8), strict=True))
+    marginal = np.zeros((3, 8))
+    for order in permutations(range(3)):
+        mask = [first] * 3
+        old = eye[first * 3]
+        for j in order:
+            mask[j] = second
+            new = eye["".join(mask)]
+            marginal[j] += (new - old) / 6
+            old = new
+    effects = dict(zip(("support", "copies", "assignment"), marginal, strict=True))
+    effects["total"] = eye[second * 3] - eye[first * 3]
+    return eye, effects
+
+
+def smoothing_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    rows = completed(path)
+    anchor = completed(path.parents[1] / ("factors-" + plan["split"]) / path.name)
+    pair(rows, anchor)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    cell_names = list(rows[0]["results"])
+    for row, ref in zip(rows, anchor, strict=True):
+        scores = row["results"]
+        if any(
+            scores["PPP"][k] != ref["results"]["QQQ"][k]
+            for k in ("prediction", "done", "slots", "f1", "attention", "support")
+        ):
+            raise ValueError(f"问题平滑端点与三因素实验不同 {row['id']}")
+        for key, d in scores.items():
+            if d["slots"] != scores["PPP"]["slots"] or any(
+                d[k] != scores[key[0] * 3][k] for k in ("support", "support_union", "all_support")
+            ):
+                raise ValueError(f"改变了头配额或原文覆盖 {row['id']} {key}")
+    fields = (
+        "f1",
+        "em",
+        "done",
+        "attention",
+        "pooled",
+        "forward",
+        "support",
+        "support_union",
+        "all_support",
+        "changed",
+        "swaps",
+    )
+    out["cells"] = {
+        name: {k: float(values(rows, name, k).mean()) for k in fields} for name in cell_names
+    }
+    objective = {"A": "attention", "P": "pooled", "F": "forward"}
+    for a, b in ("AP", "PF"):
+        eye, weights = decision_weights(a, b)
+        for left, right in ((a, b), (b, a)):
+            score = objective[right]
+            for prefix in (left + left, left + right):
+                best = values(rows, prefix + right, score)
+                if (best + 1e-5 < values(rows, prefix + left, score)).any():
+                    raise ValueError(f"按列数分配后分数下降 {prefix + right}")
+                weights["on_" + prefix] = eye[prefix + b] - eye[prefix + a]
+            if (
+                values(rows, left + right + right, score) + 1e-5
+                < values(rows, left + left + right, score)
+            ).any():
+                raise ValueError("放开列配额后最优值下降")
+        weights["before"] = eye[b + b + a] - eye[a * 3]
+        weights["after"] = eye[b + b + a] - eye[b * 3]
+        f1, done, em = [
+            np.column_stack([values(rows, name, key) for name in eye])
+            for key in ("f1", "done", "em")
+        ]
+        coeff = np.array(list(weights.values())).T
+        delta, low, high = bounded_contrasts(f1, done, coeff)
+        if not np.allclose(delta[:, :3].sum(1), delta[:, 3], rtol=0, atol=1e-12):
+            raise ValueError("平滑的三项变化与总效应不符")
+        stats = bootstrap(np.column_stack((delta, low, high, em @ coeff)), groups)
+        n = len(weights)
+        for i, key in enumerate(weights):
+            measure = stats[i] | dict(
+                worst=stats[n + i], best=stats[2 * n + i], em=stats[3 * n + i]
+            )
+            if key in ("before", "after"):
+                measure["p"] = sign_test(delta[:, i], groups)
+            out[a + b + "_" + key] = measure
+    return out
+
+
 def factor_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -1354,7 +1444,8 @@ def factor_effects(path):
             raise ValueError(f"原问题的完整分配端点出现变化 {a['id']}")
     exact = np.array([r["donor_length"] == r["query_tokens"] for r in rows])
     out = {"questions": len(rows), "clusters": len(set(groups)), "equal_length": int(exact.sum())}
-    cells = ["".join(name) for name in product("DQ", repeat=3)]
+    eye, coefficients = decision_weights("D", "Q")
+    cells = list(eye)
     out["cells"] = {
         n: {
             f: float(values(rows, n, f).mean())
@@ -1382,19 +1473,7 @@ def factor_effects(path):
             score = a.lower() + "_score"
             if (values(rows, first, score) + 1e-5 < values(rows, last, score)).any():
                 raise ValueError("交叉副本在原生目标下超过最优值")
-    eye = dict(zip(cells, np.eye(8), strict=True))
-    marginal = np.zeros((3, 8))
-    for order in permutations(range(3)):
-        mask = list("DDD")
-        old = eye["DDD"]
-        for j in order:
-            mask[j] = "Q"
-            new = eye["".join(mask)]
-            marginal[j] += (new - old) / 6
-            old = new
     factors = ("support", "copies", "assignment")
-    coefficients = dict(zip(factors, marginal, strict=True))
-    coefficients["total"] = eye["QQQ"] - eye["DDD"]
     out["margins"] = {}
     for start in ("DD", "DQ", "QD", "QQ"):
         coefficients["on_" + start] = eye[start + "Q"] - eye[start + "D"]
@@ -2736,6 +2815,7 @@ def main():
             "budgets",
             "factors",
             "rank-factors",
+            "smoothing",
             "template",
             "candidate",
             "visibility-path",
@@ -2984,6 +3064,10 @@ def main():
             if plan["study"] != "minimax" or args.benchmark != "musique":
                 raise ValueError("需要最小亏空分配")
             stats[model] = minimax_effects(path)
+        elif args.study == "smoothing":
+            if plan["study"] != "smoothing" or args.benchmark != "musique":
+                raise ValueError("需要同题平滑比较")
+            stats[model] = smoothing_effects(path)
         elif args.study == "rank-factors":
             if plan["study"] != "rank-factors" or args.benchmark != "musique":
                 raise ValueError("需要 MuSiQue 头内排名对照")
@@ -3024,6 +3108,7 @@ def main():
             "factors": ("assignment", "on_DD"),
             "scale": (),
             "rank-factors": ("assignment", "on_DD"),
+            "smoothing": ("AP_before", "AP_after", "PF_before", "PF_after"),
             "template": ("RR", "TT", "mix"),
             "candidate": ("fixed", "pool", "constraint"),
             "visibility-path": ("state", "norm", "pool", "scope"),
@@ -3041,7 +3126,14 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
-        if args.study in ("template", "candidate", "visibility-path", "spare", "storage"):
+        if args.study in (
+            "template",
+            "candidate",
+            "visibility-path",
+            "spare",
+            "storage",
+            "smoothing",
+        ):
             tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)

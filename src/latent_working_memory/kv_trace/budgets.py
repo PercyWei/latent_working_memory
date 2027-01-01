@@ -44,6 +44,18 @@ def variants(head, shift, order, profile):
             yield name, idx
 
 
+def support_coverage(rows, name, idx, eligible, offsets):
+    flat = idx.transpose(0, 1).reshape(len(rows), -1)
+    picked = torch.zeros_like(eligible).scatter_(-1, flat, True).cpu()
+    for row, c, off in zip(rows, picked, offsets.tolist(), strict=True):
+        spans = [row["starts"][d : d + 2] for d in sorted(set(row["support"]))]
+        support = torch.cat([c[off + a : off + b] for a, b in spans])
+        row["results"][name].update(
+            support_union=float(support.float().mean()),
+            all_support=bool(support.all()),
+        )
+
+
 def assignment_solver(path):
     solve = ctypes.CDLL(path).assign_positions
     solve.argtypes = [
@@ -129,15 +141,7 @@ def evaluate(tokenizer, model, batch, limit, seed, budgets, profile, probe_batch
                             row["results"][name][source + "_fraction"] = x
                 if kind == "head":
                     measure_coverage(rows, name, weights, idx, offsets, {})
-                    flat = idx.transpose(0, 1).reshape(len(rows), -1)
-                    picked = torch.zeros_like(eligible).scatter_(-1, flat, True).cpu()
-                    for row, c, off in zip(rows, picked, offsets.tolist(), strict=True):
-                        spans = [row["starts"][d : d + 2] for d in sorted(set(row["support"]))]
-                        support = torch.cat([c[off + a : off + b] for a, b in spans])
-                        row["results"][name].update(
-                            support_union=float(support.float().mean()),
-                            all_support=bool(support.all()),
-                        )
+                    support_coverage(rows, name, idx, eligible, offsets)
                 for row, attention in zip(rows, retained(raw, idx).sum(0).tolist(), strict=True):
                     row["results"][name]["attention"] = attention
     return rows

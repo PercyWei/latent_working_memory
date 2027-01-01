@@ -1152,6 +1152,8 @@ EXTRA = {
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
     "factors-rank": "头内排名与原始分数 · MuSiQue dev",
+    "smoothing-train": "同一问题上的邻域评分 · 训练题探索",
+    "smoothing-dev": "同一问题上的邻域评分 · MuSiQue dev",
     "template-train": "在问题之前用模板重排 · 训练题探索",
     "template-dev": "在问题之前用模板重排 · MuSiQue dev",
     "candidate-dev": "先存候选再读题 · MuSiQue dev",
@@ -1505,6 +1507,41 @@ def mechanisms():
                         "合并 Holm p": f"{d['all_holm']:.4g}" if key in primary else "",
                     }
                 )
+    elif stage.startswith("smoothing-"):
+        caption = "A 为直接注意力，P 为宽五均值，F 在 P 上向后传播高分。三个字母依次指选择位置、决定份数、分配给头的规则。每个模型的所有条件只用同一题的分数。"
+        labels = {
+            "AP_after": "PPA − PPP",
+            "AP_before": "PPA − AAA",
+            "PF_after": "FFP − FFF",
+            "PF_before": "FFP − PPP",
+        }
+        colors = dict(
+            zip(labels.values(), ("#146456", "#62ACA1", "#994122", "#D78858"), strict=True)
+        )
+        for m, r in results.items():
+            for key, label in labels.items():
+                data.append({"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[key]["mean"]})
+            for left, right in ("AP", "PF"):
+                for tag, name in {
+                    "total": "总变化",
+                    "support": "位置集合",
+                    "copies": "副本数",
+                    "assignment": "头分配",
+                    "after": labels[left + right + "_after"],
+                    "before": labels[left + right + "_before"],
+                }.items():
+                    d = r[left + right + "_" + tag]
+                    rows.append(
+                        {
+                            "模型": NAMES[m],
+                            "评分": left + " → " + right,
+                            "比较": name,
+                            "ΔF1": 100 * d["mean"],
+                            "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                            "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                            "联合校正 p": f"{d['all_holm']:.4g}" if "all_holm" in d else "—",
+                        }
+                    )
     elif stage.startswith("template-"):
         caption = "只用空白作答模板 T 重新分配复述 R 选定的各层位置副本，再读取真实问题。下表为 RT 减各方案。RQ 和 QQ 使用真实题面。"
         labels = {"RR": "复述", "TT": "单独模板", "mix": "分数等权混合", "RQ": "按本题重排"}
@@ -2097,6 +2134,28 @@ def mechanisms():
                 for m, r in results.items()
                 for name, d in r["means"].items()
                 if "moved" in d
+            ]
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
+    if stage.startswith("smoothing-"):
+        with dashboard_section(
+            "同题 15 种掩码",
+            caption="槽改变率与该掩码首字母对应的原配比较。支撑段覆盖率统计在任意层和头中出现过的支撑词元。",
+        ):
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "策略": name,
+                    "F1": 100 * d["f1"],
+                    "EM": 100 * d["em"],
+                    "完结 %": 100 * d["done"],
+                    "注意力 %": 100 * d["attention"],
+                    "每层位置数": d["support"],
+                    "槽改变 %": 100 * d["changed"],
+                    "支撑段覆盖 %": 100 * d["support_union"],
+                    "全部覆盖题 %": 100 * d["all_support"],
+                }
+                for m, r in results.items()
+                for name, d in r["cells"].items()
             ]
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
     if stage.startswith("template-"):
