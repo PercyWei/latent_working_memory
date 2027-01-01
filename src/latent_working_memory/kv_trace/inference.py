@@ -2248,6 +2248,50 @@ def projection_effects(path):
     return out
 
 
+def joint_request_analysis(folder, stats):
+    holm(d for result in stats.values() for d in result["relative"]["free"].values())
+    holm(
+        term
+        for result in stats.values()
+        for policy in result["utility"].values()
+        for term in policy["terms"].values()
+    )
+    # 两模型的问题置换允许不同。每篇论文的抽取次数和每个被评分问题的权重必须相同。
+    ids = None
+    differences = []
+    for model, result in stats.items():
+        records = sorted(
+            (r for r in completed(folder / model) if r["later"]),
+            key=lambda r: (r["document_id"], r["id"]),
+        )
+        pairs = [(r["document_id"], r["id"]) for r in records]
+        if ids is not None and pairs != ids:
+            raise ValueError("模型间的测试文档或问题不一致")
+        ids = pairs
+        for p, policy in result["utility"].items():
+            for k, term in policy["terms"].items():
+                start = values(records, p, "f1") - values(records, k, "f1")
+                end = start + np.array([r["later"][p]["f1"] - r["later"][k]["f1"] for r in records])
+                if not np.allclose(
+                    [start.mean(), end.mean()], [term["start"], term["mean"]], atol=1e-12, rtol=0
+                ):
+                    raise ValueError("两次作答的总分与边界不符")
+                differences.extend([start, end])
+    group, count = np.unique([doc for doc, _ in ids], return_inverse=True)[1], len(ids)
+    n = np.bincount(group)
+    block = np.stack([np.bincount(group, weights=d) for d in differences], axis=1)
+    mean = block.sum(0) / count
+    rng = np.random.default_rng(73191)
+    maxima = []
+    for _ in range(50):
+        idx = rng.integers(len(n), size=(200, len(n)))
+        draws = block[idx].sum(1) / n[idx].sum(1)[:, None]
+        maxima.extend(np.max(np.abs(draws - mean), axis=1))
+    width = float(np.quantile(maxima, 0.95))
+    for result in stats.values():
+        result["simultaneous_width"] = width
+
+
 def future_effects(path):
     labels = ("static", "free", "half", "anchor", "drop10", "drop0")
     rows, first, later, docs, out = two_question_rows(path, labels, ())
@@ -2269,6 +2313,28 @@ def future_effects(path):
     ):
         out[key] = request_contrast(part, docs, a, b, first if part is later else None)
     noninferiority_bounds(first, docs, ((out["first0"], "drop0"), (out["first10"], "drop10")), 4)
+
+    out["relative"] = {}
+    for k in ("free", "half", "anchor", "drop0", "drop10"):
+        # 两列按被回答的同一问题对齐，静态缓存在两个角色的输出已经逐题核对。
+        same_target = [
+            dict(
+                results={
+                    "self": q["results"][k],
+                    "other": q["later"][k],
+                    "static": q["results"]["static"],
+                }
+            )
+            for q in first
+        ]
+        out["relative"][k] = {
+            role: request_contrast(same_target, docs, left, right, first)
+            for role, left, right in (
+                ("adapt", "self", "static"),
+                ("transfer", "other", "static"),
+                ("specific", "self", "other"),
+            )
+        }
 
     # 每篇论文内后问题号构成一个置换。只在整篇重抽，不按还原后的行计算逐题胜负。
     out["utility"] = {}
@@ -3553,12 +3619,7 @@ def main():
             for d, x in zip(tests, joint, strict=True):
                 d["all_holm"] = x["holm"]
         if args.study == "future":
-            holm(
-                term
-                for s in stats.values()
-                for policy in s["utility"].values()
-                for term in policy["terms"].values()
-            )
+            joint_request_analysis(args.input, stats)
         if args.study == "rank-factors":
             holm(s["assignment"]["change"] for s in stats.values())
         if args.study == "budgets":

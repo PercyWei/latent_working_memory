@@ -1280,6 +1280,36 @@ def future_report(results):
                 )
         st.dataframe(pd.DataFrame(tests).round(2), hide_index=True, width="stretch")
     with dashboard_section(
+        "首问收益和后问损伤",
+        caption="同一道题在两个角色下对齐。首问高于后问，可能仅来自读到题面。只有后问低于静态复述才表示丢掉了原有能力。自由重选三项各有两模型，共六项联合校正。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "选择": labels[k],
+                        "首问减静态": 100 * d["adapt"]["mean"],
+                        "后问减静态": 100 * d["transfer"]["mean"],
+                        "后问减静态 95% 区间": f"[{100 * d['transfer']['lo']:.2f}, {100 * d['transfer']['hi']:.2f}]",
+                        "首问减后问": 100 * d["specific"]["mean"],
+                        **{
+                            title: f"{d[j]['holm']:.4g}" if k == "free" else "—"
+                            for j, title in (
+                                ("adapt", "首问 p"),
+                                ("transfer", "后问 p"),
+                                ("specific", "两角色差 p"),
+                            )
+                        },
+                    }
+                    for m, r in results.items()
+                    for k, d in r["relative"].items()
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section(
         "一个首问加一个可能的后问",
         caption="每请求总分等于首问 F1 加上后问发生概率乘以后问 F1。假定发生概率独立于问题。每篇论文为一个重采样单位。只计答案质量。",
     ):
@@ -1306,7 +1336,10 @@ def future_report(results):
             palette,
             "后问发生概率改变时的两问总分",
         )
-        st.caption("下表固定每次都有后问，对两个模型的 16 项两问总分差联合校正。")
+        width = 100 * next(iter(results.values()))["simultaneous_width"]
+        st.caption(
+            f"在当前概率下，两个模型 16 项总分差的近似 95% 同时区间半宽均为 {width:.2f} 分，覆盖整个概率区间。表中最后三列固定每次都有后问，对 16 项联合校正。"
+        )
         st.dataframe(
             pd.DataFrame(
                 [
@@ -1314,7 +1347,8 @@ def future_report(results):
                         "模型": NAMES[m],
                         "策略": labels[k],
                         "对照": labels[c],
-                        "总分差": 100 * d["mean"],
+                        "当前概率下的差": 100 * (d["start"] + p * d["slope"]),
+                        "必有后问总分差": 100 * d["mean"],
                         "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
                         "联合 p": f"{d['holm']:.4g}",
                     }
