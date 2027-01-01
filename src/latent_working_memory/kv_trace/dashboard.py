@@ -1129,6 +1129,7 @@ EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
+    "storage": "相同读取量下的部分共享 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
     "margin-dev": "同一对头逐项限制注意力损失 · MuSiQue dev",
     "margin-hotpotqa": "同一对头逐项限制注意力损失 · HotpotQA test",
@@ -1640,7 +1641,7 @@ def mechanisms():
                         "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
-    elif stage == "joint":
+    elif stage in ("joint", "storage"):
         caption = "同文 420 对互供问题。每层每头合用 256 个正文条目，分用则各读 128 个。按题重配固定联合副本数，但需要更多存储。"
         names = {
             "fair": "最小最大亏空 − 总和",
@@ -1653,6 +1654,22 @@ def mechanisms():
             "random": "总和 − 随机共用",
             "recovery": "按题重配 − 各自原配",
         }
+        if stage == "storage":
+            caption = "两题都已知，每题每头均读 256 个正文位置。16 或 64 表示每头多出的投影存储预算。全局方案允许各头借用，均分方案逐头限额。"
+            names = {
+                "shared": "全局 64 − 共同清单",
+                "pool": "全局 64 − 候选重排",
+                "uniform": "全局 64 − 均分",
+                "core": "全局 64 − 公共核心",
+                "native": "全局 64 − 各自原配",
+                "small": "全局 16 − 共同清单",
+                "size": "全局 64 − 全局 16",
+                "small_pool": "全局 16 − 候选重排",
+                "small_uniform": "全局 16 − 均分",
+                "small_core": "全局 16 − 公共核心",
+                "local_pool": "均分 64 − 候选重排",
+                "local_core": "均分 64 − 公共核心",
+            }
         colors = dict(zip(list(names.values())[:3], ("#146456", "#207BA1", "#BA5335"), strict=True))
         for m, r in results.items():
             for key, label in names.items():
@@ -2362,9 +2379,9 @@ def mechanisms():
                         )
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
             st.dataframe(pd.DataFrame(effects).round(2), hide_index=True, width="stretch")
-    if stage == "joint":
+    if stage in ("joint", "storage"):
         with dashboard_section(
-            "联合缓存和分用缓存",
+            "两题的投影并集与作答质量",
             caption="并集仅计逐层逐头、去重后的正文 KV，以一份每头 256 个位置的缓存为 100%。每道题保留份额相对本题原配的差为亏空。",
         ):
             cells = [
@@ -2384,6 +2401,12 @@ def mechanisms():
             ]
             st.dataframe(pd.DataFrame(cells).round(3), hide_index=True, width="stretch")
             for m, r in results.items():
+                if stage == "storage":
+                    d = r["diagnostics"]
+                    st.caption(
+                        f"{NAMES[m]} · 每头均分 64 时的上限是 320，全局方案平均有 {100 * d['over_heads64']:.1f}% 的头超过该值。并集相对各自原配每题对节约 {100 * r['size_saving']['mean']:.2f} 个单份缓存百分点。"
+                    )
+                    continue
                 st.caption(
                     f"{NAMES[m]} · Fair 全部题对的最优性差距上界最大为 {100 * r['max_gap']:.6f} 个百分点。Ranks 平均共同前缀深度 {r['mean_depth']:.1f}。"
                 )
@@ -2510,7 +2533,7 @@ def mechanisms():
                 )
             st.dataframe(display, hide_index=True, width="stretch")
             return
-        if stage == "joint":
+        if stage in ("joint", "storage"):
             other = next(q for q in samples if q["id"] == row["donor_id"])
             st.write("配对问题", other["question"])
             for title, question in (("本题", row), ("另一题", other)):

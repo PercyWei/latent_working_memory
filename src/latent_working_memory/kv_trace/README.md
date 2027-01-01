@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:24:16 Asia/Shanghai
+最后修订时间：20270101 13:50:17 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -845,6 +845,21 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 ```
 
 两题各自对宽 5 的池化分数做总和归一化。在每层每头的 256 个正文位置上，`sum`、`max` 分别按两题份额之和、逐个条目的较大值选位。`ranks` 按较好名次、份额总和、原始位置排序。`fair` 用加权和二分 16 步，使两题相对各自最优的较大亏空尽量低，记录候选上界与加权和下界。`native` 每题单独选 256 个位置，`split` 每题单独选 128 个位置。`individual` 保持 `sum` 的逐层逐位置副本数，允许每道题各自求解头分配。后两份完整掩码的并集可能需要额外存储。所有比较都不含指令、问题和工作缓冲区的开销。此处测量质量和并集条目数，物理页字节见分页读出。
+
+### 逐层逐头按投影并集计费
+
+沿用联合选位的两模型、420 个题对与参考读出。两题均已知且可读完整文档 KV。每题每层每头读取 256 个正文投影。共享一个投影意味着文档、层、头和位置完全相同。额外预算为每头 16 或 64 份，均在不计指令的正文部分核算。
+
+```bash
+c++ -std=c++17 -O3 -shared -fPIC src/latent_working_memory/kv_trace/shared_storage.cpp -o "$out/bin/shared_storage.so"
+.venv/bin/python -m "$module.joint" --study storage --model "$model" \
+  --source "$data/benchmarks/qasper" --solver "$out/bin/shared_storage.so" \
+  --reference "$out/eval/joint/$model" --output "$out/eval/storage/$model"
+.venv/bin/python -m "$module.inference" --study storage --benchmark qasper \
+  --input "$out/eval/storage" --output "$out/compare/storage-inference.json"
+```
+
+`pool` 按两题分数之和多选备选，再按各题独立取 256。`core` 按和选出公共核心，各自补齐。`uniform` 对每个头精确求解受并集限制的两份阅读清单，`global` 在所有层和头之间按增量收益分配同一总额。后缀给出额外预算。以 `global64` 分别减去 `sum`、`pool64` 与 `uniform64` 作为三项主比较。程序核对联合选位的 `native` 和 `sum` 两个端点。并集统计按不同投影个数计，不包含内核、寻址、预填及重读的开销。
 
 ## 复核读者的训练暴露
 

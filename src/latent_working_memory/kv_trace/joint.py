@@ -16,6 +16,7 @@ from .demand import gather_heads, question_scores
 from .localize import index_sets, retained
 from .paper_questions import BUDGET, LIMIT, encode, prediction
 from .runtime import finish, prefill, start
+from .shared_storage import EXTRA, overlap_masks, storage_solver
 from .short_read import CAPACITY, greedy_ids
 from .statistics import MODELS, completed
 
@@ -24,10 +25,6 @@ STEPS = 16
 
 def price_masks(a, b):
     # a、b 指一对问题，形状均为 [层, KV 头, 正文位置]，排除指令。
-    a = a.double()
-    b = b.double()
-    a /= a.sum()
-    b /= b.sum()
     best_a = a.topk(BUDGET).values.sum()
     best_b = b.topk(BUDGET).values.sum()
     lo, hi = 0.0, 1.0
@@ -71,16 +68,28 @@ def price_masks(a, b):
     )
 
 
-def masks(score, eligible, header, pairs, solve):
+def masks(score, eligible, header, pairs, solve, storage):
     native = index_sets(score, eligible, BUDGET)[0]
-    private = index_sets(score, eligible, BUDGET // 2)[0]
-    shared = {k: native.clone() for k in ("sum", "fair", "max", "ranks")}
+    shared = {}
     bounds = {}
     for i, j in pairs:
-        choices, bound = price_masks(score[:, i, :, header:], score[:, j, :, header:])
+        a, b = (score[:, t, :, header:].double() for t in (i, j))
+        a = a / a.sum()
+        b = b / b.sum()
+        if storage:
+            choices, bound = overlap_masks(a, b, solve)
+        else:
+            one, bound = price_masks(a, b)
+            choices = {key: (idx, idx) for key, idx in one.items()}
         bounds[i] = bounds[j] = bound
-        for name, idx in choices.items():
-            shared[name][:, i] = shared[name][:, j] = idx.sort(-1).values + header
+        for name, (left, right) in choices.items():
+            if name not in shared:
+                shared[name] = native.clone()
+            shared[name][:, i] = left.sort(-1).values + header
+            shared[name][:, j] = right.sort(-1).values + header
+    if storage:
+        return {"native": native, **shared}, bounds
+    private = index_sets(score, eligible, BUDGET // 2)[0]
     adjusted, _ = crossed(shared["sum"], score, solve)
     if not torch.equal(
         adjusted.flatten(2).sort(-1).values, shared["sum"].flatten(2).sort(-1).values
@@ -89,7 +98,7 @@ def masks(score, eligible, header, pairs, solve):
     return {"native": native, "split": private, **shared, "individual": adjusted}, bounds
 
 
-def evaluate(model, tokenizer, entry, solve, reference, first):
+def evaluate(model, tokenizer, entry, solve, reference, first, storage):
     paper, (context, header, queries, donors), pairs = entry
     batch, n = len(queries), len(context)
     q, qm = padded(queries)
@@ -100,7 +109,7 @@ def evaluate(model, tokenizer, entry, solve, reference, first):
     eligible[:, :header] = False
     lengths = mask.sum(1)
     raw, score = question_scores(model.model, states, mask, qm, eligible, input_ids=q)
-    choices, bounds = masks(score, eligible, header, pairs, solve)
+    choices, bounds = masks(score, eligible, header, pairs, solve, storage)
     layers, _, heads, _ = choices["native"].shape
     prefix = torch.arange(header, device=q.device).expand(layers, batch, heads, -1)
     rows = {}
@@ -148,7 +157,23 @@ def evaluate(model, tokenizer, entry, solve, reference, first):
         incidence = torch.zeros_like(score, dtype=torch.bool).scatter_(-1, indices, True)
         overlap = incidence.gather(-1, indices.index_select(1, order))
         # 两题缓存并集的条目数相对于一份满配文档缓存的比例。
-        union = (2 * indices.size(-1) - overlap.sum(-1).double().mean((0, 2))) / BUDGET
+        occupied = 2 * indices.size(-1) - overlap.sum(-1)
+        union = occupied.double().mean((0, 2)) / BUDGET
+        if storage and key not in ("native", "sum"):
+            extra = next(d for d in EXTRA if key.endswith(str(d)))
+            bound = (
+                occupied.double().mean((0, 2))
+                if key.startswith("global")
+                else occupied.amax((0, 2))
+            )
+            active = list(rows)
+            if (bound[active] > BUDGET + extra).any():
+                raise ValueError("双题投影并集超出预算")
+            if key.startswith("global"):
+                over = (occupied > BUDGET + extra).double()
+                stats = torch.stack((over.mean((0, 2)), over.amax(-1).sum(0)), 1).tolist()
+                for i in rows:
+                    bounds[i][f"over_heads{extra}"], bounds[i][f"over_layers{extra}"] = stats[i]
         metrics = torch.stack(
             [
                 retained(raw, indices).sum(0),
@@ -161,7 +186,16 @@ def evaluate(model, tokenizer, entry, solve, reference, first):
         ).tolist()
         for i, row in rows.items():
             rec = prediction(texts[i].strip(), done[i], row["references"])
-            if key == "native":
+            if storage and key in ("native", "sum"):
+                old = reference[row["id"]]["results"][key]
+                if any(v != old[k] for k, v in rec.items()) or any(
+                    abs(value - old[field]) > 1e-6
+                    for field, value in zip(
+                        ("attention", "score", "loss", "union", "change"), metrics[i], strict=True
+                    )
+                ):
+                    raise ValueError(f"双题读出与共同端点不符 {key} {row['id']}")
+            elif key == "native":
                 old = reference[row["id"]]["results"]["QQ"]
                 if any(v != old[k] for k, v in rec.items()):
                     raise ValueError(f"逐题原配未复现 {row['id']}")
@@ -178,6 +212,14 @@ def evaluate(model, tokenizer, entry, solve, reference, first):
                 quota=indices.size(-1),
             )
         del incidence
+    if not storage:
+        check_bounds(rows, pairs, bounds)
+    if first:
+        print("首篇所有条件的逐词元解码和停止状态一致", flush=True)
+    return list(rows.values())
+
+
+def check_bounds(rows, pairs, bounds):
     for i, j in pairs:
         worst = {
             key: max(rows[h]["results"][key]["loss"] for h in (i, j))
@@ -187,9 +229,6 @@ def evaluate(model, tokenizer, entry, solve, reference, first):
             raise ValueError("最大亏空未复现")
         if min(worst.values()) < bounds[i]["lower"] - 1e-11:
             raise ValueError("共享策略违反下界")
-    if first:
-        print("首篇所有条件的逐词元解码和停止状态一致", flush=True)
-    return list(rows.values())
 
 
 @torch.inference_mode()
@@ -200,14 +239,16 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--solver", required=True)
+    parser.add_argument("--study", choices=("joint", "storage"), default="joint")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    solve = assignment_solver(args.solver)
+    storage = args.study == "storage"
+    solve = storage_solver(args.solver) if storage else assignment_solver(args.solver)
     reference = {r["id"]: r for r in completed(args.reference)}
     tok, model = start(
         args.output,
         dict(
-            study="joint",
+            study=args.study,
             model=args.model,
             source=str(args.source.resolve()),
             reference=str(args.reference.resolve()),
@@ -216,7 +257,7 @@ def main():
             budget=BUDGET,
             max_new_tokens=LIMIT,
             capacity=CAPACITY[LIMIT],
-            price_steps=STEPS,
+            **({"extra": list(EXTRA)} if storage else {"price_steps": STEPS}),
             documents=263,
             questions=840,
         ),
@@ -238,7 +279,7 @@ def main():
     rows = []
     with (args.output / "details.jsonl").open("x") as out:
         for n, entry in enumerate(entries, 1):
-            result = evaluate(model, tok, entry, solve, reference, n == 1)
+            result = evaluate(model, tok, entry, solve, reference, n == 1, storage)
             out.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in result)
             out.flush()
             rows.extend(result)

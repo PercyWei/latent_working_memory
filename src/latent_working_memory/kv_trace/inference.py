@@ -1842,10 +1842,7 @@ def same_paper_effects(path):
     return out
 
 
-def joint_effects(path):
-    rows = completed(path)
-    original = completed(path.parents[1] / "same-paper" / path.name)
-    anchor = {r["id"]: r for r in original}
+def mutual_rows(rows):
     idx = {r["id"]: i for i, r in enumerate(rows)}
     partner = np.array([idx[r["donor_id"]] for r in rows])
     docs = np.array([r["document_id"] for r in rows])
@@ -1858,6 +1855,14 @@ def joint_effects(path):
         or (docs[partner] != docs).any()
     ):
         raise ValueError("同篇联合选位需要 420 个完整二元环")
+    return partner, docs
+
+
+def joint_effects(path):
+    rows = completed(path)
+    original = completed(path.parents[1] / "same-paper" / path.name)
+    anchor = {r["id"]: r for r in original}
+    partner, docs = mutual_rows(rows)
     previous = []
     for i, r in enumerate(rows):
         a = anchor[r["id"]]
@@ -1945,6 +1950,93 @@ def joint_effects(path):
                 np.where(da, current[a], 0) - np.where(db, current[b], 1), docs
             )[0]
         out[name] = effect
+    return out
+
+
+def storage_effects(path):
+    rows = completed(path)
+    old = completed(path.parents[1] / "joint" / path.name)
+    partner, docs = mutual_rows(rows)
+    for i, (r, prior) in enumerate(zip(rows, old, strict=True)):
+        if any(
+            r[k] != prior[k] for k in ("id", "document_id", "donor_id", "references", "question")
+        ):
+            raise ValueError("同文 420 对问题不匹配")
+        if r["bounds"] != rows[partner[i]]["bounds"]:
+            raise ValueError("两题的并集预算记录不匹配")
+        for key in ("native", "sum"):
+            if any(
+                r["results"][key][k] != prior["results"][key][k]
+                for k in ("prediction", "done", "f1", "union")
+            ):
+                raise ValueError("两端参考答案未复现")
+    out = dict(questions=len(rows), documents=len(set(docs)), pairs=len(rows) // 2, means={})
+    out["diagnostics"] = {
+        k: float(np.mean([r["bounds"][k] for r in rows])) for k in rows[0]["bounds"]
+    }
+    losses = {}
+    for k in rows[0]["results"]:
+        fields = {
+            f: values(rows, k, f)
+            for f in (
+                "f1",
+                "done",
+                "abstain",
+                "loss",
+                "change",
+                "union",
+                "quota",
+                "attention",
+                "score",
+            )
+        }
+        union = fields["union"]
+        if (fields["quota"] != 256).any() or not np.array_equal(union, union[partner]):
+            raise ValueError("双题读取数量或并集不符")
+        if k not in ("sum", "native") and (union > (1.25 if k.endswith("64") else 1.0625)).any():
+            raise ValueError("超出双题存储预算")
+        loss = fields["loss"]
+        losses[k] = loss + loss[partner]
+        out["means"][k] = {name: float(v.mean()) for name, v in fields.items()} | {
+            "worst": float(np.maximum(loss, loss[partner]).mean()),
+            "max_union": float(union.max()),
+        }
+    for a, b in [("global64", "global16"), ("uniform64", "uniform16")] + [
+        (x + size, y + size if y != "sum" else y)
+        for size in ("16", "64")
+        for x, y in (
+            ("global", "uniform"),
+            ("uniform", "sum"),
+            ("uniform", "pool"),
+            ("uniform", "core"),
+        )
+    ]:
+        if (losses[a] > losses[b] + 1e-10).any():
+            raise ValueError(f"并集预算下得分不符合可行关系 {a} 与 {b}")
+    for key, left, right in (
+        ("shared", "global64", "sum"),
+        ("pool", "global64", "pool64"),
+        ("uniform", "global64", "uniform64"),
+        ("core", "global64", "core64"),
+        ("native", "global64", "native"),
+        ("small", "global16", "sum"),
+        ("size", "global64", "global16"),
+        ("small_pool", "global16", "pool16"),
+        ("small_uniform", "global16", "uniform16"),
+        ("small_core", "global16", "core16"),
+        ("local_pool", "uniform64", "pool64"),
+        ("local_core", "uniform64", "core64"),
+    ):
+        a, b = (values(rows, k, "f1") for k in (left, right))
+        d = compare(a, b, docs)
+        if key in ("shared", "pool", "uniform"):
+            d["p"] = sign_test(a - b, docs)
+        dl, dr = (values(rows, k, "done").astype(bool) for k in (left, right))
+        d["adverse"] = bootstrap(np.where(dl, a, 0) - np.where(dr, b, 1), docs)[0]
+        out[key] = d
+    out["size_saving"] = compare(
+        values(rows, "native", "union"), values(rows, "global64", "union"), docs
+    )
     return out
 
 
@@ -2615,11 +2707,12 @@ def main():
             "paper-hard",
             "same-paper",
             "joint",
+            "storage",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study in ("papers", "cascade", "paper-hard", "same-paper", "joint")) != (
+    if (args.study in ("papers", "cascade", "paper-hard", "same-paper", "joint", "storage")) != (
         args.benchmark == "qasper"
     ):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
@@ -2631,7 +2724,7 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study in ("same-paper", "joint"):
+    if args.study in ("same-paper", "joint", "storage"):
         models = MODELS[:2]
     if args.study == "scale":
         models = ["Qwen3-32B"]
@@ -2661,12 +2754,14 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study in ("same-paper", "joint"):
+        if args.study in ("same-paper", "joint", "storage"):
             if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
-            stats[model] = (
-                same_paper_effects(path) if args.study == "same-paper" else joint_effects(path)
-            )
+            stats[model] = {
+                "same-paper": same_paper_effects,
+                "joint": joint_effects,
+                "storage": storage_effects,
+            }[args.study](path)
         elif args.study == "soft":
             if (
                 plan["study"] != "soft-depth"
@@ -2869,6 +2964,7 @@ def main():
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "joint": ("fair", "split"),
+            "storage": ("shared", "pool", "uniform"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
             "margin": ("f1", "flip"),
@@ -2877,7 +2973,7 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
-        if args.study in ("template", "candidate", "visibility-path", "spare"):
+        if args.study in ("template", "candidate", "visibility-path", "spare", "storage"):
             tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
