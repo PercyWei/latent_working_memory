@@ -17,6 +17,7 @@ from latent_working_memory.kv_trace.statistics import MODELS, completed
 
 ROOT = Path(__file__).resolve().parents[3] / "artifacts" / "kv-trace"
 NAMES = dict(zip(MODELS, ("Qwen3 4B", "Qwen2.5 7B", "Llama 3 8B", "Mistral 7B"), strict=True))
+NAMES["Qwen3-32B"] = "Qwen3 32B"
 STUDIES = {
     "alignment-dev64": "MuSiQue · 完整 dev · 问题选位 · K=64",
     "cycle-dev": "MuSiQue · 完整 dev · 同一组三头反向轮换 · K=64",
@@ -1150,8 +1151,12 @@ EXTRA = {
     "template-train": "在问题之前用模板重排 · 训练题探索",
     "template-dev": "在问题之前用模板重排 · MuSiQue dev",
     "candidate-dev": "先存候选再读题 · MuSiQue dev",
+    "spare-dev": "独立预存后能重分配的副本 · MuSiQue dev",
+    "scale-dev": "Qwen3 32B 复核 · MuSiQue dev",
     "visibility-dev": "从候选读题到全量分配 · MuSiQue dev",
     "candidate-train": "先存候选再读题 · 训练题探索",
+    "spare-train": "独立预存后能重分配的副本 · 训练题探索",
+    "scale-train": "Qwen3 32B 复核 · 训练题探索",
     "visibility-train": "从候选读题到全量分配 · 训练题探索",
     "minimax-train": "最小化最大排名亏空 · 训练题探索",
     "minimax-dev": "最小化最大排名亏空 · MuSiQue dev",
@@ -1345,7 +1350,41 @@ def mechanisms():
                         "ΔEM": r["em"][key]["mean"] * 100,
                     }
                 )
-    elif stage.startswith(("candidate-", "visibility-")):
+    elif stage.startswith("scale-"):
+        caption = "Qwen3 32B 关闭思考模式。K=64，原供体编号与 Qwen3 4B 一致。分配的平均贡献与全层循环置换是两个主比较，校正仅在本模型内进行。"
+        names = {
+            "support": "位置集合",
+            "copies": "副本数",
+            "assignment": "头分配",
+            "rotation": "原配 − 全层轮换",
+        }
+        colors = dict(
+            zip(names.values(), ("#207BA1", "#BA5335", "#146456", "#8967AC"), strict=True)
+        )
+        r = results["Qwen3-32B"]
+        for key, label in (
+            names
+            | {
+                "total": "真实题 − 供题",
+                "on_DD": "固定供体副本",
+                "on_QQ": "固定本题副本",
+                "donor_rotation": "供体原配 − 轮换",
+                "full": "原配 − 完整前缀",
+            }
+        ).items():
+            d = r[key]
+            if key in names:
+                data.append({"模型": "Qwen3 32B", "序列": label, "ΔF1": 100 * d["mean"]})
+            rows.append(
+                {
+                    "比较": label,
+                    "ΔF1": 100 * d["mean"],
+                    "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                    "ΔEM": 100 * d["em"]["mean"],
+                    "两项 Holm p": f"{d['holm']:.4g}" if "holm" in d else "",
+                }
+            )
+    elif stage.startswith(("candidate-", "visibility-", "spare-")):
         if stage.startswith("candidate-"):
             caption = "每头在提问前保留 512 个正文 KV。除全读外，解码均选 256 个。两种预存都在释放原始 KV 后读题。"
             labels = {
@@ -1366,6 +1405,21 @@ def mechanisms():
                 "full": "成对重排 − 完整缓存",
             }
             primary = ("fixed", "pool", "constraint")
+        elif stage.startswith("spare-"):
+            caption = "所有头独立预存 512 项，作答只读 256 项。先允许同层任意头交换，再允许改变保留位置的份数，最后也允许改变位置集合。各项按此次序相加得到重选的总差。"
+            labels = {
+                "assignment": "只换头分配",
+                "counts": "再换副本数",
+                "positions": "再换位置集合",
+                "total": "自由 − 原复述",
+                "residual": "自由 − 固定副本",
+                "raw": "平滑 − 未平滑",
+                "far": "固定副本 − 最大改动",
+                "paired": "独立固定副本 − 成对固定副本",
+                "union": "独立固定集合 − 成对原并集自由",
+                "joint": "独立自由 − 联合自由",
+            }
+            primary = ("assignment", "counts", "positions")
         else:
             caption = "完整缓存仅用于分析。S 在候选上读题，H 切换到完整读题的各层状态，N 放开归一化分母，F 放开局部平滑范围，A 放开头对。"
             labels = {
@@ -1895,6 +1949,44 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("spare-"):
+        with dashboard_section(
+            "预存投影能支持多少改变",
+            caption="原复述位置的备选投影必须由另一头预先存好。能单独换出要求存在一次合法分配把该项换走。所有条目可能无法同时换出。",
+        ):
+            info = [
+                {
+                    "模型": NAMES[m],
+                    "有备选 %": 100 * r["alternative"],
+                    "能单独换出 %": 100 * r["reachable"],
+                    "同时最多换出 %": 100 * r["means"]["far"]["changed"],
+                    "按问题实际换出 %": 100 * r["means"]["fixed"]["changed"],
+                    "候选不同题数": r["changed_store"],
+                    "分配 ms/题": 1000 * r["assign_seconds"],
+                    "KV MiB": r["store_kv_bytes"] / 2**20,
+                    "位置与标记 MiB": (r["positions_bytes"] + r["membership_bytes"]) / 2**20,
+                }
+                for m, r in results.items()
+            ]
+            st.dataframe(pd.DataFrame(info).round(3), hide_index=True, width="stretch")
+    if stage.startswith("scale-"):
+        with dashboard_section(
+            "八种分配",
+            caption="三个字母依次决定位置集合、每位置副本数、最后的头分配。Q 代表本题，D 代表供题。",
+        ):
+            info = [
+                {
+                    "条件": k,
+                    "F1": 100 * d["f1"],
+                    "EM": 100 * d["em"],
+                    "正常停止 %": 100 * d["done"],
+                    "保留注意力 %": 100 * d["attention"],
+                    "每层位置数": d["support"],
+                    "槽位变化 %": 100 * d["changed"],
+                }
+                for k, d in results["Qwen3-32B"]["cells"].items()
+            ]
+            st.dataframe(pd.DataFrame(info).round(2), hide_index=True, width="stretch")
     if stage.startswith("candidate-"):
         with dashboard_section(
             "预存与读题开销",
@@ -2554,7 +2646,7 @@ def mechanisms():
                 width="stretch",
             )
             return
-        if stage.startswith(("factors-", "extended-")):
+        if stage.startswith(("factors-", "extended-", "scale-")):
             st.caption(
                 f"真实问题后缀 {row['query_tokens']} 个词元，替代问题后缀 {row['donor_length']} 个词元。替代题 {row['donor_id']}"
             )
