@@ -1129,6 +1129,8 @@ EXTRA = {
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
     "edits-train": "同层两位置交换 · 训练题探索",
+    "dominated-dev": "每个查询头都损失注意力 · MuSiQue dev",
+    "dominated-train": "每个查询头都损失注意力 · 训练题探索",
     "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
     "bridge-pairs": "从基座交换头迁移 · LatentPress 与 ICAE",
     "orientation-dev": "局部读出与逆置换 · MuSiQue dev",
@@ -1325,23 +1327,43 @@ def mechanisms():
                         "ΔEM": r["em"][key]["mean"] * 100,
                     }
                 )
-    elif stage.startswith("edits-"):
-        caption = "使用完整前缀的首词分布作参考。每次交换同层两个头各持有的一条 KV，保持每个位置的副本数。"
-        labels = {
-            "one_vs_random": "单次 − 同头随机",
-            "one": "单次 − 原配",
-            "four": "四次 − 原配",
-            "sixteen": "十六次 − 原配",
-            "selected": "按 KL 选择 − 原配",
-            "selected_vs_first": "按 KL 选择 − 直接给首词",
-        }
-        colors = dict(
-            zip(
-                labels.values(),
-                ("#BA5335", "#146456", "#248576", "#65AC9C", "#185779", "#598FB5"),
-                strict=True,
+    elif stage.startswith(("edits-", "dominated-")):
+        if stage.startswith("dominated-"):
+            caption = (
+                "每题至多交换同一层的两个位置。条件依次要求每个受影响的 KV 头、组内每个查询头、"
+                "每一次注意力计算的分数都下降。三个约束逐级加强。随机对照使用相同的层和两个头。"
             )
-        )
+            labels = {
+                "joint": "按 KV 头 − 原配",
+                "heads": "按查询头 − 原配",
+                "rows": "逐行 − 原配",
+                "random": "合格随机 − 原配",
+                "heads_random": "按查询头 − 合格随机",
+            }
+            colors = dict(
+                zip(
+                    labels.values(),
+                    ("#196257", "#268777", "#6BB6A0", "#A75539", "#225783"),
+                    strict=True,
+                )
+            )
+        else:
+            caption = "使用完整前缀的首词分布作参考。每次交换同层两个头各持有的一条 KV，保持每个位置的副本数。"
+            labels = {
+                "one_vs_random": "单次 − 同头随机",
+                "one": "单次 − 原配",
+                "four": "四次 − 原配",
+                "sixteen": "十六次 − 原配",
+                "selected": "按 KL 选择 − 原配",
+                "selected_vs_first": "按 KL 选择 − 直接给首词",
+            }
+            colors = dict(
+                zip(
+                    labels.values(),
+                    ("#BA5335", "#146456", "#248576", "#65AC9C", "#185779", "#598FB5"),
+                    strict=True,
+                )
+            )
         for m, r in results.items():
             for key, name in labels.items():
                 d = r[key]
@@ -1632,6 +1654,38 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("dominated-"):
+        with dashboard_section(
+            "首词分布与交换次数",
+            caption="KL 用完整读出作参考，单位为 nat。各条件的平均值涵盖未触发交换的题。损失列按实际交换的题取中位数，单位为百万分之一的注意力概率。",
+        ):
+            outcomes = []
+            for m, r in results.items():
+                for k, title in (
+                    ("joint", "按 KV 头"),
+                    ("heads", "按查询头"),
+                    ("rows", "逐行"),
+                    ("random", "合格随机"),
+                ):
+                    d = r[k]
+                    outcomes.append(
+                        {
+                            "模型": NAMES[m],
+                            "限制": title,
+                            "有交换": d["swaps"],
+                            "F1 上升": d["gains"],
+                            "F1 下降": d["losses"],
+                            "原配 KL": r["means"]["native"]["kl"],
+                            "交换 KL": r["means"][k]["kl"],
+                            "最小 KV 头损失": 1e6 * d["moves"]["common_drop"]["median"]
+                            if d["swaps"]
+                            else None,
+                            "最小查询头损失": 1e6 * d["moves"]["group_drop"]["median"]
+                            if d["swaps"]
+                            else None,
+                        }
+                    )
+            st.dataframe(pd.DataFrame(outcomes).round(3), hide_index=True, width="stretch")
     if stage.startswith("edits-"):
         with dashboard_section(
             "首词分布对实际交换的响应",
@@ -1796,6 +1850,32 @@ def mechanisms():
             )
             return
         st.caption("参考答案  " + " / ".join(row["references"]))
+        if stage.startswith("dominated-"):
+            st.caption(
+                "位置从 0 开始。最小损失指组内各查询头按有效后缀平均的注意力概率损失的最小值，单位为百万分之一。"
+            )
+            for k, d in row["results"].items():
+                change = d["swap"]
+                if change:
+                    layer, first, second, i, j = change["move"]
+                    st.caption(
+                        f"{k} · 第 {layer} 层，头 {first} 在位置 {i} 与头 {second} 的位置 {j} 交换，最小损失 {1e6 * change['group_drop']:.2f}。"
+                    )
+            st.dataframe(
+                [
+                    {
+                        "条件": k,
+                        "答案": d["prediction"],
+                        "F1": 100 * d["f1"],
+                        "正常结束": d["done"],
+                        "首词 KL": d["kl"],
+                    }
+                    for k, d in row["results"].items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+            return
         if stage.startswith("edits-"):
             pick = row["results"]["selected"]["policy"]
             st.caption(f"首词 KL 选择 {pick}。位置以本题文档前缀首个词元为 0。")
