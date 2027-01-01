@@ -1,6 +1,7 @@
 """QASPER 同一文档。第一问选择 256 项之后，第二问只读留下的投影。"""
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import time
@@ -22,8 +23,8 @@ from .spare import store_indices
 from .statistics import MODELS
 
 
-def document(tokenizer, model, context, header):
-    # 只接收文档。在返回时释放完整 KV、复述状态和分数。
+def document(tokenizer, model, context, header, keep_scores):
+    # 只接收文档。返回时释放完整 KV 和复述状态。
     tokens = torch.tensor([context], device="cuda")
     source = prefill(model, tokens)
     mask = torch.ones_like(tokens)
@@ -31,15 +32,15 @@ def document(tokenizer, model, context, header):
     eligible[:, :header] = False
     score = replay_scores(tokenizer, model, source, mask, [context], header)
     idx, original, _ = store_indices(score, eligible, BUDGET)
-    half = select(score.gather(-1, idx).masked_fill(~original, -torch.inf), BUDGET // 2)
+    saved = score.gather(-1, idx)
+    if not keep_scores:
+        saved = select(saved.masked_fill(~original, -torch.inf), BUDGET // 2)
     prefix = torch.arange(header, device="cuda").expand(*idx.shape[:-1], -1)
     store = gather_heads(source, torch.cat((prefix, idx), -1))
-    return store, idx.int(), original, half
+    return store, idx.int(), original, saved
 
 
-def choose(model, store, pos, base, half, header, q, qm, lengths, width, solve):
-    # 一行只处理一个第一问。批内没有题间归一化、配对或共用选位。
-    _, score = score_candidates(model, store, pos, q, qm, lengths, header)
+def choose(score, pos, base, half, width, solve):
     free = select(score, BUDGET)
     loose, keep = frontier(score, pos, base, free, [10, 0], solve)
     anchor, old = representatives(score, pos.long(), base, width, BUDGET)
@@ -51,6 +52,10 @@ def choose(model, store, pos, base, half, header, q, qm, lengths, width, solve):
         "drop10": loose,
         "drop0": keep,
     }
+    return result, selection_stats(result, score, pos, old)
+
+
+def selection_stats(result, score, pos, old):
     out = {}
     for key, idx in result.items():
         if (idx[..., 1:] <= idx[..., :-1]).any():
@@ -58,10 +63,10 @@ def choose(model, store, pos, base, half, header, q, qm, lengths, width, solve):
         stays = torch.zeros_like(old).scatter_(-1, pos.gather(-1, idx).long().flatten(2), True)
         missed = (old & ~stays).sum(-1)
         size = old.sum(-1)
-        cap = {"static": 0, "anchor": 0, "drop0": 0, "drop10": 10}.get(key, 100)
+        cap = {"static": 0, "anchor": 0, "drop0": 0, "drop10": 10, "home": 0}.get(key, 100)
         if (100 * missed > cap * size).any():
             raise ValueError(f"旧位置保留未达到要求 {key}")
-        out[key] = torch.stack(
+        metrics = torch.stack(
             (
                 (missed / size).mean(0),
                 (stays & ~old).float().sum(-1).mean(0),
@@ -69,7 +74,10 @@ def choose(model, store, pos, base, half, header, q, qm, lengths, width, solve):
             ),
             1,
         ).tolist()
-    return result, out
+        out[key] = [
+            dict(loss=loss, extra=extra, retained=weight) for loss, extra, weight in metrics
+        ]
+    return out
 
 
 def respond(tokenizer, model, past, q, qm, lengths, verify):
@@ -82,23 +90,26 @@ def respond(tokenizer, model, past, q, qm, lengths, verify):
     return [(text.strip(), stop) for text, stop in zip(answers, done, strict=True)]
 
 
-def evaluate(tokenizer, model, paper, tokens, solve, verify):
+def evaluate(tokenizer, model, paper, tokens, select_views, keep_scores, verify):
     context, header, queries, perm = tokens
     b, n = len(queries), len(context)
-    store, pos, base, half = document(tokenizer, model, context, header)
+    store, pos, base, saved = document(tokenizer, model, context, header, keep_scores)
     store_bytes = sum(z.nbytes for layer in store for z in layer)
     states = [tuple(z.expand(b, -1, -1, -1) for z in layer) for layer in store]
     del store
-    pos, base, half = (z.expand(-1, b, -1, -1) for z in (pos, base, half))
+    pos, base, saved = (z.expand(-1, b, -1, -1) for z in (pos, base, saved))
     q, qm = padded(queries)
     lengths = qm.new_full((b,), n)
-    choices, stats = choose(model, states, pos, base, half, header, q, qm, lengths, n, solve)
+    # 一行只处理一个第一问。批内没有题间归一化、配对或共用选位。
+    raw, score = score_candidates(model, states, pos, q, qm, lengths, header)
+    choices, stats = select_views(score, pos, base, saved, n)
+    del raw, score
     # 先物化所有被比较的读出，再释放 512 项候选。各条件作答时只传入自己的文档。
     first = torch.arange(header, device=q.device).expand(*base.shape[:-1], -1)
     caches = {
         k: gather_heads(states, torch.cat((first, idx + header), -1)) for k, idx in choices.items()
     }
-    del states, pos, base, half, choices
+    del states, pos, base, saved, choices
     rows = []
     for i, item in enumerate(paper.questions):
         rows.append(
@@ -119,9 +130,9 @@ def evaluate(tokenizer, model, paper, tokens, solve, verify):
     for key, past in caches.items():
         size = sum(z.nbytes for layer in past for z in layer) // b
         direct = respond(tokenizer, model, past, q, qm, lengths, verify)
-        for row, (text, stop), (lost, extra, weight) in zip(rows, direct, stats[key], strict=True):
-            row["results"][key] = prediction(text, stop, row["references"]) | dict(
-                loss=lost, extra=extra, retained=weight, kv_bytes=size
+        for row, (text, stop), meta in zip(rows, direct, stats[key], strict=True):
+            row["results"][key] = (
+                prediction(text, stop, row["references"]) | meta | dict(kv_bytes=size)
             )
         if perm:
             # 后问为另一个独立请求。除文档张量和原长度外，不传入上一请求的任何状态。
@@ -136,30 +147,32 @@ def evaluate(tokenizer, model, paper, tokens, solve, verify):
     return rows
 
 
-@torch.inference_mode()
-def main():
-    t0 = time.monotonic()
+def paper_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=MODELS[:2], required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--solver", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+@torch.inference_mode()
+def run(args, study, select_views, settings):
+    t0 = time.monotonic()
     papers = load_qasper("test", args.source)
     if (len(papers), sum(len(p.questions) for p in papers)) != (416, 1451):
         raise ValueError("须使用完整 QASPER test")
-    solve = coverage_solver(args.solver)
     tokenizer, model = start(
         args.output,
         dict(
-            study="future",
+            study=study,
             model=args.model,
             source=str(args.source.resolve()),
             solver=args.solver,
             split="test",
             budget=BUDGET,
             candidates=2 * BUDGET,
-            limits=[10, 0],
+            **settings,
             max_new_tokens=LIMIT,
             system_prompt=SYSTEM_PROMPT,
             question_format=QUESTION_FORMAT,
@@ -190,7 +203,9 @@ def main():
                 continue
             if seen - len(rows) != len(paper.questions):
                 raise ValueError("断点必须在论文边界")
-            batch = evaluate(tokenizer, model, paper, tokens, solve, i == 1)
+            batch = evaluate(
+                tokenizer, model, paper, tokens, select_views, study == "projection", i == 1
+            )
             f.write("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in batch))
             f.flush()
             rows.extend(batch)
@@ -202,6 +217,11 @@ def main():
     if sum(bool(r["later"]) for r in rows) != 1419:
         raise ValueError("后问题数不符")
     finish(args.output, rows, 1451, t0)
+
+
+def main():
+    args = paper_parser().parse_args()
+    run(args, "future", partial(choose, solve=coverage_solver(args.solver)), dict(limits=[10, 0]))
 
 
 if __name__ == "__main__":
