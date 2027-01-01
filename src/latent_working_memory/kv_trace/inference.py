@@ -612,7 +612,10 @@ def factor_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
     groups = clusters(rows)
-    if plan["split"] == "test":
+    extend = plan["study"] == "extended-factors"
+    if extend:
+        stage = "factors-dev"
+    elif plan["split"] == "test":
         stage, check = f"longbench-{plan['subset']}256", "head"
     elif plan["split"] == "dev":
         stage, check = "alignment-dev64", "head"
@@ -623,6 +626,33 @@ def factor_effects(path):
     if len({r["donor_id"] for r in rows}) != len(rows):
         raise ValueError("重复使用替代问题")
     for a, b in zip(rows, anchor, strict=True):
+        if extend:
+            if a["donor_id"] != b["donor_id"]:
+                raise ValueError("延长回答更换了替代题")
+            for name, current in a["results"].items():
+                old = b["results"][name]
+                if (
+                    current["short"] != old["prediction"]
+                    or current["short_done"] != old["done"]
+                    or (
+                        old["done"]
+                        and (current["prediction"] != old["prediction"] or not current["done"])
+                    )
+                    or any(
+                        current[k] != old[k]
+                        for k in (
+                            "slots",
+                            "support",
+                            "changed",
+                            "copies_changed",
+                            "attention",
+                            "q_score",
+                            "d_score",
+                        )
+                    )
+                ):
+                    raise ValueError(f"延长前的选择或生成与 32 词元记录不同 {a['id']} {name}")
+            continue
         if any(
             a["results"]["QQQ"][f] != b["results"][check][f]
             for f in ("prediction", "done", "slots")
@@ -706,13 +736,28 @@ def factor_effects(path):
     delta, lower, upper = bounded_contrasts(scores, done, weight)
     if not np.allclose(delta[:, :3].sum(1), delta[:, 3], rtol=0, atol=1e-12):
         raise ValueError("三项边际贡献不等于总差")
-    metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper)), groups)
+    # 对负权重的触顶答案按可保留前缀的最高分计，对正权重的触顶答案取零。
+    bounds = []
+    for discard in (1, 3):
+        ceiling = np.array([[continuation_ceiling(row, k, discard) for k in cells] for row in rows])
+        bounds.append((scores * done) @ weight + ((1 - done) * ceiling) @ np.minimum(weight, 0))
+    metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper, *bounds)), groups)
+    if extend:
+        before = np.column_stack([values(anchor, x, "f1") for x in cells])
+        change = bootstrap((scores - before) @ weight, groups)
     same = bootstrap(delta[exact], np.asarray(groups)[exact])
     n = len(coefficients)
     for j, key in enumerate(coefficients):
         out[key] = metrics[j] | dict(
-            em=metrics[n + j], worst=metrics[2 * n + j], best=metrics[3 * n + j], same=same[j]
+            em=metrics[n + j],
+            worst=metrics[2 * n + j],
+            best=metrics[3 * n + j],
+            same=same[j],
+            preserve_one=metrics[4 * n + j],
+            preserve_three=metrics[5 * n + j],
         )
+        if extend:
+            out[key]["change"] = change[j]
         if key in ("assignment", "on_DD"):
             out[key]["p"] = sign_test(delta[:, j], groups)
     return out
@@ -1706,6 +1751,7 @@ def main():
             "factors",
             "edits",
             "dominated",
+            "extended",
             "phases",
             "recipient",
             "orientation",
@@ -1741,7 +1787,7 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study in ("bridge", "bridge-heads", "bridge-pairs"):
+    if args.study in ("bridge", "bridge-heads", "bridge-pairs", "extended"):
         models = [MODELS[0], MODELS[3]]
     if args.study == "same-paper":
         models = MODELS[:2]
@@ -1884,6 +1930,14 @@ def main():
             if plan["study"] != "two-position" or args.benchmark != "musique":
                 raise ValueError("需要相同模型的两位置交换")
             stats[model] = edit_effects(path)
+        elif args.study == "extended":
+            if (
+                plan["study"] != "extended-factors"
+                or plan["limit"] != 128
+                or args.benchmark != "musique"
+            ):
+                raise ValueError("延长至 128 词元的三项分解需要完整的 MuSiQue 读出")
+            stats[model] = factor_effects(path)
         elif args.study == "factors":
             if plan["study"] != "three-factors" or (plan["split"] == "test") != (
                 args.benchmark == "longbench"
@@ -1920,6 +1974,7 @@ def main():
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
+            "extended": (),
             "paragraph": ("within", "protected"),
         }
         for key in families[args.study]:

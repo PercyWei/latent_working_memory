@@ -10,7 +10,7 @@ import torch
 
 from benchmarks.longbench_qa.data import SUBSET_QUESTION_FORMATS
 from .budgets import assignment_solver, crossed
-from .decoding import greedy, padded
+from .decoding import greedy_ids, padded
 from .demand import gather_heads, prepare_prefix, question_scores
 from .localize import index_sets, retained
 from .musique import QUESTION_FORMAT, SHORT, qa_parser, record, run_qa
@@ -122,9 +122,19 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget):
             if (keep[..., 1:] <= keep[..., :-1]).any():
                 raise ValueError("位置列表出现重复或越界")
             past = gather_heads(cache, keep)
-            pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)
+            ids, done = greedy_ids(model, past, visible, q, qm, lengths, limit)
             del past
-            record(rows, name, pred, done, [slots] * len(rows))
+            texts = tokenizer.batch_decode(ids, skip_special_tokens=True)
+            record(rows, name, [s.strip() for s in texts], done, [slots] * len(rows))
+            if limit == 128 and "longbench_subset" not in rows[0]:
+                eos = model.generation_config.eos_token_id
+                stops = set(eos if isinstance(eos, list) else [eos])
+                short = [tokens[:32] for tokens in ids]
+                decoded = tokenizer.batch_decode(short, skip_special_tokens=True)
+                for r, tokens, answer in zip(rows, short, decoded, strict=True):
+                    r["results"][name].update(
+                        short=answer.strip(), short_done=not stops.isdisjoint(tokens)
+                    )
             c = base if name[0] == name[1] else alt
             measures = torch.stack(
                 (
@@ -154,19 +164,21 @@ def main():
     parser.add_argument("--donors", required=True)
     parser.add_argument("--solver", required=True)
     args = parser.parse_args()
-    if (args.prompt, args.limit, Path(args.donors).name) != (
-        "short",
-        32,
-        "musique_ans_v1.0_train.jsonl",
-    ):
+    if args.prompt != "short" or Path(args.donors).name != "musique_ans_v1.0_train.jsonl":
         parser.error("须使用训练集替代问题及短答案协议")
+    if args.limit != 32 and not (
+        args.split == "dev"
+        and args.limit == 128
+        and args.model in ("Qwen3-4B-Instruct-2507", "Mistral-7B-Instruct-v0.2")
+    ):
+        parser.error("标准答案上限 32，另对 Qwen3 和 Mistral 复核 128 词元")
     if args.split == "train" and (args.count, args.seed) != (192, 82201):
         parser.error("初筛使用同一批 192 道训练题")
     args.budget = 64
     args.donor_seed = 472901
     run_qa(
         args,
-        "three-factors",
+        "extended-factors" if args.limit == 128 else "three-factors",
         partial(evaluate, solve=assignment_solver(args.solver), budget=args.budget),
         prepare_queries=partial(distractors, path=args.donors, seed=args.donor_seed),
     )
