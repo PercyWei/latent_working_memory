@@ -22,6 +22,7 @@ from .data import documents
 from .memory import _tokenizer, encode_document, encode_queries, fine_queries
 from .replay import replay
 from .retrieval import maxima_by_block, slot_ranks
+from .run import model_paths
 
 
 def choose(row, ranks):
@@ -247,9 +248,13 @@ def main():
         "torch": torch.__version__,
     }
     if args.scores_only:
+        local_base, local_checkpoint, _ = model_paths(source["method"], source["factor"])
+        model_base, model_checkpoint = local_base, local_checkpoint
         plan.update(
-            dtype="bfloat16", attention="flash_attention_2", checkpoint=source["checkpoint"]
+            dtype="bfloat16", attention="flash_attention_2", checkpoint=str(model_checkpoint)
         )
+    else:
+        model_base, model_checkpoint = source["base"], source["checkpoint"]
     with run_lock(directory):
         path = directory / "plan.json"
         if path.exists() and json.loads(path.read_text()) != plan:
@@ -257,7 +262,7 @@ def main():
         write_json(path, plan)
         start = perf_counter()
         print(f"{len(base)} QA | {directory}", flush=True)
-        backend = load_backend(plan["method"], source["base"], source["checkpoint"])
+        backend = load_backend(plan["method"], model_base, model_checkpoint)
         if plan["method"] == "lclm" and backend.adapter.compression_ratio != 8:
             raise ValueError("expected an 8x LCLM checkpoint")
         with torch.inference_mode():
