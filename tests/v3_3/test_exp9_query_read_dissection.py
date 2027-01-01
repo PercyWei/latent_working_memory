@@ -580,6 +580,15 @@ def test_d0_and_key_recenter_presets() -> None:
     assert specs["QK-s-top4-recenter"] == ReadSpec(
         "QK-s-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter",
     )
+    all_layers = frozenset(range(10))
+    assert specs["QKV-all-top4-recenter"] == ReadSpec(
+        "QKV-all-top4-recenter", k_debias_layers=shallow, k_mode="proj_top4_recenter",
+        v_recenter_layers=all_layers,
+    )
+    assert specs["QKV-full-top4-recenter"] == ReadSpec(
+        "QKV-full-top4-recenter", k_debias_layers=all_layers, k_mode="proj_top4_recenter",
+        v_recenter_layers=all_layers,
+    )
 
 
 def test_lclm_sufficiency_presets_and_multimethod_cli(tmp_path):
