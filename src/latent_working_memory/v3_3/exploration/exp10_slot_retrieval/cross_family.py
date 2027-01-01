@@ -194,17 +194,36 @@ def _decode(backend, questions, rows, memories, plan):
         _batch_read(backend, prefix, full, budget, locomo, min(size, max(1, 16384 // len(prefix))))
 
 
+def _slow_icae_bounds(tokenizer, native, native_ids, text, width):
+    """Map native slow-tokenizer token boundaries to monotonic character offsets in text."""
+    n_chunks = ceil(len(native_ids) / width)
+    body_offset = 1 if native_ids and native_ids[0] == tokenizer.bos_token_id else 0
+    bounds = [0]
+    for i in range(1, n_chunks):
+        end = max(0, i * width - body_offset)
+        piece = tokenizer.decode(native[:end], skip_special_tokens=True)
+        pos = min(len(text) - (n_chunks - i), max(bounds[-1] + 1, len(piece)))
+        bounds.append(pos)
+    bounds.append(len(text))
+    return bounds
+
+
 @torch.inference_mode()
 def evaluate(backend, tokenizer, key, text, questions, plan):
     icae = plan["method"] == "icae"
     encoded = tokenizer(text, add_special_tokens=icae, return_offsets_mapping=True)
     ids = encoded.input_ids
+    width = plan["block_tokens"]
     if icae:
         native = backend.tokenizer.encode(text, add_special_tokens=False, truncation=False)
-        if ids != backend.tokenizer.build_inputs_with_special_tokens(native):
-            raise ValueError(f"{key}: offsets and native ICAE writer IDs differ")
-    width = plan["block_tokens"]
-    bounds = [0, *(a for a, _ in encoded.offset_mapping[width::width]), len(text)]
+        native_ids = backend.tokenizer.build_inputs_with_special_tokens(native)
+        if ids == native_ids:
+            bounds = [0, *(a for a, _ in encoded.offset_mapping[width::width]), len(text)]
+        else:
+            ids = native_ids
+            bounds = _slow_icae_bounds(backend.tokenizer, native, native_ids, text, width)
+    else:
+        bounds = [0, *(a for a, _ in encoded.offset_mapping[width::width]), len(text)]
     spans = list(zip(bounds, bounds[1:]))
     if len(spans) < plan["k"] or any(a >= b for a, b in spans):
         raise ValueError(f"{key}: insufficient or invalid candidate blocks")

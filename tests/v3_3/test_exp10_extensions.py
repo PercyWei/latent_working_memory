@@ -917,3 +917,27 @@ def test_predictor_correlates_matching_windows_and_separate_endpoints(monkeypatc
     assert [r["window"] for r in result["matched_windows"]] == [256, 1024, 128, 4096]
     assert [r["downstream_window"] for r in result["endpoints"]] == ["global", 4096]
     assert all(v == pytest.approx(1) for v in result["pearson"].values())
+
+
+def test_slow_icae_bounds_monotonic_with_and_without_bos():
+    class FakeSlowTok:
+        def __init__(self, bos_token_id):
+            self.bos_token_id = bos_token_id
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(chr(ord("a") + (i % 26)) for i in ids)
+
+    text = "x" * 20
+    native = list(range(12))
+    # Without BOS: 12 tokens, width=5 -> 3 chunks
+    b_nobos = cross_family._slow_icae_bounds(FakeSlowTok(None), native, native, text, 5)
+    assert len(b_nobos) == 4
+    assert b_nobos[0] == 0 and b_nobos[-1] == len(text)
+    assert all(a < b for a, b in zip(b_nobos, b_nobos[1:]))
+    assert b_nobos == [0, 5, 10, 20]
+    # With BOS: 13 tokens, width=5 -> 3 chunks, body_offset=1
+    b_bos = cross_family._slow_icae_bounds(FakeSlowTok(99), native, [99, *native], text, 5)
+    assert len(b_bos) == 4
+    assert b_bos[0] == 0 and b_bos[-1] == len(text)
+    assert all(a < b for a, b in zip(b_bos, b_bos[1:]))
+    assert b_bos == [0, 4, 9, 20]
