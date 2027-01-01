@@ -1126,6 +1126,7 @@ def layers():
 
 EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
+    "same-paper": "同篇替代问题与头分配 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
     "edits-train": "同层两位置交换 · 训练题探索",
     "bridge-heads": "逐头原文和软槽 · LatentPress 与 ICAE",
@@ -1353,6 +1354,38 @@ def mechanisms():
                         "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
                         "ΔEM": 100 * d["em"]["mean"],
                         "逐字改变 %": 100 * (1 - d["same"] / r["questions"]),
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                    }
+                )
+    elif stage == "same-paper":
+        caption = (
+            "同一篇论文中，让每个问题恰好充当另一个问题的供体。每层每头保留 256 个正文位置。"
+            "首字母决定每个位置留下多少份，次字母决定哪些头读取它。D 为供体，Q 为本题。"
+            "比较使用 384 篇论文的 1,419 题。"
+        )
+        labels = {"on_donor": "DQ − DD", "on_question": "QQ − QD", "assignment": "头分配平均贡献"}
+        colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
+        for m, r in results.items():
+            for key, name in (
+                labels
+                | {
+                    "counts": "副本数平均贡献",
+                    "total": "QQ − DD",
+                    "interaction": "两次分配效应之差",
+                }
+            ).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "贡献或差值": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "同长题数": r["equal_length"],
+                        "同长 ΔF1": 100 * d["same"]["mean"],
+                        "截断最不利": 100 * d["worst"]["mean"],
                         "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
@@ -1706,6 +1739,25 @@ def mechanisms():
                         )
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
             st.dataframe(pd.DataFrame(effects).round(2), hide_index=True, width="stretch")
+    if stage == "same-paper":
+        with dashboard_section(
+            "同篇问题的四种组合",
+            caption="每个条件对应同一批 1,419 题。另有 32 篇仅一题，逐题记录只含全原文和 QQ。",
+        ):
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "条件": key,
+                    "F1": 100 * d["f1"],
+                    "正常结束 %": 100 * d["done"],
+                    "弃答 %": 100 * d["abstain"],
+                    "改动槽 %": 100 * d["changed"] if key != "full" else None,
+                    "保留注意力 %": 100 * d["attention"] if key != "full" else None,
+                }
+                for m, r in results.items()
+                for key, d in r["means"].items()
+            ]
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
     with dashboard_section("逐题查看"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
         samples = qa_rows(ROOT / "eval" / stage / m)
@@ -1716,6 +1768,33 @@ def mechanisms():
         )
         row = samples[idx]
         st.write(row["question"])
+        if stage == "same-paper":
+            st.caption("参考答案  " + " / ".join(v["answer"] for v in row["references"]))
+            if row["donor_id"] is not None:
+                donor = next(d for d in samples if d["id"] == row["donor_id"])
+                st.write("同篇供体问题", donor["question"])
+                st.caption(
+                    f"问题后缀长度为本题 {row['query_tokens']}、供体 {row['donor_length']} 词元。"
+                )
+            else:
+                st.caption("这篇论文只有一个问题。")
+            choices = row["results"] | row["exchange"]
+            st.dataframe(
+                [
+                    {
+                        "条件": key,
+                        "答案": choices[key]["prediction"],
+                        "F1": round(choices[key]["f1"] * 100, 2),
+                        "正常结束": choices[key]["done"],
+                        "弃答": choices[key]["abstain"],
+                    }
+                    for key in ("full", "DD", "DQ", "QD", "QQ")
+                    if key in choices
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+            return
         st.caption("参考答案  " + " / ".join(row["references"]))
         if stage.startswith("edits-"):
             pick = row["results"]["selected"]["policy"]
