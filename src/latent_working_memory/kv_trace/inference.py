@@ -676,6 +676,78 @@ def minimax_effects(path):
     return info
 
 
+def answer_turnover(rows, z, groups):
+    """把首个词元变化、最终文字差异和分数改变分别计数。F1 增益与损失均按全体题平均。"""
+    base = z["native"]
+    result = {}
+    series = {}
+    finished = base["done"].astype(bool)
+    active = np.array([r["results"]["bounded"]["swap"] is not None for r in rows])
+    for name in ("bounded", "heavy"):
+        s = z[name]
+        delta = s["f1"] - base["f1"]
+        gain = delta > 1e-12
+        loss = delta < -1e-12
+        flip = s["flip"].astype(bool)
+        changed = s["changed"].astype(bool)
+        different = np.array(
+            [
+                normalize_answer(r["results"][name]["prediction"])
+                != normalize_answer(r["results"]["native"]["prediction"])
+                for r in rows
+            ]
+        )
+        if np.any((gain | loss) & ~different):
+            raise ValueError("规范化后的答案相同但 F1 改变")
+        sub = {
+            "identical": ~changed,
+            "format": changed & ~different,
+            "equal_score": different & ~(gain | loss),
+            "improved": gain,
+            "worse": loss,
+        }
+        parts = {k: int((flip & v).sum()) for k, v in sub.items()}
+        if sum(parts.values()) != int(flip.sum()):
+            raise ValueError("首个词元变化未完整分类")
+        series[name] = dict(
+            absolute=np.abs(delta),
+            increase=delta.clip(min=0),
+            decrease=(-delta).clip(min=0),
+            first_and_score=(flip & (gain | loss)).astype(float),
+            later=(~flip & (gain | loss)).astype(float),
+            score=(gain | loss).astype(float),
+        )
+        result[name] = dict(
+            first=int(flip.sum()),
+            parts=parts,
+            both_zero=int((flip & sub["equal_score"] & (base["f1"] == 0)).sum()),
+            later=int((~flip & (gain | loss)).sum()),
+            em_gains=int((s["em"] > base["em"]).sum()),
+            em_losses=int((s["em"] < base["em"]).sum()),
+            gains=int(gain.sum()),
+            losses=int(loss.sum()),
+            means={k: float(v.mean()) for k, v in series[name].items()},
+        )
+        finished &= s["done"].astype(bool)
+    common = finished & active
+    result["both_ended"] = int(common.sum())
+    for k in series["bounded"]:
+        left, right = series["bounded"][k], series["heavy"][k]
+        result[k] = compare(left, right, groups)
+        if common.any():
+            result[k]["finished"] = compare(left[common], right[common], np.asarray(groups)[common])
+    if (
+        abs(
+            result["increase"]["mean"]
+            - result["decrease"]["mean"]
+            - float(np.mean(z["bounded"]["f1"] - z["heavy"]["f1"]))
+        )
+        > 1e-12
+    ):
+        raise ValueError("单题损益没有还原平均差")
+    return result
+
+
 def margin_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -781,6 +853,7 @@ def margin_effects(path):
         if label in ("f1", "flip"):
             effect["p"] = sign_test(x - y, groups)
         out[label] = effect
+    out["turnover"] = answer_turnover(rows, z, groups)
     return out
 
 

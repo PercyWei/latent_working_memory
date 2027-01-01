@@ -2112,6 +2112,46 @@ def mechanisms():
                     )
             st.dataframe(pd.DataFrame(estimates).round(4), hide_index=True, width="stretch")
             st.dataframe(pd.DataFrame(changes).round(2), hide_index=True, width="stretch")
+        with dashboard_section(
+            "净变化背后的逐题得失",
+            caption="按原配的首词是否变化分解题数。文字不同以评测规范化后为准。绝对变化是逐题 F1 差的绝对值对全体题求平均。B 减 H 的区间按同一批题簇重抽。",
+        ):
+            impact = []
+            breakdown = []
+            for m, r in results.items():
+                t = r["turnover"]
+                d = t["absolute"]
+                impact.append(
+                    {
+                        "模型": NAMES[m],
+                        "B 绝对变化": 100 * d["a"],
+                        "H 绝对变化": 100 * d["b"],
+                        "差值": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "原配、B、H 均结束": t["both_ended"],
+                    }
+                )
+                for key, label in (("bounded", "B"), ("heavy", "H")):
+                    a = t[key]
+                    p = a["parts"]
+                    breakdown.append(
+                        {
+                            "模型": NAMES[m],
+                            "交换": label,
+                            "首词改变": a["first"],
+                            "原文相同": p["identical"],
+                            "仅格式不同": p["format"],
+                            "文字不同且同分": p["equal_score"],
+                            "其中均零分": a["both_zero"],
+                            "首词变且提分": p["improved"],
+                            "首词变且降分": p["worse"],
+                            "首词相同但分数改变": a["later"],
+                            "新增 EM": a["em_gains"],
+                            "丢失 EM": a["em_losses"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(impact).round(2), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame(breakdown), hide_index=True, width="stretch")
     if stage == "first-token-dev":
         with dashboard_section(
             "首词一致与差值来源",
