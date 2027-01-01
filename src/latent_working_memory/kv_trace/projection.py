@@ -4,8 +4,8 @@ from functools import partial
 
 import torch
 
-from .budgets import assignment_solver, crossed
-from .candidate import select
+from .budgets import assignment_solver
+from .candidate import select, stored_assignment
 from .coverage import coverage_solver, frontier, representatives
 from .future import paper_parser, run, selection_stats
 from .paper_questions import BUDGET
@@ -19,16 +19,7 @@ def ranked_subset(weight, allowed, quota):
 
 def restore(pos, base, score, keep, width, solve):
     # 首问的全层分数最多为 8。奖励一份原投影的影响大于总分的 1/16。
-    # 候选外的一份 -4096 也足以抵消其余最多 2047 份额外奖励。
-    weights = score.new_full((*pos.shape[:-1], width), -4096.0)
-    weights.scatter_(-1, pos, base.float() + score / 16)
-    native = pos.gather(-1, keep)
-    chosen, _ = crossed(native, weights, solve)
-    idx = torch.searchsorted(pos.contiguous(), chosen)
-    if not torch.equal(pos.gather(-1, idx.clamp_max(pos.size(-1) - 1)), chosen):
-        raise ValueError("恢复拥有者用到了不存在的投影")
-    if not torch.equal(native.flatten(2).sort(-1).values, chosen.flatten(2).sort(-1).values):
-        raise ValueError("恢复拥有者改变了逐层每位置份数")
+    idx = stored_assignment(pos, keep, base.float() + score / 16, width, solve)
     if (base.gather(-1, idx).sum((2, 3)) < base.gather(-1, keep).sum((2, 3))).any():
         raise ValueError("相同份数下恢复后的原投影数减少")
     return idx

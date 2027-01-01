@@ -2252,6 +2252,34 @@ def projection_effects(path):
     return out
 
 
+def response_shift(left, right, docs, targets):
+    """同一目标下左侧减右侧。分母为全部目标题数，不按各响应组频数归一化。"""
+    x, y = [np.array([v["f1"] for v in side]) for side in (left, right)]
+    a, b = [np.array([v["abstain"] for v in side], dtype=bool) for side in (left, right)]
+    cells = {"both": ~a & ~b, "opened": ~a & b, "closed": a & ~b, "neither": a & b}
+    parts = (x - y)[:, None] * np.stack(list(cells.values()), axis=1)
+    if not np.array_equal(parts.sum(1), x - y):
+        raise ValueError("按弃答分组后的变化未还原总分差")
+    out = {}
+    for name, idx in (
+        ("all", np.ones(len(x), dtype=bool)),
+        ("answerable", np.array([r["group"] == "answerable" for r in targets])),
+    ):
+        bounds = bootstrap(parts[idx], docs[idx])
+        opened = x[cells["opened"] & idx]
+        out[name] = dict(
+            questions=int(idx.sum()),
+            documents=len(set(docs[idx])),
+            zero=int((opened == 0).sum()),
+            perfect=int((opened == 1).sum()),
+            **{
+                k: interval | dict(count=int((mask & idx).sum()))
+                for (k, mask), interval in zip(cells.items(), bounds, strict=True)
+            },
+        )
+    return out
+
+
 def joint_request_analysis(folder, stats):
     holm(d for result in stats.values() for d in result["relative"]["free"].values())
     holm(
@@ -2320,6 +2348,15 @@ def future_effects(path):
         out[key] = request_contrast(part, docs, a, b, first if part is later else None)
     noninferiority_bounds(first, docs, ((out["first0"], "drop0"), (out["first10"], "drop10")), 4)
 
+    selected = [r["results"]["free"] for r in first]
+    transferred = [r["later"]["free"] for r in first]
+    out["decisions"] = {
+        "transfer": response_shift(transferred, [r["later"]["static"] for r in first], docs, first),
+        "protection": response_shift(
+            [r["later"]["drop0"] for r in first], transferred, docs, first
+        ),
+        "specific": response_shift(selected, transferred, docs, first),
+    }
     out["relative"] = {}
     for k in ("free", "half", "anchor", "drop0", "drop10"):
         # 两列按被回答的同一问题对齐，静态缓存在两个角色的输出已经逐题核对。
@@ -2361,6 +2398,175 @@ def future_effects(path):
                 p=sign_test(x + y, docs), start=start, half=start + 0.5 * slope, slope=slope
             )
         out["utility"][policy] = dict(terms=terms, interval=[lo, hi] if lo < hi else None)
+    return out
+
+
+def first_token_effects_on_requests(rows, docs, groups, plan):
+    # 只减小一个 logit，首词只有原来的选择和排除此词后的选择两种可能。
+    marker = plan["blocked_token"]
+    curve = {}
+    blocked = {}
+    for key in ("RR", "TT", "UU", "DD", "QQ"):
+        items = [r["results"][key] for r in rows]
+        first = values(rows, key, "first")
+        alt = values(rows, key, "alternative")
+        gap = values(rows, key, "margin")
+        abstain = values(rows, key, "abstain").astype(bool)
+        if (alt == marker).any() or not np.array_equal(
+            first == marker, (gap > 0) | ((gap == 0) & (alt > marker))
+        ):
+            raise ValueError("首步 logit 差与原始选择矛盾")
+        for v in items:
+            if v["first"] != marker and any(v[k] != x for k, x in v["blocked"].items()):
+                raise ValueError("原首词不受限制时生成结果改变")
+        record = dict(
+            marker=int((first == marker).sum()),
+            abstain=int(abstain.sum()),
+            false_positive=int(((first == marker) & ~abstain).sum()),
+            missed=int(((first != marker) & abstain).sum()),
+            curve={},
+        )
+        metrics = ("f1", "abstain", "done")
+        original = np.column_stack([values(rows, key, f) for f in metrics])
+        blocked[key] = np.array([[v["blocked"][f] for f in metrics] for v in items])
+        for p in (*plan["penalties"], float("inf")):
+            take = (gap < p) | ((gap == p) & (alt < marker))
+            y = np.where(take[:, None], blocked[key], original)
+            record["curve"][str(p)] = {
+                name: dict(zip(metrics, y[ix].mean(0).tolist(), strict=True))
+                for name, ix in groups.items()
+            }
+        curve[key] = record
+    before = values(rows, "DD", "f1") - values(rows, "RR", "f1")
+    after = blocked["DD"][:, 0] - blocked["RR"][:, 0]
+    target = blocked["QQ"][:, 0] - blocked["DD"][:, 0]
+    tests = {}
+    for key, x in (("transfer", after), ("specific", target), ("attenuation", before - after)):
+        by_group = {name: bootstrap(x[ix], docs[ix])[0] for name, ix in groups.items()}
+        chosen = groups["answerable"]
+        by_group["answerable"]["p"] = sign_test(x[chosen], docs[chosen])
+        tests[key] = by_group
+    return dict(policies=curve, effects=tests)
+
+
+def external_effects(path):
+    plan = json.loads((path / "plan.json").read_text())
+    rows = completed(path)
+    docs = np.array([r["document_id"] for r in rows])
+    lookup = {r["id"]: r for r in rows}
+    prior = {r["id"]: r for r in completed(path.parents[1] / "future" / path.name) if r["later"]}
+    if (
+        (len(rows), len(set(docs))) != (1419, 384)
+        or prior.keys() != lookup.keys()
+        or any({r[field] for r in rows} != lookup.keys() for field in ("first_id", "external_id"))
+    ):
+        raise ValueError("外篇对照必须沿用全部多题论文和两套一一匹配")
+    for r in rows:
+        d = lookup[r["first_id"]]
+        u = lookup[r["external_id"]]
+        ref = prior[r["id"]]
+        if (
+            prior[d["id"]]["next_id"] != r["id"]
+            or u["document_id"] == d["document_id"]
+            or d["document_id"] != r["document_id"]
+            or u["question"].strip().casefold() == d["question"].strip().casefold()
+            or r["first_length"] != d["query_tokens"]
+            or r["external_length"] != u["query_tokens"]
+            or any(
+                r[k] != ref[k]
+                for k in (
+                    "references",
+                    "group",
+                    "question",
+                    "length",
+                    "query_tokens",
+                    "document_id",
+                    "store_bytes",
+                )
+            )
+        ):
+            raise ValueError("外篇问题、首问或真实目标题的配对错误")
+        scores = r["results"]
+        if scores["store"]["kv_bytes"] != r["store_bytes"] or any(
+            s["kv_bytes"] != ref["results"]["free"]["kv_bytes"]
+            for k, s in scores.items()
+            if k != "store"
+        ):
+            raise ValueError("实际作答 KV 预算不匹配")
+        for k, old in (
+            ("QQ", ref["results"]["free"]),
+            ("DD", ref["later"]["free"]),
+            ("RR", ref["later"]["static"]),
+        ):
+            if any(scores[k][f] != old[f] for f in ("prediction", "f1", "kind", "abstain", "done")):
+                raise ValueError("未复现两次请求基线")
+    exact = np.array([r["first_length"] == r["external_length"] for r in rows])
+    groups = {"all": np.ones(len(rows), dtype=bool), "equal_length": exact}
+    for g in ("answerable", "unanswerable", "mixed"):
+        groups[g] = np.array([r["group"] == g for r in rows])
+    out = dict(
+        questions=len(rows),
+        documents=len(set(docs)),
+        equal_length=int(exact.sum()),
+        length_gap=sum(abs(r["first_length"] - r["external_length"]) for r in rows),
+        duplicate_target=sum(
+            r["question"].strip().casefold()
+            == lookup[r["external_id"]]["question"].strip().casefold()
+            for r in rows
+        ),
+        replay_bytes=rows[0]["replay_bytes"],
+        means={},
+        decisions={},
+    )
+    for k in rows[0]["results"]:
+        out["means"][k] = {
+            f: float(values(rows, k, f).mean()) for f in ("f1", "abstain", "done", "kv_bytes")
+        }
+        if k in ("RT", "TR", "UD", "DU"):
+            out["means"][k]["changed"] = float(values(rows, k, "changed").mean())
+    for name, a, b in (
+        ("task", "TT", "RR"),
+        ("question", "UU", "TT"),
+        ("paper", "DD", "UU"),
+        ("specific", "QQ", "DD"),
+    ):
+        out[name] = request_contrast(rows, docs, a, b, rows)
+        out[name]["equal_length"] = compare(
+            values(rows, a, "f1")[exact], values(rows, b, "f1")[exact], docs[exact]
+        )
+        if name != "specific":
+            out["decisions"][name] = response_shift(
+                [r["results"][a] for r in rows], [r["results"][b] for r in rows], docs, rows
+            )
+    total = values(rows, "QQ", "f1") - values(rows, "RR", "f1")
+    if (
+        abs(sum(out[k]["mean"] for k in ("task", "question", "paper", "specific")) - total.mean())
+        > 1e-12
+    ):
+        raise ValueError("四段变化无法还原总变化")
+    terms = two_factor_weights("on_initial", "assignment", "counts")
+    w = np.array(list(terms.values())).T
+    for label, keys in (
+        ("template", ("RR", "RT", "TR", "TT")),
+        ("document", ("UU", "UD", "DU", "DD")),
+    ):
+        scores, done, abstain = [
+            np.column_stack([values(rows, k, f) for k in keys]) for f in ("f1", "done", "abstain")
+        ]
+        delta, low, _ = bounded_contrasts(scores, done, w)
+        if not np.allclose(delta[:, 2] + delta[:, 3], delta[:, 5], rtol=0, atol=1e-12):
+            raise ValueError("分配与份数不能还原总差")
+        for i, k in enumerate(terms):
+            m = bootstrap(delta[:, i], docs)[0]
+            if k == "assignment":
+                m["p"] = sign_test(delta[:, i], docs)
+                m["adverse"] = bootstrap(low[:, i], docs)[0]
+                m["abstain"] = bootstrap(abstain @ w[:, i], docs)[0]
+                for g, part in groups.items():
+                    if g != "all":
+                        m[g] = bootstrap(delta[part, i], docs[part])[0]
+            out[label + "_" + k] = m
+    out["intervention"] = first_token_effects_on_requests(rows, docs, groups, plan)
     return out
 
 
@@ -3299,6 +3505,7 @@ def main():
             "same-paper",
             "future",
             "projection",
+            "external",
             "joint",
             "storage",
             "indexed",
@@ -3315,6 +3522,7 @@ def main():
             "same-paper",
             "future",
             "projection",
+            "external",
             "joint",
             "storage",
             "indexed",
@@ -3329,7 +3537,15 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study in ("same-paper", "future", "projection", "joint", "storage", "indexed"):
+    if args.study in (
+        "same-paper",
+        "future",
+        "projection",
+        "external",
+        "joint",
+        "storage",
+        "indexed",
+    ):
         models = MODELS[:2]
     if args.study == "scale":
         models = ["Qwen3-32B"]
@@ -3359,13 +3575,22 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study in ("same-paper", "future", "projection", "joint", "storage", "indexed"):
+        if args.study in (
+            "same-paper",
+            "future",
+            "projection",
+            "external",
+            "joint",
+            "storage",
+            "indexed",
+        ):
             if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
             stats[model] = {
                 "same-paper": same_paper_effects,
                 "future": future_effects,
                 "projection": projection_effects,
+                "external": external_effects,
                 "joint": joint_effects,
                 "storage": storage_effects,
                 "indexed": indexed_effects,
@@ -3588,6 +3813,7 @@ def main():
             "spare": ("assignment", "counts", "positions"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
+            "external": ("task", "question", "paper", "template_assignment", "document_assignment"),
             "projection": ("first_matched", "later_matched", "first_home", "later_home"),
             "future": ("first0", "first10", "later0", "later10", "anchor"),
             "joint": ("fair", "split"),
@@ -3619,6 +3845,7 @@ def main():
             "coverage",
             "future",
             "projection",
+            "external",
         ):
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
@@ -3626,6 +3853,12 @@ def main():
                 d["all_holm"] = x["holm"]
         if args.study == "future":
             joint_request_analysis(args.input, stats)
+        if args.study == "external":
+            holm(
+                d["answerable"]
+                for r in stats.values()
+                for d in r["intervention"]["effects"].values()
+            )
         if args.study == "rank-factors":
             holm(s["assignment"]["change"] for s in stats.values())
         if args.study == "budgets":

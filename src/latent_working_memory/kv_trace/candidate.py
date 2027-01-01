@@ -6,7 +6,7 @@ import time
 
 import torch
 
-from .budgets import batch_replay
+from .budgets import batch_replay, crossed
 from .decoding import greedy
 from .demand import gather_heads, observed_attention, prepare_prefix
 from .localize import index_sets, retained
@@ -16,6 +16,20 @@ from .statistics import completed
 
 def select(score, k):
     return score.topk(k, dim=-1).indices.sort(-1).values
+
+
+def stored_assignment(pos, keep, score, width, solve):
+    # 当前至多 8 个头、每头 256 项，单项最高 1 + 1/16，使用任一未存投影都不如可行原配。
+    weights = score.new_full((*pos.shape[:-1], width), -4096.0)
+    weights.scatter_(-1, pos, score)
+    native = pos.gather(-1, keep)
+    chosen, _ = crossed(native, weights, solve)
+    idx = torch.searchsorted(pos.contiguous(), chosen)
+    if not torch.equal(pos.gather(-1, idx.clamp_max(pos.size(-1) - 1)), chosen):
+        raise ValueError("重分配用到了不存在的投影")
+    if not torch.equal(native.flatten(2).sort(-1).values, chosen.flatten(2).sort(-1).values):
+        raise ValueError("重分配改变了逐层每位置份数")
+    return idx
 
 
 def joint_positions(replay, eligible, k):
