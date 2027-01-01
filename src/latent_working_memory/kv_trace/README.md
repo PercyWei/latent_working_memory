@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 14:43:13 Asia/Shanghai
+最后修订时间：20270101 14:51:30 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -565,6 +565,27 @@ Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自�
 ```
 
 `margins.DD.regret` 和 `margins.QQ.regret` 逐层记录固定两端之一的副本数后，各头可变位置配额、另一题排名下原分配的最坏损失和重新分配后的最坏损失。允许每个头分别严格保序变换分数，所有头的分数极差合计至多 1。去掉固定列后，损失等于所有头和排名前缀中的最大亏空。前缀不能拆开并列组。亏空是前缀长度和配额的较小值减去前缀实际入选数。排名最优解的损失为正时，没有一份分配能在所有上述变换下都最优。该量只衡量选择器目标，不能换算成 F1。
+
+### 每一层完整覆盖正文一次
+
+若正文长 n、KV 头数 H，前 n mod H 个头读 ⌊n/H⌋ + 1 个位置，其余读 ⌊n/H⌋ 个。每层每个正文词元恰好分到一个头。固定指令由各头保留。每层连续分段、等步长交错、按题随机打散以及最大化本题 Q、训练供题 D 或复述 R 三种评分的分配都使用相同的行列配额。三个 `free_` 对照在行配额不变时允许遗漏或多次选择一个位置。
+
+求解时增加只用于补齐的虚拟列，其中至多一列为部分头使用，给短头持有该列的奖励为 2。真实分数属于 [0,1]，若长头持有该列，交换一个真实位置总能改进解。推理时将 KV 头并入批次，每项独立使用真实长度和 FA2，补齐列归零并屏蔽。校准时逐层对照实际问题的分头读出，也将等长分组与原生路径的生成结果对照。槽数按头取均值。有效前缀字节与批次内补齐后的前缀字节分别报告。
+
+先完成相同划分的 `factors` 以匹配供题，`budgets` 以匹配全文参照。两个 Qwen 的批量为 14，Llama 3 和 Mistral 为 12。
+
+```bash
+args=(--model "$model" --batch 14 --prompt short --limit 32 --donors "$train"
+      --probe-batch 4 --solver "$out/bin/transport.so")
+.venv/bin/python -m "$module.partition" "${args[@]}" --source "$train" --split train \
+  --count 192 --seed 82201 --output "$out/eval/partition-train/$model"
+.venv/bin/python -m "$module.partition" "${args[@]}" --source "$dev" --split dev \
+  --seed 127613 --output "$out/eval/partition-dev/$model"
+for split in train dev; do
+  .venv/bin/python -m "$module.inference" --study partition --benchmark musique \
+    --input "$out/eval/partition-$split" --output "$out/compare/partition-$split-inference.json"
+done
+```
 
 ### 替代题不变时的预算比较
 

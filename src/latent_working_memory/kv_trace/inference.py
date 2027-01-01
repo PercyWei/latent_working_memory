@@ -462,6 +462,88 @@ def visibility_effects(path):
     return out
 
 
+def partition_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    base = path.parents[1]
+    factors = completed(base / ("factors-" + plan["split"]) / path.name)
+    budgets = completed(base / ("budgets-" + plan["split"]) / path.name)
+    pair(rows, factors)
+    pair(rows, budgets)
+    groups = clusters(rows)
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    ratios = []
+    for r, ref in zip(rows, factors, strict=True):
+        if any(r[k] != ref[k] for k in ("donor_id", "donor_length", "query_tokens")):
+            raise ValueError("供题不同")
+        n, h, s = r["document"], r["heads"], r["header"]
+        if r["length"] != n + s or r["effective_bytes"] > r["allocated_bytes"]:
+            raise ValueError("原文长度或物理字节记录异常")
+        ratios.append((s + n / h) / (s + n))
+        for name, d in r["results"].items():
+            if d["slots"] != s + n / h or not 0 < d["fraction"] <= 1:
+                raise ValueError("行长度或每层覆盖不符")
+            if not name.startswith("free_"):
+                if any(
+                    d[k] != 1 for k in ("fraction", "support_layer", "support_union", "all_support")
+                ):
+                    raise ValueError("全文存在空缺")
+                for native, score in (("R", "replay"), ("D", "donor"), ("Q", "question")):
+                    best = r["results"][native][score]
+                    if (
+                        d[score] > best + 1e-5
+                        or best > r["results"]["free_" + native][score] + 1e-5
+                    ):
+                        raise ValueError("评分顺序违反约束")
+    out["header"] = rows[0]["header"]
+    out["heads"] = rows[0]["heads"]
+    out["bodies"] = float(np.mean([r["document"] for r in rows]))
+    out["unequal"] = sum(r["document"] % r["heads"] != 0 for r in rows)
+    out["prefix_ratio"] = float(np.mean(ratios))
+    for field in ("effective_bytes", "allocated_bytes"):
+        out[field] = float(np.mean([r[field] for r in rows]))
+    out["cells"] = {
+        k: {
+            f: float(values(rows, k, f).mean())
+            for f in (
+                "f1",
+                "em",
+                "done",
+                "attention",
+                "replay",
+                "donor",
+                "question",
+                "fraction",
+                "support_layer",
+                "support_union",
+                "all_support",
+                "changed",
+            )
+        }
+        for k in rows[0]["results"]
+    }
+    out["full"] = float(values(budgets, "full", "f1").mean())
+    for label, left, right in (
+        ("donor", "Q", "D"),
+        ("replay", "Q", "R"),
+        ("free_Q", "free_Q", "Q"),
+        ("free_R", "free_R", "R"),
+        ("free_D", "free_D", "D"),
+        ("block", "Q", "block"),
+        ("stripe", "Q", "stripe"),
+        ("random", "Q", "random"),
+        ("natural", "free_Q", "free_D"),
+        ("relative", "R", "D"),
+    ):
+        x, y = values(rows, left, "f1"), values(rows, right, "f1")
+        d = compare(x, y, groups)
+        if label in ("donor", "replay", "free_Q", "free_R"):
+            add_diagnostics(d, rows, left, right, x, y, groups)
+            d["p"] = sign_test(x - y, groups)
+        out[label] = d
+    return out
+
+
 def candidate_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2845,6 +2927,7 @@ def main():
             "factors",
             "rank-factors",
             "wide-factors",
+            "partition",
             "smoothing",
             "removal",
             "template",
@@ -3083,6 +3166,10 @@ def main():
             if plan["study"] != "visibility-path" or args.benchmark != "musique":
                 raise ValueError("需要有限候选与完整读题的分解")
             stats[model] = visibility_effects(path)
+        elif args.study == "partition":
+            if plan["study"] != "partition" or args.benchmark != "musique":
+                raise ValueError("需要每层一份的完整分配结果")
+            stats[model] = partition_effects(path)
         elif args.study == "candidate":
             if plan["study"] != "candidate" or args.benchmark != "musique":
                 raise ValueError("需要逐头及成对候选缓存读出")
@@ -3140,6 +3227,7 @@ def main():
             "scale": (),
             "rank-factors": ("assignment", "on_DD"),
             "wide-factors": ("on_DD", "gap"),
+            "partition": ("donor", "replay", "free_Q", "free_R"),
             "smoothing": ("AP_before", "AP_after", "PF_before", "PF_after"),
             "removal": ("PV_on_PP", "PV_on_VV", "reduction_on_PP", "reduction_on_VV"),
             "template": ("RR", "TT", "mix"),
@@ -3166,6 +3254,7 @@ def main():
             tests.extend(family)
         if args.study in (
             "wide-factors",
+            "partition",
             "template",
             "candidate",
             "visibility-path",

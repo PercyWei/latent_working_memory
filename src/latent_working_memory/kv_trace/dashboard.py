@@ -1160,6 +1160,8 @@ EXTRA = {
     "template-train": "在问题之前用模板重排 · 训练题探索",
     "template-dev": "在问题之前用模板重排 · MuSiQue dev",
     "candidate-dev": "先存候选再读题 · MuSiQue dev",
+    "partition-dev": "每层完整覆盖且每位置一份 · MuSiQue dev",
+    "partition-train": "每层完整覆盖且每位置一份 · 训练题探索",
     "spare-dev": "独立预存后能重分配的副本 · MuSiQue dev",
     "scale-dev": "Qwen3 32B 复核 · MuSiQue dev",
     "visibility-dev": "从候选读题到全量分配 · MuSiQue dev",
@@ -1438,8 +1440,23 @@ def mechanisms():
                     "两项 Holm p": f"{d['holm']:.4g}" if "holm" in d else "",
                 }
             )
-    elif stage.startswith(("candidate-", "visibility-", "spare-")):
-        if stage.startswith("candidate-"):
+    elif stage.startswith(("candidate-", "visibility-", "spare-", "partition-")):
+        if stage.startswith("partition-"):
+            caption = "每层为每个正文位置恰好保留一份 KV。Q 表示本题，D 表示供题，R 表示复述。标为自由的对照使用同一逐头配额，可重复或遗漏位置。"
+            labels = {
+                "donor": "Q − D",
+                "replay": "Q − R",
+                "free_Q": "自由 Q − Q",
+                "free_R": "自由 R − R",
+                "free_D": "自由 D − D",
+                "relative": "R − D",
+                "natural": "自由 Q − 自由 D",
+                "block": "Q − 连续分段",
+                "stripe": "Q − 交错",
+                "random": "Q − 随机",
+            }
+            primary = ("donor", "replay", "free_Q", "free_R")
+        elif stage.startswith("candidate-"):
             caption = "每头在提问前保留 512 个正文 KV。除全读外，解码均选 256 个。两种预存都在释放原始 KV 后读题。"
             labels = {
                 "fixed": "成对重排 − 复述",
@@ -2078,6 +2095,39 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("partition-"):
+        with dashboard_section(
+            "每层覆盖和预测表现",
+            caption="正文和支撑词元的覆盖均先在每层统计，再对层和题目取平均。槽改变率与 Q 比较。前缀 KV 百分比含固定指令，按有效长度计算。",
+        ):
+            labels = {
+                "Q": "本题 Q",
+                "D": "供题 D",
+                "R": "复述 R",
+                "block": "连续分段",
+                "stripe": "交错",
+                "random": "随机",
+                "free_Q": "自由 Q",
+                "free_D": "自由 D",
+                "free_R": "自由 R",
+            }
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "分配": desc,
+                    "F1": 100 * r["cells"][k]["f1"],
+                    "EM": 100 * r["cells"][k]["em"],
+                    "完结 %": 100 * r["cells"][k]["done"],
+                    "正文 %": 100 * r["cells"][k]["fraction"],
+                    "支撑词元 %": 100 * r["cells"][k]["support_layer"],
+                    "注意力 %": 100 * r["cells"][k]["attention"],
+                    "槽改变 %": 100 * r["cells"][k]["changed"],
+                    "前缀 KV %": 100 * r["prefix_ratio"],
+                }
+                for m, r in results.items()
+                for k, desc in labels.items()
+            ]
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
     if stage.startswith("spare-"):
         with dashboard_section(
             "预存投影能支持多少改变",
