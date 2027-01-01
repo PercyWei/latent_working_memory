@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 15:10:18 Asia/Shanghai
+最后修订时间：20270101 15:25:29 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -645,6 +645,27 @@ CUDA_VISIBLE_DEVICES=1,3 .venv/bin/python -m "$module.scale" --model Qwen3-32B \
 .venv/bin/python -m "$module.inference" --study template --benchmark musique \
   --input "$out/eval/template-dev" --output "$out/compare/template-dev-inference.json"
 ```
+
+### 允许加入新位置的覆盖下界
+
+`coverage` 用与 `spare` 相同的预存方式与问题分数。对每层，S 为每头前 256 项复述位置的并集。每头预存 512、实际读 256。允许丢失 S 的 20%、10%、5%、0%，各层分别向下取整。保留一个位置需要在该层至少有一个头选它，原副本数可以改变，额外位置可以进入。比较逐头自由取前 256，及对每个旧位置在原拥有者中取本题最高分的一份、再逐头补齐的轻量策略。指令都保留。
+
+求解器从逐头自由选取出发，逐步要求覆盖更多旧位置。图上每个头是一个节点。一个未被覆盖的旧位置可在存有其投影的头中加入。再沿有候选的头间转移，最后从某个头移出一份无需保护的投影。边代价为问题分数损失，选择损失最小的增广路。每次增加一个覆盖位置。按 2 的负 40 次方量化。逐层验证每步损失非递减、报告点的完整残量图没有负环、所选头配额和真实覆盖满足下界。上述最优性只指给定评分。汇总比较与 `spare` 的原复述结果并核对自由选择预测。两档非劣界用 1 分作事先选择的容差，单侧 95% 簇自助下界同时给出八项 Bonferroni 校正。
+
+```bash
+g++ -std=c++17 -O3 -fopenmp -fPIC -shared src/latent_working_memory/kv_trace/coverage.cpp -o "$out/bin/coverage.so"
+args=(--model "$model" --batch 14 --prompt short --limit 32 --solver "$out/bin/coverage.so")
+.venv/bin/python -m "$module.coverage" "${args[@]}" --source "$train" --split train \
+  --seed 82201 --count 192 --output "$out/eval/coverage-train/$model"
+.venv/bin/python -m "$module.coverage" "${args[@]}" --source "$dev" --split dev \
+  --seed 127613 --output "$out/eval/coverage-dev/$model"
+for split in train dev; do
+  .venv/bin/python -m "$module.inference" --study coverage --benchmark musique \
+    --input "$out/eval/coverage-$split" --output "$out/compare/coverage-$split-inference.json"
+done
+```
+
+两个 Qwen 使用批量 14，Llama 3 与 Mistral 换成 12。
 
 ### 先保存候选再读题
 

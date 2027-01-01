@@ -272,6 +272,89 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def coverage_effects(path):
+    rows = completed(path)
+    split = json.loads((path / "plan.json").read_text())["split"]
+    reference = completed(path.parents[1] / ("spare-" + split) / path.name)
+    pair(rows, reference)
+    groups = clusters(rows)
+    for r, ref in zip(rows, reference, strict=True):
+        base = ref["results"]
+        d = r["results"]
+        if any(
+            d["free"][k] != base["free"][k] for k in ("prediction", "done", "slots", "kv_bytes")
+        ):
+            raise ValueError("未复现逐头独立选取")
+        if (
+            abs(d["free"]["retained"] - base["free"]["question_fraction"]) > 1e-5
+            or r["store_kv_bytes"] != ref["store_kv_bytes"]
+        ):
+            raise ValueError("自由选择的目标或候选空间不符")
+        if d["drop0"]["retained"] + 1e-5 < base["support"]["question_fraction"]:
+            raise ValueError("允许补入新位置后最优值下降")
+        if any(v["kv_bytes"] != base["RR"]["kv_bytes"] for v in d.values()):
+            raise ValueError("作答 KV 张量大小不同")
+        if abs(ref["native_union"] - r["old_union"]) > 1e-4:
+            raise ValueError("原位置并集不一致")
+        prev = 1
+        for name, b in (
+            ("free", 100),
+            ("drop20", 20),
+            ("drop10", 10),
+            ("drop5", 5),
+            ("drop0", 0),
+            ("anchor", 0),
+        ):
+            v = d[name]
+            if v["retained"] > prev + 1e-5 or v["worst"] > b / 100 + 1e-7:
+                raise ValueError(f"分数或最低覆盖率核验失败 {name}")
+            prev = v["retained"]
+        r["results"]["RR"] = base["RR"]
+        r["results"]["support"] = base["support"]
+    out = {"questions": len(rows), "clusters": len(set(groups)), "means": {}}
+    for field in (
+        "store_kv_bytes",
+        "index_bytes",
+        "store_seconds",
+        "score_seconds",
+        "path_seconds",
+        "anchor_seconds",
+        "old_union",
+    ):
+        out[field] = float(np.mean([r[field] for r in rows]))
+    for name in rows[0]["results"]:
+        fields = ["f1", "em", "done", "kv_bytes"]
+        if name not in ("RR", "support"):
+            fields += ["loss", "worst", "extra", "retained", "changed"]
+        out["means"][name] = {k: float(values(rows, name, k).mean()) for k in fields}
+    for label, a, b in (
+        ("anchor", "drop0", "anchor"),
+        ("static", "drop0", "RR"),
+        ("free", "drop0", "free"),
+        ("relax", "drop10", "free"),
+        ("free_five", "drop5", "free"),
+        ("free_twenty", "drop20", "free"),
+        ("novel", "drop0", "support"),
+    ):
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        if label in ("anchor", "static", "free", "relax"):
+            d["p"] = sign_test(x - y, groups)
+            add_diagnostics(d, rows, a, b, x, y, groups)
+        out[label] = d
+    bins = np.unique(groups, return_inverse=True)[1]
+    n = np.bincount(bins)
+    rng = np.random.default_rng(73191)
+    idx = rng.integers(0, len(n), size=(10000, len(n)))
+    denom = n[idx].sum(1)
+    for key, name in (("free", "drop0"), ("relax", "drop10")):
+        delta = values(rows, name, "f1") - values(rows, "free", "f1")
+        draw = np.bincount(bins, weights=delta)[idx].sum(1) / denom
+        out[key]["lower"] = float(np.quantile(draw, 0.05))
+        out[key]["family_lower"] = float(np.quantile(draw, 0.05 / 8))
+    return out
+
+
 def spare_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2930,6 +3013,7 @@ def main():
             "partition",
             "smoothing",
             "removal",
+            "coverage",
             "template",
             "candidate",
             "visibility-path",
@@ -3182,6 +3266,10 @@ def main():
             if plan["study"] != "minimax" or args.benchmark != "musique":
                 raise ValueError("需要最小亏空分配")
             stats[model] = minimax_effects(path)
+        elif args.study == "coverage":
+            if plan["study"] != "coverage" or args.benchmark != "musique":
+                raise ValueError("覆盖约束使用 MuSiQue 配对题")
+            stats[model] = coverage_effects(path)
         elif args.study in ("smoothing", "removal"):
             if plan["study"] != args.study or args.benchmark != "musique":
                 raise ValueError("需要同题选位评分比较")
@@ -3228,6 +3316,7 @@ def main():
             "rank-factors": ("assignment", "on_DD"),
             "wide-factors": ("on_DD", "gap"),
             "partition": ("donor", "replay", "free_Q", "free_R"),
+            "coverage": ("anchor", "static", "free", "relax"),
             "smoothing": ("AP_before", "AP_after", "PF_before", "PF_after"),
             "removal": ("PV_on_PP", "PV_on_VV", "reduction_on_PP", "reduction_on_VV"),
             "template": ("RR", "TT", "mix"),
@@ -3262,6 +3351,7 @@ def main():
             "storage",
             "smoothing",
             "removal",
+            "coverage",
         ):
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
