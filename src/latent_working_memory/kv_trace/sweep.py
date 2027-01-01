@@ -5,7 +5,7 @@ from functools import partial
 import torch
 
 from benchmarks.vendor.musique import normalize_answer
-from .decoding import greedy_ids
+from .short_read import greedy_ids
 from .demand import gather_heads, prepare
 from .localize import index_sets
 from .musique import qa_parser, record, run_qa

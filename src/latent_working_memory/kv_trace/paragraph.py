@@ -6,7 +6,7 @@ import random
 import torch
 
 from benchmarks.vendor.musique import normalize_answer
-from .decoding import greedy
+from .short_read import greedy
 from .demand import gather_heads, measure_coverage, prepare
 from .localize import index_sets, retained
 from .musique import qa_parser, record, run_qa

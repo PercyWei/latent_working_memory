@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from .decoding import greedy
+from .short_read import greedy
 from .demand import gather_heads, measure_coverage, prepare
 from .localize import first_token_reader, index_sets, js_divergence, retained
 from .musique import qa_parser, record, run_qa

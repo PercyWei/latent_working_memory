@@ -10,6 +10,7 @@ import random
 import torch
 
 from .decoding import greedy
+from .short_read import greedy as compact
 from .demand import gather_heads, prepare
 from .localize import index_sets, retained
 from .longbench import run_longbench
@@ -123,7 +124,8 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, profile, position_see
     variants = switches(rows, native, head, raw, score, profile, position_seed)
     for name, indices in [("head", head), *variants]:
         past = gather_heads(cache, torch.cat((start, indices), -1))
-        pred, done = greedy(model, tokenizer, past, visible, q, qm, lengths, limit)
+        read = compact if budget == 64 else greedy
+        pred, done = read(model, tokenizer, past, visible, q, qm, lengths, limit)
         record(rows, name, pred, done, [width] * len(rows))
         mass = retained(raw, indices).sum(0)
         pooled = retained(score, indices).sum(0)

@@ -141,6 +141,12 @@ def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
     return capture(model, len(query))(cache, visible, logits.argmax(-1), positions[:, -1:])
 
 
+def greedy(model, tokenizer, past, mask, query, query_mask, original_lengths, limit):
+    ids, done = greedy_ids(model, past, mask, query, query_mask, original_lengths, limit)
+    text = tokenizer.batch_decode(ids, skip_special_tokens=True)
+    return [s.strip() for s in text], done
+
+
 def evaluate(tokenizer, model, batch, limit, seed):
     rows, cache, mask, q, qm, lengths, start, eligible, _, score = prepare(model, batch)
     head, shift, _ = index_sets(score, eligible, 64)

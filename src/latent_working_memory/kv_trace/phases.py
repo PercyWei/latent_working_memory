@@ -5,6 +5,7 @@ from transformers import DynamicCache
 
 from latent_working_memory.prompts import QAInputBuilder, qa_input_format
 from .decoding import greedy_ids, position_ids
+from .short_read import greedy_ids as compact_ids
 from .demand import gather_heads, prepare
 from .localize import index_sets
 from .musique import SHORT, SYSTEM_PROMPT, qa_parser, record, run_qa
@@ -62,7 +63,8 @@ def evaluate(tokenizer, model, batch, limit, seed):
         row["instruction_tokens"] = len(tail) - 1
 
     def answer(name, past, seen):
-        tokens, done = greedy_ids(model, past, seen, q[:, -1:], qm[:, -1:], final, limit)
+        read = greedy_ids if name == "FFF" else compact_ids
+        tokens, done = read(model, past, seen, q[:, -1:], qm[:, -1:], final, limit)
         texts = tokenizer.batch_decode(tokens, skip_special_tokens=True)
         record(rows, name, [s.strip() for s in texts], done, seen.sum(1).tolist())
         for row, answer_ids in zip(rows, tokens, strict=True):

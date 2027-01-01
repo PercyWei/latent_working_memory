@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 11:43:32 Asia/Shanghai
+最后修订时间：20270101 11:54:17 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -44,6 +44,8 @@ profile=$out/compare/profile64/$model.json
   --split train --count 192 --seed 82201 --batch 14 --prompt short --limit 32 \
   --output "$out/eval/short-read/$model"
 ```
+
+完整 MuSiQue dev 的单层轮换、三头逆循环、局部读出方向、段内置换和分阶段选位使用短前缀 CUDA 图。分阶段选位中使用完整前缀的 FFF、LongBench 以及其他长前缀保留原生解码。固定进出位置的实验中，两个 Qwen 在 MuSiQue 上使用短前缀 CUDA 图，另外两个模型的已有结果来自原生解码。首次读题和首个答案词元使用同一原生实现，图只负责后续生成。各条件在同一次运行内逐题配对。
 
 ### 用训练题定位
 

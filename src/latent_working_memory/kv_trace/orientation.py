@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from .decoding import greedy
+from .short_read import greedy
 from .demand import gather_heads, prepare
 from .localize import first_token_reader, index_sets, retained
 from .musique import qa_parser, record, run_qa
