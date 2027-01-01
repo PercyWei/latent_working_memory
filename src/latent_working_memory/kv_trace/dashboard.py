@@ -1131,6 +1131,7 @@ EXTRA = {
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "future": "首问压缩与未知后问 · QASPER test",
     "projection": "旧位置与原投影 · QASPER test",
+    "evidence": "后问证据段重叠 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
     "storage": "相同读取量下的部分共享 · QASPER test",
     "indexed": "双题投影去重与实存 · QASPER test",
@@ -1363,6 +1364,73 @@ def future_report(results):
     two_question_examples("future", results, labels)
 
 
+def evidence_report(results):
+    contrasts = {
+        "transfer": "自由减静态，重叠减未见重叠",
+        "protection": "保全减自由，未见重叠减重叠",
+    }
+    with dashboard_section(
+        "同一篇论文里，两问是否依赖同一段",
+        caption="每篇有两组题对的论文贡献一份差。主分析覆盖 75 篇，严格要求全部人工证据可唯一映射时剩 32 篇。四项主检验联合校正。分组只用于事后分析。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "证据映射": label,
+                        "篇": r[t]["paired_papers"],
+                        "题对": r[t]["paired_questions"],
+                        "组间对比": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}" if t == "all" else "—",
+                    }
+                    for t, label in (("all", "各题有证据"), ("strict", "全部可定位"))
+                    for m, r in results.items()
+                    for k, name in contrasts.items()
+                    for d in (r[t][k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section(
+        "后问得分",
+        caption="包含只贡献一组题对的论文，每个后问等权。两端均须一致可答，未见重叠只表示可定位的标注段没有交集。",
+    ):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "证据映射": label,
+                        "共同证据段": name,
+                        "篇": d["documents"],
+                        "题对": d["questions"],
+                        **{
+                            title: 100 * d["f1"][key]
+                            for key, title in (
+                                ("static", "静态"),
+                                ("free", "自由"),
+                                ("drop0", "保全"),
+                                ("drop10", "可丢 10%"),
+                            )
+                        },
+                        "自由减静态": 100 * d["transfer"]["mean"],
+                        "保全减自由": 100 * d["protection"]["mean"],
+                    }
+                    for t, label in (("all", "各题有证据"), ("strict", "全部可定位"))
+                    for m, r in results.items()
+                    for k, name in (("shared", "有"), ("separate", "未见"))
+                    for d in (r[t][k],)
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+
+
 def projection_report(results):
     labels = {
         "static": "静态复述",
@@ -1496,6 +1564,9 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
+    if stage == "evidence":
+        evidence_report(results)
+        return
     if stage in ("future", "projection"):
         (future_report if stage == "future" else projection_report)(results)
         return
