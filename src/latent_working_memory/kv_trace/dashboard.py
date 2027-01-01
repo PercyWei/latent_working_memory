@@ -1149,6 +1149,10 @@ EXTRA = {
     "factors-rank": "头内排名与原始分数 · MuSiQue dev",
     "template-train": "在问题之前用模板重排 · 训练题探索",
     "template-dev": "在问题之前用模板重排 · MuSiQue dev",
+    "candidate-dev": "先存候选再读题 · MuSiQue dev",
+    "visibility-dev": "从候选读题到全量分配 · MuSiQue dev",
+    "candidate-train": "先存候选再读题 · 训练题探索",
+    "visibility-train": "从候选读题到全量分配 · 训练题探索",
     "minimax-train": "最小化最大排名亏空 · 训练题探索",
     "minimax-dev": "最小化最大排名亏空 · MuSiQue dev",
     "extended-dev": "128 词元与 32 词元 · MuSiQue dev",
@@ -1339,6 +1343,63 @@ def mechanisms():
                         "ΔF1": d["mean"] * 100,
                         "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
                         "ΔEM": r["em"][key]["mean"] * 100,
+                    }
+                )
+    elif stage.startswith(("candidate-", "visibility-")):
+        if stage.startswith("candidate-"):
+            caption = "每头在提问前保留 512 个正文 KV。除全读外，解码均选 256 个。两种预存都在释放原始 KV 后读题。"
+            labels = {
+                "fixed": "成对重排 − 复述",
+                "pool": "联合自由 − 独立",
+                "constraint": "成对重排 − 原并集自由",
+                "raw": "未平滑重排 − 复述",
+                "smooth": "成对重排 − 未平滑重排",
+                "cover": "联合自由 − 均留一份",
+                "fill": "联合自由 − 原并集自由",
+                "matched": "成对重排 − 独立",
+                "solo": "独立 − 复述",
+                "gain": "联合自由 − 复述",
+                "store": "联合全读 − 独立全读",
+                "cost": "联合自由 − 联合全读",
+                "RQ": "成对重排 − 全文读题重排",
+                "QQ": "成对重排 − 全文读题筛选",
+                "full": "成对重排 − 完整缓存",
+            }
+            primary = ("fixed", "pool", "constraint")
+        else:
+            caption = "完整缓存仅用于分析。S 在候选上读题，H 切换到完整读题的各层状态，N 放开归一化分母，F 放开局部平滑范围，A 放开头对。"
+            labels = {
+                "state": "读题状态 H−S",
+                "norm": "归一化 N−H",
+                "pool": "平滑范围 F−N",
+                "scope": "头间范围 A−F",
+                "visible": "完整评分 F−S",
+                "total": "总差 A−S",
+                "small": "有限候选 S−复述",
+                "pair": "完整评分 F−复述",
+                "free": "联合自由取位的完整评分收益",
+                "solo": "独立取位的完整评分收益",
+                "interaction": "完整评分收益之差（联合 − 独立）",
+            }
+            primary = ("state", "norm", "pool", "scope")
+        colors = {
+            labels[k]: c for k, c in zip(primary, ("#146456", "#207BA1", "#BA5335", "#8967AC"))
+        }
+        for m, r in results.items():
+            for key, name in labels.items():
+                d = r[key]
+                if key in primary:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "左侧": 100 * d["a"],
+                        "右侧": 100 * d["b"],
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "跨模型 Holm p": f"{d['holm']:.4g}" if key in primary else "",
+                        "合并 Holm p": f"{d['all_holm']:.4g}" if key in primary else "",
                     }
                 )
     elif stage.startswith("template-"):
@@ -1834,6 +1895,53 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("candidate-"):
+        with dashboard_section(
+            "预存与读题开销",
+            caption="每题原文坐标、投影及归属标记单列。读题峰值为相对原候选的额外分配，按批量均摊。重排时间对应每层每对保持副本数的方案，独立筛选直接按头取前 256 项。",
+        ):
+            stats = []
+            for m, r in results.items():
+                mem = r["candidate_bytes"]
+                t = r["selection_seconds"]
+                for which, label in (("solo", "独立"), ("joint", "成对")):
+                    aux = (
+                        mem[which + "_index"]
+                        + mem["lengths"]
+                        + (mem["joint_mask"] if which == "joint" else 0)
+                    )
+                    stats.append(
+                        {
+                            "模型": NAMES[m],
+                            "存法": label,
+                            "预存 KV MiB": mem[which + "_kv"] / 2**20,
+                            "坐标与归属 MiB": aux / 2**20,
+                            "作答 KV MiB": r["means"]["RR"]["kv_bytes"] / 2**20,
+                            "读题峰值增量 MiB": mem[which + "_score_peak"] / 2**20,
+                            "读题 ms": 1000 * t[which + "_score"],
+                            "分配 ms": 1000 * t[which + "_pick"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(stats).round(3), hide_index=True, width="stretch")
+    if stage.startswith(("candidate-", "visibility-")):
+        with dashboard_section(
+            "各条件实际作答和位置变化",
+            caption="以原复述选择为基准。换位率按头计算，副本迁移率汇总每个头对在同一位置留下的份数后计算。全读条件的分母为 512，其余为 256。",
+        ):
+            cells = [
+                {
+                    "模型": NAMES[m],
+                    "条件": name,
+                    "F1": 100 * d["f1"],
+                    "正常结束 %": 100 * d["done"],
+                    "按头换位 %": 100 * d["changed"],
+                    "头对副本迁移 %": 100 * d["moved"],
+                }
+                for m, r in results.items()
+                for name, d in r["means"].items()
+                if "moved" in d
+            ]
+            st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
     if stage.startswith("template-"):
         with dashboard_section(
             "问题到来前的缓存构建",
