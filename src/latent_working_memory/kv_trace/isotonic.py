@@ -40,7 +40,18 @@ def panel(rows, names, features):
     difference = by["A"][:, None, :] - by["A"][:, :, None]
     reversal = complete & (matrix("em")[:, :, None] == 1) & (y[:, None, :] == 0)
     stats["small"] = (reversal & (difference >= 0.001)).any(axis=(1, 2))
-    stats["large"] = (reversal & (difference >= 0.01)).any(axis=(1, 2))
+    large = difference >= 0.01
+    stats["large"] = (reversal & large).any(axis=(1, 2))
+    # 前两项固定为同一副本下的原配和交叉分配。两个方向共用同一对照分母。
+    i, j = (0, 1), (1, 0)
+    selected = large[:, i, j] & complete[:, i, j]
+    contrast = dict(
+        conditions=names[:2],
+        finished=int(complete[:, 0, 1].sum()),
+        separated=int(selected.sum()),
+        lower_exact=int((selected & reversal[:, i, j]).sum()),
+        higher_exact=int((selected & reversal[:, j, i]).sum()),
+    )
     stats["gain"] = stats["fixed"] - stats["A"]
     groups = clusters(rows)
     intervals = bootstrap(np.column_stack(list(stats.values())), groups)
@@ -48,6 +59,7 @@ def panel(rows, names, features):
         questions=len(rows),
         clusters=len(set(groups)),
         conditions=names,
+        fixed_pair=contrast,
         small_count=int(stats["small"].sum()),
         large_count=int(stats["large"].sum()),
         **dict(zip(stats.keys(), intervals, strict=True)),
@@ -60,7 +72,7 @@ def report(path):
         out = {}
         for source in ("question", "replay"):
             for k in (64, 256):
-                labels = ["head", "swap", "cross", "random"]
+                labels = ["head", "cross", "swap", "random"]
                 if k == 256:
                     labels.extend(("sensitive", "control"))
                 prefix = f"{source}_{k}"
