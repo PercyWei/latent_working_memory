@@ -1390,9 +1390,10 @@ def factor_effects(path):
     extend = plan["study"] == "extended-factors"
     ranked = plan["study"] == "rank-factors"
     scale = plan["study"] == "scale"
+    wide = plan["study"] == "wide-factors"
     if scale:
         stage = "factors-" + plan["split"]
-    elif extend or ranked:
+    elif extend or ranked or wide:
         stage = f"factors-{plan['subset']}" if plan["split"] == "test" else "factors-dev"
     elif plan["split"] == "test":
         stage, check = f"longbench-{plan['subset']}256", "head"
@@ -1402,9 +1403,25 @@ def factor_effects(path):
         stage, check = "budgets-train", "question_64_head"
     anchor = completed(path.parents[1] / stage / (MODELS[0] if scale else path.name))
     pair(rows, anchor)
+    if wide:
+        large = completed(path.parents[1] / "budgets-dev" / path.name)
+        pair(rows, large)
+        for a, b in zip(rows, large, strict=True):
+            if any(
+                a["results"]["QQQ"][k] != b["results"]["question_256_head"][k]
+                for k in ("prediction", "done", "slots", "attention", "f1")
+            ):
+                raise ValueError("256 槽的原配与预算评估不一致")
     if len({r["donor_id"] for r in rows}) != len(rows):
         raise ValueError("重复使用替代问题")
     for a, b in zip(rows, anchor, strict=True):
+        if wide:
+            if any(a[k] != b[k] for k in ("donor_id", "donor_length", "query_tokens")) or any(
+                a["results"][cell]["slots"] - b["results"][cell]["slots"] != 192
+                for cell in a["results"]
+            ):
+                raise ValueError("更改预算时供题不同或每头新增槽数有误")
+            continue
         if scale:
             if a["donor_id"] != b["donor_id"] or any(
                 a["results"]["QQQ"][k] != a["results"]["repeat"][k]
@@ -1523,6 +1540,8 @@ def factor_effects(path):
         ) / (2 ** (3 - len(subset)))
     coefficients["interaction_gap"] = coefficients["on_QD"] - coefficients["on_DQ"]
     coefficients["on_support"] = eye["QDQ"] - eye["QQD"]
+    if wide:
+        coefficients["gap"] = coefficients["on_DD"] - coefficients["on_QQ"]
     weight = np.array(list(coefficients.values())).T
     scores, em, done = [
         np.column_stack([values(rows, x, k) for x in cells]) for k in ("f1", "em", "done")
@@ -1540,7 +1559,7 @@ def factor_effects(path):
         ceiling = np.array([[continuation_ceiling(row, k, discard) for k in cells] for row in rows])
         bounds.append((scores * done) @ weight + ((1 - done) * ceiling) @ np.minimum(weight, 0))
     metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper, *bounds)), groups)
-    if extend or ranked:
+    if extend or ranked or wide:
         before = np.column_stack([values(anchor, x, "f1") for x in cells])
         change = bootstrap((scores - before) @ weight, groups)
     same = bootstrap(delta[exact], np.asarray(groups)[exact])
@@ -1554,11 +1573,11 @@ def factor_effects(path):
             preserve_one=metrics[4 * n + j],
             preserve_three=metrics[5 * n + j],
         )
-        if extend or ranked:
+        if extend or ranked or wide:
             out[key]["change"] = change[j]
-        if ranked and key == "assignment":
+        if (ranked and key == "assignment") or (wide and key in ("on_DD", "gap")):
             out[key]["change"]["p"] = sign_test((scores - before) @ coefficients[key], groups)
-        if key in ("assignment", "on_DD"):
+        if not wide and key in ("assignment", "on_DD"):
             out[key]["p"] = sign_test(delta[:, j], groups)
     if scale:
         for name, a, b in (
@@ -2825,6 +2844,7 @@ def main():
             "budgets",
             "factors",
             "rank-factors",
+            "wide-factors",
             "smoothing",
             "removal",
             "template",
@@ -3079,9 +3099,9 @@ def main():
             if plan["study"] != args.study or args.benchmark != "musique":
                 raise ValueError("需要同题选位评分比较")
             stats[model] = scoring_effects(path)
-        elif args.study == "rank-factors":
-            if plan["study"] != "rank-factors" or args.benchmark != "musique":
-                raise ValueError("需要 MuSiQue 头内排名对照")
+        elif args.study in ("rank-factors", "wide-factors"):
+            if plan["study"] != args.study or args.benchmark != "musique":
+                raise ValueError("需要 MuSiQue 头内排名或预算对照")
             stats[model] = factor_effects(path)
         elif args.study == "factors":
             if plan["study"] != "three-factors" or (plan["split"] == "test") != (
@@ -3119,6 +3139,7 @@ def main():
             "factors": ("assignment", "on_DD"),
             "scale": (),
             "rank-factors": ("assignment", "on_DD"),
+            "wide-factors": ("on_DD", "gap"),
             "smoothing": ("AP_before", "AP_after", "PF_before", "PF_after"),
             "removal": ("PV_on_PP", "PV_on_VV", "reduction_on_PP", "reduction_on_VV"),
             "template": ("RR", "TT", "mix"),
@@ -3136,9 +3157,15 @@ def main():
             "extended": (),
             "paragraph": ("within", "protected"),
         }
+        tests = []
         for key in families[args.study]:
-            holm(s[key] for s in stats.values())
+            family = [s[key] for s in stats.values()]
+            if args.study == "wide-factors":
+                family = [d["change"] for d in family]
+            holm(family)
+            tests.extend(family)
         if args.study in (
+            "wide-factors",
             "template",
             "candidate",
             "visibility-path",
@@ -3147,7 +3174,6 @@ def main():
             "smoothing",
             "removal",
         ):
-            tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
             for d, x in zip(tests, joint, strict=True):

@@ -1152,6 +1152,7 @@ EXTRA = {
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
     "factors-rank": "头内排名与原始分数 · MuSiQue dev",
+    "factors-wide": "同一问题配对的 64 与 256 槽 · MuSiQue dev",
     "smoothing-train": "同一问题上的邻域评分 · 训练题探索",
     "smoothing-dev": "同一问题上的邻域评分 · MuSiQue dev",
     "removal-train": "单位置与批量删除 · 训练题探索",
@@ -1831,7 +1832,7 @@ def mechanisms():
                     }
                 )
     elif stage.startswith(("factors-", "extended-")):
-        budget = 256 if stage.endswith(("-hotpotqa", "-2wikimqa")) else 64
+        budget = 256 if stage.endswith(("-hotpotqa", "-2wikimqa", "-wide")) else 64
         caption = f"同一份预填，K={budget}。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
         if stage == "factors-rank":
             caption += "两端按原始分数选位，中间步骤最小化各头保留位置的名次之和。"
@@ -2386,23 +2387,30 @@ def mechanisms():
                         }
                     )
             st.dataframe(pd.DataFrame(table).round(4), hide_index=True, width="stretch")
-    if stage == "factors-rank" or stage.startswith("extended-"):
+    if stage in ("factors-rank", "factors-wide") or stage.startswith("extended-"):
+        description = {
+            "factors-rank": "头内排名减平滑分数，两个端点的答案不变。",
+            "factors-wide": "每头 256 槽减 64 槽，两个预算使用同一替代题。增益差为固定 DD 的收益减去固定 QQ 的收益。",
+        }
         with dashboard_section(
             "相对原始三项估计的变化",
-            caption="头内排名减平滑分数，两个端点的答案不变。"
-            if stage == "factors-rank"
-            else "128 词元减 32 词元，逐题核对前 32 词元的解码与停止标志。",
+            caption=description.get(
+                stage, "128 词元减 32 词元，逐题核对前 32 词元的解码与停止标志。"
+            ),
         ):
             diffs = []
+            contrasts = {
+                "support": "位置集合",
+                "copies": "副本数",
+                "assignment": "头分配",
+                "on_DD": "DDQ − DDD",
+                "on_QQ": "QQQ − QQD",
+                "total": "QQQ − DDD",
+            }
+            if stage == "factors-wide":
+                contrasts["gap"] = "增益差"
             for m, r in results.items():
-                for key, label in (
-                    ("support", "位置集合"),
-                    ("copies", "副本数"),
-                    ("assignment", "头分配"),
-                    ("on_DD", "DDQ − DDD"),
-                    ("on_QQ", "QQQ − QQD"),
-                    ("total", "QQQ − DDD"),
-                ):
+                for key, label in contrasts.items():
                     d = r[key]["change"]
                     diffs.append(
                         {
@@ -2411,6 +2419,7 @@ def mechanisms():
                             "变化": 100 * d["mean"],
                             "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
                             "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                            **({"联合校正 p": f"{d['all_holm']:.4g}"} if "all_holm" in d else {}),
                         }
                     )
             st.dataframe(pd.DataFrame(diffs).round(2), hide_index=True, width="stretch")

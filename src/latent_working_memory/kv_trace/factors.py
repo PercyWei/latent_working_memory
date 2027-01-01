@@ -233,7 +233,15 @@ def main():
     parser.add_argument("--donors", required=True)
     parser.add_argument("--solver", required=True)
     parser.add_argument("--rank-only", action="store_true")
+    parser.add_argument("--budget", type=int, choices=(64, 256), default=64)
     args = parser.parse_args()
+    if args.budget == 256 and (args.split, args.count, args.limit, args.rank_only) != (
+        "dev",
+        None,
+        32,
+        False,
+    ):
+        parser.error("256 槽对照仅使用完整 MuSiQue dev、原始分数和 32 词元上限")
     if args.rank_only and (args.split, args.count, args.limit) != ("dev", None, 32):
         parser.error("头内排名对照使用完整 MuSiQue dev 和 32 词元上限")
     if args.prompt != "short" or Path(args.donors).name != "musique_ans_v1.0_train.jsonl":
@@ -246,9 +254,10 @@ def main():
         parser.error("标准答案上限 32，另对 Qwen3 和 Mistral 复核 128 词元")
     if args.split == "train" and (args.count, args.seed) != (192, 82201):
         parser.error("初筛使用同一批 192 道训练题")
-    args.budget = 64
     args.donor_seed = 472901
     study = "extended-factors" if args.limit == 128 else "three-factors"
+    if args.budget == 256:
+        study = "wide-factors"
     run_qa(
         args,
         "rank-factors" if args.rank_only else study,
