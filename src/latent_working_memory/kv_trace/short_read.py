@@ -1,0 +1,196 @@
+"""短前缀的重复实验。首个答案词元沿用原生路径，后续每步重放同一张 CUDA 图。"""
+
+from functools import lru_cache
+import time
+
+import torch
+from flash_attn import flash_attn_varlen_func
+from transformers import DynamicCache
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from .decoding import greedy_ids as eager_ids, position_ids
+from .demand import gather_heads, prepare
+from .localize import index_sets
+from .musique import qa_parser, record, run_qa
+
+
+LIMIT = 32
+CAPACITY = 256
+
+
+@lru_cache(maxsize=1)
+def capture(model, batch):
+    # 每个进程只跑一个模型。批量只有最后一批会改变。
+    h = model.config.num_key_value_heads
+    d = model.model.layers[0].self_attn.head_dim
+    state = torch.zeros(
+        (len(model.model.layers), 2, batch, CAPACITY, h, d),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
+    ends = cu_q.repeat(LIMIT - 1, 1)
+    columns = torch.arange(batch * CAPACITY, device="cuda").repeat(LIMIT - 1, 1)
+    token = torch.zeros((batch, 1), device="cuda", dtype=torch.long)
+    pos = torch.zeros_like(token)
+    step = torch.zeros(1, device="cuda", dtype=torch.long)
+    slot = torch.zeros_like(step)
+    eos = model.generation_config.eos_token_id
+    stops = torch.tensor(eos if isinstance(eos, list) else [eos], device="cuda")
+    done = torch.zeros(batch, dtype=torch.bool, device="cuda")
+    ids = torch.zeros((batch, LIMIT), device="cuda", dtype=torch.long)
+    mask = torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.bool)
+
+    def advance():
+        idx = columns.index_select(0, step)[0]
+        cu_k = ends.index_select(0, step)[0]
+
+        def attend(module, query, key, value, attention_mask, **kwargs):
+            k, v = state[module.layer_idx].unbind()
+            k.index_copy_(1, slot, key.transpose(1, 2))
+            v.index_copy_(1, slot, value.transpose(1, 2))
+            output = flash_attn_varlen_func(
+                query.squeeze(2),
+                k.flatten(0, 1).index_select(0, idx),
+                v.flatten(0, 1).index_select(0, idx),
+                cu_q,
+                cu_k,
+                1,
+                CAPACITY,
+                softmax_scale=module.scaling,
+                causal=True,
+            )
+            return output.unsqueeze(1), None
+
+        backend = "flash_attention_2"
+        original = ALL_ATTENTION_FUNCTIONS[backend]
+        ALL_ATTENTION_FUNCTIONS[backend] = attend
+        try:
+            logits = model(
+                input_ids=token,
+                position_ids=pos,
+                attention_mask=mask,
+                use_cache=False,
+                logits_to_keep=1,
+            ).logits
+        finally:
+            ALL_ATTENTION_FUNCTIONS[backend] = original
+        token.copy_(logits.argmax(-1))
+        token[:, 0].masked_fill_(done, stops[0])
+        done.logical_or_((token == stops).any(1))
+        step.add_(1)
+        ids.index_copy_(1, step, token)
+        slot.add_(1)
+        pos.add_(1)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            advance()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        advance()
+
+    def generate(cache, visible, first, position):
+        n = visible.size(1)
+        if n + LIMIT - 1 > CAPACITY:
+            raise ValueError(f"短前缀过长 {n}")
+        for i, layer in enumerate(cache.layers):
+            state[i, 0, :, :n].copy_(layer.keys.transpose(1, 2))
+            state[i, 1, :, :n].copy_(layer.values.transpose(1, 2))
+
+        # 左填充、问题内的填充及分段读出的空位均被跳过。有效 KV 按原顺序连续排列。
+        active = torch.zeros((LIMIT - 1, batch, CAPACITY), device="cuda", dtype=torch.bool)
+        active[:, :, :n] = visible
+        active[:, :, n : n + LIMIT - 1] = torch.ones(
+            (LIMIT - 1, LIMIT - 1), device="cuda", dtype=torch.bool
+        ).tril_()[:, None]
+        ends[:, 1:] = active.sum(-1, dtype=torch.int32).cumsum(1, dtype=torch.int32)
+        order = torch.arange(batch * CAPACITY, device="cuda")
+        columns.copy_(torch.where(active.flatten(1), order, batch * CAPACITY).argsort(1))
+        token[:, 0].copy_(first)
+        ids[:, 0].copy_(first)
+        pos.copy_(position + 1)
+        step.zero_()
+        slot.fill_(n)
+        done.copy_((token == stops).any(1))
+        for length in range(1, LIMIT):
+            if done.all():
+                return ids[:, :length].tolist(), done.tolist()
+            graph.replay()
+        return ids.tolist(), done.tolist()
+
+    return generate
+
+
+def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
+    if limit != LIMIT:
+        raise ValueError("短前缀读出使用 32 词元协议")
+    positions = original_lengths[:, None] + position_ids(query_mask)
+    visible = torch.cat((mask, query_mask), 1)
+    cache = DynamicCache(past)
+    logits = model(
+        input_ids=query,
+        attention_mask=visible,
+        position_ids=positions,
+        past_key_values=cache,
+        use_cache=True,
+        logits_to_keep=1,
+    ).logits[:, -1]
+    return capture(model, len(query))(cache, visible, logits.argmax(-1), positions[:, -1:])
+
+
+def evaluate(tokenizer, model, batch, limit, seed):
+    rows, cache, mask, q, qm, lengths, start, eligible, _, score = prepare(model, batch)
+    head, shift, _ = index_sets(score, eligible, 64)
+    visible = mask.new_ones((len(rows), start.size(-1) + 64))
+    readers = {"eager": eager_ids, "graph": greedy_ids}
+    info = capture.cache_info()
+    reverse = (info.hits + info.misses) % 4 == 2
+    for name, idx in (("head", head), ("swap", shift)):
+        past = gather_heads(cache, torch.cat((start, idx), -1))
+        outputs = {}
+        elapsed = {}
+        before = capture.cache_info().misses
+        for mode in reversed(readers) if reverse else readers:
+            torch.cuda.synchronize()
+            t0 = time.monotonic()
+            outputs[mode] = readers[mode](model, past, visible, q, qm, lengths, limit)
+            torch.cuda.synchronize()
+            elapsed[mode] = time.monotonic() - t0
+        if outputs["graph"] != outputs["eager"]:
+            raise ValueError(f"逐词元结果或终止状态不一致 {name}")
+        ids, stopped = outputs["graph"]
+        texts = tokenizer.batch_decode(ids, skip_special_tokens=True)
+        record(rows, name, [s.strip() for s in texts], stopped, [visible.size(1)] * len(rows))
+        rows[0]["results"][name].update(
+            cold=capture.cache_info().misses > before,
+            steps=len(ids[0]),
+            batch=len(rows),
+            seconds=elapsed,
+            graph_first=reverse,
+        )
+    return rows
+
+
+@torch.inference_mode()
+def main():
+    parser = qa_parser()
+    args = parser.parse_args()
+    if (args.prompt, args.limit, args.split, args.seed, args.count) != (
+        "short",
+        32,
+        "train",
+        82201,
+        192,
+    ):
+        parser.error("沿用训练题的短回答协议")
+    args.capacity = CAPACITY
+    args.budget = 64
+    run_qa(args, "short-read", evaluate)
+
+
+if __name__ == "__main__":
+    main()
