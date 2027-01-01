@@ -2090,9 +2090,65 @@ def mechanisms():
                 for key, d in r["means"].items()
             ]
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
+    diagnostic_path = ROOT / "compare" / f"isotonic-{stage.split('-')[0]}.json"
+    bounds = (
+        read(diagnostic_path)
+        if stage in ("budgets-dev", "template-dev") and diagnostic_path.is_file()
+        else {}
+    )
+    if bounds:
+        with dashboard_section(
+            "同一题下，覆盖与注意力能否解释所有分配",
+            caption="每道题单独选择最有利的预测函数，先取它在各分配间最大的 F1 绝对误差，再对题取平均。A 是真实问题在完整前缀上的保留注意力比例，允许误差最小的单调不减映射。反例要求低 A 侧精确答对，高 A 侧 F1 为零，两侧都正常结束。",
+        ):
+            info = []
+            for model, panels in bounds.items():
+                for panel, p in panels.items():
+                    source, k = panel.split("_")
+                    info.append(
+                        {
+                            "模型": NAMES[model],
+                            "副本": "问题" if source == "question" else "复述",
+                            "K": int(k),
+                            "分配数": len(p["conditions"]),
+                            "仅固定量": 100 * p["fixed"]["mean"],
+                            "允许 A": 100 * p["A"]["mean"],
+                            "95% 区间": f"[{100 * p['A']['lo']:.2f}, {100 * p['A']['hi']:.2f}]",
+                            "两边均结束时的下界": 100 * p["A_finished"]["mean"],
+                            "反例 ≥0.1 个百分点": p["small_count"],
+                            "反例 ≥1 个百分点": p["large_count"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(info).round(2), hide_index=True, width="stretch")
     with dashboard_section("逐题查看"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
         samples = qa_rows(ROOT / "eval" / stage / m)
+        selected = None
+        if bounds:
+            filters = {"all": "全部问题和条件"}
+            for panel, p in bounds[m].items():
+                if p["large_count"]:
+                    source, k = panel.split("_")
+                    rule = "问题" if source == "question" else "复述"
+                    filters[panel] = (
+                        f"{rule}副本 K={k} · 注意力逆序至少 1 个百分点（{p['large_count']} 题）"
+                    )
+            if len(filters) > 1:
+                key = st.selectbox("查看范围", list(filters), format_func=filters.get)
+                if key != "all":
+                    selected = bounds[m][key]["conditions"]
+
+                    def witness(item):
+                        choices = [
+                            item["results"][k] for k in selected if item["results"][k]["done"]
+                        ]
+                        low = min((x["attention"] for x in choices if x["em"] == 1), default=1.0)
+                        high = max((x["attention"] for x in choices if x["f1"] == 0), default=0.0)
+                        return high - low >= 0.01
+
+                    samples = [item for item in samples if witness(item)]
+                    if len(samples) != bounds[m][key]["large_count"]:
+                        raise ValueError("逐题反例与汇总数量不符")
         idx = st.selectbox(
             "问题与编号",
             range(len(samples)),
@@ -2100,6 +2156,23 @@ def mechanisms():
         )
         row = samples[idx]
         st.write(row["question"])
+        if selected:
+            st.caption("参考答案  " + " / ".join(row["references"]))
+            display = []
+            for k in sorted(selected, key=lambda s: row["results"][s]["attention"]):
+                r = row["results"][k]
+                display.append(
+                    {
+                        "条件": k,
+                        "保留注意力 %": round(100 * r["attention"], 4),
+                        "答案": r["prediction"],
+                        "F1": round(100 * r["f1"], 2),
+                        "精确匹配": bool(r["em"]),
+                        "正常结束": bool(r["done"]),
+                    }
+                )
+            st.dataframe(display, hide_index=True, width="stretch")
+            return
         if stage == "same-paper":
             st.caption("参考答案  " + " / ".join(v["answer"] for v in row["references"]))
             if row["donor_id"] is not None:
