@@ -35,9 +35,9 @@ def propagate(pooled, lengths, gamma):
     return result
 
 
-def selections(native, weights, solve):
+def selections(native, weights, solve, directions):
     seen = set()
-    for first, other in ("AP", "PA", "PF", "FP"):
+    for first, other in directions:
         orig = native[first]
         src = weights[first]
         pairs = fixed_support_masks(src.size(-1), orig, src, weights[other], solve)
@@ -64,15 +64,13 @@ def selections(native, weights, solve):
                 )
 
 
-def evaluate(tokenizer, model, batch, limit, seed, solve, k, gamma):
-    rows, cache, mask, q, qm, lengths, start, eligible, raw, pooled = prepare(model, batch)
-    weights = {"A": raw, "P": pooled, "F": propagate(pooled, lengths, gamma)}
-    native = {rule: index_sets(x, eligible, k)[0] for rule, x in weights.items()}
+def readout(tokenizer, model, state, limit, k, masks, fields):
+    rows, cache, mask, q, qm, lengths, start, eligible = state
     offsets = mask.size(1) - lengths
     slots = start.size(-1) + k
-    visible = mask.new_ones((len(batch), slots))
+    visible = mask.new_ones((len(rows), slots))
     verify = not short_read.capture.cache_info().misses
-    for name, idx, measures in selections(native, weights, solve):
+    for name, idx, measures in masks:
         keep = torch.cat((start, idx), -1)
         if (keep[..., 1:] <= keep[..., :-1]).any():
             raise ValueError(f"选位包含指令或重复位置 {name}")
@@ -85,9 +83,19 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, k, gamma):
         record(rows, name, [s.strip() for s in texts], done, [slots] * len(rows))
         support_coverage(rows, name, idx, eligible, offsets)
         for row, stats in zip(rows, measures.tolist(), strict=True):
-            fields = ("attention", "pooled", "forward", "support", "changed", "swaps")
             row["results"][name].update(zip(fields, stats, strict=True))
     return rows
+
+
+def evaluate(tokenizer, model, batch, limit, seed, solve, k, gamma):
+    *state, raw, pooled = prepare(model, batch)
+    eligible = state[-1]
+    lengths = state[5]
+    weights = {"A": raw, "P": pooled, "F": propagate(pooled, lengths, gamma)}
+    native = {rule: index_sets(x, eligible, k)[0] for rule, x in weights.items()}
+    masks = selections(native, weights, solve, ("AP", "PA", "PF", "FP"))
+    fields = ("attention", "pooled", "forward", "support", "changed", "swaps")
+    return readout(tokenizer, model, state, limit, k, masks, fields)
 
 
 @torch.inference_mode()

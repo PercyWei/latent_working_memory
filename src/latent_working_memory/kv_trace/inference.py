@@ -1300,8 +1300,9 @@ def decision_weights(first, second):
     return eye, effects
 
 
-def smoothing_effects(path):
+def scoring_effects(path):
     plan = json.loads((path / "plan.json").read_text())
+    removal = plan["study"] == "removal"
     rows = completed(path)
     anchor = completed(path.parents[1] / ("factors-" + plan["split"]) / path.name)
     pair(rows, anchor)
@@ -1326,7 +1327,7 @@ def smoothing_effects(path):
         "done",
         "attention",
         "pooled",
-        "forward",
+        *(("removal", "error") if removal else ("forward",)),
         "support",
         "support_union",
         "all_support",
@@ -1336,8 +1337,8 @@ def smoothing_effects(path):
     out["cells"] = {
         name: {k: float(values(rows, name, k).mean()) for k in fields} for name in cell_names
     }
-    objective = {"A": "attention", "P": "pooled", "F": "forward"}
-    for a, b in ("AP", "PF"):
+    objective = {"A": "attention", "P": "pooled", "F": "forward", "V": "removal"}
+    for a, b in ("PV",) if removal else ("AP", "PF"):
         eye, weights = decision_weights(a, b)
         for left, right in ((a, b), (b, a)):
             score = objective[right]
@@ -1367,9 +1368,18 @@ def smoothing_effects(path):
             measure = stats[i] | dict(
                 worst=stats[n + i], best=stats[2 * n + i], em=stats[3 * n + i]
             )
-            if key in ("before", "after"):
+            if key in (("on_PP", "on_VV") if removal else ("before", "after")):
                 measure["p"] = sign_test(delta[:, i], groups)
             out[a + b + "_" + key] = measure
+        if removal:
+            error = np.column_stack([values(rows, name, "error") for name in eye])
+            decreases = -error @ coeff
+            for i, (key, summary) in enumerate(
+                zip(weights, bootstrap(decreases, groups), strict=True)
+            ):
+                if key in ("on_PP", "on_VV"):
+                    summary["p"] = sign_test(decreases[:, i], groups)
+                out["reduction_" + key] = summary
     return out
 
 
@@ -2816,6 +2826,7 @@ def main():
             "factors",
             "rank-factors",
             "smoothing",
+            "removal",
             "template",
             "candidate",
             "visibility-path",
@@ -3064,10 +3075,10 @@ def main():
             if plan["study"] != "minimax" or args.benchmark != "musique":
                 raise ValueError("需要最小亏空分配")
             stats[model] = minimax_effects(path)
-        elif args.study == "smoothing":
-            if plan["study"] != "smoothing" or args.benchmark != "musique":
-                raise ValueError("需要同题平滑比较")
-            stats[model] = smoothing_effects(path)
+        elif args.study in ("smoothing", "removal"):
+            if plan["study"] != args.study or args.benchmark != "musique":
+                raise ValueError("需要同题选位评分比较")
+            stats[model] = scoring_effects(path)
         elif args.study == "rank-factors":
             if plan["study"] != "rank-factors" or args.benchmark != "musique":
                 raise ValueError("需要 MuSiQue 头内排名对照")
@@ -3109,6 +3120,7 @@ def main():
             "scale": (),
             "rank-factors": ("assignment", "on_DD"),
             "smoothing": ("AP_before", "AP_after", "PF_before", "PF_after"),
+            "removal": ("PV_on_PP", "PV_on_VV", "reduction_on_PP", "reduction_on_VV"),
             "template": ("RR", "TT", "mix"),
             "candidate": ("fixed", "pool", "constraint"),
             "visibility-path": ("state", "norm", "pool", "scope"),
@@ -3133,6 +3145,7 @@ def main():
             "spare",
             "storage",
             "smoothing",
+            "removal",
         ):
             tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]

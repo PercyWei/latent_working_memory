@@ -22,15 +22,20 @@ def question_mask(mask, qm):
     )[:, None, None, :].bool()
 
 
-def prefix_attention(module, query, key, allowed, qm):
-    batch, width = qm.shape
+def prefix_logits(module, query, key, allowed):
+    batch, _, width, _ = query.shape
     length = key.size(2) - width
     h = key.size(1)
     g = query.size(1) // h
     x = query.reshape(batch, h, g * width, -1)
     raw = (x @ key.transpose(-2, -1)).float().view(batch, h, g, width, length + width)
-    raw.mul_(module.scaling).masked_fill_(~allowed[:, :, None], -torch.inf)
-    p = raw.softmax(-1)[..., :length]
+    return raw.mul_(module.scaling).masked_fill_(~allowed[:, :, None], -torch.inf)
+
+
+def prefix_attention(module, query, key, allowed, qm):
+    logits = prefix_logits(module, query, key, allowed)
+    g = logits.size(2)
+    p = logits.softmax(-1)[..., : key.size(2) - qm.size(1)]
     return (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
 
 
@@ -48,7 +53,7 @@ def observed_attention(decoder, cache, mask, qm, eligible, lengths, audit=None, 
         weight = weight.to(mask.device).masked_fill_(~eligible[:, None], 0.0)
         scores.append(weight)
         if audit is not None:
-            audit(len(scores) - 1, module, query, key)
+            audit(len(scores) - 1, module, query, key, value)
         return original(module, query, key, value, attention_mask, **settings)
 
     ALL_ATTENTION_FUNCTIONS[backend] = observe

@@ -30,7 +30,7 @@ def stages(model, cache, mask, q, qm, lengths, eligible, start, joint):
     restricted = []
     allowed = question_mask(mask.new_ones((len(q), keep.size(-1))), qm)
 
-    def audit(i, module, query, key):
+    def audit(i, module, query, key, value):
         chosen = key.gather(2, keep[i][..., None].expand(-1, -1, -1, key.size(-1)))
         keys = torch.cat((chosen, key[:, :, mask.size(1) :]), 2)
         restricted.append(prefix_attention(module, query, keys, allowed, qm)[..., header:])

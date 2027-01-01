@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 14:16:07 Asia/Shanghai
+最后修订时间：20270101 14:38:37 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -120,19 +120,27 @@ done
 
 同一批题、相同预算和固定的层分组，先后用问题和复述指令选位。复述每段最多 2,048 个 token，下一段带上上一段末 8 个 token，沿组内查询头和有效位置取最大概率。两种策略的完整对照应当生成相同文本。
 
-### 相同问题上的三种邻域评分
+### 真实问题的邻域评分与单位置删除
 
 全量预填只观察一次真实问题。从同一注意力出发，A 使用原始均值，P 做宽 5 的对称平滑，F 在 P 基础上使用 [AFTERGLOW](https://www.alphaxiv.org/abs/2610.afterglow-query-aware-kv-cache-eviction) 的前向最大值传播。衰减系数为 0.95，忽略固定指令及前四个位置作为传播源。按 A 与 P、P 与 F 分别交叉位置集合、位置份数和头分配，重复的 PPP 只读一次。令牌分数与标注的支撑段覆盖分开统计。沿用三因素交叉实验的求解器、训练样本和完整 dev 批次。推断时需要对应的 `factors-train` 和 `factors-dev` 结果核对 PPP。
 
+`removal` 比较 P 与按 [CAOTE](https://arxiv.org/abs/2504.14051) 的单位置删除误差评分的 V。对每条有效的查询行分别求单个位置删除后该头输出变化向量的二范数，跨该 KV 头的查询头和有效行取均值，再做相同的五点平滑。八组答案各自重新读题。另用完整前向的查询及历史投影，按每组实际掩码成批删除正文并重新归一化。所有层、头和有效行的平方误差总和除以原输出平方范数总和，得到相对平方误差。该值只用于诊断。训练题同时用双精度直接重算，核对逐位置删除和批量删除。
+
+两个实验都用相同 batch 复现三因素实验的原配。两个 Qwen 用 14，Llama 3 和 Mistral 用 12。各模型完成同一划分后再执行统计。
+
 ```bash
 args=(--model "$model" --batch 14 --prompt short --limit 32 --solver "$out/bin/transport.so")
-.venv/bin/python -m "$module.smoothing" "${args[@]}" --source "$train" \
-  --split train --count 192 --seed 82201 --output "$out/eval/smoothing-train/$model"
-.venv/bin/python -m "$module.smoothing" "${args[@]}" --source "$dev" \
-  --split dev --seed 127613 --output "$out/eval/smoothing-dev/$model"
-for split in train dev; do
-  .venv/bin/python -m "$module.inference" --benchmark musique --study smoothing \
-    --input "$out/eval/smoothing-$split" --output "$out/compare/smoothing-$split-inference.json"
+for study in smoothing removal; do
+  .venv/bin/python -m "$module.$study" "${args[@]}" --source "$train" \
+    --split train --count 192 --seed 82201 --output "$out/eval/$study-train/$model"
+  .venv/bin/python -m "$module.$study" "${args[@]}" --source "$dev" \
+    --split dev --seed 127613 --output "$out/eval/$study-dev/$model"
+done
+for study in smoothing removal; do
+  for split in train dev; do
+    .venv/bin/python -m "$module.inference" --benchmark musique --study "$study" \
+      --input "$out/eval/$study-$split" --output "$out/compare/$study-$split-inference.json"
+  done
 done
 ```
 
