@@ -23,6 +23,13 @@ def independent_store(tokenizer, model, batch, k, probe_batch):
     replay = batch_replay(
         tokenizer, model, cache, mask, [x for _, x, _ in batch], header, probe_batch
     )
+    idx, code, different = store_indices(replay, eligible, k)
+    short = gather_heads(cache, torch.cat((start, idx), -1))
+    pos = (idx - (mask.size(-1) - lengths)[None, :, None, None]).int()
+    return rows, q, qm, lengths, header, short, pos, code, different
+
+
+def store_indices(replay, eligible, k):
     rr = index_sets(replay, eligible, k)[0]
     direct = index_sets(replay, eligible, 2 * k)[0]
     base = torch.zeros_like(replay, dtype=torch.bool).scatter_(-1, rr, True)
@@ -33,9 +40,7 @@ def independent_store(tokenizer, model, batch, k, probe_batch):
     code = base.gather(-1, idx)
     if (code.sum(-1) != k).any():
         raise ValueError("原复述选择不完整")
-    short = gather_heads(cache, torch.cat((start, idx), -1))
-    pos = (idx - (mask.size(-1) - lengths)[None, :, None, None]).int()
-    return rows, q, qm, lengths, header, short, pos, code, different
+    return idx, code, different
 
 
 def reversible(held, extra):

@@ -13,6 +13,17 @@ from .musique import qa_parser, record, run_qa
 from .spare import independent_store
 
 
+def coverage_solver(path):
+    solve = ctypes.CDLL(path).coverage_path
+    solve.argtypes = (
+        [ctypes.c_void_p] * 4
+        + [ctypes.c_int] * 3
+        + [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    )
+    solve.restype = ctypes.c_int
+    return solve
+
+
 def frontier(score, pos, base, free, limits, solve):
     layers, batch, heads, k = free.shape
     arrays = [x.contiguous().cpu() for x in (score, pos, base, free)]
@@ -135,13 +146,7 @@ def main():
         parser.error("沿用 32 词元短回答协议")
     if args.split == "train" and (args.count, args.seed) != (192, 82201):
         parser.error("使用同一 192 题训练初筛")
-    solve = ctypes.CDLL(args.solver).coverage_path
-    solve.argtypes = (
-        [ctypes.c_void_p] * 4
-        + [ctypes.c_int] * 3
-        + [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-    )
-    solve.restype = ctypes.c_int
+    solve = coverage_solver(args.solver)
     args.limits = [20, 10, 5, 0]
     args.budget = 256
     args.probe_batch = 4
