@@ -1145,6 +1145,8 @@ EXTRA = {
     "likelihood-dev64": "主答案的条件概率与注意力轨迹 · MuSiQue dev",
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
+    "factors-rank": "头内排名与原始分数 · MuSiQue dev",
+    "extended-dev": "128 词元与 32 词元 · MuSiQue dev",
     "factors-hotpotqa": "位置集合、副本数与头分配 · LongBench HotpotQA test",
     "factors-2wikimqa": "位置集合、副本数与头分配 · LongBench 2WikiMQA test",
     "factors-train": "位置集合、副本数与头分配 · 训练题探索",
@@ -1486,9 +1488,13 @@ def mechanisms():
                         "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
-    elif stage.startswith("factors-"):
+    elif stage.startswith("factors-") or stage == "extended-dev":
         budget = 256 if stage in ("factors-hotpotqa", "factors-2wikimqa") else 64
         caption = f"同一份预填，K={budget}。每次替换一个决定的评分来源，从替代问题 D 切换到真实问题 Q。三个贡献按全部六种顺序平均。"
+        if stage == "factors-rank":
+            caption += "两端按原始分数选位，中间步骤最小化各头保留位置的名次之和。"
+        if stage == "extended-dev":
+            caption += "回答上限为 128 词元。"
         labels = {"support": "位置集合", "copies": "副本数", "assignment": "头分配"}
         colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
         for m, r in results.items():
@@ -1847,7 +1853,35 @@ def mechanisms():
                         }
                     )
             st.dataframe(pd.DataFrame(table).round(4), hide_index=True, width="stretch")
-    if stage.startswith("factors-"):
+    if stage in ("factors-rank", "extended-dev"):
+        with dashboard_section(
+            "相对原始三项估计的变化",
+            caption="头内排名减平滑分数，两个端点的答案不变。"
+            if stage == "factors-rank"
+            else "128 词元减 32 词元，逐题核对前 32 词元的解码与停止标志。",
+        ):
+            diffs = []
+            for m, r in results.items():
+                for key, label in (
+                    ("support", "位置集合"),
+                    ("copies", "副本数"),
+                    ("assignment", "头分配"),
+                    ("on_DD", "DDQ − DDD"),
+                    ("on_QQ", "QQQ − QQD"),
+                    ("total", "QQQ − DDD"),
+                ):
+                    d = r[key]["change"]
+                    diffs.append(
+                        {
+                            "模型": NAMES[m],
+                            "贡献或差值": label,
+                            "变化": 100 * d["mean"],
+                            "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                            "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
+                        }
+                    )
+            st.dataframe(pd.DataFrame(diffs).round(2), hide_index=True, width="stretch")
+    if stage.startswith("factors-") or stage == "extended-dev":
         with dashboard_section(
             "八种受控选择的生成效果",
             caption="三个字母依次决定当前层保留哪些位置、每个位置有几份、哪些头读取这些副本。D 只用于评分，最终始终回答真实问题。",
@@ -1870,7 +1904,7 @@ def mechanisms():
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
         with dashboard_section(
             "固定集合与副本数后，问题分数还剩多少差异",
-            caption="随机重排包含固定点。Q 和 D 的优势是各自分配保留的真实问题平滑分数减去随机重排期望，单位为总分的百分点。分数期望只评价选位规则。",
+            caption="随机重排包含固定点。Q 和 D 的优势是各自分配保留的真实问题目标分数减去随机重排期望，单位为总分的百分点。分数期望只评价选位规则。",
         ):
             table = [
                 {
@@ -2110,7 +2144,7 @@ def mechanisms():
                 width="stretch",
             )
             return
-        if stage.startswith("factors-"):
+        if stage.startswith("factors-") or stage == "extended-dev":
             st.caption(
                 f"真实问题后缀 {row['query_tokens']} 个词元，替代问题后缀 {row['donor_length']} 个词元。替代题 {row['donor_id']}"
             )

@@ -811,7 +811,8 @@ def factor_effects(path):
     plan = json.loads((path / "plan.json").read_text())
     groups = clusters(rows)
     extend = plan["study"] == "extended-factors"
-    if extend:
+    ranked = plan["study"] == "rank-factors"
+    if extend or ranked:
         stage = "factors-dev"
     elif plan["split"] == "test":
         stage, check = f"longbench-{plan['subset']}256", "head"
@@ -824,6 +825,14 @@ def factor_effects(path):
     if len({r["donor_id"] for r in rows}) != len(rows):
         raise ValueError("重复使用替代问题")
     for a, b in zip(rows, anchor, strict=True):
+        if ranked:
+            if a["donor_id"] != b["donor_id"] or any(
+                a["results"][key][field] != b["results"][key][field]
+                for key in ("DDD", "QQQ")
+                for field in ("prediction", "done", "slots", "support", "attention", "f1")
+            ):
+                raise ValueError(f"按排名重分配时供体或端点变化 {a['id']}")
+            continue
         if extend:
             if a["donor_id"] != b["donor_id"]:
                 raise ValueError("延长回答更换了替代题")
@@ -944,7 +953,7 @@ def factor_effects(path):
         ceiling = np.array([[continuation_ceiling(row, k, discard) for k in cells] for row in rows])
         bounds.append((scores * done) @ weight + ((1 - done) * ceiling) @ np.minimum(weight, 0))
     metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper, *bounds)), groups)
-    if extend:
+    if extend or ranked:
         before = np.column_stack([values(anchor, x, "f1") for x in cells])
         change = bootstrap((scores - before) @ weight, groups)
     same = bootstrap(delta[exact], np.asarray(groups)[exact])
@@ -958,8 +967,10 @@ def factor_effects(path):
             preserve_one=metrics[4 * n + j],
             preserve_three=metrics[5 * n + j],
         )
-        if extend:
+        if extend or ranked:
             out[key]["change"] = change[j]
+        if ranked and key == "assignment":
+            out[key]["change"]["p"] = sign_test((scores - before) @ coefficients[key], groups)
         if key in ("assignment", "on_DD"):
             out[key]["p"] = sign_test(delta[:, j], groups)
     return out
@@ -1951,6 +1962,7 @@ def main():
             "tokens",
             "budgets",
             "factors",
+            "rank-factors",
             "edits",
             "dominated",
             "margin",
@@ -2156,6 +2168,10 @@ def main():
             ):
                 raise ValueError("延长至 128 词元的三项分解需要完整的 MuSiQue 读出")
             stats[model] = factor_effects(path)
+        elif args.study == "rank-factors":
+            if plan["study"] != "rank-factors" or args.benchmark != "musique":
+                raise ValueError("需要 MuSiQue 头内排名对照")
+            stats[model] = factor_effects(path)
         elif args.study == "factors":
             if plan["study"] != "three-factors" or (plan["split"] == "test") != (
                 args.benchmark == "longbench"
@@ -2190,6 +2206,7 @@ def main():
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
+            "rank-factors": ("assignment", "on_DD"),
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),
@@ -2199,6 +2216,8 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
+        if args.study == "rank-factors":
+            holm(s["assignment"]["change"] for s in stats.values())
         if args.study == "budgets":
             for key in ("on_replay", "allocation"):
                 holm(s["cross_64"][key] for s in stats.values())

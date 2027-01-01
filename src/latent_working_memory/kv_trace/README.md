@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 10:02:47 Asia/Shanghai
+最后修订时间：20270101 10:56:04 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -499,6 +499,18 @@ Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自�
 只固定位置集合时允许每个入选位置有 1 到 H 份副本，初始选择最高分头。在残量图中加一个虚拟节点，允许转出一个新增副本，或在某位置已有至少两个副本时回收一个。算法结束后校验行配额、位置集合以及加入对偶势后每列的最优性。只要一列有多份，最低入选调整分必须不低于虚拟节点的势。未入选的调整分都不得高于此势。
 
 固定每位置副本数 c 后，随机打乱每层各头的位置列表，允许固定点。每个位置进入某一头的概率为 c/H，H 为该层 KV 头数。由此直接计算随机重排下的期望问题分数和改动槽数。推断结果 `margins` 记录 Q、D 两种头分配相对这一期望的分数优势，二者实际不同的条目比例，以及 D、Q 先分别对所有题取平均再计算的优势比。随机分数只用于比较选位目标，不推测随机分配的回答表现。
+
+### 分配结果对头内分数尺度的敏感性
+
+在 MuSiQue dev 的 `factors-dev` 上复核。两个端点仍用原始平滑分数的 top-K 位置。中间求解只使用头内顺序，正文每个位置的得分为正文长度减去严格高于它的位置数，并列同分。这等价于最小化入选位置的名次之和。头内严格递增变换保留名次和并列关系。统计时逐题比较供题、两个端点的答案与注意力，并按同一批簇估计 `assignment.change`，即按排名重算的头分配贡献减去原始贡献。两个 Qwen 使用批量 14，Llama 和 Mistral 使用 12。
+
+```bash
+.venv/bin/python -m "$module.factors" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --donors "$train" --rank-only \
+  --solver "$out/bin/transport.so" --output "$out/eval/factors-rank/$model"
+.venv/bin/python -m "$module.inference" --study rank-factors --benchmark musique \
+  --input "$out/eval/factors-rank" --output "$out/compare/factors-rank-inference.json"
+```
 
 ### 三项分解对供题分组和答案上限的敏感性
 

@@ -72,7 +72,15 @@ def counts(idx, width):
     )
 
 
-def evaluate(tokenizer, model, batch, limit, seed, solve, budget):
+def rank_scores(scores, eligible):
+    # 并列的词元同分。严格高于当前位置的正文词元数即降序序列的左插入点。
+    missing = ~eligible[None, :, None]
+    cost = (-scores).masked_fill_(missing, torch.inf)
+    better = torch.searchsorted(cost.sort(-1).values, cost, out_int32=True)
+    return (eligible.sum(-1, dtype=torch.int32)[None, :, None, None] - better).float()
+
+
+def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     d, dm = padded([r.pop("donor_tokens") for r in rows])
     if (lengths + dm.sum(1) > model.config.max_position_embeddings).any():
@@ -81,6 +89,9 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget):
     del raw_d
     raw, score_q = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
     native = {k: index_sets(s, eligible, budget)[0] for k, s in (("D", score_d), ("Q", score_q))}
+    if rank_only:
+        score_d = rank_scores(score_d, eligible)
+        score_q = rank_scores(score_q, eligible)
     width = mask.size(1)
     slots = start.size(-1) + budget
     visible = mask.new_ones((len(rows), slots))
@@ -163,7 +174,10 @@ def main():
     parser = qa_parser()
     parser.add_argument("--donors", required=True)
     parser.add_argument("--solver", required=True)
+    parser.add_argument("--rank-only", action="store_true")
     args = parser.parse_args()
+    if args.rank_only and (args.split, args.count, args.limit) != ("dev", None, 32):
+        parser.error("头内排名对照使用完整 MuSiQue dev 和 32 词元上限")
     if args.prompt != "short" or Path(args.donors).name != "musique_ans_v1.0_train.jsonl":
         parser.error("须使用训练集替代问题及短答案协议")
     if args.limit != 32 and not (
@@ -176,10 +190,16 @@ def main():
         parser.error("初筛使用同一批 192 道训练题")
     args.budget = 64
     args.donor_seed = 472901
+    study = "extended-factors" if args.limit == 128 else "three-factors"
     run_qa(
         args,
-        "extended-factors" if args.limit == 128 else "three-factors",
-        partial(evaluate, solve=assignment_solver(args.solver), budget=args.budget),
+        "rank-factors" if args.rank_only else study,
+        partial(
+            evaluate,
+            solve=assignment_solver(args.solver),
+            budget=args.budget,
+            rank_only=args.rank_only,
+        ),
         prepare_queries=partial(distractors, path=args.donors, seed=args.donor_seed),
     )
 
