@@ -1070,6 +1070,8 @@ def factor_effects(path):
         coefficients[name] = np.array(
             [(-1) ** sum(cell[i] == "D" for i in subset) for cell in cells]
         ) / (2 ** (3 - len(subset)))
+    coefficients["interaction_gap"] = coefficients["on_QD"] - coefficients["on_DQ"]
+    coefficients["on_support"] = eye["QDQ"] - eye["QQD"]
     weight = np.array(list(coefficients.values())).T
     scores, em, done = [
         np.column_stack([values(rows, x, k) for x in cells]) for k in ("f1", "em", "done")
