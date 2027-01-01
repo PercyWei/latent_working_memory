@@ -80,6 +80,29 @@ def rank_scores(scores, eligible):
     return (eligible.sum(-1, dtype=torch.int32)[None, :, None, None] - better).float()
 
 
+def ordinal_regret(scores, copies, original, matched):
+    # 各头极差之和至多为 1。消去固定列后，最坏损失等于最大的排名前缀亏空。
+    h, quota = original.shape[-2:]
+    variable = (copies > 0) & (copies < h)
+    k = quota - (copies == h).sum(-1)
+    active = scores.masked_fill(~variable[:, :, None], 0)
+    top = active.topk(quota).values
+    cutoff = (k - 1).clamp_min(0)[:, :, None, None].expand(-1, -1, h, 1)
+    threshold = top.gather(-1, cutoff)
+    required = (top > threshold).sum(-1)
+
+    def loss(idx):
+        kept = active.gather(-1, idx)
+        missed = required - (kept > threshold).sum(-1)
+        lower = k[:, :, None] - (kept >= threshold).sum(-1)
+        return torch.maximum(missed, lower).amax(-1)
+
+    before, after = loss(original), loss(matched)
+    if ((before == 0) & (after > 0)).any() or (after > k).any():
+        raise ValueError("排名最优解与可行前缀上界冲突")
+    return torch.stack((k, before, after), -1).transpose(0, 1).tolist()
+
+
 def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     d, dm = padded([r.pop("donor_tokens") for r in rows])
@@ -122,6 +145,9 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=Fals
                 row["margins"][tag] = dict(
                     random_score=score, random_change=random_change, change=change
                 )
+        if rank_only:
+            for row, loss in zip(rows, ordinal_regret(other, base, orig, fixed), strict=True):
+                row["margins"][a + a]["regret"] = loss
         source = torch.zeros_like(raw, dtype=torch.bool).scatter_(-1, orig, True)
         for name, idx in [
             (a + a + a, orig),

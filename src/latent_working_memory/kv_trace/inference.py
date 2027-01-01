@@ -931,6 +931,15 @@ def factor_effects(path):
             random_change=float(random_change.mean()),
             change=float(change.mean()),
         )
+    if ranked:
+        for side in ("DD", "QQ"):
+            data = np.array([r["margins"][side]["regret"] for r in rows])
+            k, before, after = np.moveaxis(data, 2, 0)
+            names = ("quota", "original", "matched", "variable", "conflict")
+            metrics = bootstrap(
+                np.column_stack([x.mean(1) for x in (k, before, after, k > 0, after > 0)]), groups
+            )
+            out["margins"][side]["regret"] = dict(zip(names, metrics, strict=True))
     for subset in ((0, 1), (0, 2), (1, 2), (0, 1, 2)):
         name = "_".join(factors[i] for i in subset)
         coefficients[name] = np.array(
