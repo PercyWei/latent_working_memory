@@ -103,7 +103,7 @@ def ordinal_regret(scores, copies, original, matched):
     return torch.stack((k, before, after), -1).transpose(0, 1).tolist()
 
 
-def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
+def paired_scores(model, batch, budget, rank_only):
     rows, cache, mask, q, qm, lengths, start, eligible = prepare_prefix(model, batch)
     d, dm = padded([r.pop("donor_tokens") for r in rows])
     if (lengths + dm.sum(1) > model.config.max_position_embeddings).any():
@@ -115,6 +115,13 @@ def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=Fals
     if rank_only:
         score_d = rank_scores(score_d, eligible)
         score_q = rank_scores(score_q, eligible)
+    return rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native
+
+
+def evaluate(tokenizer, model, batch, limit, seed, solve, budget, rank_only=False):
+    rows, cache, mask, q, qm, lengths, start, raw, score_d, score_q, native = paired_scores(
+        model, batch, budget, rank_only
+    )
     width = mask.size(1)
     slots = start.size(-1) + budget
     visible = mask.new_ones((len(rows), slots))

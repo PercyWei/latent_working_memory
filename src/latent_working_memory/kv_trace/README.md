@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 10:57:49 Asia/Shanghai
+最后修订时间：20270101 11:06:33 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -513,6 +513,23 @@ Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自�
 ```
 
 `margins.DD.regret` 和 `margins.QQ.regret` 逐层记录固定两端之一的副本数后，各头可变位置配额、另一题排名下原分配的最坏损失和重新分配后的最坏损失。允许每个头分别严格保序变换分数，所有头的分数极差合计至多 1。去掉固定列后，损失等于所有头和排名前缀中的最大亏空。前缀不能拆开并列组。亏空是前缀长度和配额的较小值减去前缀实际入选数。排名最优解的损失为正时，没有一份分配能在所有上述变换下都最优。该量只衡量选择器目标，不能换算成 F1。
+
+### 最小化各头最大的排名亏空
+
+在 `factors-rank` 对应的 DDQ 和 QQD 上先最小化各头的最大排名亏空，再在最小亏空相同的分配中最小化名次之和。记删除固定列后每个头的余量为 k，严格高于第 k 名的位置数为 a。亏空上界 r 要求前一组至少保留 max(0, a−r) 个、加上并列组至少保留 k−r 个。三组之间单向转移余量，二分可行的最小 r。不可行时核对割容量，可行时检查组需求、行列和、对偶约束。若原排名解已达最优亏空，直接沿用。
+
+先在与 `factors-train` 相同的 192 道训练题上计算，正式推断要求 `factors-dev` 与 `factors-rank` 已完成。模型、输入和批量同上。将两份 C++ 源码编译在同一库中。
+
+```bash
+src=src/latent_working_memory/kv_trace
+g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp" \
+  -o "$out/bin/minimax.so"
+.venv/bin/python -m "$module.minimax" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --donors "$train" \
+  --solver "$out/bin/minimax.so" --output "$out/eval/minimax-dev/$model"
+.venv/bin/python -m "$module.inference" --study minimax --benchmark musique \
+  --input "$out/eval/minimax-dev" --output "$out/compare/minimax-dev-inference.json"
+```
 
 ### 三项分解对供题分组和答案上限的敏感性
 

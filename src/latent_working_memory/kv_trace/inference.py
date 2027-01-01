@@ -272,6 +272,74 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def minimax_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    stage = plan["split"]
+    root = path.parents[1]
+    native = completed(root / ("factors-" + stage) / path.name)
+    pair(rows, native)
+    if stage == "dev":
+        anchor = completed(root / "factors-rank" / path.name)
+        pair(rows, anchor)
+        for current, old in zip(rows, anchor, strict=True):
+            for side in ("DDQ", "QQD"):
+                a = current["results"]["rank_" + side]
+                b = old["results"][side]
+                if current["donor_id"] != old["donor_id"] or any(
+                    a[k] != b[k] for k in ("prediction", "done", "attention", "slots")
+                ):
+                    raise ValueError("排名分配没有复现")
+                original = old["margins"][side[:2]]["regret"]
+                if any(
+                    q[2] != r[1] or q[0] != r[0]
+                    for q, r in zip(original, current[side]["regret"], strict=True)
+                ):
+                    raise ValueError("原始亏空与按排名的记录不一致")
+    if any(a["donor_id"] != b["donor_id"] for a, b in zip(rows, native, strict=True)):
+        raise ValueError("供体变化")
+    groups = clusters(rows)
+    info = {"questions": len(rows), "clusters": len(set(groups)), "means": {}}
+    for side in ("DDQ", "QQD"):
+        layers = np.array([row[side]["regret"] for row in rows])
+        k, before, after = np.moveaxis(layers, 2, 0)
+        if (after < 0).any() or (after > before).any() or (before > k).any():
+            raise ValueError("最小亏空超出排名解给出的可行上界")
+        vals = [x.mean(1) for x in (k, before, after, before - after, after < before, after > 0)]
+        vals.append(np.array([r[side]["changed"] for r in rows]))
+        keys = ("quota", "before", "after", "decrease", "improved", "conflict", "swaps")
+        info[side] = dict(zip(keys, bootstrap(np.column_stack(vals), groups), strict=True))
+        info[side]["solver_seconds"] = sum(r[side]["solver_seconds"] for r in rows)
+        for policy in ("rank_", "minimax_"):
+            name = policy + side
+            info["means"][name] = {
+                k: float(values(rows, name, k).mean())
+                for k in ("f1", "em", "done", "attention", "score")
+            }
+    for code in ("DDD", "DDQ", "QQD", "QQQ"):
+        info["means"][code] = {
+            k: float(values(native, code, k).mean()) for k in ("f1", "em", "done", "attention")
+        }
+    x = values(rows, "minimax_DDQ", "f1")
+    y = values(rows, "minimax_QQD", "f1")
+    for key, a, b in (
+        ("rank", x, values(rows, "rank_DDQ", "f1")),
+        ("pooled", x, values(native, "DDQ", "f1")),
+        ("donor", x, values(native, "DDD", "f1")),
+        ("question", values(native, "QQQ", "f1"), y),
+        ("rank_reverse", y, values(rows, "rank_QQD", "f1")),
+        (
+            "assignment",
+            (x + values(native, "QQQ", "f1")) / 2,
+            (y + values(native, "DDD", "f1")) / 2,
+        ),
+    ):
+        info[key] = compare(a, b, groups)
+        if key in ("rank", "pooled"):
+            info[key]["p"] = sign_test(a - b, groups)
+    return info
+
+
 def margin_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -1972,6 +2040,7 @@ def main():
             "budgets",
             "factors",
             "rank-factors",
+            "minimax",
             "edits",
             "dominated",
             "margin",
@@ -2177,6 +2246,10 @@ def main():
             ):
                 raise ValueError("延长至 128 词元的三项分解需要完整的 MuSiQue 读出")
             stats[model] = factor_effects(path)
+        elif args.study == "minimax":
+            if plan["study"] != "minimax" or args.benchmark != "musique":
+                raise ValueError("需要最小亏空分配")
+            stats[model] = minimax_effects(path)
         elif args.study == "rank-factors":
             if plan["study"] != "rank-factors" or args.benchmark != "musique":
                 raise ValueError("需要 MuSiQue 头内排名对照")
@@ -2216,6 +2289,7 @@ def main():
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
             "rank-factors": ("assignment", "on_DD"),
+            "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
             "dominated": ("heads", "heads_random"),

@@ -1146,6 +1146,8 @@ EXTRA = {
     "budgets-dev": "问题可见性与预算 · MuSiQue dev",
     "factors-dev": "位置集合、副本数与头分配 · MuSiQue dev",
     "factors-rank": "头内排名与原始分数 · MuSiQue dev",
+    "minimax-train": "最小化最大排名亏空 · 训练题探索",
+    "minimax-dev": "最小化最大排名亏空 · MuSiQue dev",
     "extended-dev": "128 词元与 32 词元 · MuSiQue dev",
     "factors-hotpotqa": "位置集合、副本数与头分配 · LongBench HotpotQA test",
     "factors-2wikimqa": "位置集合、副本数与头分配 · LongBench 2WikiMQA test",
@@ -1332,6 +1334,35 @@ def mechanisms():
                         "ΔF1": d["mean"] * 100,
                         "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
                         "ΔEM": r["em"][key]["mean"] * 100,
+                    }
+                )
+    elif stage.startswith("minimax-"):
+        caption = "DDQ 采用供体题的位置和份数，按本题分配给各头。最小亏空先压低最坏一头的排名亏空，再最小化所有入选位置的名次之和。"
+        labels = {
+            "rank": "最小亏空 − 总排名",
+            "pooled": "最小亏空 − 平滑分数",
+            "donor": "最小亏空 − 供体原配",
+        }
+        colors = dict(zip(labels.values(), ("#146456", "#207BA1", "#BA5335"), strict=True))
+        for m, r in results.items():
+            for key, name in (
+                labels
+                | {
+                    "question": "本题原配 − 最小亏空 QQD",
+                    "rank_reverse": "QQD 最小亏空 − 总排名",
+                    "assignment": "分配平均贡献",
+                }
+            ).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
     elif stage.startswith("margin-"):
@@ -1735,6 +1766,30 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage.startswith("minimax-"):
+        with dashboard_section(
+            "每层最坏排名亏空",
+            caption="正文位置副本数和每头容量不变。前后两栏为普通排名解与最小亏空解的层均最坏亏空。优化器计时仅含第二次 CPU 求解。",
+        ):
+            table = []
+            for m, r in results.items():
+                for side in ("DDQ", "QQD"):
+                    d = r[side]
+                    table.append(
+                        {
+                            "模型": NAMES[m],
+                            "目标": side,
+                            "可变配额": d["quota"]["mean"],
+                            "优化前": d["before"]["mean"],
+                            "优化后": d["after"]["mean"],
+                            "改善层 %": 100 * d["improved"]["mean"],
+                            "改动槽 %": 100 * d["swaps"]["mean"],
+                            "优化器秒": d["solver_seconds"],
+                            "总排名 F1": 100 * r["means"]["rank_" + side]["f1"],
+                            "最小亏空 F1": 100 * r["means"]["minimax_" + side]["f1"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
     if stage.startswith("margin-"):
         with dashboard_section(
             "首词改变与完整答案",
