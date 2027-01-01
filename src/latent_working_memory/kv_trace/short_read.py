@@ -17,6 +17,53 @@ from .musique import qa_parser, record, run_qa
 CAPACITY = {32: 256, 128: 512}
 
 
+def compact_indices(visible, capacity, limit):
+    """每一步按原顺序压紧前缀、问题和已写入的生成 KV。"""
+    batch, n = visible.shape
+    if n + limit - 1 > capacity:
+        raise ValueError(f"缓存空间不足，前缀 {n}，回答 {limit}，容量 {capacity}")
+    active = torch.zeros((limit - 1, batch, capacity), device="cuda", dtype=torch.bool)
+    active[:, :, :n] = visible
+    active[:, :, n : n + limit - 1] = torch.ones(
+        (limit - 1, limit - 1), device="cuda", dtype=torch.bool
+    ).tril_()[:, None]
+    ends = active.sum(-1, dtype=torch.int32).cumsum(1, dtype=torch.int32)
+    order = torch.arange(batch * capacity, device="cuda")
+    columns = torch.where(active.flatten(1), order, batch * capacity).argsort(1)
+    return ends, columns
+
+
+def step_attention(query, key, value, state, slot, idx, cu_q, cu_k, scale):
+    k, v = state.unbind()
+    k.index_copy_(1, slot, key.transpose(1, 2))
+    v.index_copy_(1, slot, value.transpose(1, 2))
+    output = flash_attn_varlen_func(
+        query.squeeze(2),
+        k.flatten(0, 1).index_select(0, idx),
+        v.flatten(0, 1).index_select(0, idx),
+        cu_q,
+        cu_k,
+        1,
+        k.size(1),
+        softmax_scale=scale,
+        causal=True,
+    )
+    return output.unsqueeze(1)
+
+
+def capture_step(advance):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            advance()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        advance()
+    return graph
+
+
 @lru_cache(maxsize=1)
 def capture(model, batch, limit):
     capacity = CAPACITY[limit]
@@ -46,21 +93,9 @@ def capture(model, batch, limit):
         cu_k = ends.index_select(0, step)[0]
 
         def attend(module, query, key, value, attention_mask, **kwargs):
-            k, v = state[module.layer_idx].unbind()
-            k.index_copy_(1, slot, key.transpose(1, 2))
-            v.index_copy_(1, slot, value.transpose(1, 2))
-            output = flash_attn_varlen_func(
-                query.squeeze(2),
-                k.flatten(0, 1).index_select(0, idx),
-                v.flatten(0, 1).index_select(0, idx),
-                cu_q,
-                cu_k,
-                1,
-                capacity,
-                softmax_scale=module.scaling,
-                causal=True,
-            )
-            return output.unsqueeze(1), None
+            return step_attention(
+                query, key, value, state[module.layer_idx], slot, idx, cu_q, cu_k, module.scaling
+            ), None
 
         backend = "flash_attention_2"
         original = ALL_ATTENTION_FUNCTIONS[backend]
@@ -82,33 +117,15 @@ def capture(model, batch, limit):
         slot.add_(1)
         pos.add_(1)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            advance()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        advance()
+    graph = capture_step(advance)
 
     def generate(cache, visible, first, position):
         n = visible.size(1)
-        if n + limit - 1 > capacity:
-            raise ValueError(f"短前缀过长 {n}")
+        ends[:, 1:], columns[:] = compact_indices(visible, capacity, limit)
         for i, layer in enumerate(cache.layers):
             state[i, 0, :, :n].copy_(layer.keys.transpose(1, 2))
             state[i, 1, :, :n].copy_(layer.values.transpose(1, 2))
 
-        # 左填充、问题内的填充及分段读出的空位均被跳过。有效 KV 按原顺序连续排列。
-        active = torch.zeros((limit - 1, batch, capacity), device="cuda", dtype=torch.bool)
-        active[:, :, :n] = visible
-        active[:, :, n : n + limit - 1] = torch.ones(
-            (limit - 1, limit - 1), device="cuda", dtype=torch.bool
-        ).tril_()[:, None]
-        ends[:, 1:] = active.sum(-1, dtype=torch.int32).cumsum(1, dtype=torch.int32)
-        order = torch.arange(batch * capacity, device="cuda")
-        columns.copy_(torch.where(active.flatten(1), order, batch * capacity).argsort(1))
         token[:, 0].copy_(first)
         ids[:, 0].copy_(first)
         pos.copy_(position + 1)

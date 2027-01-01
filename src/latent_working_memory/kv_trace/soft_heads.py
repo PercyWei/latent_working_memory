@@ -14,6 +14,7 @@ from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 from .localize import js_divergence
 from .musique import record
 from .runtime import finish, plan_run
+from .short_read import capture_step, compact_indices, step_attention
 from .soft import paired_batches, read_layers
 from .statistics import completed
 
@@ -278,7 +279,122 @@ def pack(views, chosen, g):
     return cache, sizes, padded
 
 
-def mixed_read(decoder, lm_head, eos, prompt, views, chosen, limit, verify=False):
+class MatchedReplay:
+    """每层各组的头数固定。不同名单仅重写索引、首词和选中的两组 KV。"""
+
+    def __init__(self, decoder, lm_head, eos, batch, counts, capacity):
+        self.decoder, self.lm_head, self.eos = decoder, lm_head, eos
+        self.batch, self.capacity = batch, capacity
+        self.ids = torch.zeros((batch, 32), device="cuda", dtype=torch.long)
+        self.done = torch.zeros(batch, device="cuda", dtype=torch.bool)
+        self.step = torch.zeros(1, device="cuda", dtype=torch.long)
+        self.ends = {}
+        self.columns = {}
+        self.pos = {}
+        self.slot = {}
+        for raw, width in capacity.items():
+            self.ends[raw] = torch.arange(batch + 1, device="cuda", dtype=torch.int32).repeat(31, 1)
+            self.columns[raw] = torch.arange(batch * width, device="cuda").repeat(31, 1)
+            self.pos[raw] = torch.zeros((batch, 1), device="cuda", dtype=torch.long)
+            self.slot[raw] = torch.zeros_like(self.step)
+
+        a = decoder.layers[0].self_attn
+        self.buffer = []
+        for count in counts:
+            groups = []
+            for raw, n in ((True, count), (False, decoder.config.num_key_value_heads - count)):
+                if not n:
+                    continue
+                offset = 0 if raw else count
+                h = torch.arange(offset, offset + n, device="cuda")
+                q = torch.arange(
+                    offset * a.num_key_value_groups,
+                    (offset + n) * a.num_key_value_groups,
+                    device="cuda",
+                )
+                kv = torch.zeros(
+                    (2, batch, capacity[raw], n, a.head_dim), device="cuda", dtype=torch.bfloat16
+                )
+                groups.append((raw, h, q, kv))
+            self.buffer.append(groups)
+        self.graph = capture_step(self.advance)
+
+    def advance(self):
+        hidden = self.decoder.embed_tokens(self.ids.index_select(1, self.step))
+        cu_q = torch.arange(self.batch + 1, device="cuda", dtype=torch.int32)
+        schedule = {}
+        for raw in self.capacity:
+            idx = self.columns[raw].index_select(0, self.step)[0]
+            cu_k = self.ends[raw].index_select(0, self.step)[0]
+            rotary = self.decoder.rotary_emb(hidden, self.pos[raw])
+            schedule[raw] = idx, cu_k, rotary
+        for layer, groups in zip(self.decoder.layers, self.buffer, strict=True):
+            q, k, v = project(layer, hidden)
+            out = torch.empty_like(q.transpose(1, 2), memory_format=torch.contiguous_format)
+            for raw, h, queries, kv in groups:
+                idx, cu_k, rotary = schedule[raw]
+                query, key = apply_rotary_pos_emb(
+                    q.index_select(1, queries), k.index_select(1, h), *rotary
+                )
+                read = step_attention(
+                    query,
+                    key,
+                    v.index_select(1, h),
+                    kv,
+                    self.slot[raw],
+                    idx,
+                    cu_q,
+                    cu_k,
+                    layer.self_attn.scaling,
+                )
+                out.index_copy_(2, queries, read)
+            hidden = finish_layer(layer, hidden, out)
+        logits = self.lm_head(self.decoder.norm(hidden)[:, -1])
+        token = torch.where(self.done, self.eos[0], logits.argmax(-1))
+        self.done.logical_or_((token[:, None] == self.eos).any(1))
+        self.step.add_(1)
+        self.ids.index_copy_(1, self.step, token[:, None])
+        for raw in self.capacity:
+            self.slot[raw].add_(1)
+            self.pos[raw].add_(1)
+
+    def prepare(self, views, prompt):
+        self.start = {}
+        for raw, (past, _, visible, _, positions) in views.items():
+            n = past[0][0].size(2) + prompt.size(1)
+            if visible is None:
+                visible = torch.ones((self.batch, n), device="cuda", dtype=torch.bool)
+            self.ends[raw][:, 1:], self.columns[raw][:] = compact_indices(
+                visible, self.capacity[raw], 32
+            )
+            self.start[raw] = n, positions[:, -1:] + 1
+
+    def complete(self, cache, token, done):
+        for incoming, fixed in zip(cache, self.buffer, strict=True):
+            for (raw, heads, queries, past), (target, h, q, kv) in zip(
+                incoming, fixed, strict=True
+            ):
+                if raw != target or h.shape != heads.shape:
+                    raise ValueError("重放时每层的原文与软槽配额必须固定")
+                h.copy_(heads)
+                q.copy_(queries)
+                n = self.start[raw][0]
+                kv[0, :, :n].copy_(past[0].transpose(1, 2))
+                kv[1, :, :n].copy_(past[1].transpose(1, 2))
+        for raw, (n, pos) in self.start.items():
+            self.slot[raw].fill_(n)
+            self.pos[raw].copy_(pos)
+        self.step.zero_()
+        self.ids[:, 0].copy_(token)
+        self.done.copy_(done)
+        for length in range(1, 32):
+            if self.done.all():
+                return self.ids[:, :length], self.done
+            self.graph.replay()
+        return self.ids, self.done
+
+
+def mixed_read(decoder, lm_head, eos, prompt, views, chosen, limit, verify=False, replay=None):
     g = decoder.layers[0].self_attn.num_key_value_groups
     cache, sizes, padded = pack(views, chosen, g)
     state = {raw: (v[2], v[4]) for raw, v in views.items()}
@@ -316,6 +432,9 @@ def mixed_read(decoder, lm_head, eos, prompt, views, chosen, limit, verify=False
         nxt = logits.argmax(-1).masked_fill(done, eos[0])
         generated.append(nxt)
         done |= torch.isin(nxt, eos)
+        if replay is not None:
+            tokens, ended = replay.complete(cache, nxt, done)
+            return tokens, ended, sizes, padded
         if done.all():
             break
         hidden = decoder.embed_tokens(nxt[:, None])
@@ -340,18 +459,45 @@ def check(decoder, lm_head, eos, prompt, views, layers, heads):
     print("同批次两端点和逐层分组注意力一致", flush=True)
 
 
-def evaluate_heads(decoder, lm_head, eos, tokenizer, prompt, views, items, policies):
+def evaluate_heads(
+    decoder, lm_head, eos, tokenizer, prompt, views, items, policies, replay=None, compare=False
+):
     k = views[True][0][0][0]
     unit_mib = 2 * len(decoder.layers) * k.size(1) * k.size(-1) * k.element_size() / 2**20
     del k
+    if replay is not None:
+        replay.prepare(views, prompt)
+    standard_s, graph_s = 0.0, 0.0
     for name, chosen in policies.items():
-        tokens, done, sizes, padded = mixed_read(decoder, lm_head, eos, prompt, views, chosen, 32)
+        args = decoder, lm_head, eos, prompt, views, chosen, 32
+        if compare:
+            torch.cuda.synchronize()
+            begin = time.monotonic()
+            native = mixed_read(*args)
+            torch.cuda.synchronize()
+            mid = time.monotonic()
+        tokens, done, sizes, padded = mixed_read(*args, replay=replay)
+        if compare:
+            torch.cuda.synchronize()
+            standard_s += mid - begin
+            graph_s += time.monotonic() - mid
+            if (
+                not torch.equal(native[0], tokens)
+                or not torch.equal(native[1], done)
+                or native[2:] != (sizes, padded)
+            ):
+                raise ValueError(f"同配额解码与原生路径不一致 {name}")
         pred = tokenizer.batch_decode(tokens.tolist(), skip_special_tokens=True)
         record(items, name, [x.strip() for x in pred], done.tolist(), sizes)
         for row, size in zip(items, sizes, strict=True):
             row["results"][name].update(
                 prefix_mib=unit_mib * size, padded_mib=padded / len(items) / 2**20
             )
+    if compare:
+        print(
+            f"首批 {len(items)} 题 × {len(policies)} 条件一致，原生 {standard_s:.3f}s，重放 {graph_s:.3f}s",
+            flush=True,
+        )
 
 
 @torch.inference_mode()
@@ -383,10 +529,17 @@ def main():
     if args.matched:
         if train:
             parser.error("同配额选头只在完整评估集运行")
+        capacity = (
+            {True: 6144, False: 1024}
+            if source["subset"] == "musique_dev"
+            else {True: 8192, False: 2688}
+        )
+        anchor = completed(args.reference.parent / ("heads-" + source["subset"]))
         path = args.reference.parent / "heads-train"
         policies, few = matched_policies(path, args.calibration, source)
         plan.update(
             study="matched-heads",
+            graph_capacity={"raw": capacity[True], "soft": capacity[False]},
             calibration=str(args.calibration.resolve()),
             adapted=str(path.resolve()),
             few=few,
@@ -427,6 +580,7 @@ def main():
     if [r["id"] for r in rows] != [r["id"] for r in reference[: len(rows)]]:
         raise ValueError("续跑样本顺序不同")
     first = True
+    replay = None
     with path.open("a") as out:
         for model, tokenizer, memories, _, _, items, prompts, prompt, views in paired_batches(
             source, reference, len(rows), expand_all=args.pairs == "full"
@@ -438,11 +592,33 @@ def main():
             )
             if first:
                 check(*reader, prompt, views, layers, heads)
-                first = False
             if train:
                 calibrate(*reader, prompt, views, items)
             else:
-                evaluate_heads(*reader, tokenizer, prompt, views, items, policies)
+                if args.matched and (replay is None or replay.batch != len(items)):
+                    replay = MatchedReplay(
+                        *reader, len(items), map(len, policies["global"]), capacity
+                    )
+                evaluate_heads(
+                    *reader,
+                    tokenizer,
+                    prompt,
+                    views,
+                    items,
+                    policies,
+                    replay,
+                    first and args.matched,
+                )
+                if args.matched:
+                    for item, previous in zip(
+                        items, anchor[len(rows) : len(rows) + len(items)], strict=True
+                    ):
+                        if (
+                            item["id"] != previous["id"]
+                            or item["results"]["global"] != previous["results"]["global"]
+                        ):
+                            raise ValueError(f"同配额的锚点与旧结果不同 {item['id']}")
+            first = False
             del views, memories, prompts, prompt
             for row in items:
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
