@@ -1128,6 +1128,7 @@ EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
     "edits-dev": "同层两位置交换 · MuSiQue dev",
+    "first-token-dev": "固定首个生成词元 · MuSiQue dev",
     "edits-train": "同层两位置交换 · 训练题探索",
     "dominated-dev": "每个查询头都损失注意力 · MuSiQue dev",
     "dominated-train": "每个查询头都损失注意力 · 训练题探索",
@@ -1325,6 +1326,43 @@ def mechanisms():
                         "ΔF1": d["mean"] * 100,
                         "95% 区间": f"[{d['lo'] * 100:.2f}, {d['hi'] * 100:.2f}]",
                         "ΔEM": r["em"][key]["mean"] * 100,
+                    }
+                )
+    elif stage == "first-token-dev":
+        caption = (
+            "F 为完整文档，N 为原配，R 为同层轮换。首字母指定首个生成词元的来源，"
+            "次字母指定独立计算问题状态并继续作答的读者。贡献对两种切换顺序取平均。"
+        )
+        labels = {
+            "N_fixed": "NN − NR",
+            "F_fixed": "FN − FR",
+            "R_fixed": "RN − RR",
+            "RN_first": "轮换到原配 · 首词",
+            "RN_reader": "轮换到原配 · 读者",
+        }
+        colors = dict(
+            zip(
+                labels.values(),
+                ("#195D54", "#278574", "#72B7A4", "#AE512C", "#32658E"),
+                strict=True,
+            )
+        )
+        for m, r in results.items():
+            for key, name in (
+                labels | {"NF_first": "原配到完整 · 首词", "NF_reader": "原配到完整 · 读者"}
+            ).items():
+                d = r[key]
+                if key in labels:
+                    data.append({"模型": NAMES[m], "序列": name, "ΔF1": 100 * d["mean"]})
+                rows.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": name,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "ΔEM": 100 * d["em"]["mean"],
+                        "截断最不利": 100 * d["worst"]["mean"],
+                        "校正 p": f"{d['holm']:.4g}" if "holm" in d else "—",
                     }
                 )
     elif stage.startswith(("edits-", "dominated-")):
@@ -1654,6 +1692,31 @@ def mechanisms():
             caption="前两项固定相应轨迹的问题状态，在完整文档上重算保留量差。移出原配概率以实际可见的原配正文为分母，只计算移出的副本。",
         ):
             st.dataframe(pd.DataFrame(trajectories).round(3), hide_index=True, width="stretch")
+    if stage == "first-token-dev":
+        with dashboard_section(
+            "首词一致与差值来源",
+            caption="一致与不一致两组分别对另一组的差值置零，分母均为全部题数，相加得到总差值。",
+        ):
+            contributions = []
+            for m, r in results.items():
+                for key, label in (
+                    ("RN", "轮换到原配"),
+                    ("NF", "原配到完整"),
+                    ("RF", "轮换到完整"),
+                ):
+                    d = r[key + "_agreement"]
+                    contributions.append(
+                        {
+                            "模型": NAMES[m],
+                            "比较": label,
+                            "首词相同题数": d["n"],
+                            "首词相同 %": 100 * d["n"] / r["questions"],
+                            "相同组贡献": 100 * d["same"]["mean"],
+                            "不同组贡献": 100 * d["different"]["mean"],
+                            "总 ΔF1": 100 * r[key + "_total"]["mean"],
+                        }
+                    )
+            st.dataframe(pd.DataFrame(contributions).round(2), hide_index=True, width="stretch")
     if stage.startswith("dominated-"):
         with dashboard_section(
             "首词分布与交换次数",
@@ -1850,6 +1913,23 @@ def mechanisms():
             )
             return
         st.caption("参考答案  " + " / ".join(row["references"]))
+        if stage == "first-token-dev":
+            st.dataframe(
+                [
+                    {
+                        "首词来源": k[0],
+                        "首词 ID": row["first"][k[0]],
+                        "读者": k[1],
+                        "答案": d["prediction"],
+                        "F1": round(100 * d["f1"], 2),
+                        "正常结束": d["done"],
+                    }
+                    for k, d in sorted(row["results"].items())
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+            return
         if stage.startswith("dominated-"):
             st.caption(
                 "位置从 0 开始。最小损失指组内各查询头按有效后缀平均的注意力概率损失的最小值，单位为百万分之一。"
