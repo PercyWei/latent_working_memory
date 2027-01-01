@@ -427,6 +427,101 @@ def crossed_effects(rows, groups, k):
     return out
 
 
+def dominance_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    stage, policy = (
+        ("alignment-dev64", "head")
+        if plan["split"] == "dev"
+        else ("budgets-train", "question_64_head")
+    )
+    original = completed(path.parents[1] / stage / path.name)
+    pair(rows, original)
+    groups = np.asarray(clusters(rows))
+    for row, ref in zip(rows, original, strict=True):
+        r = row["results"]
+        if any(
+            r["native"][k] != ref["results"][policy][k] for k in ("prediction", "slots", "done")
+        ):
+            raise ValueError(f"原配与之前的读出不一致 {row['id']}")
+        best, rnd = (r[key]["swap"] for key in ("heads", "random"))
+        if (best is None) != (rnd is None):
+            raise ValueError("随机对照触发错误")
+        if best and (
+            best["move"][:3] != rnd["move"][:3]
+            or best["candidates"] != rnd["candidates"]
+            or best["predicted"] > rnd["predicted"] + 1e-6
+        ):
+            raise ValueError("随机对照的头对、候选集或估计值有误")
+        previous = -np.inf
+        for key in ("joint", "heads", "rows", "random"):
+            change = r[key]["swap"]
+            if change is None:
+                if r[key] != r["native"]:
+                    raise ValueError("未交换时必须保留原配")
+                previous = 0.0
+                continue
+            if key != "random":
+                if not previous <= change["predicted"] < 0:
+                    raise ValueError("收紧约束后预测的改善变大")
+                previous = change["predicted"]
+            if min(change[k] for k in ("raw_drop", "pooled_drop", "common_drop")) < 1e-6:
+                raise ValueError("逐 KV 头的概率约束不成立")
+            if key != "joint" and change["group_drop"] < 1e-7:
+                raise ValueError("分组中的查询头约束不成立")
+            if key == "rows" and change["logit_drop"] < 1e-4:
+                raise ValueError("逐行约束不成立")
+    out = {"questions": len(rows), "clusters": len(set(groups)), "means": {}}
+    for name in rows[0]["results"]:
+        out["means"][name] = {
+            k: float(values(rows, name, k).mean()) for k in ("f1", "em", "kl", "done")
+        }
+    for name, a, b in (
+        ("joint", "joint", "native"),
+        ("heads", "heads", "native"),
+        ("rows", "rows", "native"),
+        ("random", "random", "native"),
+        ("heads_random", "heads", "random"),
+    ):
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        add_diagnostics(d, rows, a, b, x, y, groups)
+        d["kl"] = compare(values(rows, a, "kl"), values(rows, b, "kl"), groups)
+        if name in ("heads", "heads_random"):
+            d["p"] = sign_test(x - y, groups)
+        swaps = [r["results"][a]["swap"] for r in rows]
+        active = np.array([s is not None for s in swaps])
+        d["swaps"] = int(active.sum())
+        d["same"] = sum(
+            r["results"][a]["prediction"] == r["results"][b]["prediction"] for r in rows
+        )
+        d["gains"] = int((x > y).sum())
+        d["losses"] = int((x < y).sum())
+        if active.any():
+            d["conditional"] = compare(x[active], y[active], groups[active])
+            d["conditional"]["em"] = compare(
+                values(rows, a, "em")[active], values(rows, b, "em")[active], groups[active]
+            )
+            keys = [
+                "raw_drop",
+                "pooled_drop",
+                "common_drop",
+                "group_drop",
+                "logit_drop",
+                "predicted",
+            ]
+            if a in ("heads", "random"):
+                keys.append("candidates")
+            d["moves"] = {}
+            for key in keys:
+                m = np.array([s[key] for s in swaps if s is not None])
+                d["moves"][key] = dict(
+                    min=float(m.min()), mean=float(m.mean()), median=float(np.median(m))
+                )
+        out[name] = d
+    return out
+
+
 def edit_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -1610,6 +1705,7 @@ def main():
             "budgets",
             "factors",
             "edits",
+            "dominated",
             "phases",
             "recipient",
             "orientation",
@@ -1780,6 +1876,10 @@ def main():
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
             stats[model] = phase_effects(path)
+        elif args.study == "dominated":
+            if plan["study"] != "dominated" or args.benchmark != "musique":
+                raise ValueError("需要逐头注意力下降的单次交换")
+            stats[model] = dominance_effects(path)
         elif args.study == "edits":
             if plan["study"] != "two-position" or args.benchmark != "musique":
                 raise ValueError("需要相同模型的两位置交换")
@@ -1819,6 +1919,7 @@ def main():
             "factors": ("assignment", "on_DD"),
             "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
+            "dominated": ("heads", "heads_random"),
             "paragraph": ("within", "protected"),
         }
         for key in families[args.study]:

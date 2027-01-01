@@ -101,7 +101,7 @@ def check_move(logits, values, new_s, new_v, mean, heads, slots, expected, start
     return (diff - expected).abs(), mean[batch, heads].abs().sum((1, 2, 3))
 
 
-def layer_moves(state, grad, cache, idx, qm, allowed, pairs, uniform):
+def move_scores(state, grad, cache, idx, qm, allowed, pairs):
     scale, q, keys, values = state
     b, h, k = idx.shape
     t, d = qm.size(1), q.size(-1)
@@ -127,7 +127,15 @@ def layer_moves(state, grad, cache, idx, qm, allowed, pairs, uniform):
     occupied = present.scatter_(-1, idx, True).gather(-1, targets).view(b, h, h, k)
     a, bh = pairs.unbind(1)
     available = (~occupied[:, bh, a, :, None]) & (~occupied[:, a, bh, None, :])
-    rows = torch.arange(b, device=q.device)
+    return costs, available, occupied, logits, inner, new_s, new_v, mean, start
+
+
+def layer_moves(state, grad, cache, idx, qm, allowed, pairs, uniform):
+    costs, available, occupied, logits, inner, new_s, new_v, mean, start = move_scores(
+        state, grad, cache, idx, qm, allowed, pairs
+    )
+    b, _, k = idx.shape
+    rows = torch.arange(b, device=idx.device)
     optimum, loc = costs.masked_fill(~available, torch.inf).flatten(1).min(1)
     # 某层所有头共用同一位置集时，无合法交换。
     which = loc // (k * k)

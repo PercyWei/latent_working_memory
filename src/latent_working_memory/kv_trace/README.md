@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 08:40:13 Asia/Shanghai
+最后修订时间：20270101 08:52:53 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -512,6 +512,17 @@ Q 为真实问题，D 为从训练库按词元数配对的其他问题。各自�
 ```
 
 Llama 和 Mistral 批量 12。训练初筛与 `budgets-train` 的批量相同，选用 `--source "$train" --split train --seed 82201 --count 192`。校验原始读出、交换记录、逐层位置副本数及分布差方向。1 层、4 层另在相同的头对上比较同样次数的随机交换和预测增加最大的交换。`selected` 用原配、1 层、4 层、16 层各自实测的首词 KL 选最小者。`first` 强制首词取完整读出的预测，继续用未改动的压缩缓存生成。所有条件均需先有完整缓存，只用于干预分析。
+
+### 交换后两个头都损失注意力
+
+逐题只交换一次。先要求两个 KV 头各自在完整读出的原始概率、平滑分数和实际压缩查询对完整候选集的概率上都损失至少 1e-6。主条件 `heads` 还要求组内每个 query head 在有效后缀上的平均概率都损失至少 1e-7。`rows` 再要求每一行缩放后的原列分数比新列至少高 1e-4。比较 `heads` 减原配，以及 `heads` 减同层同头对的合格随机交换。三种约束分别取预测首词 KL 降得最多的合法交换。无严格下降时沿用原配。批量及训练初筛与两位置交换相同。
+
+```bash
+.venv/bin/python -m "$module.dominated" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/dominated-dev/$model"
+.venv/bin/python -m "$module.inference" --study dominated --benchmark musique \
+  --input "$out/eval/dominated-dev" --output "$out/compare/dominated-dev-inference.json"
+```
 
 ### 主答案概率与实际查询
 
