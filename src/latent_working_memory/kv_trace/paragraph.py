@@ -123,6 +123,7 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, pair_seed):
             rows, torch.stack((now, mass - now, diff), 1).tolist(), strict=True
         ):
             row["results"][name].update(attention=value, loss=cost, changed=changed)
+    return rows
 
 
 @torch.inference_mode()
