@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 07:51:01 Asia/Shanghai
+最后修订时间：20270101 08:28:52 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -655,4 +655,12 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python -m "$module.exposure_effects" \
 
 ```bash
 .venv/bin/python -m "$module.mentions" --input "$out/eval" --output "$out/compare/mentions.json"
+```
+
+### 支撑段完整覆盖
+
+对 `budgets-dev` 的 K=256 读出，按每个模型和确定副本数的选择器分组。完整覆盖指所有标注支撑段的每个位置至少在一个头的一层内出现一次。先在各选择器自身的分组内固定位置与每层副本数，用真实问题评分分配的结果减复述评分分配的结果。另列原始注意力、精确匹配、两侧正常结束和生成上限的最不利结果。分组来自看到部分主结果后的诊断。
+
+```bash
+.venv/bin/python -m "$module.covered" --input "$out/eval/budgets-dev" --output "$out/compare/covered.json"
 ```
