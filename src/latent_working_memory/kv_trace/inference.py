@@ -272,6 +272,87 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def visibility_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    reference = completed(path.parents[1] / ("candidate-" + plan["split"]) / path.name)
+    original = completed(path.parents[1] / ("budgets-" + plan["split"]) / path.name)
+    pair(rows, reference)
+    pair(rows, original)
+    groups = clusters(rows)
+    for row, small, full in zip(rows, reference, original, strict=True):
+        rec = row["results"]
+        other = small["results"]
+        orig = full["results"]
+        for key, anchor in (
+            ("RR", other["RR"]),
+            ("S", other["paired"]),
+            ("QQ", orig["question_256_head"]),
+            ("A", orig["replay_256_cross"]),
+        ):
+            if any(rec[key][f] != anchor[f] for f in ("prediction", "slots", "done", "f1", "em")):
+                raise ValueError("路径未复现锚点")
+        if row["attention_l1"][0] or any(
+            v["kv_bytes"] != other["RR"]["kv_bytes"] for v in rec.values()
+        ):
+            raise ValueError("首层对照或解码预算异常")
+        for key in ("S", "H", "N", "F"):
+            if (
+                rec[key]["moved"]
+                or rec[key]["question_fraction"] > rec["F"]["question_fraction"] + 1e-5
+            ):
+                raise ValueError("配对副本或受限最优值不符")
+        if rec["F"]["question_fraction"] > rec["A"]["question_fraction"] + 1e-5:
+            raise ValueError("完整头分配劣于配对")
+    out = {"questions": len(rows), "clusters": len(set(groups)), "means": {}}
+    out["attention_l1"] = np.mean([row["attention_l1"] for row in rows], axis=0).tolist()
+    for name in rows[0]["results"]:
+        out["means"][name] = {
+            key: float(values(rows, name, key).mean())
+            for key in (
+                "f1",
+                "em",
+                "done",
+                "kv_bytes",
+                "question_fraction",
+                "changed",
+                "moved",
+                "step_changed",
+            )
+        }
+    parts = []
+    for name, a, b in (
+        ("state", "H", "S"),
+        ("norm", "N", "H"),
+        ("pool", "F", "N"),
+        ("scope", "A", "F"),
+        ("visible", "F", "S"),
+        ("total", "A", "S"),
+        ("small", "S", "RR"),
+        ("pair", "F", "RR"),
+    ):
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        if name in ("state", "norm", "pool", "scope"):
+            parts.append(x - y)
+            d["p"] = sign_test(x - y, groups)
+            add_diagnostics(d, rows, a, b, x, y, groups)
+        out[name] = d
+    if (
+        np.max(np.abs(np.sum(parts, axis=0) - (values(rows, "A", "f1") - values(rows, "S", "f1"))))
+        > 1e-12
+    ):
+        raise ValueError("分解不能逐题加回总差")
+    for name in ("free", "solo"):
+        out[name] = compare(values(rows, name, "f1"), values(reference, name, "f1"), groups)
+    out["interaction"] = compare(
+        values(rows, "free", "f1") - values(rows, "solo", "f1"),
+        values(reference, "free", "f1") - values(reference, "solo", "f1"),
+        groups,
+    )
+    return out
+
+
 def candidate_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2296,6 +2377,7 @@ def main():
             "rank-factors",
             "template",
             "candidate",
+            "visibility-path",
             "minimax",
             "edits",
             "dominated",
@@ -2507,6 +2589,10 @@ def main():
             ):
                 raise ValueError("128 词元的三项分解需要对应基准的完整读出")
             stats[model] = factor_effects(path)
+        elif args.study == "visibility-path":
+            if plan["study"] != "visibility-path" or args.benchmark != "musique":
+                raise ValueError("需要有限候选与完整读题的分解")
+            stats[model] = visibility_effects(path)
         elif args.study == "candidate":
             if plan["study"] != "candidate" or args.benchmark != "musique":
                 raise ValueError("需要逐头及成对候选缓存读出")
@@ -2560,6 +2646,7 @@ def main():
             "rank-factors": ("assignment", "on_DD"),
             "template": ("RR", "TT", "mix"),
             "candidate": ("fixed", "pool", "constraint"),
+            "visibility-path": ("state", "norm", "pool", "scope"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "joint": ("fair", "split"),
@@ -2571,7 +2658,7 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
-        if args.study in ("template", "candidate"):
+        if args.study in ("template", "candidate", "visibility-path"):
             tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)

@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:03:29 Asia/Shanghai
+最后修订时间：20270101 13:07:08 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -575,6 +575,18 @@ g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp
 `RR` 从成对候选还原原选择。`paired` 保持原来每个位置在每对头的副本数，按问题分数差分配单份项，`raw` 使用未平滑分数。`free_union` 允许两头在原选择并集里各自选 256 项，`free` 在全部成对候选里重选，`cover` 每位置固定一份。`solo` 使用独立候选和独立筛选。`joint_all` 与 `solo_all` 直接读 512 项。分数来自不同候选缓存时，注意力分母和问题隐状态均可变化，保留比例仅用于同一候选内对比。
 
 `candidate_bytes` 按每题报告两种候选的实存字节。两种存法需各自计入原文长度、坐标、各自的 KV 及成对存法的归属标记。位置索引用 int32，归属用每个头对每位置一字节。峰值按批量均摊，预填峰值包含两种候选，读题与分配峰值是相对读题前分配量的增量。复原原选择和展开坐标的临时开销另报。解码 KV 按各条件单独统计，`*_all` 可直接使用原候选。时间包括 CUDA 同步，逐题均摊同批时长。
+
+### 分开测量有限读题和头配对的影响
+
+`visibility_path` 用完整前缀做诊断，依赖同分组的 `budgets` 和 `candidate` 结果。S 仅用联合候选读题。H 改用完整前向逐层产生的查询和问题键，注意力分母仍限于系统前缀、联合候选和可见问题。N 将分母扩至全部可见键，平滑仍只计联合候选。F 在平滑时使用完整正文。A 允许所有头之间重分配，逐层位置副本数不变。各步重新取齐 256 个正文位置再独立读题作答，核对 RR、S、QQ 和 A 的原始答案。训练校准使用 `--source "$train" --split train --seed 82201 --count 192`，输出放在 `visibility-train`。
+
+```bash
+.venv/bin/python -m "$module.visibility_path" --model "$model" --source "$dev" \
+  --split dev --seed 127613 --batch 14 --prompt short --limit 32 --eval-root "$out/eval" \
+  --solver "$out/bin/transport-support.so" --output "$out/eval/visibility-dev/$model"
+.venv/bin/python -m "$module.inference" --study visibility-path --benchmark musique \
+  --input "$out/eval/visibility-dev" --output "$out/compare/visibility-dev-inference.json"
+```
 
 ### 同一问题、相同副本下的单调预测误差
 
