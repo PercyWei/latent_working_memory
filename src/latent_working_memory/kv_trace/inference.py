@@ -938,7 +938,7 @@ def factor_effects(path):
     extend = plan["study"] == "extended-factors"
     ranked = plan["study"] == "rank-factors"
     if extend or ranked:
-        stage = "factors-dev"
+        stage = f"factors-{plan['subset']}" if plan["split"] == "test" else "factors-dev"
     elif plan["split"] == "test":
         stage, check = f"longbench-{plan['subset']}256", "head"
     elif plan["split"] == "dev":
@@ -2141,7 +2141,9 @@ def main():
     if args.benchmark == "longbench":
         models.remove("Meta-Llama-3-8B-Instruct")
     stats = {}
-    if args.study in ("bridge", "bridge-heads", "bridge-pairs", "extended"):
+    if args.study in ("bridge", "bridge-heads", "bridge-pairs") or (
+        args.study == "extended" and args.benchmark == "musique"
+    ):
         models = [MODELS[0], MODELS[3]]
     if args.study == "same-paper":
         models = MODELS[:2]
@@ -2302,9 +2304,9 @@ def main():
             if (
                 plan["study"] != "extended-factors"
                 or plan["limit"] != 128
-                or args.benchmark != "musique"
+                or (plan["split"] == "test") != (args.benchmark == "longbench")
             ):
-                raise ValueError("延长至 128 词元的三项分解需要完整的 MuSiQue 读出")
+                raise ValueError("128 词元的三项分解需要对应基准的完整读出")
             stats[model] = factor_effects(path)
         elif args.study == "template":
             if plan["study"] != "template" or args.benchmark != "musique":

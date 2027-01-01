@@ -14,22 +14,22 @@ from .localize import index_sets
 from .musique import qa_parser, record, run_qa
 
 
-LIMIT = 32
-CAPACITY = 256
+CAPACITY = {32: 256, 128: 512}
 
 
 @lru_cache(maxsize=1)
-def capture(model, batch):
+def capture(model, batch, limit):
+    capacity = CAPACITY[limit]
     # 每个进程只跑一个模型。批量只有最后一批会改变。
     h = model.config.num_key_value_heads
     d = model.model.layers[0].self_attn.head_dim
     state = torch.zeros(
-        (len(model.model.layers), 2, batch, CAPACITY, h, d),
+        (len(model.model.layers), 2, batch, capacity, h, d),
         dtype=torch.bfloat16,
         device="cuda",
     )
-    ends = torch.arange(batch + 1, dtype=torch.int32, device="cuda").repeat(LIMIT - 1, 1)
-    columns = torch.arange(batch * CAPACITY, device="cuda").repeat(LIMIT - 1, 1)
+    ends = torch.arange(batch + 1, dtype=torch.int32, device="cuda").repeat(limit - 1, 1)
+    columns = torch.arange(batch * capacity, device="cuda").repeat(limit - 1, 1)
     token = torch.zeros((batch, 1), device="cuda", dtype=torch.long)
     pos = torch.zeros_like(token)
     step = torch.zeros(1, device="cuda", dtype=torch.long)
@@ -37,7 +37,7 @@ def capture(model, batch):
     eos = model.generation_config.eos_token_id
     stops = torch.tensor(eos if isinstance(eos, list) else [eos], device="cuda")
     done = torch.zeros(batch, dtype=torch.bool, device="cuda")
-    ids = torch.zeros((batch, LIMIT), device="cuda", dtype=torch.long)
+    ids = torch.zeros((batch, limit), device="cuda", dtype=torch.long)
 
     def advance():
         cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
@@ -56,7 +56,7 @@ def capture(model, batch):
                 cu_q,
                 cu_k,
                 1,
-                CAPACITY,
+                capacity,
                 softmax_scale=module.scaling,
                 causal=True,
             )
@@ -94,28 +94,28 @@ def capture(model, batch):
 
     def generate(cache, visible, first, position):
         n = visible.size(1)
-        if n + LIMIT - 1 > CAPACITY:
+        if n + limit - 1 > capacity:
             raise ValueError(f"短前缀过长 {n}")
         for i, layer in enumerate(cache.layers):
             state[i, 0, :, :n].copy_(layer.keys.transpose(1, 2))
             state[i, 1, :, :n].copy_(layer.values.transpose(1, 2))
 
         # 左填充、问题内的填充及分段读出的空位均被跳过。有效 KV 按原顺序连续排列。
-        active = torch.zeros((LIMIT - 1, batch, CAPACITY), device="cuda", dtype=torch.bool)
+        active = torch.zeros((limit - 1, batch, capacity), device="cuda", dtype=torch.bool)
         active[:, :, :n] = visible
-        active[:, :, n : n + LIMIT - 1] = torch.ones(
-            (LIMIT - 1, LIMIT - 1), device="cuda", dtype=torch.bool
+        active[:, :, n : n + limit - 1] = torch.ones(
+            (limit - 1, limit - 1), device="cuda", dtype=torch.bool
         ).tril_()[:, None]
         ends[:, 1:] = active.sum(-1, dtype=torch.int32).cumsum(1, dtype=torch.int32)
-        order = torch.arange(batch * CAPACITY, device="cuda")
-        columns.copy_(torch.where(active.flatten(1), order, batch * CAPACITY).argsort(1))
+        order = torch.arange(batch * capacity, device="cuda")
+        columns.copy_(torch.where(active.flatten(1), order, batch * capacity).argsort(1))
         token[:, 0].copy_(first)
         ids[:, 0].copy_(first)
         pos.copy_(position + 1)
         step.zero_()
         slot.fill_(n)
         done.copy_((token == stops).any(1))
-        for length in range(1, LIMIT):
+        for length in range(1, limit):
             if done.all():
                 return ids[:, :length].tolist(), done.tolist()
             graph.replay()
@@ -125,8 +125,6 @@ def capture(model, batch):
 
 
 def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
-    if limit != LIMIT:
-        raise ValueError("短前缀读出使用 32 词元协议")
     positions = original_lengths[:, None] + position_ids(query_mask)
     visible = torch.cat((mask, query_mask), 1)
     cache = DynamicCache(past)
@@ -138,7 +136,7 @@ def greedy_ids(model, past, mask, query, query_mask, original_lengths, limit):
         use_cache=True,
         logits_to_keep=1,
     ).logits[:, -1]
-    return capture(model, len(query))(cache, visible, logits.argmax(-1), positions[:, -1:])
+    return capture(model, len(query), limit)(cache, visible, logits.argmax(-1), positions[:, -1:])
 
 
 def greedy(model, tokenizer, past, mask, query, query_mask, original_lengths, limit):
@@ -192,7 +190,7 @@ def main():
         192,
     ):
         parser.error("沿用训练题的短回答协议")
-    args.capacity = CAPACITY
+    args.capacity = CAPACITY[args.limit]
     args.budget = 64
     run_qa(args, "short-read", evaluate)
 

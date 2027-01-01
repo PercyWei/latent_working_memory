@@ -50,7 +50,7 @@ def encode(builder, sample):
 def run_longbench(args, study, evaluate_batch, prepare_queries=None):
     t0 = time.monotonic()
     inputs = load_longbench_qa(args.source, [args.subset])
-    args.limit = SUBSET_MAX_NEW_TOKENS[args.subset]
+    args.limit = 128 if study == "extended-factors" else SUBSET_MAX_NEW_TOKENS[args.subset]
     settings = {
         "study": study,
         **{k: v for k, v in vars(args).items() if k not in ("source", "output")},
@@ -81,7 +81,12 @@ def main():
     experiment.add_argument("--profile", type=Path)
     experiment.add_argument("--solver")
     experiment.add_argument("--margin", action="store_true")
+    parser.add_argument("--extended", action="store_true")
     args = parser.parse_args()
+    if args.extended and (not args.solver or args.batch != 2):
+        parser.error("128 词元仅用于三项分解的配对续写，批量为 2")
+    extended = args.extended
+    del args.extended
     use_margin = args.margin
     del args.margin
     if use_margin:
@@ -105,7 +110,7 @@ def main():
         args.donor_seed = 472901
         run_longbench(
             args,
-            "three-factors",
+            "extended-factors" if extended else "three-factors",
             partial(
                 factors.evaluate,
                 seed=None,

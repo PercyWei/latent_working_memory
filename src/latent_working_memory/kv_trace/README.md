@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 12:01:22 Asia/Shanghai
+最后修订时间：20270101 12:11:20 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -584,6 +584,19 @@ MuSiQue 的开发集读出还按实际使用的训练供题单独连接共享子
   --solver "$out/bin/transport.so" --output "$out/eval/extended-dev/$model"
 .venv/bin/python -m "$module.inference" --study extended --benchmark musique \
   --input "$out/eval/extended-dev" --output "$out/compare/extended-dev-inference.json"
+```
+
+两个 LongBench 子集沿用正式的 32 词元上限。完成 `factors-` 对照后，作为敏感性分析，Qwen3、Qwen2.5、Mistral 再分别延长至 128。首个词元用原读出，后续用容量 512 的 CUDA 图。每个模型和子集首批八种条件另用原生路径逐词元核对，全部题复核前 32 个词元的解码文本、终止和选位统计。两种上限分别保存。
+
+```bash
+for sub in hotpotqa 2wikimqa; do
+  .venv/bin/python -m "$module.longbench" --model "$model" \
+    --source ../latent_working_memory/data/benchmarks/longbench_qa \
+    --subset "$sub" --batch 2 --budget 256 --solver "$out/bin/transport.so" \
+    --extended --output "$out/eval/extended-$sub/$model"
+  .venv/bin/python -m "$module.inference" --study extended --benchmark longbench \
+    --input "$out/eval/extended-$sub" --output "$out/compare/extended-$sub-inference.json"
+done
 ```
 
 ### 只交换同层两个头各一个位置
