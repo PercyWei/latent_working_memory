@@ -364,6 +364,27 @@ def phase_effects(path):
     return out
 
 
+def two_factor_weights(alternative, assignment, counts):
+    # 依次为替代规则原配、仅换分配、仅换副本数、实际问题原配。
+    return {
+        alternative: [-1, 1, 0, 0],
+        "on_question": [0, 0, -1, 1],
+        assignment: [-0.5, 0.5, -0.5, 0.5],
+        counts: [-0.5, -0.5, 0.5, 0.5],
+        "interaction": [1, -1, -1, 1],
+        "total": [-1, 0, 0, 1],
+    }
+
+
+def bounded_contrasts(scores, done, weight):
+    # 最不利与最有利延长按每项对比中每个条件的系数符号分别确定。
+    current = scores @ weight
+    fixed = (done * scores) @ weight
+    low = fixed + (1 - done) @ np.minimum(weight, 0)
+    high = fixed + (1 - done) @ np.maximum(weight, 0)
+    return current, low, high
+
+
 def crossed_effects(rows, groups, k):
     # 第一位决定每个位置分给几个头，第二位决定目标分数。Q 为实际问题，R 为复述。
     keys = {
@@ -375,18 +396,9 @@ def crossed_effects(rows, groups, k):
     scores = np.stack([values(rows, name, "f1") for name in keys.values()], 1)
     em = np.stack([values(rows, name, "em") for name in keys.values()], 1)
     done = np.stack([values(rows, name, "done") for name in keys.values()], 1)
-    coefficients = {
-        "on_replay": [-1, 1, 0, 0],
-        "on_question": [0, 0, -1, 1],
-        "allocation": [-0.5, 0.5, -0.5, 0.5],
-        "multiplicity": [-0.5, -0.5, 0.5, 0.5],
-        "interaction": [1, -1, -1, 1],
-        "total": [-1, 0, 0, 1],
-    }
+    coefficients = two_factor_weights("on_replay", "allocation", "multiplicity")
     weight = np.asarray(list(coefficients.values())).T
-    delta = scores @ weight
-    low = (done * scores) @ weight + (1 - done) @ np.minimum(weight, 0)
-    high = (done * scores) @ weight + (1 - done) @ np.maximum(weight, 0)
+    delta, low, high = bounded_contrasts(scores, done, weight)
     if not np.allclose(delta[:, 2] + delta[:, 3], delta[:, 5], atol=1e-12, rtol=0):
         raise ValueError("副本和分配的贡献无法还原原生差")
     measures = np.column_stack((delta, em @ weight, low, high))
@@ -596,11 +608,9 @@ def factor_effects(path):
     scores, em, done = [
         np.column_stack([values(rows, x, k) for x in cells]) for k in ("f1", "em", "done")
     ]
-    delta = scores @ weight
+    delta, lower, upper = bounded_contrasts(scores, done, weight)
     if not np.allclose(delta[:, :3].sum(1), delta[:, 3], rtol=0, atol=1e-12):
         raise ValueError("三项边际贡献不等于总差")
-    lower = (done * scores) @ weight + (1 - done) @ np.minimum(weight, 0)
-    upper = (done * scores) @ weight + (1 - done) @ np.maximum(weight, 0)
     metrics = bootstrap(np.column_stack((delta, em @ weight, lower, upper)), groups)
     same = bootstrap(delta[exact], np.asarray(groups)[exact])
     n = len(coefficients)
@@ -894,6 +904,77 @@ def paper_effects(path):
             "lo": float(lo),
             "hi": float(hi),
         }
+    return out
+
+
+def same_paper_effects(path):
+    rows = completed(path)
+    lookup = {r["id"]: r for r in rows}
+    paired = []
+    for r in rows:
+        if r["donor_id"] is None:
+            continue
+        d = lookup[r["donor_id"]]
+        if (
+            d["document_id"] != r["document_id"]
+            or d["question"].strip().casefold() == r["question"].strip().casefold()
+            or d["query_tokens"] != r["donor_length"]
+        ):
+            raise ValueError("供体不属于同篇、题面相同或记录长度有误")
+        pair_result = r["results"] | r["exchange"]
+        for a, b in (("DQ", "DD"), ("QQ", "QD")):
+            if pair_result[a]["score"] + 1e-5 < pair_result[b]["score"]:
+                raise ValueError("分配后的问题分数不满足最优性")
+        paired.append(r | {"results": pair_result})
+    groups = np.array([r["document_id"] for r in paired])
+    if (
+        len(paired) != 1419
+        or len(set(groups)) != 384
+        or sorted(r["donor_id"] for r in paired) != sorted(r["id"] for r in paired)
+    ):
+        raise ValueError("同篇问题应当一一配对")
+    all_docs = [r["document_id"] for r in rows]
+    out = {
+        "questions": len(paired),
+        "documents": len(set(groups)),
+        "all": compare(values(rows, "QQ", "f1"), values(rows, "full", "f1"), all_docs),
+    }
+    labels = ("DD", "DQ", "QD", "QQ")
+    exact = np.array([r["query_tokens"] == r["donor_length"] for r in paired])
+    out["equal_length"] = int(exact.sum())
+    out["means"] = {}
+    for key in ("full", *labels):
+        rec = {
+            field: float(values(paired, key, field).mean()) for field in ("f1", "done", "abstain")
+        }
+        if key != "full":
+            rec.update(
+                {
+                    field: float(values(paired, key, field).mean())
+                    for field in ("attention", "changed")
+                }
+            )
+        rec["kinds"] = dict(Counter(r["results"][key]["kind"] for r in paired))
+        out["means"][key] = rec
+    scores = np.column_stack([values(paired, k, "f1") for k in labels])
+    done = np.column_stack([values(paired, k, "done") for k in labels])
+    terms = two_factor_weights("on_donor", "assignment", "counts")
+    weight = np.asarray(list(terms.values())).T
+    delta, lower, upper = bounded_contrasts(scores, done, weight)
+    report = bootstrap(np.column_stack((delta, lower, upper)), groups)
+    same = bootstrap(delta[exact], groups[exact])
+    for i, label in enumerate(terms):
+        out[label] = report[i] | dict(
+            worst=report[i + len(terms)], best=report[i + 2 * len(terms)], same=same[i]
+        )
+        if label in ("on_donor", "assignment"):
+            out[label]["p"] = sign_test(delta[:, i], groups)
+    out["answerability"] = {}
+    for label in ("answerable", "unanswerable", "mixed"):
+        part = [r for r in paired if r["group"] == label]
+        out["answerability"][label] = compare(
+            values(part, "DQ", "f1"), values(part, "DD", "f1"), [r["document_id"] for r in part]
+        )
     return out
 
 
@@ -1551,11 +1632,14 @@ def main():
             "papers",
             "cascade",
             "paper-hard",
+            "same-paper",
         ),
         default="alignment",
     )
     args = parser.parse_args()
-    if (args.study in ("papers", "cascade", "paper-hard")) != (args.benchmark == "qasper"):
+    if (args.study in ("papers", "cascade", "paper-hard", "same-paper")) != (
+        args.benchmark == "qasper"
+    ):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
     if args.benchmark == "longbench":
@@ -1563,6 +1647,8 @@ def main():
     stats = {}
     if args.study in ("bridge", "bridge-heads", "bridge-pairs"):
         models = [MODELS[0], MODELS[3]]
+    if args.study == "same-paper":
+        models = MODELS[:2]
     single = args.study in (
         "soft",
         "tokens",
@@ -1589,7 +1675,11 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study == "soft":
+        if args.study == "same-paper":
+            if plan["study"] != "same-paper" or plan["split"] != "test":
+                raise ValueError("须使用 QASPER 同文问题测试")
+            stats[model] = same_paper_effects(path)
+        elif args.study == "soft":
             if (
                 plan["study"] != "soft-depth"
                 or plan["subset"] == "train"
@@ -1727,6 +1817,7 @@ def main():
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),
             "factors": ("assignment", "on_DD"),
+            "same-paper": ("assignment", "on_donor"),
             "edits": ("one_vs_random", "selected"),
             "paragraph": ("within", "protected"),
         }

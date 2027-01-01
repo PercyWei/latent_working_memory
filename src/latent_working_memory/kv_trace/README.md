@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 08:28:52 Asia/Shanghai
+最后修订时间：20270101 08:38:33 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -616,6 +616,20 @@ qa_source=../latent_working_memory/artifacts/v3-3-1/mean-pool_cr8-r64-bs64-s1600
 分段读出沿用 [Hydragen](https://arxiv.org/abs/2402.05099) 的前缀和后缀注意力分解。压缩分配和全原文各保存一份完整、无填充的文档 KV，私有后缀按同一篇论文内最长问题加 128 个生成词元预留。所有问题的查询在每个 KV 头上合并，按变长文档做一次 FlashAttention 2，再对私有后缀做一次因果注意力，按两段的对数归一化常数合并。首个多问题和单问题文档逐层核对相同输入下与整页读出的一致程度。汇总时使用完整 `papers` 做配对。
 
 共享读出的稳定性按论文等权统计。每篇取全部标注都可答的题，保留至少两道的论文。以 token F1 等于 1 或至少 0.5 为成功条件，比较 144 个原文头和全部原文头。原有成功的保留率只在全部原文至少成功一次的论文中计算。每种实现的结果都在相应推断文件的 `reuse_success` 中。
+
+### 同篇论文中另一道问题的选位
+
+公开 Qwen3-4B-Instruct-2507 和 Qwen2.5-7B-Instruct 使用同一篇论文的全部问题，每篇预填一次。以下命令分别用两个模型执行，完成后做一次联合统计。
+
+```bash
+.venv/bin/python -m "$module.paper_questions" --model "$model" \
+  --source "$data/benchmarks/qasper" --solver "$out/bin/transport-support.so" \
+  --output "$out/eval/same-paper/$model"
+.venv/bin/python -m "$module.inference" --study same-paper --benchmark qasper \
+  --input "$out/eval/same-paper" --output "$out/compare/same-paper-inference.json"
+```
+
+完整的 416 篇论文和 1,451 个问题都保留全原文和真实问题每头 256 槽的结果。384 篇多问题文档中一对一配对不同题面，使问题后缀长度的绝对差之和最小，同分按原始编号的字典序。当前问题记为 Q，同篇另一道问题记为 D。DD、DQ、QD、QQ 的第一位决定每层的位置与份数，第二位决定在约束下按哪套评分分配头的读取位置。每道题的最终作答都用当前问题，读出上限 128。主比较为 DQ 减 DD 以及两个次序的头分配平均贡献，按文档分簇，各自对两个模型做 Holm 校正。
 
 ## 复核读者的训练暴露
 
