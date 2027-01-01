@@ -310,6 +310,7 @@ def coverage_effects(path):
         if abs(ref["native_union"] - r["old_union"]) > 1e-4:
             raise ValueError("原位置并集不一致")
         prev = 1
+        extra = d["free"]["extra"]
         for name, b in (
             ("free", 100),
             ("drop20", 20),
@@ -321,6 +322,9 @@ def coverage_effects(path):
             v = d[name]
             if v["retained"] > prev + 1e-5 or v["worst"] > b / 100 + 1e-7:
                 raise ValueError(f"分数或最低覆盖率核验失败 {name}")
+            if name != "anchor" and v["extra"] > extra:
+                raise ValueError("收紧覆盖要求后新增的并集外位置数上升")
+            extra = v["extra"]
             prev = v["retained"]
         r["results"]["RR"] = base["RR"]
         r["results"]["support"] = base["support"]
@@ -2304,6 +2308,8 @@ def future_effects(path):
             q[k]["loss"] for k in ("static", "anchor", "drop0")
         ):
             raise ValueError("旧位置丢失超限")
+        if not q["free"]["extra"] >= q["drop10"]["extra"] >= q["drop0"]["extra"]:
+            raise ValueError("同一条最优路径上的并集外位置数上升")
     for key, part, a, b in (
         ("first0", first, "drop0", "free"),
         ("first10", first, "drop10", "free"),
