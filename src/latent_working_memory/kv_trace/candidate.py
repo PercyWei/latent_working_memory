@@ -18,6 +18,22 @@ def select(score, k):
     return score.topk(k, dim=-1).indices.sort(-1).values
 
 
+def joint_positions(replay, eligible, k):
+    rr = index_sets(replay, eligible, k)[0]
+    member = torch.zeros_like(replay, dtype=torch.bool).scatter_(-1, rr, True)
+    union = member[:, :, ::2] | member[:, :, 1::2]
+    score = replay[:, :, ::2] + replay[:, :, 1::2]
+    score.masked_fill_(~eligible[None, :, None], -torch.inf).masked_fill_(union, torch.inf)
+    common_ids = select(score, 2 * k)
+    joint_ids = common_ids.repeat_interleave(2, dim=2)
+    inside = member.gather(-1, joint_ids)
+    if not torch.equal(joint_ids.gather(-1, select(inside.float(), k)), rr):
+        raise ValueError("未能从联合候选取回复述位置")
+    # 每个头对只保留一套 int32 坐标和 uint8 归属标记。两头 KV 不共享。
+    code = inside[:, :, ::2].byte() + 2 * inside[:, :, 1::2].byte()
+    return common_ids, code
+
+
 def store_candidates(tokenizer, model, batch, k, probe_batch):
     torch.cuda.synchronize()
     t0 = time.monotonic()
@@ -36,20 +52,9 @@ def store_candidates(tokenizer, model, batch, k, probe_batch):
     del solo_ids
     torch.cuda.synchronize()
     t2 = time.monotonic()
-    rr = index_sets(replay, eligible, k)[0]
-    member = torch.zeros_like(replay, dtype=torch.bool).scatter_(-1, rr, True)
-    union = member[:, :, ::2] | member[:, :, 1::2]
-    score = replay[:, :, ::2] + replay[:, :, 1::2]
-    score.masked_fill_(~eligible[None, :, None], -torch.inf).masked_fill_(union, torch.inf)
-    common_ids = select(score, 2 * k)
-    joint_ids = common_ids.repeat_interleave(2, dim=2)
-    joint = gather_heads(cache, torch.cat((start, joint_ids), -1))
+    common_ids, code = joint_positions(replay, eligible, k)
+    joint = gather_heads(cache, torch.cat((start, common_ids.repeat_interleave(2, dim=2)), -1))
     joint_pos = (common_ids - offset).int()
-    inside = member.gather(-1, joint_ids)
-    if not torch.equal(joint_ids.gather(-1, select(inside.float(), k)), rr):
-        raise ValueError("未能从联合候选取回复述位置")
-    # 每个头对只保留一套 int32 坐标和 uint8 归属标记。两头 KV 不共享。
-    code = inside[:, :, ::2].byte() + 2 * inside[:, :, 1::2].byte()
     torch.cuda.synchronize()
     t3 = time.monotonic()
     times = dict(prefix_replay=t1 - t0, solo_store=t2 - t1, joint_store=t3 - t2)
@@ -62,13 +67,17 @@ def score_candidates(model, cache, pos, q, qm, lengths, header):
     keep = mask.bool()
     keep[:, :header] = False
     raw = observed_attention(model.model, cache, mask, qm, keep, lengths, input_ids=q)[..., header:]
+    return raw, smooth_candidates(raw, pos)
+
+
+def smooth_candidates(raw, pos):
     # 原文坐标上半径为 2，至多看左右各两个邻居。缺失位置和系统前缀贡献零。
     total = raw.clone()
     for d in (1, 2):
         near = pos[..., d:] - pos[..., :-d] <= 2
         total[..., d:] += near * raw[..., :-d]
         total[..., :-d] += near * raw[..., d:]
-    return raw, total / 5
+    return total / 5
 
 
 def assign(score, copies, k):

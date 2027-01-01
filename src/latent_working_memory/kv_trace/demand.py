@@ -34,7 +34,7 @@ def prefix_attention(module, query, key, allowed, qm):
     return (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
 
 
-def observed_attention(decoder, cache, mask, qm, eligible, lengths, **inputs):
+def observed_attention(decoder, cache, mask, qm, eligible, lengths, audit=None, **inputs):
     """给每层、每个 KV 头、每个前缀 token 打分。逐层计算 Q × (N + Q)，不保留稠密注意力矩阵。"""
     allowed = question_mask(mask, qm)
     scores = []
@@ -46,6 +46,8 @@ def observed_attention(decoder, cache, mask, qm, eligible, lengths, **inputs):
         weight = prefix_attention(module, query, key, allowed, qm)
         weight.masked_fill_(~eligible[:, None], 0.0)
         scores.append(weight)
+        if audit is not None:
+            audit(len(scores) - 1, module, query, key)
         return original(module, query, key, value, attention_mask, **settings)
 
     ALL_ATTENTION_FUNCTIONS[backend] = observe
