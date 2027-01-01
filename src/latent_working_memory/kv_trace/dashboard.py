@@ -1155,6 +1155,8 @@ EXTRA = {
     "factors-wide": "同一问题配对的 64 与 256 槽 · MuSiQue dev",
     "smoothing-train": "同一问题上的邻域评分 · 训练题探索",
     "smoothing-dev": "同一问题上的邻域评分 · MuSiQue dev",
+    "ruler-qa_1": "平滑选位与原始分配 · RULER QA 1 · SQuAD",
+    "ruler-qa_2": "平滑选位与原始分配 · RULER QA 2 · HotpotQA",
     "removal-train": "单位置与批量删除 · 训练题探索",
     "removal-dev": "单位置与批量删除 · MuSiQue dev",
     "template-train": "在问题之前用模板重排 · 训练题探索",
@@ -1194,6 +1196,95 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
+    if stage.startswith("ruler-"):
+        labels = {
+            "after": "PPA − PPP",
+            "before": "PPA − AAA",
+            "rotate": "PPP − 轮换",
+            "reverse": "AAP − AAA",
+        }
+        colors = {"PPA − PPP": "#146456", "PPA − AAA": "#62ACA1"}
+        with dashboard_section(
+            "官方子串命中率差",
+            caption="A 为原始注意力，P 为宽五均值。PPA 只重新分配 PPP 的固定副本。校正跨两个任务，Llama 3 四项为一组，其他读者十二项为一组。首批 500 题是全体的子集。",
+        ):
+            plot(
+                [
+                    {"模型": NAMES[m], "序列": labels[key], "百分点": 100 * r[key]["mean"]}
+                    for m, r in results.items()
+                    for key in ("after", "before")
+                ],
+                "百分点",
+                colors,
+                "百分点",
+            )
+            effects = []
+            for m, r in results.items():
+                for key, label in labels.items():
+                    d = r[key]
+                    entry = {
+                        "模型": NAMES[m],
+                        "比较": label,
+                        "题数": d["n"],
+                        "簇": r["clusters"],
+                        "差值": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "仅左侧命中": d["gain"],
+                        "仅右侧命中": d["loss"],
+                    }
+                    if "holm" in d:
+                        entry.update(
+                            {
+                                "校正 p": f"{d['holm']:.4g}",
+                                "联合校正 p": f"{d['all_holm']:.4g}",
+                                "去重叠后题数": d["clean"]["n"],
+                                "去重叠后差值": 100 * d["clean"]["mean"],
+                                "前 500 差值": 100 * d["first"]["mean"],
+                            }
+                        )
+                    effects.append(entry)
+            st.dataframe(pd.DataFrame(effects).round(2), hide_index=True, width="stretch")
+        with dashboard_section(
+            "题目平均",
+            caption="4K 指生成器总预算。所有读者共用问题与文档，使用各自模板。每头 64 个正文槽，不含指令。",
+        ):
+            table = [
+                {
+                    "模型": NAMES[m],
+                    "策略": name,
+                    "命中 %": 100 * d["hit"],
+                    "F1": 100 * d["f1"],
+                    "EM": 100 * d["em"],
+                    "自然结束 %": 100 * d["done"],
+                    "每头槽数": d["slots"],
+                    "平均输入": r["mean_tokens"],
+                    "最长输入": r["max_tokens"],
+                }
+                for m, r in results.items()
+                for name, d in r["cells"].items()
+            ]
+            st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+        with dashboard_section("逐题查看"):
+            m = st.selectbox("模型", list(results), format_func=NAMES.get)
+            samples = sorted(qa_rows(ROOT / "eval" / stage / m), key=lambda r: r["id"])
+            idx = st.selectbox("原始问题编号", range(len(samples)))
+            row = samples[idx]
+            st.write(row["question"])
+            st.caption("可接受的参考  " + " / ".join(dict.fromkeys(row["references"])))
+            st.dataframe(
+                [
+                    {
+                        "策略": name,
+                        "命中": bool(d["hit"]),
+                        "回答": d["prediction"],
+                        "自然结束": d["done"],
+                    }
+                    for name, d in row["results"].items()
+                ],
+                hide_index=True,
+                width="stretch",
+            )
+        return
     if stage == "indexed":
         with dashboard_section(
             "固定读取量时能省多少",

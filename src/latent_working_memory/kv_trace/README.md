@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 14:51:30 Asia/Shanghai
+最后修订时间：20270101 15:10:18 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -988,6 +988,32 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python -m "$module.exposure_effects" \
 
 ```bash
 .venv/bin/python -m "$module.mentions" --input "$out/eval" --output "$out/compare/mentions.json"
+```
+
+### RULER v1 QA 的同题复核
+
+固定 [NVIDIA/RULER 生成器](https://github.com/NVIDIA/RULER/tree/c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a) 和 Llama 3 分词器的 4,096 总预算。用项目聊天模板分别生成两个 test，覆盖 SQuAD 可回答题和 HotpotQA 种子题。四个读者使用同样的文档和问题，加入各自的对话模板。保留文档前的指令，最后一次完整答题指令和题干为观察后缀。问题从原长度开始，最多生成 32 个词元。计分使用官方不区分大小写的子串命中率。额外报告归一化 F1 和 EM。
+
+每个头保留 64 个正文位置。A 为原注意力，P 为五点平滑。PPA 在 PPP 逐层逐位置副本数下用 A 分配，AAP 反向。保持 PPP 副本另做一位循环轮换。主比较为 PPA 分别减 PPP、AAA。对两个任务合并做 Holm 校正，Llama 3 的四项与其他模型的十二项分组，另给全部十六项联合校正。SQuAD 以原文章为簇，HotpotQA 共享支持文章标题则合并为一簇。用相同回答对前 500 个种子以及与 MuSiQue 和 LongBench HotpotQA 题干无精确重合的部分另计估计量。
+
+```bash
+for task in qa_1 qa_2; do
+  count=5928
+  if [[ $task == qa_2 ]]; then count=7405; fi
+  bash benchmarks/scripts/generate_ruler.sh --model-path "$HOME/models/Meta-Llama-3-8B-Instruct" \
+    --output-dir "data/benchmarks/ruler-v1-allqa/Meta-Llama-3-8B-Instruct-$task" \
+    --tasks "$task" --lengths 4096 --num-samples "$count" --seed 42
+  dest=data/benchmarks/ruler-v1-allqa/Meta-Llama-3-8B-Instruct/4096
+  mkdir -p "$dest"
+  test ! -e "$dest/$task" && mv "data/benchmarks/ruler-v1-allqa/Meta-Llama-3-8B-Instruct-$task/4096/$task" "$dest"
+done
+
+# 分别在四个读者对应的卡上执行
+for task in qa_1 qa_2; do
+  .venv/bin/python -m "$module.ruler" --model "$model" --data data --prior-benchmarks "$data/benchmarks" \
+    --task "$task" --solver "$out/bin/transport-support.so" --output "$out/eval/ruler-$task/$model"
+done
+.venv/bin/python -m "$module.ruler_stats" --input "$out/eval" --output "$out/compare"
 ```
 
 ### 支撑段完整覆盖
