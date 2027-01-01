@@ -280,6 +280,13 @@ def test_summary():
         "max_new_tokens_samples": 1, "max_new_tokens_rate": 0.5,
     }
 
+    first = {**rows[0], "dataset": "qasper", "context": {**contexts["x"], "context_tokens": 10}}
+    second = {**rows[2], "dataset": "musique", "context": {**contexts["y"], "context_tokens": 16}}
+    metrics = summarize_metrics([first, first, second, {**second, **skipped}], contexts)
+    assert metrics["mean_retention_ratio"] == 0.275
+    assert metrics["mean_ecr"] == pytest.approx((2 * (10 / 3) + 4) / 3)
+    assert metrics["ecr_by_dataset"] == {"qasper": 10 / 3, "musique": 4}
+
 
 @pytest.mark.parametrize("task", TASKS)
 def test_benchmark_entrypoint(checkpoint, task, monkeypatch):

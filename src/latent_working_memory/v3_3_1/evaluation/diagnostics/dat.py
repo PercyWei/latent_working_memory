@@ -32,6 +32,8 @@ _FIXED = (2, 4, 8)
 
 def _source(directory):
     summary = json.loads((directory / "summary.json").read_text())
+    if summary.get("benchmark") == "longbench_qa":
+        raise ValueError("DAT replay does not support LongBench-QA")
     if (summary.get("task") != "qa" or summary["checkpoint"]["stage"] != "stage_b"
             or summary["config"].get("halt_supervision") != "continuous_gain"
             or summary["inputs"]["read_mode"] != "block_prefill"):

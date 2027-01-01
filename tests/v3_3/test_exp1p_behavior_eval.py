@@ -15,9 +15,11 @@ from transformers import Qwen3Model
 
 from benchmarks.io import write_json, write_jsonl
 from benchmarks.longmemeval import judge
-from latent_working_memory.v3_3.exploration import diagnostic_settings, probe, score_subset
+from latent_working_memory.v3_3.exploration import (
+    DiagnosticParser, diagnostic_settings, probe, score_subset,
+)
 from latent_working_memory.v3_3.exploration.backends import (
-    FullContextBackend, ICAEBackend, LCLMBackend, SDCCBackend,
+    FullContextBackend, ICAEBackend, LCLMBackend, SDCCBackend, backend_kwargs, load_backend,
 )
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval import dashboard, run, summarize
 from latent_working_memory.v3_3.exploration.exp1p_behavior_eval.benchmarks import get_benchmark
@@ -531,7 +533,7 @@ def test_full_context_pool_selection(tmp_path, monkeypatch):
 @pytest.mark.parametrize("method,compressions", [
     ("full_context", ("full_context",)),
     ("lclm", ("cr4", "cr8", "cr16")),
-    ("icae", ("cr4",)),
+    ("icae", ("cr4", "cr16")),
     ("sdcc", ("dynamic", "ratio0.25", "ratio0.125", "ratio0.0625")),
     ("latentpress", ("cr4", "cr8", "cr16")),
     ("gmsa", ("cr4_w16", "cr8", "cr16", "cr32")),
@@ -812,3 +814,48 @@ def test_dashboard_run_order(monkeypatch):
         "longmemeval/common-test/sdcc/s1/dynamic_s",
     ]
     assert [(e["condition"]["method"], e["condition"]["compression"]) for e in entries.values()] == expected
+
+
+def test_icae_compression_rate_cli_and_backend_wiring(monkeypatch):
+    parser = DiagnosticParser("test")
+    base = ["--method", "icae", "--model-path", "base", "--checkpoint", "ckpt.safetensors"]
+    default_settings = diagnostic_settings(parser.parse_args(base))
+    assert default_settings["compression"] == "cr4"
+    assert "icae_compression_rate" not in default_settings
+    assert backend_kwargs(default_settings) == {}
+
+    cr16_settings = diagnostic_settings(parser.parse_args([*base, "--icae-compression-rate", "16"]))
+    assert cr16_settings["compression"] == "cr16"
+    assert cr16_settings["icae_compression_rate"] == 16
+    assert backend_kwargs(cr16_settings) == {"icae_compression_rate": 16}
+
+    for bad in (
+        [*base, "--icae-compression-rate", "0"],
+        [*base, "--icae-compression-rate", "-4"],
+        ["--method", "sdcc", "--model-path", "base", "--checkpoint", "ckpt", "--icae-compression-rate", "16"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad)
+
+    calls = []
+
+    class FakeModelModule:
+        @staticmethod
+        def load_adapter(model_path, checkpoint, stage, rate, mem_size):
+            calls.append((model_path, checkpoint, stage, rate, mem_size))
+            return SimpleNamespace(
+                model=SimpleNamespace(tokenizer=tiny_tokenizer(), vocab_size=33),
+                decoder=tiny_model("qwen3"),
+                eos_id=2,
+            )
+
+    monkeypatch.setattr(
+        "latent_working_memory.v3_3.exploration.backends.import_module",
+        lambda name: FakeModelModule if name == "reproductions.icae.evaluation.model" else None,
+    )
+    load_backend("icae", "base", "ckpt.safetensors", icae_compression_rate=16)
+    load_backend("icae", "base", "ckpt.safetensors")
+    assert calls == [
+        (Path("base"), Path("ckpt.safetensors"), "finetuned", 16, 128),
+        (Path("base"), Path("ckpt.safetensors"), "finetuned", 4, 128),
+    ]

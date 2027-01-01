@@ -20,6 +20,23 @@ def checkpoint_stage_order(summary):
     return 0
 
 
+def lclm_output_name(settings):
+    """评估目录和看板共用的 LCLM 设置名。"""
+    if settings["mode"] == "full_context":
+        return "full_context"
+    name = f"cr{settings['compression_ratio']}"
+    if settings["mode"] == "agent":
+        name += "_agent"
+        for key, tag, default in (
+            ("agent_max_calls", "c", 16),
+            ("agent_segment_tokens", "s", 1024),
+            ("agent_turn_max_tokens", "t", 512),
+        ):
+            if settings[key] != default:
+                name += f"_{tag}{settings[key]}"
+    return name
+
+
 def run_identity(summary):
     """只读取各方法当前写入的配置，不从目录或运行标签推断参数。"""
     method = summary["method"]
@@ -63,10 +80,14 @@ def run_identity(summary):
             setting = f"ratio{ratio:g}"
     elif method == "lclm":
         checkpoint = settings["checkpoint"]
+        setting = lclm_output_name(settings)
         if settings["mode"] == "full_context":
-            values, setting = (1, 0), "full_context"
+            values = (1, 0)
         else:
-            values, setting = (0, settings["compression_ratio"]), f"cr{settings['compression_ratio']}"
+            values = (0, settings["compression_ratio"])
+            if settings["mode"] == "agent":
+                values += (1, settings["agent_max_calls"], settings["agent_segment_tokens"],
+                           settings["agent_turn_max_tokens"])
     elif method == "latentpress":
         checkpoint = settings["checkpoint"]
         values = (settings["factor"], settings["enc_window"])

@@ -62,6 +62,7 @@
     "gradient_checkpointing": true,
     "encode_batch_size": 64,
     "max_cached_expanded": 12,
+    "activation_budget": null,
     "use_liger_rmsnorm": false,
     "use_liger_swiglu": false
   },

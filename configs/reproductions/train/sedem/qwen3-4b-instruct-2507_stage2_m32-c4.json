@@ -21,10 +21,16 @@
     "max-length": 4096,
     "lr": 0.00005,
     "seed": 42,
-    "save-steps": 0,
+    "save-steps": 250,
+    "save-total-limit": 2,
     "swanlab-mode": "online"
   },
   "ddp_2gpu_override": null,
-  "resume": null,
+  "resume": {
+    "mode": "flag",
+    "args": [
+      "--resume"
+    ]
+  },
   "notes": "加载 Stage 1 权重，在 SQuAD、HotpotQA、MuSiQue 与 LongAlpaca 混合数据上训练 1 轮，读端使用 LoRA。"
 }

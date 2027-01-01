@@ -7,6 +7,7 @@ import pytest
 from latent_working_memory.v3_3_1 import FINE_PREFILL_MODES, TrainingEngine
 from latent_working_memory.v3_3_1.config import (
     STAGES,
+    ComputeConfig,
     ExperimentConfig,
     ExpansionConfig,
     ModelConfig,
@@ -193,3 +194,29 @@ def test_sink_normalization_requires_both_wrapping_levels():
     assert coarse_only.num_sink_tokens == 64
     both = WrappingConfig(wrap_coarse=True, wrap_fine=True, num_sink_tokens=64)
     assert both.num_sink_tokens == 0
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5, "140000"])
+def test_compute_activation_budget_rejects_invalid(bad):
+    with pytest.raises(ValueError, match="activation_budget"):
+        ComputeConfig(activation_budget=bad)
+
+
+def test_compute_activation_budget_round_trip_and_override():
+    assert ComputeConfig().activation_budget is None
+    payload = config_to_dict(ExperimentConfig(stage="stage_b"))
+    del payload["compute"]["activation_budget"]
+    assert config_from_dict(payload).compute.activation_budget is None
+
+    for value in (0, 140_000):
+        cfg = ExperimentConfig(stage="stage_b", compute=ComputeConfig(activation_budget=value))
+        round_trip = config_from_dict(json.loads(json.dumps(config_to_dict(cfg))))
+        assert round_trip.compute.activation_budget == value
+
+    model = tiny_model("stage_b", compute=ComputeConfig(dtype="float32", attention_implementation="sdpa", activation_budget=140_000))
+    model.train()
+    budget = model._activation_budget()
+    assert budget is not None and budget.remaining == 140_000
+
+    model.config = replace(model.config, compute=replace(model.config.compute, activation_budget=0))
+    assert model._activation_budget() is None

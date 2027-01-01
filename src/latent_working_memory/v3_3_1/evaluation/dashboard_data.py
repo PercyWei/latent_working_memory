@@ -12,6 +12,7 @@ import streamlit as st
 from benchmarks.data import LOCOMO_CATEGORIES
 from benchmarks.documents import mean_score
 from benchmarks.qasper.evaluate import answer_type_groups
+from benchmarks.vendor.longbench import QA_SUBSETS
 from latent_working_memory.v3_3_1.scoring import summarize_qa_groups
 
 from . import FINE_PREFILL_TAGS, QA_BENCHMARK_IDS, qa_dataset_name
@@ -83,6 +84,8 @@ def _dataset_id(summary):
     if summary["task"] == "lm":
         return output_id
     if dataset_id := inputs.get("dataset_id"):
+        if summary.get("benchmark") == "longbench_qa" and set(inputs["subsets"]) != set(QA_SUBSETS):
+            return f"{dataset_id}_{'-'.join(inputs['subsets'])}"
         return dataset_id
     # 老摘要的自定义目录名可能恰好包含 rel / pf，只有标准数据集或显式覆盖才归并。
     if match := _LEGACY_OUTPUT.fullmatch(output_id):

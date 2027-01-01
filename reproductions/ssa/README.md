@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:40:33 Asia/Shanghai
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261229 10:41:44 Asia/Shanghai
 
 Simplified Sparse Attention（SSA）在文档中插入概括局部文本块的 gist token。两级模型还用 meta-gist 概括一组 gist。文档的原文和 gist 键值缓存（KV）都保留，模型根据当前查询选择要读的原文块。[上游来源与实现细节](UPSTREAM.md) · [公共评估协议](../../benchmarks/README.md)
 
@@ -135,3 +135,4 @@ LongMemEval 默认使用 `longmemeval_s_cleaned`。MuSiQue-Ans v1.0 按项目约
 - `context_tokens` 单独统计正文分词长度。`raw_kv_tokens` 统计共享前缀的非 gist 位置，包含模板。`gist_tokens` 包含两级所有 gist。`total_stored_kv_tokens` 是两者之和。为使续评与原记录一致，`context` 始终描述该文档前缀需要的 KV 布局。整篇跳过时实际不分配 KV，该布局不计入存储均值。
 - 对每个输出 token，取产生它的查询行，包括预测首 token 的后缀末行。只统计文档前缀。每层每个 KV 组的原文访问数为基础可见原文与实际展开原文的并集大小，gist 访问数为被打分或可见的不同 gist 数。按输出步、层、KV 组等权平均，分别得到 `accessed_raw_kv_tokens`、`accessed_gist_kv_tokens`。两者相加得到 `total_accessed_kv_tokens`。这些是逻辑位置数，同一组内重复选择只计一次。
 - `summary.json` 的 `method_metrics` 对实际预填的文档等权汇总三个存储均值，对已回答题目等权汇总三个访问均值和 `mean_generated_tokens`。`max_new_tokens_samples` 和 `max_new_tokens_rate` 统计耗尽预算的题数和比例。逐题 `generation_seconds` 包括分叉、后缀预填和生成，公共文档预填独立执行。
+- `mean_ecr` 是已答题的平均有效压缩比，逐题计算 `context_tokens / total_accessed_kv_tokens` 后等权平均。LongBench-QA 另用 `ecr_by_dataset` 记录各子集的均值。

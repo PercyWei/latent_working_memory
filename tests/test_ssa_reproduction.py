@@ -485,6 +485,13 @@ def test_method_metrics():
         "max_new_tokens_samples": 2, "max_new_tokens_rate": 2 / 3,
     }
 
+    first = {**first, "dataset": "qasper", "context": {"document_id": "a", "context_tokens": 29}}
+    other = {**first, "accessed_raw_kv_tokens": 3.25, "total_accessed_kv_tokens": 7.25}
+    second = {**second, "dataset": "musique", "context": {"document_id": "b", "context_tokens": 42}}
+    metrics = summarize_metrics([first, other, second, {**second, **skipped}], contexts)
+    assert metrics["mean_ecr"] == pytest.approx((2 + 4 + 2) / 3)
+    assert metrics["ecr_by_dataset"] == {"qasper": 3, "musique": 2}
+
 
 @pytest.mark.parametrize(("mode", "top_k", "expected"), [
     ("head", None, [0, 2]), ("group", None, [2]), ("group", 2, [0, 2]),

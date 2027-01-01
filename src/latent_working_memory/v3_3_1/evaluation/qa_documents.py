@@ -1,17 +1,22 @@
 """构造 QA 评估和重放批次，按原文分块并映射证据标注。"""
 
 from functools import partial
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 
 from benchmarks.data import load_locomo, locomo_history, locomo_question_prompt
 from benchmarks.documents import group_by_document, shard_groups
+from benchmarks.longbench_qa.data import (
+    SUBSET_QUESTION_FORMATS, SYSTEM_PROMPT as LONGBENCH_SYSTEM_PROMPT, load_longbench_qa,
+    normalize_subsets as normalize_subsets,
+)
 from benchmarks.musique.data import official_context
 from benchmarks.qa_extension import ContextBudgetError, extract_native_qa
 from benchmarks.qa_extension.pool import DISPERSION_RATIO
 from benchmarks.qasper.data import (
     QUESTION_FORMAT, SPLIT_FILES, SYSTEM_PROMPT, answerability_group, iter_qasper_papers,
 )
+from benchmarks.vendor.longbench import SUBSET_MAX_NEW_TOKENS
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT, qa_input_format
 
 from ..chunking import chunk_text
@@ -22,6 +27,7 @@ from ..training.samples import pack_qa, qa_sample_from_chunks
 DOCUMENT_FILES = {
     "locomo": Path("data/benchmarks/locomo/locomo10.json"),
     "qasper": Path("data/benchmarks/qasper") / SPLIT_FILES["test"],
+    "longbench_qa": Path("data/benchmarks/longbench_qa"),
 }
 
 
@@ -122,6 +128,17 @@ def _qasper_rows(path):
             }
 
 
+def _longbench_qa_rows(path, subsets=None):
+    for sample in load_longbench_qa(path, subsets):
+        yield {
+            "id": sample.id, "source": "longbench_qa", "dataset": sample.dataset,
+            "task_type": sample.task_type, "document_id": sample.document_id, "group": sample.dataset,
+            "question": sample.question, "references": list(sample.references), "history": sample.history,
+            "suffix": SUBSET_QUESTION_FORMATS[sample.dataset].format(question=sample.question),
+            "evidence_spans": [], "max_new_tokens": SUBSET_MAX_NEW_TOKENS[sample.dataset],
+        }
+
+
 def _evidence_sets(chunks, alternatives):
     sets = []
     for locations in alternatives:
@@ -139,7 +156,15 @@ def _evidence_sets(chunks, alternatives):
 
 def document_sample_batches(args, path, config, tokenizer, rank, world, indices=None):
     """按原始题号筛选，再整篇分卡。CPU 匹配与 GPU 推理共享分块和问题提示。"""
-    rows = _locomo_rows(path) if args.benchmark == "locomo" else _qasper_rows(path)
+    if args.benchmark == "longbench_qa":
+        rows = _longbench_qa_rows(path, getattr(args, "subsets", None))
+        system = LONGBENCH_SYSTEM_PROMPT
+    elif args.benchmark == "locomo":
+        rows = _locomo_rows(path)
+        system = QA_SYSTEM_PROMPT
+    else:
+        rows = _qasper_rows(path)
+        system = SYSTEM_PROMPT
     items = enumerate(islice(rows, args.max_samples))
     if indices is not None:
         items = ((i, row) for i, row in items if i in indices)
@@ -147,12 +172,17 @@ def document_sample_batches(args, path, config, tokenizer, rank, world, indices=
     shards = shard_groups(groups, world)
     if rank >= len(shards):
         return
-    system = QA_SYSTEM_PROMPT if args.benchmark == "locomo" else SYSTEM_PROMPT
+    if args.benchmark == "longbench_qa" and args.max_new_tokens is None:
+        # 只在相邻题目的预算变化时截断，保留同篇问题的连续性和跨批缓存。
+        by_budget = groupby(shards[rank], lambda item: item[1]["max_new_tokens"])
+        work = (batch for _, group in by_budget for batch in batches(group, args.batch_size))
+    else:
+        work = batches(shards[rank], args.batch_size)
     parts = QAInputBuilder(tokenizer, qa_input_format(tokenizer), system).parts()
     system_ids = tokenizer.encode(parts.prefix, add_special_tokens=False)
     enc = config.model.encoding
     previous = None
-    for items in batches(shards[rank], args.batch_size):
+    for items in work:
         batch = []
         for index, row in items:
             key = row["document_id"]
@@ -167,6 +197,7 @@ def document_sample_batches(args, path, config, tokenizer, rank, world, indices=
                 "chunks": chunks, "system_ids": system_ids,
                 "question_ids": tokenizer.encode(row["suffix"] + parts.suffix, add_special_tokens=False),
                 "evidence": evidence[0] if evidence else [], "evidence_sets": evidence,
+                "max_new_tokens": args.max_new_tokens if args.max_new_tokens is not None else row.get("max_new_tokens"),
             }
             batch.append((index, row, sample))
         yield batch

@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,7 +37,9 @@ from test_training_pipeline import local_model_config, read_rows, write_rows
 
 # pytest 的控制台入口需优先导入仓库中的 benchmarks，避免与 pysbd 的同名包冲突。
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from benchmarks import judge_score  # noqa: E402
 from benchmarks.answer_judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_system_prompt  # noqa: E402
+from benchmarks.longbench_qa.evaluate import summarize_scores  # noqa: E402
 from latent_working_memory.v3_3_1.evaluation import judge, qa, qa_metrics  # noqa: E402
 from latent_working_memory.v3_3_1.evaluation.diagnostics.equal_ecr_sources import validate_pair  # noqa: E402
 from latent_working_memory.v3_3_1.evaluation.qa_sources import ScoredRun  # noqa: E402
@@ -65,6 +68,21 @@ def stage_a_checkpoint(tmp_path, local_model):
     engine = TrainingEngine(model, "cpu")
     engine.completed_steps = 3
     return engine.save_checkpoint(tmp_path / "stage-a-run" / "train")
+
+
+@pytest.fixture
+def stage_b_checkpoint(tmp_path, local_model):
+    config, tokenizer, backbone = local_model
+    config = replace(
+        config, stage="stage_b", model=local_model_config("stage_b", config.model.encoding),
+        training=TrainingConfig.for_stage("stage_b"),
+    )
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer)
+    with torch.no_grad():
+        model.m9.head.bias.fill_(-20)  # 让微型模型实际展开原文。
+    engine = TrainingEngine(model, "cpu")
+    engine.completed_steps = 3
+    return engine.save_checkpoint(tmp_path / "stage-b-run" / "train")
 
 
 @pytest.fixture
@@ -556,6 +574,168 @@ def test_qa_main_judges_by_default(tmp_path, request, checkpoint_fixture, local_
     assert summary["by_hops"] == {
         "2": {**other_source, "samples": 1}, "3": {**other_source, "samples": 1}, "4": one_question,
     }
+
+
+LONGBENCH_BUDGETS = {
+    "narrativeqa": 128, "qasper": 128, "multifieldqa_en": 64,
+    "hotpotqa": 32, "2wikimqa": 32, "musique": 32,
+}
+
+
+@pytest.fixture
+def longbench_data(tmp_path, local_model):
+    config, tokenizer, backbone = local_model
+    tokenizer.chat_template = "{{ messages[0].content }} {{ messages[1].content }}"
+    tokenizer.save_pretrained(config.model_name_or_path)
+    # 贪心解码只能选单字节 x 或 X，真实生成长度即预算，且两者在官方 F1 中等价。
+    with torch.no_grad():
+        head = backbone.lm_head.weight
+        head.zero_()
+        head[tokenizer.convert_tokens_to_ids("x"), 0] = 1
+        head[tokenizer.convert_tokens_to_ids("X"), 0] = -1
+    backbone.save_pretrained(config.model_name_or_path)
+    data = tmp_path / "longbench_qa"
+    data.mkdir()
+    for subset in LONGBENCH_BUDGETS:
+        count = 3 if subset == "multifieldqa_en" else 1
+        context = f"Story about {subset}. " * count
+        write_rows(data / f"{subset}.jsonl", [
+            {"_id": str(i), "dataset": subset, "context": context, "length": len(context),
+             "input": f"Which city {i}?", "answers": ["Cairo", "x" * 64]}
+            for i in range(count)
+        ])
+    return data
+
+
+@torch.inference_mode()
+def test_longbench_qa_batches_share_document_across_size_boundary(longbench_data, local_model):
+    config, tokenizer, backbone = local_model
+    model = MemoryCoupledLatentLoopModel(config, backbone=backbone, tokenizer=tokenizer).eval()
+    args = SimpleNamespace(
+        benchmark="longbench_qa", max_samples=None, max_tokens=65536, max_new_tokens=None, batch_size=2,
+    )
+    states = {}
+    for batch, prepared in qa.document_batches(args, longbench_data, model, tokenizer, 0, 1):
+        budgets = {LONGBENCH_BUDGETS[row["dataset"]] for _, row, _ in batch}
+        assert len(budgets) == 1
+        for (_, row, sample), state in zip(batch, prepared, strict=True):
+            assert sample["max_new_tokens"] in budgets
+            assert states.setdefault(row["document_id"], state) is state
+    assert len(states) == 6
+
+
+@pytest.mark.parametrize(("checkpoint_fixture", "views"), [
+    ("stage_a_checkpoint", ["zero_expand"]),
+    ("stage_b_checkpoint", ["zero_expand", "adaptive_expand"]),
+])
+def test_longbench_qa_main(longbench_data, request, checkpoint_fixture, views, monkeypatch):
+    checkpoint = request.getfixturevalue(checkpoint_fixture)
+
+    def grade(benchmark, item, prompt, provider=None):
+        assert benchmark == "longbench_qa" and prompt == judge_system_prompt(benchmark)
+        assert item["dataset"] == item["question_id"].split(":")[0]
+        return {"correct": item["dataset"] == "multifieldqa_en", "reason": "Graded by subset."}
+
+    monkeypatch.setattr(judge, "judge_answer", grade)
+    output = qa.main([
+        "--checkpoint", str(checkpoint), "--benchmark", "longbench_qa", "--data", str(longbench_data),
+        "--device", "cpu", "--batch-size", "2", "--judge-concurrency", "1",
+    ])
+    assert output.name == "longbench_qa"
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["inputs"]["max_tokens"] == 65536
+    assert summary["inputs"]["subsets"] == list(LONGBENCH_BUDGETS)
+    assert summary["inputs"]["max_new_tokens"] == LONGBENCH_BUDGETS
+    rows = read_rows(output / "details.jsonl")
+    assert len(rows) == 8
+    for row in rows:
+        subset = row["dataset"]
+        assert row["source"] == "longbench_qa" and row["group"] == subset
+        assert row["task_type"] == ("multi_doc_qa" if LONGBENCH_BUDGETS[subset] == 32 else "single_doc_qa")
+        assert row["evidence_sets"] == []
+        assert not any(k.startswith("gold_expand_") or k.endswith("_em") for k in row)
+        assert {k.removesuffix("_prediction") for k in row if k.endswith("_prediction")} == set(views)
+        for view in views:
+            assert row[f"{view}_prediction"].lower() == "x" * LONGBENCH_BUDGETS[subset]
+            assert row[f"{view}_f1"] == (subset == "multifieldqa_en")
+
+    groups = summary["by_group"]
+    assert set(groups) == set(LONGBENCH_BUDGETS)
+    expected = {"subsets": list(groups)}
+    for view in views:
+        assert summary["overall"][f"{view}_f1"] == 3 / 8
+        expected[f"{view}_f1"] = 1 / 6
+        metrics = ["ecr"]
+        if view == "adaptive_expand":
+            metrics.extend(["avg_rounds", "avg_expanded_chunks"])
+        for metric in metrics:
+            key = f"{view}_{metric}"
+            expected[key] = sum(g[key] for g in groups.values()) / len(groups)
+    assert summary["macro"] == expected
+    judged = json.loads((output / "judge_summary.json").read_text())
+    assert judged["views"] == views
+    assert judged["macro"] == {"subsets": list(groups), **{f"{v}_judge_acc": 1 / 6 for v in views}}
+    assert all(judged["overall"][f"{v}_judge_acc"] == 3 / 8 for v in views)
+    assert "gold_expand" not in json.dumps([summary, judged])
+
+
+def test_longbench_qa_subsets_and_override(longbench_data, stage0_checkpoint):
+    output = qa.main([
+        "--checkpoint", str(stage0_checkpoint), "--benchmark", "longbench_qa", "--data", str(longbench_data),
+        "--device", "cpu", "--subsets", "hotpotqa", "narrativeqa", "--max-new-tokens", "3", "--no-llm-as-judge",
+    ])
+    assert output.name == "longbench_qa_narrativeqa-hotpotqa"
+    summary = assert_products(output, "qa", "# QA 生成样例")
+    assert summary["inputs"]["subsets"] == ["narrativeqa", "hotpotqa"]
+    assert summary["inputs"]["max_new_tokens"] == 3
+    rows = read_rows(output / "details.jsonl")
+    assert [row["id"] for row in rows] == ["narrativeqa:0", "hotpotqa:0"]
+    assert all(row["zero_expand_prediction"].lower() == "xxx" for row in rows)
+
+
+def test_longbench_qa_input_guards(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        qa.main(["--checkpoint", "state.pt", "--benchmark", "qasper", "--subsets", "qasper"])
+    assert "--subsets requires --benchmark longbench_qa" in capsys.readouterr().err
+    data = tmp_path / "longbench_qa"
+    data.mkdir()
+    checkpoint = tmp_path / "state.pt"
+    checkpoint.touch()
+    with pytest.raises(FileNotFoundError, match="evaluation data directory not found"):
+        qa.main(["--checkpoint", str(checkpoint), "--benchmark", "longbench_qa", "--data", str(checkpoint)])
+    with pytest.raises(ValueError, match="inside an input directory"):
+        _common.ensure_safe_output(data / "run" / "eval", [data], overwrite=True)
+
+
+def test_longbench_qa_reuses_baseline_judgments(tmp_path, longbench_data, stage_a_checkpoint, monkeypatch, capsys):
+    output = qa.main([
+        "--checkpoint", str(stage_a_checkpoint), "--benchmark", "longbench_qa", "--data", str(longbench_data),
+        "--device", "cpu", "--subsets", "hotpotqa", "--max-new-tokens", "2", "--no-llm-as-judge",
+    ])
+    row, = read_rows(output / "details.jsonl")
+    baseline = tmp_path / "bm25"
+    baseline.mkdir()
+    prediction = {
+        "question_id": row["id"], "dataset": row["dataset"], "question": row["question"],
+        "references": row["references"], "predicted_answer": row["zero_expand_prediction"],
+        "score": row["zero_expand_f1"],
+    }
+    write_rows(baseline / "details.jsonl", [prediction])
+    (baseline / "summary.json").write_text(json.dumps({
+        "benchmark": "longbench_qa", "method": "bm25-rag", "data": {"samples": 1, "fingerprint": "test"},
+        "metrics": summarize_scores([prediction]),
+    }))
+    monkeypatch.setattr(judge_score, "judge_answer", lambda *a, **kw: {"correct": False, "reason": "Wrong city."})
+    judge_score.score_run(baseline)
+    monkeypatch.setattr(judge, "judge_answer", lambda *a, **kw: pytest.fail("expected a reused judgment"))
+    path = judge.main(["--run-dir", str(output), "--reuse-judge-from", str(baseline)])
+    assert "macro=0.00% micro=0.00%" in capsys.readouterr().out
+    result = json.loads(path.read_text())
+    assert result["judge_cache"] == {"reused": 1, "conflicts": 0, "requests": 0}
+    assert result["macro"]["zero_expand_judge_acc"] == 0.0
+    saved, = read_rows(output / "judge_details.jsonl")
+    assert saved["zero_expand_reused_from"] == str(baseline)
+    assert saved["zero_expand_judge_reason"] == "Wrong city."
 
 
 @pytest.fixture

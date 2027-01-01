@@ -1,5 +1,6 @@
 """LCLM 的记忆槽与同一 decoder 的纯文本对照，共享预填缓存和回答协议。"""
 
+from collections import Counter
 import math
 from statistics import fmean
 
@@ -7,7 +8,7 @@ import torch
 
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
 from benchmarks.locomo.reader import prefill_prefixes, read_prefixes
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QA_SYSTEM_PROMPT, QAInputBuilder, qa_input_format
 
@@ -31,7 +32,7 @@ def base_vocab_size(tokenizer):
 
 def lclm_input_format(tokenizer, mode="compressed"):
     settings = qa_input_format(tokenizer)
-    if mode == "compressed":
+    if mode in ("compressed", "agent"):
         settings.update(
             memory_start_id=tokenizer.convert_tokens_to_ids(MEMORY_START),
             memory_end_id=tokenizer.convert_tokens_to_ids(MEMORY_END),
@@ -233,12 +234,57 @@ class LCLMFullContextLoCoMo(_LCLMReader):
         return contexts
 
 
+def _row_ecr(row):
+    context = row.get("context")
+    if not isinstance(context, dict):
+        return None
+    memory = context.get("memory_tokens")
+    if not isinstance(memory, (int, float)) or isinstance(memory, bool) or memory < 0:
+        return None
+    if "agent_stop_reason" in row:
+        expanded = row.get("expanded_tokens")
+        if not isinstance(expanded, (int, float)) or isinstance(expanded, bool) or expanded < 0:
+            return None
+        view = memory + expanded
+    else:
+        view = memory
+    return context_ecr(row, view)
+
+
 def summarize_metrics(records, conversations):
     metrics = generation_metrics(records)
+    metrics.update(ecr_metrics(records, _row_ecr))
     stats = [s for s in conversations.values() if s.get("context_tokens", 0) > 0]
     if stats:
         metrics["mean_memory_tokens"] = fmean(s["memory_tokens"] for s in stats)
         metrics["mean_retention_ratio"] = fmean(
             s["memory_tokens"] / s["context_tokens"] for s in stats
         )
+    episodes = [r for r in records if isinstance(r, dict) and "agent_stop_reason" in r
+                and r.get("status") != "skipped"]
+    if not episodes:
+        return metrics
+
+    reasons = Counter(r["agent_stop_reason"] for r in episodes)
+    calls = sum(r["tool_calls"] for r in episodes)
+    invalid = sum(r["invalid_tool_calls"] for r in episodes)
+    effective = []
+    for row in episodes:
+        context = row.get("context", {})
+        if context.get("context_tokens", 0) > 0:
+            tokens = context["memory_tokens"] + row["expanded_tokens"]
+            effective.append((tokens, tokens / context["context_tokens"]))
+    for name in ("agent_turns", "tool_calls", "successful_tool_calls", "invalid_tool_calls",
+                 "expanded_tokens", "total_prompt_positions"):
+        metrics[f"mean_{name}"] = fmean(r[name] for r in episodes)
+    metrics.update(
+        invalid_tool_call_rate=invalid / calls if calls else None,
+        mean_expanded_segments=fmean(len(r["expanded_segments"]) for r in episodes),
+        mean_effective_memory_tokens=fmean(t for t, _ in effective) if effective else None,
+        mean_effective_retention_ratio=fmean(r for _, r in effective) if effective else None,
+        completion_rate=reasons["final"] / len(episodes),
+        incomplete_rate=(len(episodes) - reasons["final"]) / len(episodes),
+        forced_final_rate=fmean(r["forced_final"] for r in episodes),
+        agent_stop_reasons=dict(reasons),
+    )
     return metrics

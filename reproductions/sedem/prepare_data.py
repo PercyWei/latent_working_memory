@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from transformers import AutoTokenizer
 
 from benchmarks.io import write_json, write_jsonl
+from .windowing import split_longalpaca
 
 
 RAW_DIR = Path("data/raw")
@@ -200,16 +201,8 @@ def _longalpaca(row):
         instruction, answer = turns[0]["content"], turns[1]["content"]
     else:
         instruction, answer = row.get("instruction"), row.get("output")
-    context = (row.get("input") or "").strip()
-    if context:
-        return context, instruction, answer
-    parts = re.split(r"Now the (?:paper|review guideline) ends\.", instruction or "", maxsplit=1)
-    if len(parts) != 2:
-        parts = re.split(r"\n\s*Question:", instruction or "", maxsplit=1, flags=re.IGNORECASE)
-        if len(parts) != 2:
-            return None
-    question = re.sub(r"^\s*Question:", "", parts[1], flags=re.IGNORECASE)
-    return parts[0], question, answer
+    context, question = split_longalpaca((row.get("input") or "").strip(), instruction or "")
+    return context, question, answer
 
 
 def _examples(stage, source, rows):

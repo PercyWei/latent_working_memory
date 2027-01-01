@@ -4,6 +4,27 @@ from dataclasses import dataclass
 import re
 
 
+def split_longalpaca(context, instruction):
+    """书摘、双论文的正文内也会出现 Question:，以模板的正文结束标记为准。"""
+    end = re.search(r"Now the (?:material|second paper) ends\.", instruction)
+    if end:
+        # 已拆开的样本可能在正文内部的 Question: 处提前切分。
+        prefix = instruction[:end.start()].strip()
+        context = f"{context}\nQuestion: {prefix}" if context else prefix
+        question = instruction[end.end():]
+    elif context:
+        return context, instruction
+    else:
+        # 单论文后面可能附有审稿指南，将指南保留在问题中。
+        parts = re.split(r"Now the (?:paper|review guideline) ends\.", instruction, maxsplit=1)
+        if len(parts) != 2:
+            parts = re.split(r"\n\s*Question:", instruction, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) != 2:
+            return "", instruction
+        context, question = parts
+    return context.strip(), re.sub(r"^\s*Question:", "", question, flags=re.IGNORECASE).strip()
+
+
 @dataclass(frozen=True)
 class WindowedDocument:
     ids: list[int]

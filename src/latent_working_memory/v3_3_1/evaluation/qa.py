@@ -17,9 +17,11 @@ import torch.distributed as dist
 from benchmarks.chat_api import resolve_credentials
 from benchmarks.judge_launch import add_judge_arguments
 from benchmarks.judge_pool import DEFAULT_CONCURRENCY
+from benchmarks.longbench_qa.data import normalize_subsets
 from benchmarks.musique.data import SPLIT_FILES
 from benchmarks.qa_extension import atomic_output, read_qa_rows, write_row
 from benchmarks.qa_extension.pool import MAX_CONTEXT_TOKENS
+from benchmarks.vendor.longbench import QA_SUBSETS, SUBSET_MAX_NEW_TOKENS
 from latent_working_memory.v3_1_1.io import write_json
 
 from ..config import FINE_PREFILL_MODES
@@ -39,7 +41,7 @@ from ._common import (
 from .halting_grid import DEFAULT_THRESHOLDS, print_grid, round_views, summarize_grid
 from .judge import VIEW_ORDER, score_qa_run
 from .qa_documents import DOCUMENT_FILES, document_batches, musique_batches, normalize_musique_row
-from .qa_metrics import add_expansion_metrics, qa_ecr, score_prediction, summarize_qa
+from .qa_metrics import add_expansion_metrics, macro_qa_summary, qa_ecr, score_prediction, summarize_qa
 
 
 _ADAPTIVE_STAGES = ("stage_b", "stage_c")
@@ -77,6 +79,10 @@ def _condition_suffix(args) -> str:
 
 def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=None, halting_grid=False, prepared=None):
     samples = [sample for _, _, sample in batch]
+    batch_max_new = samples[0].get("max_new_tokens") or max_new_tokens
+    assert all((sample.get("max_new_tokens") or max_new_tokens) == batch_max_new for sample in samples), (
+        "all questions in a batch must share max_new_tokens"
+    )
     if prepared is None:
         coarse = model.encode_chunks_batch([sample["chunks"] for sample in samples])
     eos_ids = model._stop_token_ids()
@@ -96,16 +102,16 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
         else:
             memories = prepared
         if halting_grid:
-            trajectories = model.read_loop_batch(memories, inputs, max_new_tokens, collect_rounds=True)
+            trajectories = model.read_loop_batch(memories, inputs, batch_max_new, collect_rounds=True)
         elif halt_policies is None:
-            decoded = model.generate_from_memories(memories, inputs, max_new_tokens)
+            decoded = model.generate_from_memories(memories, inputs, batch_max_new)
             if stage in _ADAPTIVE_STAGES:
-                adaptive["adaptive_expand"] = model.read_loop_batch(memories, inputs, max_new_tokens)
+                adaptive["adaptive_expand"] = model.read_loop_batch(memories, inputs, batch_max_new)
             gold_decoded = decoded.copy()
             if expand_indices:
                 generated = model.generate_from_memories(
                     [memories[k] for k in expand_indices], [inputs[k] for k in expand_indices],
-                    max_new_tokens, expanded_sets=[expanded_sets[k] for k in expand_indices],
+                    batch_max_new, expanded_sets=[expanded_sets[k] for k in expand_indices],
                 )
                 for k, result in zip(expand_indices, generated, strict=True):
                     gold_decoded[k] = result
@@ -113,19 +119,19 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
             # 各策略从空展开集合重新开始，串行复用粗 KV，首轮自动清除上一策略的原文 KV。
             for view, rounds in halt_policies.items():
                 adaptive[view] = model.read_loop_batch(
-                    memories, inputs, max_new_tokens, ignore_halt_rounds=rounds,
+                    memories, inputs, batch_max_new, ignore_halt_rounds=rounds,
                 )
         del memories
     else:
         generate = model.causal_generate_batch if stage == "stage0" else model.prefill_generate_batch
         if prepared is not None:
             coarse = prepared
-        decoded = generate(samples, coarse, max_new_tokens)
+        decoded = generate(samples, coarse, batch_max_new)
         gold_decoded = decoded.copy()
         if expand_indices:
             expanded_decoded = generate(
                 [samples[k] for k in expand_indices], [coarse[k] for k in expand_indices],
-                max_new_tokens, expanded_sets=[expanded_sets[k] for k in expand_indices],
+                batch_max_new, expanded_sets=[expanded_sets[k] for k in expand_indices],
             )
             for k, result in zip(expand_indices, expanded_decoded, strict=True):
                 gold_decoded[k] = result
@@ -145,6 +151,9 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
         }
         if "document_id" in row:
             detail.update(document_id=row["document_id"], group=row["group"])
+        for key in ("dataset", "task_type"):
+            if key in row:
+                detail[key] = row[key]
         if "evidence_sets" in sample:
             detail["evidence_sets"] = sample["evidence_sets"]
         if halting_grid:
@@ -160,7 +169,7 @@ def _evaluate_qa_batch(model, tokenizer, batch, max_new_tokens, halt_policies=No
         if halt_policies is None:
             detail.update(score(*decoded[k], eos_ids, "zero_expand"))
             detail["zero_expand_ecr"] = qa_ecr(sample, set(), model.config)
-            if evidence or "evidence_sets" not in sample:
+            if row["source"] != "longbench_qa" and (evidence or "evidence_sets" not in sample):
                 detail.update(score(*gold_decoded[k], eos_ids, "gold_expand"))
                 detail["gold_expand_ecr"] = qa_ecr(sample, evidence, model.config)
         for view, predictions in adaptive.items():
@@ -216,6 +225,8 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     else:
         task = "qa"
         views = VIEW_ORDER if config.stage in _ADAPTIVE_STAGES else VIEW_ORDER[:2]
+        if args.benchmark == "longbench_qa":
+            views = tuple(view for view in views if view != "gold_expand")
         evaluate_batch = _evaluate_qa_batch
     read_mode = "causal" if config.stage == "stage0" else "block_prefill"
 
@@ -265,6 +276,10 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
         "read_mode": read_mode,
     })
     summary["benchmark"] = args.benchmark
+    if args.benchmark == "longbench_qa":
+        summary["inputs"]["subsets"] = list(args.subsets)
+        if args.max_new_tokens is None:
+            summary["inputs"]["max_new_tokens"] = {s: SUBSET_MAX_NEW_TOKENS[s] for s in args.subsets}
     # 记录显式覆盖，重放时先应用同一参数再核对 checkpoint。
     for name in ("router_rel_threshold", "fine_prefill_loop", "fine_prefill_answer"):
         if getattr(args, name) is not None:
@@ -286,6 +301,8 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
     else:
         summarize = partial(summarize_qa, config=config, views=views, ignore_rounds=halt_policies)
         summary.update(summarize_qa_groups(results, summarize))
+        if args.benchmark == "longbench_qa":
+            summary["macro"] = macro_qa_summary(summary["by_group"], views)
 
     with atomic_output(output / "details.jsonl") as stream:
         for row in results:
@@ -321,6 +338,9 @@ def _evaluate(args, checkpoint, data_path, output, output_id, device):
                     probs = " → ".join(f"{p:.3f}" for p in row[f"{view}_halt_probs"])
                     stream.write(f"M9 停机概率 {probs or '无'}，结束原因 {row[f'{view}_stop_reason']}\n\n")
     write_json(output / "summary.json", summary)
+    if args.benchmark == "longbench_qa":
+        macro = summary["macro"]
+        print("[eval-qa] Macro F1 " + " ".join(f"{v}={macro[f'{v}_f1']:.2%}" for v in views), flush=True)
     print(
         f"[eval-qa] done samples={len(results):,} saved={output} ({time.perf_counter() - started:.1f}s)",
         flush=True,
@@ -331,10 +351,14 @@ def main(argv: Sequence[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_arguments(parser)
     parser.add_argument("--benchmark", choices=("musique", *DOCUMENT_FILES), default="musique")
-    parser.add_argument("--data", help="原始文件路径，MuSiQue 扩长版指定 dev.jsonl")
+    parser.add_argument("--data", help="原始文件路径，MuSiQue 扩长版指定 dev.jsonl，LongBench-QA 指定目录")
+    parser.add_argument("--subsets", nargs="+", choices=QA_SUBSETS, help="LongBench-QA 子集，默认全部六项")
     parser.add_argument("--max-samples", type=int)
-    parser.add_argument("--max-tokens", type=int, default=MAX_CONTEXT_TOKENS)
-    parser.add_argument("--max-new-tokens", type=int, help="MuSiQue / LoCoMo / QASPER 默认 32 / 50 / 128")
+    parser.add_argument("--max-tokens", type=int, help="LongBench-QA 默认 65536，其他任务默认 32768")
+    parser.add_argument(
+        "--max-new-tokens", type=int,
+        help="MuSiQue / LoCoMo / QASPER 默认 32 / 50 / 128，LongBench-QA 按子集设定",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--router-rel-threshold", type=float, help="覆盖自主展开的相对峰值阈值，范围 (0, 1]")
     parser.add_argument("--fine-prefill-loop", choices=FINE_PREFILL_MODES, help="覆盖决策轮的原文块预填策略")
@@ -359,7 +383,14 @@ def main(argv: Sequence[str] | None = None) -> Path:
     if threshold is not None and not (math.isfinite(threshold) and 0 < threshold <= 1):
         parser.error("--router-rel-threshold must be in (0, 1]")
 
-    if args.max_new_tokens is None:
+    longbench = args.benchmark == "longbench_qa"
+    if longbench:
+        args.subsets = normalize_subsets(args.subsets)
+    elif args.subsets is not None:
+        parser.error("--subsets requires --benchmark longbench_qa")
+    if args.max_tokens is None:
+        args.max_tokens = 65536 if longbench else MAX_CONTEXT_TOKENS
+    if args.max_new_tokens is None and not longbench:
         args.max_new_tokens = {"musique": 32, "locomo": 50, "qasper": 128}[args.benchmark]
     if args.benchmark in DOCUMENT_FILES and (args.compare_halting or args.halting_grid):
         parser.error("--compare-halting and --halting-grid are MuSiQue diagnostics")
@@ -372,13 +403,15 @@ def main(argv: Sequence[str] | None = None) -> Path:
     args.dataset_id = QA_BENCHMARK_IDS.get(args.benchmark) or default_qa_output_id(data_path)
     output_id = validate_output_id(args.dataset_id if args.output_id is None else args.output_id)
     if args.output_id is None:
+        if longbench and set(args.subsets) != set(QA_SUBSETS):
+            output_id += f"_{'-'.join(args.subsets)}"
         output_id += _condition_suffix(args)
     if args.halting_grid:
         output_id += "_halting_grid"
     elif args.compare_halting:
         output_id += "_halting"
     output = run_distributed_evaluation(
-        args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate,
+        args, f"{__package__}.qa", argv, checkpoint, data_path, output_id, _evaluate, longbench,
     )
     if run_judge:
         score_qa_run(output, concurrency=args.judge_concurrency, judge_provider=args.judge_provider)

@@ -90,7 +90,7 @@ def format_train_metrics(
     return values
 
 
-def _capture_all_rng(device, extra_rng=None):
+def capture_rng(device, extra_rng=None):
     return (
         random.getstate(),
         torch.get_rng_state(),
@@ -100,7 +100,7 @@ def _capture_all_rng(device, extra_rng=None):
     )
 
 
-def _restore_all_rng(saved, device, extra_rng=None):
+def restore_rng(saved, device, extra_rng=None):
     python_state, torch_state, cuda_state, extra_state = saved
     random.setstate(python_state)
     torch.set_rng_state(torch_state)
@@ -112,11 +112,11 @@ def _restore_all_rng(saved, device, extra_rng=None):
 
 @contextmanager
 def _preserve_rng(device, extra_rng):
-    saved = _capture_all_rng(device, extra_rng)
+    saved = capture_rng(device, extra_rng)
     try:
         yield
     finally:
-        _restore_all_rng(saved, device, extra_rng)
+        restore_rng(saved, device, extra_rng)
 
 
 def _resume_workspace(identity):

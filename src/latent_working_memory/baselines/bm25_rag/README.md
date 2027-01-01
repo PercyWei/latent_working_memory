@@ -2,7 +2,7 @@
 
 创建时间：20261224 17:47:52 Asia/Shanghai
 
-最后修订时间：20261224 17:49:33 Asia/Shanghai
+最后修订时间：20261229 10:43:05 Asia/Shanghai
 
 BM25-RAG 在每篇文档内建一次 [Okapi BM25 索引](../../../../benchmarks/qa_extension/bm25.py)（`k1=1.5`、`b=0.75`），按问题检索原文块，再由[共用阅读器](../reader.py)贪心作答。正分块按得分降序排列，同分取原文靠前者。零分块按原序补在末尾，因此没有命中的问题仍可使用文档开头的内容。
 
@@ -35,6 +35,8 @@ CUDA_VISIBLE_DEVICES=0,1 bash "$scripts/eval_musique.sh" \
 默认路径为 `artifacts/baselines/bm25_rag/eval/<模型名>[+<LoRA名>]/<预算标记>_<任务名>/`。分块上限改为 256 时标记追加 `_c256`。上述两例对应 `k8_locomo` 和 `r20_m8_musique-dev-ext`。可用 `--output-root` 和 `--output-id` 指定根目录和运行目录名，续评时在原命令追加 `--resume`。
 
 `details.jsonl` 记录选块下标、保留比例、耗时，以及入选块中正分命中数 `positive_hit_chunks` 和零分补位数 `zero_score_filled_chunks`。`summary.json` 的 `method_metrics` 汇总两者的均值、零命中率 `zero_hit_query_rate`、预算不足题数与比例、检索和阅读耗时。
+
+`mean_ecr` 是已答题的平均有效压缩比，逐题计算 `context_tokens / selected_context_tokens` 后等权平均。LongBench-QA 另用 `ecr_by_dataset` 记录各子集均值。
 
 ```bash
 bash src/latent_working_memory/baselines/bm25_rag/scripts/dashboard.sh \

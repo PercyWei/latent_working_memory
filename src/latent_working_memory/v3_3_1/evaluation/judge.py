@@ -18,6 +18,7 @@ from ..scoring import summarize_qa_groups
 from .diagnostics.answer_ablation import ANSWER_VIEWS, summarize_answer_ablation
 from .diagnostics.dat_scoring import summarize_dat
 from .halting_grid import print_grid, round_views, summarize_grid
+from .qa_metrics import macro_qa_summary
 from .qa_sources import (
     FIXED_VIEWS, ScoredRun, _load_judgments, _question_key, _question_views, attach_answer_judgments,
     dat_views, matching_judgments,
@@ -171,12 +172,10 @@ def score_qa_run(
             views = round_views(summary["config"]["expansion"]["max_rounds"])
         elif compare_halting:
             views = tuple(summary["inputs"]["ignore_halt_rounds"])
-        elif any("adaptive_expand_prediction" in row for row in details):
-            views = VIEW_ORDER
-        elif any("gold_expand_prediction" in row for row in details):
-            views = VIEW_ORDER[:2]
         else:
-            views = VIEW_ORDER[:1]
+            views = tuple(v for v in VIEW_ORDER if any(f"{v}_prediction" in row for row in details))
+            if not views:
+                raise ValueError(f"{directory}: details lack QA predictions")
         benchmark = summary.get("benchmark", "musique")
         system_prompt = judge_system_prompt(benchmark)
         config = {
@@ -274,6 +273,8 @@ def score_qa_run(
                             "question_id": detail["id"], "question": detail["question"],
                             "references": detail["references"], "predicted_answer": prediction,
                         }
+                        if benchmark == "longbench_qa":
+                            item["dataset"] = detail.get("dataset", detail["group"])
                     judgments[prediction] = judge_answer(benchmark, item, system_prompt, provider=judge_provider)
                     row["judge_provider"] = judge_provider or "default"
                 judgment = judgments[prediction]
@@ -327,6 +328,8 @@ def score_qa_run(
             else:
                 summarize = partial(_summarize, views=views, compare_halting=compare_halting)
                 result = {**config, **summarize_qa_groups(graded, summarize)}
+                if benchmark == "longbench_qa":
+                    result["macro"] = macro_qa_summary(result["by_group"], views, judge=True)
             if reuse_qa:
                 result["judge_cache"] = judge_cache
                 result["judge_requests"] = sum(row["judge_requests"] for row in rows.values())
@@ -363,7 +366,11 @@ def main(argv=None) -> Path:
             score = overall[f"{view}_judge_acc"]
             if score is not None:
                 count = overall.get(f"{view}_samples", overall["samples"])
-                print(f"{view} Judge Accuracy {score:.2%} ({count} questions)", flush=True)
+                accuracy = f"{score:.2%}"
+                if summary["benchmark"] == "longbench_qa":
+                    macro = summary["macro"][f"{view}_judge_acc"]
+                    accuracy = f"macro={macro:.2%} micro={score:.2%}"
+                print(f"{view} Judge Accuracy {accuracy} ({count} questions)", flush=True)
     return directory / "judge_summary.json"
 
 

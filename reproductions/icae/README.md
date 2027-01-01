@@ -2,7 +2,7 @@
 
 创建时间：20260904 10:13:57 Asia/Shanghai
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261229 23:46:56 Asia/Shanghai
 
 [环境准备](#一环境准备) · [原论文复现](#二原论文复现) · [通用功能](#三通用功能)
 
@@ -160,24 +160,22 @@ python -m reproductions.icae.prepare_data finetune --dev-ratio 0.05 --seed 42 \
 - **基座共享**：每个训练进程加载一份冻结基座，Writer 与 Reader 使用独立模块并共享权重。LoRA 只挂在 Writer 上，Reader 的损失只使用基座原词表。Qwen3-4B 按 BF16 权重估算，每卡少驻留约 7.5 GiB。
 - 训练与清洗沿用上游的 `use_fast=False`。本地用同一 Qwen3 tokenizer 对 16 篇合成正文分词，slow/fast 的单线程耗时中位数约为 79/31 ms，得到相同的 49,936 个 token。正式切换仍需核对全语料的特殊标记与分词边界。双卡训练沿用现有 Trainer/Accelerate DDP。ICAE 与主环境复用 PyTorch 和 FlashAttention 的预编译 wheel，分别管理 Accelerate 和 protobuf 版本。
 
-**预训练**
+**4× 和 16× 对照实验**
+
+[正式配置](../../configs/reproductions/train/icae/)采用 4× 的实际训练预算。双卡每卡训练批量 4，梯度累积 32 步，全局批量 256。两个阶段均使用各自的 `dev_1k.jsonl`。预训练名称中的 `s10k` 沿用历史命名，实际更新 1,000 步。
+
+| 阶段 | 预算 | 峰值学习率 | 预热步数 | 验证与保存间隔 | 每卡验证批量 |
+|---|---|---|---|---|---|
+| 预训练 | 1,000 步 | 1e-4 | 30 | 50 步 | 1 |
+| 指令微调 | 2 轮 | 5e-5 | 60 | 100 步 | 4 |
+
+在项目根目录按顺序执行。默认示例为 4×，16× 将 `rate` 改为 `16`。训练会从同名输出目录自动续训，首次运行需使用空目录。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/pretrain.sh \
-  --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --train-file data/reproductions/icae/pretrain/train.jsonl \
-  --lm-ratio 0.5 --streaming \
-  --output-dir artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4
-```
-
-**指令微调**
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1 bash reproductions/icae/scripts/instruction_finetune.sh \
-  --model-path ~/models/Qwen3-4B-Instruct-2507 \
-  --checkpoint artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4/qwen3-4b-instruct-2507_pretrain_mem128-cr4.safetensors \
-  --train-file data/reproductions/icae/finetune/train.jsonl \
-  --output-dir artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune_mem128-cr4
+rate=4
+cfg=configs/reproductions/train/icae/qwen3-4b-instruct-2507
+.venv/bin/python -m reproductions.run_train_config "${cfg}_pretrain-s10k_mem128-cr${rate}.json" && \
+  .venv/bin/python -m reproductions.run_train_config "${cfg}_finetune-e2_mem128-cr${rate}.json"
 ```
 
 - **训练产物**按阶段保存到独立的 `<output-dir>`，`<run_name>` 取该目录的末级目录名。最终权重位于 `<output-dir>/<run_name>.safetensors`，包含 Writer 的 LoRA 和记忆及控制标记嵌入。第 `<step>` 步的权重位于 `<output-dir>/checkpoint-<step>/<run_name>_step-<step>.safetensors`，同目录保存 Trainer 的续训状态。

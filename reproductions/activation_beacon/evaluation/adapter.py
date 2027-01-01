@@ -7,7 +7,7 @@ import time
 import torch
 
 from benchmarks.documents import PreparedConversation, PreparedQuestion, skipped_answer
-from latent_working_memory.baselines.reader import generation_metrics
+from latent_working_memory.baselines.reader import context_ecr, ecr_metrics, generation_metrics
 from latent_working_memory.baselines.vanilla.locomo import _encode_document
 from latent_working_memory.prompts import QAInputBuilder, QA_SYSTEM_PROMPT
 
@@ -145,8 +145,16 @@ class ActivationBeaconAdapter:
                     complete(question, self._answer(state, question))
 
 
+def _row_ecr(row):
+    context = row.get("context")
+    if isinstance(context, dict):
+        return context_ecr(row, context.get("retained_kv_tokens"))
+    return None
+
+
 def summarize_metrics(records, conversations):
     metrics = generation_metrics(records)
+    metrics.update(ecr_metrics(records, _row_ecr))
     stats = [row for row in conversations.values() if "retained_kv_tokens" in row]
     for field in ("beacon_tokens", "tail_tokens", "retained_kv_tokens", "retention_ratio"):
         values = [row[field] for row in stats if row[field] is not None]

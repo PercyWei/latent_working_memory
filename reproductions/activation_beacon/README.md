@@ -2,7 +2,7 @@
 
 创建时间：20261222 22:22:35 Asia/Shanghai
 
-最后修订时间：20261225 11:16:02 Asia/Shanghai
+最后修订时间：20261229 10:41:44 Asia/Shanghai
 
 Activation Beacon 在普通 token 之间插入专用 token。每处理完一个窗口，模型保留这些位置的键和值（KV），下一窗可继续读取它们。同一正文只预填一次，各题从这份状态独立贪心生成。[源码与本地适配](UPSTREAM.md) · [公共评估说明](../../benchmarks/README.md)
 
@@ -124,3 +124,5 @@ MuSiQue-Ans 使用完整 dev（2,417 题），test 无公开标签。LongMemEval
 结果默认写入 `artifacts/reproductions/activation_beacon/eval/<checkpoint 目录名>/cr<倍率>_w<窗长>_<任务>/`，例如 `cr4_w2048_locomo`。逐题记录包含 `context`、`prompt_tokens`、`generated_tokens`、`stop_reason` 和 `generation_seconds`。生成耗时从问题后缀开始，生成长度包含触发停止的 EOS。跳过题保留原因，未执行的计算不填零。
 
 完成评分后，`summary.json` 的 `method_metrics` 对实际预填的正文等权计算 `mean_beacon_tokens`、`mean_tail_tokens`、`mean_retained_kv_tokens` 和 `mean_retention_ratio`。按已回答问题统计 `mean_generated_tokens`、达到生成上限的题数 `max_new_tokens_samples` 及比例 `max_new_tokens_rate`。没有观测值的指标省略。
+
+`mean_ecr` 是已答题的平均有效压缩比，逐题计算 `context_tokens / retained_kv_tokens` 后等权平均。LongBench-QA 另用 `ecr_by_dataset` 记录各子集的均值。

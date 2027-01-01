@@ -1,7 +1,7 @@
 # 20261225_复现方法自训与续训配置
 
 创建时间：20261225 15:57:16 Asia/Shanghai
-最后修订时间：20261226 16:10:00 Asia/Shanghai
+最后修订时间：20261229 23:46:56 Asia/Shanghai
 
 8 种方法共 22 份配置，按单个训练阶段组织。COCOM 从社区权重继续微调，其余方法从头自训。状态以 2026 年 12 月 26 日的记录为准。各阶段使用 Qwen3-4B-Instruct-2507，PISCO 另用 Qwen3-0.6B 作为压缩器。
 
@@ -38,11 +38,13 @@ uv run python -m reproductions.run_train_config "$cfg/ssa/qwen3-4b-instruct-2507
 
 ## 已完成
 
-ICAE 4× 的实际参数未写入 `training_summary.json`，两阶段配置依据 [ICAE 说明](../../../reproductions/icae/README.md) 和微调目录名中的 `finetune-e2` 重建。LatentPress SourceQA 的参数和耗时取自各倍率的本地训练摘要，日志间隔、保存间隔及 SwanLab 模式按训练入口设置。
+ICAE 4× 和 16× 均以 4× 的 SwanLab 实跑记录为准（预训练 `3nn0viw1`，微调 `ln3t3jjk`）。`pretrain-s10k` 沿用历史名称，实际预训练为 1,000 步。双卡每卡训练批量 4，梯度累积 32 步，全局批量 256。预训练和微调分别预热 30 和 60 步，在各自的 `dev_1k.jsonl` 上每 50 和 100 步验证一次并保存断点。
+
+LatentPress SourceQA 的参数和耗时取自各倍率的本地训练摘要，日志间隔、保存间隔及 SwanLab 模式按训练入口设置。
 
 | 方法 | 阶段 | 配置 | 产物目录 | MS 备份路径 | 默认 GPU | 续训 | 关键说明 |
 |---|---|---|---|---|---|---|---|
-| ICAE | `pretrained` | [基线 4×](icae/qwen3-4b-instruct-2507_pretrain_mem128-cr4.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr4` | `0,1` | 重跑 | The Pile 流式预训练，20 万步 |
+| ICAE | `pretrained` | [基线 4×](icae/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr4.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr4` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr4` | `0,1` | 重跑 | The Pile 流式预训练，1,000 步 |
 | ICAE | `finetuned` | [基线 4×](icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr4` | `0,1` | 重跑 | 加载同倍率预训练权重，在 PwC 上训练 2 轮 |
 | LatentPress | `sourceqa` | [已新增 4×](latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr4.json) | `artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4` | `percyWeeei/latent-working-memory:reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr4` | `0` | 无 | 1,000 步，实测 1,154.8 秒 |
 | LatentPress | `sourceqa` | [已新增 8×](latentpress/qwen3-4b-instruct-2507_sourceqa-2048_cr8.json) | `artifacts/reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8` | `percyWeeei/latent-working-memory:reproductions/latentpress/train/qwen3-4b-instruct-2507_sourceqa-2048_cr8` | `0` | 无 | 1,000 步，实测 1,133.4 秒 |
@@ -65,7 +67,7 @@ COCOM 两个倍率均自动沿用社区权重的 `sep=false`；16× 单步耗时
 
 | 方法 | 阶段 | 配置 | 产物目录 | MS 备份路径 | 默认 GPU | 续训 | 关键说明 |
 |---|---|---|---|---|---|---|---|
-| ICAE | `pretrained` | [16×](icae/qwen3-4b-instruct-2507_pretrain_mem128-cr16.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr16` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_pretrain_mem128-cr16` | `0,1` | 重跑 | 128 个记忆槽，流式预训练 20 万步 |
+| ICAE | `pretrained` | [16×](icae/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr16.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr16` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_pretrain-s10k_mem128-cr16` | `0,1` | 重跑 | 128 个记忆槽，流式预训练 1,000 步 |
 | ICAE | `finetuned` | [16×](icae/qwen3-4b-instruct-2507_finetune-e2_mem128-cr16.json) | `artifacts/reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr16` | `percyWeeei/latent-working-memory:reproductions/icae/train/qwen3-4b-instruct-2507_finetune-e2_mem128-cr16` | `0,1` | 重跑 | 加载 16× 预训练权重，微调 2 轮 |
 
 ## 备选暂缓
@@ -79,13 +81,13 @@ GMSA 本地入口采用单卡、固定学习率和 `max-len=2048`，与论文 12
 
 ## v3.3.1 与可选自训
 
-SeDeM 作为 v3.3.1 基线，按 stage1、stage2、selector 顺序训练。Activation Beacon 和 SSA 可按需自训。
+SeDeM 作为 v3.3.1 基线，按 stage1、stage2、selector 顺序训练。每个阶段每完成 250 次优化器更新保存一次断点，保留最近 2 个。中断后在原命令末尾追加 `--resume` 即可[恢复训练](../../../reproductions/sedem/README.md#断点续训)。Activation Beacon 和 SSA 可按需自训。
 
 | 方法 | 阶段 | 配置 | 产物目录 | MS 备份路径 | 默认 GPU | 续训 | 关键说明 |
 |---|---|---|---|---|---|---|---|
-| SeDeM | `stage1` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_stage1_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4` | `0,1` | 无 | SlimPajama，每 128 个 token 压为 32 槽 |
-| SeDeM | `stage2` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_stage2_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage2_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_stage2_m32-c4` | `0,1` | 无 | 加载 stage1，读端加入秩 64 的 LoRA |
-| SeDeM | `selector` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_selector_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4` | `0,1` | 无 | 冻结 stage2，全量读出可跳过 |
+| SeDeM | `stage1` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_stage1_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_stage1_m32-c4` | `0,1` | `--resume` | SlimPajama，每 128 个 token 压为 32 槽 |
+| SeDeM | `stage2` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_stage2_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_stage2_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_stage2_m32-c4` | `0,1` | `--resume` | 加载 stage1，读端加入秩 64 的 LoRA |
+| SeDeM | `selector` | [32 槽 4×](sedem/qwen3-4b-instruct-2507_selector_m32-c4.json) | `artifacts/reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4` | `percyWeeei/latent-working-memory:reproductions/sedem/train/qwen3-4b-instruct-2507_selector_m32-c4` | `0,1` | `--resume` | 冻结 stage2，全量读出可跳过 |
 | Activation Beacon | `pretrain` | [窗口 2048](activation_beacon/qwen3-4b-instruct-2507_pretrain_w2048.json) | `artifacts/reproductions/activation_beacon/train/qwen3-4b-instruct-2507_pretrain_w2048` | `percyWeeei/latent-working-memory:reproductions/activation_beacon/train/qwen3-4b-instruct-2507_pretrain_w2048` | `0,1` | `--resume` | RedPajama，仅训练 Beacon 参数 |
 | Activation Beacon | `finetune` | [窗口 2048](activation_beacon/qwen3-4b-instruct-2507_finetune_w2048.json) | `artifacts/reproductions/activation_beacon/train/qwen3-4b-instruct-2507_finetune_w2048` | `percyWeeei/latent-working-memory:reproductions/activation_beacon/train/qwen3-4b-instruct-2507_finetune_w2048` | `0,1` | `--resume` | 加载预训练目录，混合 5 份指令数据和回放 |
 | SSA | `pt` | [分块 8](ssa/qwen3-4b-instruct-2507_pt_chunk8.json) | `artifacts/reproductions/ssa/train/qwen3-4b-instruct-2507_pt_chunk8` | `percyWeeei/latent-working-memory:reproductions/ssa/train/qwen3-4b-instruct-2507_pt_chunk8` | `0,1` | `--resume` | RedPajama，保留 1 个断点 |
