@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 13:50:17 Asia/Shanghai
+最后修订时间：20270101 13:56:33 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -90,6 +90,22 @@ MuSiQue-Ans v1.0 使用有标签的完整 dev（2,417 题）。LongBench 分别�
 | `share_js`、`share_mass`、`share_middle` | 在层内共享的基础上，分别按散度、注意力损失、居中位置保留三层逐头选位 |
 
 各条件只重新分配**索引**，K 与 V 始终取本层、本头的原始缓存。同层置换还逐题检查每层的位置多重集。共享选位改变独立索引集合的数量，KV 向量总数不变。
+
+### 多领域单文档复核
+
+MultiFieldQA-en 使用 LongBench 完整 test，150 道题按 112 篇原文分簇，正式上限 64 个生成词元。与两个多跳任务使用相同的三个模型，沿用每头 256 个正文位置和训练集确定的层集合。每个模型都执行以下两次读出。完成三个模型后再执行两条推断命令。
+
+```bash
+sub=multifieldqa_en
+args=(--model "$model" --source "$data/benchmarks/longbench_qa" --subset "$sub" --batch 3 --budget 256)
+.venv/bin/python -m "$module.longbench" "${args[@]}" --profile "$out/compare/profile64/$model.json" \
+  --output "$out/eval/longbench-${sub}256/$model"
+.venv/bin/python -m "$module.longbench" "${args[@]}" --margin --output "$out/eval/margin-$sub/$model"
+.venv/bin/python -m "$module.inference" --study alignment --benchmark longbench \
+  --input "$out/eval/longbench-${sub}256" --output "$out/compare/longbench-${sub}256-inference.json"
+.venv/bin/python -m "$module.inference" --study margin --benchmark longbench \
+  --input "$out/eval/margin-$sub" --output "$out/compare/margin-$sub-inference.json"
+```
 
 ### 改变可见问题的时间
 

@@ -74,7 +74,9 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--subset", choices=["hotpotqa", "2wikimqa"], required=True)
+    parser.add_argument(
+        "--subset", choices=["hotpotqa", "2wikimqa", "multifieldqa_en"], required=True
+    )
     parser.add_argument("--batch", type=int, required=True)
     parser.add_argument("--budget", type=int, required=True)
     experiment = parser.add_mutually_exclusive_group(required=True)
@@ -83,6 +85,8 @@ def main():
     experiment.add_argument("--margin", action="store_true")
     parser.add_argument("--extended", action="store_true")
     args = parser.parse_args()
+    if args.subset == "multifieldqa_en" and (args.solver or args.budget != 256 or args.batch != 3):
+        parser.error("MultiFieldQA-en 复核使用每头 256 个位置、批量 3 和层轮换或单次交换")
     if args.extended and (not args.solver or args.batch != 2):
         parser.error("128 词元仅用于三项分解的配对续写，批量为 2")
     extended = args.extended
