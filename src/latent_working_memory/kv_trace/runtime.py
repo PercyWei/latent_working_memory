@@ -101,11 +101,14 @@ def finish(directory, rows, count, start_time):
                 if isinstance(val, (float, int)):
                     values[k].append(val)
         means[view] = {k: sum(seq) / len(seq) for k, seq in values.items()}
+    peak = torch.cuda.max_memory_allocated()
+    if "batch_peak_bytes" in rows[0]:
+        peak = max(r["batch_peak_bytes"] for r in rows)
     summary = {
         "pairs": count,
         "means": means,
         "elapsed_s": round(time.monotonic() - start_time, 3),
-        "peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
+        "peak_allocated_gib": peak / 2**30,
     }
     path = directory / "summary.json"
     path.with_suffix(".tmp").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")

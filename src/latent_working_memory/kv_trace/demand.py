@@ -34,7 +34,7 @@ def prefix_attention(module, query, key, allowed, qm):
     return (p * qm[:, None, None, :, None]).sum((2, 3)) / (g * qm.sum(1)[:, None, None])
 
 
-def question_scores(decoder, cache, mask, qm, eligible, **inputs):
+def observed_attention(decoder, cache, mask, qm, eligible, lengths, **inputs):
     """给每层、每个 KV 头、每个前缀 token 打分。逐层计算 Q × (N + Q)，不保留稠密注意力矩阵。"""
     allowed = question_mask(mask, qm)
     scores = []
@@ -53,7 +53,7 @@ def question_scores(decoder, cache, mask, qm, eligible, **inputs):
         decoder(
             **inputs,
             attention_mask=torch.cat((mask, qm), 1),
-            position_ids=mask.sum(1)[:, None] + position_ids(qm),
+            position_ids=lengths[:, None] + position_ids(qm),
             past_key_values=DynamicCache(cache),
             use_cache=True,
         )
@@ -64,6 +64,11 @@ def question_scores(decoder, cache, mask, qm, eligible, **inputs):
     raw = torch.stack(scores)
     if not torch.isfinite(raw).all():
         raise ValueError("非有限注意力统计")
+    return raw
+
+
+def question_scores(decoder, cache, mask, qm, eligible, **inputs):
+    raw = observed_attention(decoder, cache, mask, qm, eligible, mask.sum(1), **inputs)
     pooled = F.avg_pool1d(raw.flatten(0, 1), 5, stride=1, padding=2).view_as(raw)
     return raw, pooled.masked_fill_(~eligible[None, :, None, :], 0.0)
 

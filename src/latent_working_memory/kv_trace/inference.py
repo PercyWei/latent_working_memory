@@ -272,6 +272,95 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def candidate_effects(path):
+    rows = completed(path)
+    plan = json.loads((path / "plan.json").read_text())
+    anchor = completed(path.parents[1] / ("budgets-" + plan["split"]) / path.name)
+    pair(rows, anchor)
+    groups = clusters(rows)
+    for row, orig in zip(rows, anchor, strict=True):
+        rec = row["results"]
+        ref = orig["results"]
+        memory = row["candidate_bytes"]
+        if (
+            memory["solo_kv"] != memory["joint_kv"]
+            or memory["solo_index"] != 2 * memory["joint_index"]
+            or memory["joint_index"] != 4 * memory["joint_mask"]
+        ):
+            raise ValueError("候选存储字节与约定不一致")
+        native = rec["RR"]
+        for name, r in rec.items():
+            large = name.endswith("_all")
+            width = row["starts"][0] + (512 if large else 256)
+            if (
+                r["slots"] != width
+                or r["kv_bytes"] * rec["joint_all"]["slots"] != width * memory["joint_kv"]
+            ):
+                raise ValueError("实际解码预算不符")
+            if name in ("RR", "raw", "paired") and (r["moved"] or r["unique"] != native["unique"]):
+                raise ValueError("原配的副本发生变化")
+        if (
+            rec["cover"]["unique"] != 512
+            or native["changed"]
+            or rec["paired"]["question_fraction"] < native["question_fraction"] - 1e-5
+            or rec["free"]["question_fraction"] < rec["paired"]["question_fraction"] - 1e-5
+        ):
+            raise ValueError("候选分配目标异常")
+        for a, b in (("RR", "replay_256_head"), ("solo_all", "replay_512_head")):
+            if a == "solo_all" and plan["split"] == "train":
+                continue
+            if any(rec[a][f] != ref[b][f] for f in ("prediction", "done", "f1", "em", "slots")):
+                raise ValueError(f"候选未复现复述预测 {row['id']}")
+    out = {"questions": len(rows), "clusters": len(set(groups)), "means": {}}
+    for field in ("selection_seconds", "candidate_bytes"):
+        out[field] = {
+            key: float(np.mean([row[field][key] for row in rows])) for key in rows[0][field]
+        }
+    for name in rows[0]["results"]:
+        out["means"][name] = {
+            key: float(values(rows, name, key).mean())
+            for key in (
+                "f1",
+                "em",
+                "done",
+                "kv_bytes",
+                "attention",
+                "question_fraction",
+                "changed",
+                "unique",
+                "moved",
+                "gather_seconds",
+                "answer_seconds",
+            )
+        }
+    for key, a, b in (
+        ("fixed", "paired", "RR"),
+        ("pool", "free", "solo"),
+        ("constraint", "paired", "free_union"),
+        ("raw", "raw", "RR"),
+        ("smooth", "paired", "raw"),
+        ("cover", "free", "cover"),
+        ("fill", "free", "free_union"),
+        ("matched", "paired", "solo"),
+        ("solo", "solo", "RR"),
+        ("gain", "free", "RR"),
+        ("store", "joint_all", "solo_all"),
+        ("cost", "free", "joint_all"),
+    ):
+        x, y = values(rows, a, "f1"), values(rows, b, "f1")
+        d = compare(x, y, groups)
+        if key in ("fixed", "pool", "constraint"):
+            d["p"] = sign_test(x - y, groups)
+            add_diagnostics(d, rows, a, b, x, y, groups)
+        out[key] = d
+    for key, name in (("RQ", "replay_256_cross"), ("QQ", "question_256_head"), ("full", "full")):
+        out["means"][key] = {
+            met: float(values(anchor, name, met).mean()) for met in ("f1", "em", "done")
+        }
+        out[key] = compare(values(rows, "paired", "f1"), values(anchor, name, "f1"), groups)
+    return out
+
+
 def template_effects(path):
     rows = completed(path)
     plan = json.loads((path / "plan.json").read_text())
@@ -2206,6 +2295,7 @@ def main():
             "factors",
             "rank-factors",
             "template",
+            "candidate",
             "minimax",
             "edits",
             "dominated",
@@ -2417,6 +2507,10 @@ def main():
             ):
                 raise ValueError("128 词元的三项分解需要对应基准的完整读出")
             stats[model] = factor_effects(path)
+        elif args.study == "candidate":
+            if plan["study"] != "candidate" or args.benchmark != "musique":
+                raise ValueError("需要逐头及成对候选缓存读出")
+            stats[model] = candidate_effects(path)
         elif args.study == "template":
             if plan["study"] != "template" or args.benchmark != "musique":
                 raise ValueError("需要固定模板评估")
@@ -2465,6 +2559,7 @@ def main():
             "factors": ("assignment", "on_DD"),
             "rank-factors": ("assignment", "on_DD"),
             "template": ("RR", "TT", "mix"),
+            "candidate": ("fixed", "pool", "constraint"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
             "joint": ("fair", "split"),
@@ -2476,8 +2571,8 @@ def main():
         }
         for key in families[args.study]:
             holm(s[key] for s in stats.values())
-        if args.study == "template":
-            tests = [s[k] for s in stats.values() for k in families["template"]]
+        if args.study in ("template", "candidate"):
+            tests = [s[k] for s in stats.values() for k in families[args.study]]
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
             for d, x in zip(tests, joint, strict=True):
