@@ -64,7 +64,17 @@ def _batch_read(backend, prefix, requests, budget, locomo, batch_size):
         )
 
 
-def replay(backend, memory, questions, rows, chosen, locomo, include_full, sparse_batch_size):
+def replay(
+    backend,
+    memory,
+    questions,
+    rows,
+    chosen,
+    locomo,
+    include_full,
+    sparse_batch_size,
+    full_batch_size=32,
+):
     budget = 50 if locomo else 128
     slots = torch.cat(memory.blocks)
     history = SoftHistory(slots, {}, [], {})
@@ -82,7 +92,7 @@ def replay(backend, memory, questions, rows, chosen, locomo, include_full, spars
             inputs = torch.cat([*pieces, suffix])
             sparse.append((q, result, name, inputs, indices, len(inputs) - len(suffix)))
     if full:
-        _batch_read(backend, prefix, full, budget, locomo, 32)
+        _batch_read(backend, prefix, full, budget, locomo, full_batch_size)
     if sparse:
         # 混合预算按块数稳定分组，减少左侧填充。固定预算保留原顺序。
         sparse.sort(key=lambda request: len(request[4]))

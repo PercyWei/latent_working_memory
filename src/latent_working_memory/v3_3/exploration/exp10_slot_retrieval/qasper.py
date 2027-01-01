@@ -42,12 +42,12 @@ CONDITIONS = [a + b for a, b in product("GLB", "GL")]
 MAX_TOKENS = 128
 
 
-def qasper_backend(method, base, checkpoint):
+def qasper_backend(method, base, checkpoint, system_prompt=SYSTEM_PROMPT):
     # 两个复现环境依赖互斥，沿用各自的加载器，在构造聊天前缀前指定论文问答模板。
     model = import_module(f"reproductions.{method}.evaluation.model")
     if method == "lclm":
         settings = model.checkpoint_settings(checkpoint, "compressed")
-        return LCLMBackend(model.load_adapter({**settings, "system_prompt": SYSTEM_PROMPT}))
+        return LCLMBackend(model.load_adapter({**settings, "system_prompt": system_prompt}))
     config = json.loads((checkpoint / "config.json").read_text())
     tokenizer = transformers.AutoTokenizer.from_pretrained(base, local_files_only=True)
     settings = {
@@ -56,7 +56,7 @@ def qasper_backend(method, base, checkpoint):
         "compress_ratio_scale": 0.0,
         "ratio": 1 / 8,
         "input_format": sdcc_input_format(tokenizer, config["placeholder_token_id"]),
-        "system_prompt": SYSTEM_PROMPT,
+        "system_prompt": system_prompt,
     }
     return SDCCBackend(model.load_adapter(settings))
 

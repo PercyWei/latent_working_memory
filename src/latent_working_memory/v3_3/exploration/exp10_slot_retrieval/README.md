@@ -2,7 +2,7 @@
 
 创建时间：20261228 00:40:48 Asia/Shanghai
 
-最后修订时间：20261228 08:54:15 Asia/Shanghai
+最后修订时间：20270101 18:59:38 Asia/Shanghai
 
 ## 研究对象
 
@@ -108,6 +108,32 @@ MuSiQue 入口使用 `data/benchmarks/musique/musique_ans_v1.0_dev.jsonl` 与 `d
 `read_unit/<运行名>/` 中 `blocks` 记录 128 个实际槽编号，顺序即解码器的读入顺序。目录沿用主实验名，SDCC 的写入取对齐实验的局部编码 `w1`，LCLM 沿用原生写入。末尾不足 32 槽的候选全部排除，但所有题仍参与计分。`read_unit compare` 核对同一组选中槽的两种重排，输出预定比较 `report/read_unit.json`。位移幅度、逆序对比例、跨写端的扰动代价差与完整覆盖标注的题目子集属于事后诊断，写入 `report/read_order.json`。
 
 LoCoMo 的原文对照使用 Qwen3-4B-Instruct-2507 原始权重，读取 `locomo-lclm8-native` 的选块。原文输入同样按原始 token 顺序拼接，不插入分隔符。`bm25_1x128` 与 `bm25_4x32` 对齐 4 块软槽的读入长度，`bm25_4x128` 对齐 16 块。三个 `4x256` 条件直接重放同一排序选中的原文，比较读取方式时同时存在模型差异。记录中的 `blocks` 是每 32 个原文 token 为单位的编号，`slots` 表示实际文本 token 数。
+
+### Route B 第二批实验
+
+以下入口沿用上文的 `$mod` 和各方法的单卡复现环境。GPU 运行用 `--limit` 缩小输入，`--sparse-batch-size` 默认 SDCC、ICAE 为 32，其余为 64。断点按相同运行计划复用，缩小样本的计划与全量计划应分开存放。汇总与配对命令使用项目主环境。
+
+| 模块 | 用法与协议 |
+|---|---|
+| `aligned` | `sdcc` 或 `lclm` 加 `--factor 4\|8\|16`。每个 256-token 完整块分别含 64、32、16 槽。默认 8× 核对同名主实验，其他倍率按实际边界重算证据中心。 |
+| `mech_repair` | 两个方法分别运行 `--split locomo` 或 `--split lme32k`，再对同一 split 运行 `compare`。后者复用 `controlled_length/manifest.json` 的 32K 嵌套窗口，同时固定 L 选块和证据窗两组编号。参考均值和中心化 RMS 在 LoCoMo 留一对话估计，在 32K 用对侧奇偶折估计。岭回归在两套数据上都用对侧折。默认探测前 100 题，可加 `--skip-probe`。 |
+| `cross_family` | `pisco`、`cocom` 或 `icae` 默认运行 LoCoMo，可用 `--run` 命名。PISCO、COCOM 的 `--window-cross` 交换 128 和 4,096 token 写窗，去掉 PISCO 整除窗的额外尾槽和 COCOM 的分隔位置。PISCO、ICAE 可用 `--split lme --n-questions 150`。ICAE 读出时关闭 LoRA。换用 Mistral 时同时指定 `--base ~/models/Mistral-7B-Instruct-v0.2` 和 `--checkpoint ~/models/reproductions/icae/mistral_7b_ft_icae.safetensors`。完整读入含生成预算超过 32,000 时仅跳过 `full`。对比用 `compare --runs <运行名> ...`。 |
+| `longbench_cross` | `sdcc` 和 `lclm` 读取 `data/benchmarks/longbench_qa/`，默认 `--subsets hotpotqa musique narrativeqa --k 4`，也可选 `--k 8`。整篇超过写端上限时跳过依赖 G 的条件。`full` 固定读满 L，`compare` 按各对比实际可用的题目配对。 |
+| `write_predictor` | `sdcc`、`lclm`、`pisco` 或 `cocom` 配合 `--factor`，写入批量受 `--sparse-batch-size` 限制。用 SQuAD 训练段落构成八篇 16,384-token 文档。按跨篇平均块漂移选窗，`summarize` 再匹配 LoCoMo 四块预算的召回降幅。最大合成窗与整篇 G 的 F1 差异关联单独报告。 |
+
+长记忆判分用 `official_judge judge-file` 处理各运行的 `details.jsonl`。对 `mech_repair compare --split lme32k`，`--judge-labels` 目录下放 `sdcc.json`、`lclm.json`。对 `cross_family compare`，同一选项按 `<运行名>.json` 读取。未指定时报告诊断用 token F1。
+
+自适应预算需要每题每块的 MaxSim 分数。已有排名和回答用以下命令补算分数，逐题核对前 8 和前 16 名，保留原解码结果。分数存入各运行的 `budget/<运行名>/maxsim/`。
+
+```bash
+"$sdcc" -u -m "$mod.budget" locomo-sdcc8-native --scores-only
+"$sdcc" -u -m "$mod.budget" lme-sdcc8-block --scores-only
+"$lclm" -u -m "$mod.budget" locomo-lclm8-native --scores-only
+"$lclm" -u -m "$mod.budget" lme-lclm8-native --scores-only
+uv run -m "$mod.adaptive_budget" --calibrate-on locomo
+```
+
+`adaptive_budget` 只用 CPU。四个阈值按 LoCoMo 目标扩容率校准，默认 50%，熵温度为 0.05。LongMemEval-S 按从 4 块增加到 16 块的实际槽增量分层，层内随机分配相同扩容题数。官方判分需要 `report/official_judge_existing.json` 与 `official_judge/cache.jsonl` 同时存在，汇总率与逐题判分严格核对。缺少其中任一文件时使用 `budget/review/labels.json`。显式指定 `--judge-labels` 报告时必须有官方缓存。
 
 ### 本地查看
 

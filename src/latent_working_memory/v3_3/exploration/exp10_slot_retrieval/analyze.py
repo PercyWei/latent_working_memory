@@ -18,6 +18,22 @@ GUARDS = ("guard-sdcc8-block", "guard-lclm8-native")
 TRANSFER = ("locomo-sdcc8-block", "locomo-lp4-native")
 
 
+def _predictions(node, prefix=""):
+    """路径保留完整层级，如 lengths/4096/generation/GL。"""
+    for name, child in node.items():
+        if name == "generation":
+            if not child:
+                raise ValueError(f"empty generation at {prefix}")
+            for condition, result in child.items():
+                yield f"{prefix}generation/{condition}", result["prediction"]
+        elif isinstance(child, dict):
+            if name in ("lengths", "placements") and (
+                not child or any("generation" not in trial for trial in child.values())
+            ):
+                raise ValueError(f"incomplete generation at {prefix}{name}")
+            yield from _predictions(child, f"{prefix}{name}/")
+
+
 def read_run(name):
     directory = ROOT / "eval" / name
     plan = json.loads((directory / "plan.json").read_text())

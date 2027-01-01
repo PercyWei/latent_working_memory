@@ -1,13 +1,16 @@
 """在同一份历史上改变重放长度，并固定直接证据覆盖以考察背景块的影响。"""
 
 import argparse
+from itertools import batched, islice
 import json
+import math
 import random
 from statistics import fmean
 import subprocess
 from time import perf_counter
 
 import torch
+import torch.nn.functional as F
 from benchmarks.io import run_lock, write_json, write_jsonl
 from benchmarks.qa_extension.bm25 import BM25Text
 
@@ -16,9 +19,9 @@ from . import decode_batch_size, require_single_gpu
 from .analyze import LME, LOCOMO, ROOT, paired, read_run
 from .calibration import reference_queries
 from .data import documents
-from .memory import encode_document, encode_queries
+from .memory import _tokenizer, encode_document, encode_queries, fine_queries
 from .replay import replay
-from .retrieval import slot_ranks
+from .retrieval import maxima_by_block, slot_ranks
 
 
 def choose(row, ranks):
@@ -52,6 +55,48 @@ def choose(row, ranks):
         "random16": sorted(indices[:16]),
         "expanded16": sorted([*fixed, *background]),
     }
+
+
+def verify_scores(row, source, budget):
+    """分数按原文块号排列，稳定降序必须同时复现主实验和预算实验的排序。"""
+    scores = row["fine_scores"]
+    order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+    if (
+        not row["id"] == source["id"] == budget["id"]
+        or not row["doc"] == source["doc"] == budget["doc"]
+        or len(scores) != source["n_blocks"]
+        or len(scores) < 16
+        or any(not math.isfinite(v) or abs(v) > 1.00001 for v in scores)
+        or order[:8] != source["rank"]["fine"]
+        or order[:16] != budget["rank"]["fine"]
+    ):
+        raise ValueError(f"MaxSim scores disagree with saved rankings for {row['id']}")
+
+
+@torch.inference_mode()
+def _maxsim(backend, text, questions, base, plan):
+    """只重建原始 fine 分数，复用已有的选块和生成结果。"""
+    memory = encode_document(backend, text, 8, 256, plan["native"])
+    slots = F.normalize(torch.cat(memory.blocks).float())
+    sizes = torch.tensor(list(map(len, memory.blocks)), device=slots.device)
+    index = torch.arange(len(sizes), device=slots.device).repeat_interleave(sizes)
+    rows, queries = [], []
+    # 问题编码沿用原始每批 64 题和相同填充，按指定批量计算并传回逐题稀疏检索分数。
+    for group in batched(questions, 64):
+        ids = _tokenizer(backend)([q.query for q in group], add_special_tokens=False).input_ids
+        queries.extend(fine_queries(backend, ids))
+    for batch in batched(zip(questions, queries, strict=True), plan["sparse_batch_size"]):
+        values = []
+        for q, query in batch:
+            source = base[q.qid]
+            expected = source["query"], source["tokens"], source["memory_slots"]
+            if (q.query, memory.tokens, len(slots)) != expected:
+                raise ValueError(f"input or memory changed for {q.qid}")
+            sim = slots @ F.normalize(query.float()).T
+            values.append(maxima_by_block(sim, index, len(sizes)).mean(1))
+        for (q, _), scores in zip(batch, torch.stack(values).tolist(), strict=True):
+            rows.append({"id": q.qid, "doc": base[q.qid]["doc"], "fine_scores": scores})
+    return rows
 
 
 @torch.inference_mode()
@@ -169,11 +214,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", choices=(*LOCOMO, *LME))
     parser.add_argument("--sparse-batch-size", type=int)
+    parser.add_argument(
+        "--scores-only", action="store_true", help="为已完成的预算实验补存逐块 MaxSim"
+    )
+    parser.add_argument("--limit", type=int, help="仅补算前若干篇，可继续补齐")
     args = parser.parse_args()
+    if args.limit is not None and (args.limit < 1 or not args.scores_only):
+        parser.error("--limit requires --scores-only and a positive document count")
     cuda_visible_devices = require_single_gpu()
     source, _, old = read_run(args.source)
     base = {r["id"]: r for r in old}
     directory = ROOT / "budget" / args.source
+    if args.scores_only:
+        budget = list(map(json.loads, (directory / "details.jsonl").read_text().splitlines()))
+        layout = source["width"], source["factor"]
+        if [r["id"] for r in budget] != list(base) or layout != (256, 8):
+            raise ValueError("expected matching 256-token 8x budget and evaluation runs")
+        directory /= "maxsim"
     parts = directory / "docs"
     parts.mkdir(parents=True, exist_ok=True)
     plan = {
@@ -189,25 +246,45 @@ def main():
         "cuda_visible_devices": cuda_visible_devices,
         "torch": torch.__version__,
     }
+    if args.scores_only:
+        plan.update(
+            dtype="bfloat16", attention="flash_attention_2", checkpoint=source["checkpoint"]
+        )
     with run_lock(directory):
         path = directory / "plan.json"
         if path.exists() and json.loads(path.read_text()) != plan:
             raise ValueError(f"run plan differs in {directory}")
         write_json(path, plan)
         start = perf_counter()
+        print(f"{len(base)} QA | {directory}", flush=True)
         backend = load_backend(plan["method"], source["base"], source["checkpoint"])
+        if plan["method"] == "lclm" and backend.adapter.compression_ratio != 8:
+            raise ValueError("expected an 8x LCLM checkpoint")
         with torch.inference_mode():
-            references = reference_queries(backend)
+            references = () if args.scores_only else reference_queries(backend)
         rows = []
-        for key, text, questions in documents(plan["split"]):
+        for key, text, questions in islice(documents(plan["split"]), args.limit):
             path = parts / f"{key}.json"
-            if not path.exists():
+            if path.exists():
+                batch = json.loads(path.read_text())
+            elif args.scores_only:
+                batch = _maxsim(backend, text, questions, base, plan)
+            else:
                 batch = evaluate(backend, text, questions, base, plan, references)
+            if args.scores_only:
+                for i, (q, row) in enumerate(zip(questions, batch, strict=True), len(rows)):
+                    verify_scores(row, base[q.qid], budget[i])
+            if not path.exists():
                 write_json(path, batch)
-            rows.extend(json.loads(path.read_text()))
-            print(f"{len(rows)}/{len(base)} {key} · {perf_counter() - start:.1f}s")
+            rows.extend(batch)
+            print(f"{len(rows)}/{len(base)} {key} · {perf_counter() - start:.1f}s", flush=True)
+        if args.scores_only and args.limit is not None and len(rows) < len(base):
+            return
         if [r["id"] for r in rows] != list(base):
             raise ValueError("question coverage differs from the main evaluation")
+        if args.scores_only:
+            write_jsonl(directory / "details.jsonl", rows)
+            return
         summary = summarize(rows, base, plan["split"] == "locomo")
         write_jsonl(directory / "details.jsonl", rows)
         write_json(directory / "summary.json", summary)

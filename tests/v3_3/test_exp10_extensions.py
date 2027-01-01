@@ -9,16 +9,23 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from benchmarks.longbench_qa.data import LongBenchQASample
 from benchmarks.longmemeval import judge
 from latent_working_memory.v3_3.exploration.exp10_slot_retrieval import (
     _intervention,
     _length_windows,
+    adaptive_budget,
+    aligned,
     controlled_length,
+    cross_family,
     decode_batch_size,
     geometry,
+    longbench_cross,
+    mech_repair,
     official_judge,
     position_curve,
     require_single_gpu,
+    write_predictor,
 )
 
 
@@ -506,3 +513,407 @@ def test_canonical_manifest_pilot_sessions_and_writer_alignment(tmp_path, monkey
 
     with pytest.raises(ValueError, match="differ from Qwen3"):
         controlled_length.select_questions(different_writer, limit=1)
+
+
+def test_mech_repair_reference_mean_and_orthogonal_control():
+    x = torch.tensor([[1.0, 2, 3], [5.0, 4, 1]])
+    reference = torch.tensor([[2.0, 4, 6], [1.0, 3, 5], [6.0, 2, 4]])
+    mu, rms = mech_repair.fit_ref_stats([reference[:1], reference[1:]])
+    torch.testing.assert_close(mu, reference.mean(0))
+    torch.testing.assert_close(rms, (reference - mu).square().mean().sqrt())
+    shifted = mech_repair.apply_mean_shift(x, mu)
+    torch.testing.assert_close(shifted.mean(0), mu)
+    torch.testing.assert_close(shifted - mu, x - x.mean(0))
+    ctrl = mech_repair.apply_random_shift(x, mu, "doc-1")
+    assert torch.equal(ctrl, mech_repair.apply_random_shift(x, mu, "doc-1"))
+    assert not torch.equal(ctrl, mech_repair.apply_random_shift(x, mu, "doc-2"))
+    torch.testing.assert_close((ctrl - x).norm(dim=1), (shifted - x).norm(dim=1))
+    torch.testing.assert_close(((ctrl - x) * (shifted - x)).sum(1), torch.zeros(2))
+    assert torch.equal(x, mech_repair.apply_random_shift(x, x.mean(0), "doc-1"))
+
+
+def test_mech_repair_pc4_and_affine_preserve_scale():
+    axes = torch.diag(torch.arange(6, 0, -1, dtype=torch.float32))
+    x = torch.cat((axes, -axes)) + 1
+    mu = torch.arange(6, dtype=torch.float32)
+    repaired = mech_repair.apply_pc_denoise(x, mu, 2.0)
+    torch.testing.assert_close(repaired.mean(0), mu)
+    torch.testing.assert_close((repaired - mu)[:, :4], torch.zeros(12, 4))
+    assert (repaired - mu).square().mean().sqrt().item() == pytest.approx(2.0)
+    local = 3 * x.flip(0) + mu
+    affine = mech_repair.apply_block_affine(x, local)
+    torch.testing.assert_close(affine.mean(0), local.mean(0))
+    torch.testing.assert_close(affine - affine.mean(0), 3 * (x - x.mean(0)))
+    assert torch.equal(mech_repair.apply_block_affine(x[:1], local[:1]), local[:1])
+
+
+def test_mech_repair_ridge_fits_opposite_fold_without_leakage():
+    x = torch.tensor([[1.0, 0], [-1.0, 0], [0, 1.0], [0, -1.0]])
+    pairs = [(x, x * (i + 1) + i) for i in range(4)]
+    before = dict(mech_repair.fit_predict_ridge(pairs))
+    # XᵀX = 4 I，两折的 α 都为 4，故斜率恰为训练折平均斜率的一半。
+    torch.testing.assert_close(before[0], 1.5 * x + 2)
+    torch.testing.assert_close(before[1], x + 1)
+    pairs[2] = (x, torch.full_like(x, 10000))
+    after = dict(mech_repair.fit_predict_ridge(pairs))
+    for i in (0, 2):
+        assert torch.equal(before[i], after[i])
+    assert not torch.equal(before[1], after[1])
+    with pytest.raises(ValueError, match="at least two"):
+        dict(mech_repair.fit_predict_ridge(pairs[:1]))
+
+
+def test_cross_family_query_resolution_and_pisco_window_alignment():
+    blocks = [
+        torch.tensor([[1.0, 0.0], [-1.0, 1.0]]),
+        torch.tensor([[0.8, 0.6]]),
+        torch.tensor([[0.0, -1.0]]),
+    ]
+    mem, fine = torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, -1.0]])
+    ranks = cross_family.query_ranks(blocks, [(mem, fine)], [-fine])[0]
+    assert ranks["mean"] == [1, 0, 2]
+    assert ranks["mem"] == ranks["static"] == [0, 1, 2]
+    assert ranks["fine"] == ranks["white"] == [2, 0, 1]
+
+    # 两个整窗各 33 个原生 MEM，最后 5 个正文 token 单独写出两个槽。
+    raw = torch.arange(68).reshape(-1, 1)
+    aligned_slots = cross_family.align_pisco(raw, 261, 128, 4)
+    assert aligned_slots.flatten().tolist() == [i for i in range(68) if i not in (32, 65)]
+    assert torch.equal(cross_family.align_pisco(raw[:66], 261, 4096, 4), raw[:66])
+
+
+def test_cross_family_mismatch_oracle_and_fixed_crossings():
+    rows = [
+        {"centers": [3, 3], "rank": {"fine": [0, 1, 2, 3], "random": [2, 3, 1, 0]}},
+        {"centers": [2, 0], "rank": {"fine": [3, 1, 0, 2], "random": [3, 0, 2, 1]}},
+    ]
+    plan = {"k": 2, "window_cross": False, "decode": ["fine", "mismatch", "oracle", "full"]}
+    first, second = cross_family.choices(rows, plan)
+    assert first["mismatch"] == second["fine"] == [1, 3]
+    assert second["mismatch"] == first["fine"] == [0, 1]
+    assert first["oracle"] == [2, 3] and second["oracle"] == [0, 2]
+    with pytest.raises(ValueError, match="mismatch"):
+        cross_family.choices(rows[:1], plan)
+    rank = {"G": [3, 1, 2, 0], "L": [2, 0, 3, 1], "B": [1, 0, 2, 3]}
+    pair = cross_family.choices([{"rank": rank}], plan | {"window_cross": True})[0]
+    assert pair["GG"] == pair["GL"] == [1, 3]
+    assert pair["LG"] == pair["LL"] == [0, 2]
+    assert pair["BG"] == pair["BL"] == [0, 1]
+
+
+def test_cross_family_mistral_full_overflow_only():
+    assert not cross_family.full_overflow(32000, 32768, True)
+    assert cross_family.full_overflow(32001, 32768, True)
+    assert not cross_family.full_overflow(32001, 131072, False)
+    plan = {
+        "method": "icae",
+        "split": "lme",
+        "mistral": True,
+        "max_positions": 32768,
+        "factor": 4,
+        "block_tokens": 512,
+        "k": 2,
+        "decode": ["fine", "full"],
+        "window_cross": False,
+        "question_ids": ["q"],
+    }
+    row = {
+        "id": "q",
+        "doc": "q",
+        "tokens": 512 * 250,
+        "memory_slots": 32000,
+        "n_blocks": 250,
+        "rank": {"fine": list(range(250))},
+        "centers": [0],
+        "generation": {
+            "fine": {"blocks": [0, 1], "prediction": "blue", "slots": 256, "token_f1": 1}
+        },
+        "skipped_window_overflow": True,
+        "skipped_condition": "full",
+        "full_reader_tokens": 32200,
+    }
+    summary = cross_family.summarize([row], plan)
+    assert summary["skipped_window_overflow"] == 1
+    assert summary["generation"]["fine"]["slots"] == 256
+    assert summary["generation"]["full"] == {"n": 0}
+    assert list(official_judge._predictions(row)) == [("generation/fine", "blue")]
+    with pytest.raises(ValueError, match="conditions"):
+        cross_family.summarize([row | {"generation": {}}], plan)
+    with pytest.raises(ValueError, match="overflow"):
+        cross_family.summarize([row | {"full_reader_tokens": 31999}], plan)
+
+
+def test_adaptive_score_geometry_and_thresholds():
+    # 第五大 z 恰对应“高于阈值的块数 > 4”，熵包括第 16 名以外的所有块。
+    scores = [0.0] * 15 + [1.0] * 5
+    stats = adaptive_budget.score_geometry(scores, temperature=1 / math.log(2))
+    expected_entropy = (math.log(25) - 10 / 25 * math.log(2)) / math.log(20)
+    assert stats == pytest.approx(
+        {
+            "z_tail": math.sqrt(3),
+            "top1_top5_margin": 0,
+            "norm_entropy": expected_entropy,
+            "top4_mass_drop": 11 / 12,
+        }
+    )
+    even = adaptive_budget.score_geometry([0.25] * 20)
+    assert even == pytest.approx(
+        {"z_tail": 0, "top1_top5_margin": 0, "norm_entropy": 1, "top4_mass_drop": 0}
+    )
+    sharp = adaptive_budget.score_geometry([1.0] * 4 + [0.0] * 16)
+    features = [sharp, stats]
+    thresholds = adaptive_budget.calibrate(features, 0.5)
+    for policy, tau in thresholds.items():
+        assert adaptive_budget.decisions(features, policy, tau) == [False, True]
+        assert adaptive_budget.decisions([stats], policy, stats[policy]) == [False]
+    with pytest.raises(ValueError, match="16 blocks"):
+        adaptive_budget.score_geometry([0.5] * 15)
+    with pytest.raises(ValueError, match="finite"):
+        adaptive_budget.score_geometry([0.5] * 16 + [math.nan])
+
+
+def test_adaptive_equal_slot_random():
+    expand = [True, False, False, True, False, True]
+    extra = [384, 384, 384, 360, 360, 375]
+    short, long = [0, 1, 0, 0, 1, 1], [1, 0, 1, 1, 0, 0]
+    expected = adaptive_budget.equal_slot_random(expand, extra, short, long)
+    # 3 × 2 种同层置换等可能，单例层始终扩容。
+    draws = [{i, j, 5} for i in (0, 1, 2) for j in (3, 4)]
+    assert all(sum(extra[i] for i in draw) == 384 + 360 + 375 for draw in draws)
+    assert expected == pytest.approx(
+        [sum(long[i] if i in draw else short[i] for draw in draws) / len(draws) for i in range(6)]
+    )
+    with pytest.raises(ValueError, match="more slots"):
+        adaptive_budget.equal_slot_random([True], [0], [0], [1])
+
+
+def test_adaptive_verify_full_scores():
+    row = {"id": "q", "doc": "d"}
+    source = row | {"n_blocks": 20, "rank": {"fine": list(range(8))}}
+    budget = row | {"rank": {"fine": list(range(16))}}
+    scores = [0.5] * 20
+    adaptive_budget.verify_scores(row | {"fine_scores": scores}, source, budget)
+    for values in (scores[:16], scores[:-1] + [1], scores[:10] + [0] + scores[11:]):
+        with pytest.raises(ValueError, match="rankings"):
+            adaptive_budget.verify_scores(row | {"fine_scores": values}, source, budget)
+
+
+def test_adaptive_uses_exact_judge_predictions(tmp_path, monkeypatch, judge_api):
+    monkeypatch.setattr(adaptive_budget, "ROOT", tmp_path)
+    name = official_judge.LME[0]
+    base = {
+        "q": {
+            "id": "q",
+            "query": "Which color?",
+            "reference": "blue",
+            "category": "single-session-user",
+            "generation": {"fine": {"prediction": "red"}},
+        }
+    }
+    rows = [
+        {
+            "id": "q",
+            "reference": "blue",
+            "generation": {"fine4": {"prediction": "red"}, "fine16": {"prediction": "blue"}},
+        }
+    ]
+    for stage, row in (("eval", base["q"]), ("budget", rows[0])):
+        directory = tmp_path / stage / name
+        directory.mkdir(parents=True)
+        (directory / "details.jsonl").write_text(json.dumps(row) + "\n")
+    official_judge.judge_existing(allow_missing=True)
+    judge_api.reset_mock()
+    assert adaptive_budget._labels(name, base, rows, None) == (
+        "gpt-6-luna",
+        {"fine4": [False], "fine16": [True]},
+    )
+    rows[0]["generation"]["fine16"]["prediction"] = "blue "
+    with pytest.raises(ValueError, match="missing official judgment"):
+        adaptive_budget._labels(name, base, rows, None)
+    judge_api.assert_not_called()
+
+
+@pytest.mark.parametrize("factor,slots", [(4, 64), (8, 32), (16, 16)])
+def test_aligned_pooling_boundaries(factor, slots):
+    for left in (False, True):
+        assert aligned.pooling_layout(512, factor, left) == ([256, 256], [slots, slots])
+        sizes, counts = aligned.pooling_layout(513, factor, left)
+        assert sizes == ([257 - factor, 256, factor] if left else [256, 256, 1])
+        assert counts == [slots, slots, 1]
+        for n in range(1, 3 * 256):
+            sizes, counts = aligned.pooling_layout(n, factor, left)
+            assert sum(sizes) == n and sum(counts) == math.ceil(n / factor)
+            assert all(c == slots for c in counts[:-1])
+            for width in (1, 4, 16, 64):
+                assert [math.ceil(sum(part) / factor) for part in batched(sizes, width)] == [
+                    sum(part) for part in batched(counts, width)
+                ]
+    with pytest.raises(ValueError, match="factor"):
+        aligned.pooling_layout(256, 3, False)
+
+
+@pytest.mark.parametrize("method", ["sdcc", "lclm"])
+def test_longbench_cross_official_score_and_overflows(method):
+    plan = {"method": method, "encoder_limit": 32768, "reader_limit": 8192, "k": 8}
+    rows = []
+    for tokens in (32767, 32768, 32769):
+        q = LongBenchQASample(
+            str(tokens),
+            str(tokens),
+            "hotpotqa",
+            "multi_doc_qa",
+            f"context {tokens}",
+            "Where?",
+            ("NYC", "New York"),
+            tokens,
+        )
+        length = tokens + (method == "sdcc")
+        n = math.ceil(length / 256)
+        skip = length > 32768
+        names = longbench_cross.conditions(method, skip)
+        assert {"LL", "BL", "RL"} <= set(names)
+        assert ("NN" in names) == (method == "lclm")
+        assert (set(names) & {"GL", "LG", "GG", "BG"}) == (
+            set() if skip else {"GL", "LG", "GG", "BG"}
+        )
+        row = {
+            "id": q.id,
+            "doc": q.document_id,
+            "subset": q.dataset,
+            "query": q.question,
+            "references": list(q.references),
+            "tokens": tokens,
+            "n_blocks": n,
+            "memory_slots": math.ceil(length / 8),
+            "full_reader_tokens": math.ceil(length / 8) + 100,
+            "skipped_global_overflow": skip,
+            "skipped_full_overflow": False,
+            "rank": {name[0]: list(range(n)) for name in names},
+            "generation": {
+                name: {
+                    "blocks": list(range(8)),
+                    "slots": 256,
+                    "prediction": "The NEW York!",
+                    "f1": 1,
+                }
+                for name in names
+            },
+        }
+        row["generation"]["full"] = {
+            "blocks": None,
+            "slots": row["memory_slots"],
+            "prediction": "new",
+            "f1": 2 / 3,
+        }
+        longbench_cross.verify(row, q, plan)
+        with pytest.raises(ValueError, match="overflow"):
+            longbench_cross.verify(row | {"skipped_global_overflow": not skip}, q, plan)
+        rows.append(row)
+    summary = longbench_cross.summarize(rows)["pooled"]
+    assert summary["n_total"] == 3 and summary["n_paired"] == (1 if method == "sdcc" else 2)
+    for t in longbench_cross.contrasts(rows, method):
+        if t["contrast"] == "LL-full":
+            assert t["n_paired"] == 3 and t["delta"] == pytest.approx(1 / 3)
+        else:
+            assert t["n_paired"] == summary["n_paired"] and t["delta"] == 0
+    row["generation"]["LL"]["f1"] = 0
+    with pytest.raises(ValueError, match="official F1"):
+        longbench_cross.verify(row, q, plan)
+
+
+def test_write_predictor_geometry_and_nonmonotone_thresholds():
+    x, y = torch.eye(2, dtype=torch.bfloat16).split(1)
+    a, b = torch.cat((x, y)), torch.cat((y, x))
+    stats = write_predictor.window_metrics([b, 3 * b], [a, a])
+    assert stats["drift_slot"] == pytest.approx(1)
+    assert stats["drift_block"] == pytest.approx(0, abs=1e-6)
+    assert stats["norm_ratio_vs_min"] == pytest.approx(2)
+    assert stats["pos_norm_cv"] == pytest.approx(0.5)
+    assert stats["pos_cos_std"] == pytest.approx(0, abs=1e-6)
+    assert stats["inter_block_cos"] == pytest.approx(1)
+    assert stats["erank"] == pytest.approx(geometry.effective_rank(torch.cat([b, 3 * b])))
+    assert stats["cm_top4"] == pytest.approx(1)
+    tilted = write_predictor.window_metrics([x, -3 * x], [x, x])
+    assert tilted["pos_cos_std"] == tilted["drift_block"] == 1
+    assert tilted["cm_top1"] == tilted["erank"] == 1
+    assert write_predictor.safe_windows({256: 0, 512: 0.2, 1024: 0.1, 2048: 0.3}) == {
+        "0.05": 256,
+        "0.10": 1024,
+        "0.15": 1024,
+        "0.20": 1024,
+        "0.30": 2048,
+    }
+    with pytest.raises(ValueError, match="aligned"):
+        write_predictor.window_metrics([x, y], [x])
+
+
+def test_adaptive_labels_require_paired_official_answers(tmp_path, judge_api, monkeypatch):
+    monkeypatch.setattr(adaptive_budget, "ROOT", tmp_path)
+    name = "lme-sdcc8-block"
+    base = {"q": {"category": "single-session-user", "query": "Which color?", "reference": "blue"}}
+    rows = [
+        {
+            "id": "q",
+            "generation": {"fine4": {"prediction": "blue"}, "fine16": {"prediction": "red"}},
+        }
+    ]
+    path = tmp_path / "report/official_judge_existing.json"
+    path.parent.mkdir()
+    report = {
+        "judge_model": "gpt-6-luna",
+        "judge_options": official_judge.JUDGE_OPTIONS,
+        "coverage": 1,
+        "n_errors": 0,
+        "runs": {f"budget/{name}": {"n": 1, "rates": {"fine4": 1, "fine16": 0}}},
+    }
+    path.write_text(json.dumps(report))
+    review = tmp_path / "budget/review/labels.json"
+    review.parent.mkdir(parents=True)
+    review.write_text(json.dumps({name: {"q": {"fine4": False, "fine16": False}}}))
+    assert adaptive_budget._labels(name, base, rows, None) == (
+        "local_review",
+        {"fine4": [False], "fine16": [False]},
+    )
+    official_judge.judge_cached(
+        [("single-session-user", False, "Which color?", "blue", x) for x in ("blue", "red")]
+    )
+    assert adaptive_budget._labels(name, base, rows, None) == (
+        "gpt-6-luna",
+        {"fine4": [True], "fine16": [False]},
+    )
+    rows[0]["generation"]["fine16"]["prediction"] = "Red"
+    with pytest.raises(ValueError, match="missing official judgment"):
+        adaptive_budget._labels(name, base, rows, path)
+    assert judge_api.call_count == 2
+
+
+def test_predictor_correlates_matching_windows_and_separate_endpoints(monkeypatch, tmp_path):
+    monkeypatch.setattr(write_predictor, "ROOT", tmp_path)
+    runs = {}
+    for method, factor, names, drift in (
+        ("sdcc", 8, ["w1", "w4", "G"], 0.1),
+        ("pisco", 4, ["L", "G"], 0.25),
+    ):
+        plan = {"method": method, "factor": factor, "k": 4, "split": "locomo"}
+        if method == "sdcc":
+            directory = tmp_path / "aligned/locomo-sdcc8-native"
+            windows = [256, 1024, 16384]
+        else:
+            directory = tmp_path / "cross_family/run"
+            plan.update(window_cross=True, windows={"L": 128, "G": 4096})
+            windows = [128, 4096]
+        directory.mkdir(parents=True)
+        (directory / "plan.json").write_text(json.dumps(plan))
+        summary = {
+            "n": 1540,
+            "retrieval": {k: {"recall4": 1 - (drift if i else 0)} for i, k in enumerate(names)},
+            "generation": {"LL": {"f1": 1}, "GG": {"f1": 1 - drift}},
+        }
+        (directory / "summary.json").write_text(json.dumps(summary))
+        runs[f"{method}{factor}"] = {
+            "windows": {str(w): {"drift_block": drift if i else 0} for i, w in enumerate(windows)}
+        }
+    result = write_predictor._downstream(runs)
+    assert [r["window"] for r in result["matched_windows"]] == [256, 1024, 128, 4096]
+    assert [r["downstream_window"] for r in result["endpoints"]] == ["global", 4096]
+    assert all(v == pytest.approx(1) for v in result["pearson"].values())

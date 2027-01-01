@@ -17,6 +17,7 @@ from ..backends import LCLMBackend, load_backend
 from ..soft_inputs import SoftHistory
 from . import ROOT, decode_batch_size, require_single_gpu
 from .aligned import causal_slots
+from .analyze import _predictions
 from .memory import _sdcc, _tokenizer, fine_queries
 from .replay import _batch_read
 from .run import model_paths
@@ -210,6 +211,31 @@ def run(args, experiment, settings, samples, evaluate, summarize):
         write_json(directory / "summary.json", summary)
 
 
+def read_judge_labels(path, details, rows):
+    """按 judge-file 的完整条件路径逐题绑定判分，拒绝不同输入或不完整标签。"""
+    data = json.loads(path.read_text())
+    labels = data["labels"]
+    if (
+        data["details_sha256"] != sha256(details).hexdigest()
+        or data["judge_model"] != JUDGE_MODEL
+        or data["coverage"] != 1
+        or data["n_errors"] != 0
+        or len(labels) != len(rows)
+        or set(labels) != {r["id"] for r in rows}
+    ):
+        raise ValueError(f"{path}: incomplete or mismatched judge file")
+    for row in rows:
+        answers = labels[row["id"]]
+        paths = {key for key, _ in _predictions(row)}
+        if (
+            not paths
+            or paths != answers.keys()
+            or any(type(v) is not bool for v in answers.values())
+        ):
+            raise ValueError(f"{path}/{row['id']}: incorrect label coverage")
+    return labels
+
+
 def read_pair(experiment, axis, summarize, label_dir):
     """重算两份汇总。判分按源文件指纹、题号和完整条件路径核对。"""
     runs, labels = {}, {}
@@ -231,25 +257,7 @@ def read_pair(experiment, axis, summarize, label_dir):
         if summarize(rows, plan) != json.loads((directory / "summary.json").read_text()):
             raise ValueError(f"{method}: cannot reproduce summary")
         if label_dir is not None:
-            data = json.loads((label_dir / f"{method}.json").read_text())
-            if (
-                data["details_sha256"] != sha256(details).hexdigest()
-                or data["judge_model"] != JUDGE_MODEL
-                or data["coverage"] != 1
-                or data["n_errors"] != 0
-                or set(data["labels"]) != set(ids)
-            ):
-                raise ValueError(f"{method}: incomplete or mismatched judge file")
-            labels[method] = data["labels"]
-            for row in rows:
-                answers = labels[method][row["id"]]
-                paths = {
-                    f"{axis}/{key}/generation/{name}"
-                    for key, trial in row[axis].items()
-                    for name in trial["generation"]
-                }
-                if paths != answers.keys() or any(type(v) is not bool for v in answers.values()):
-                    raise ValueError(f"{method}/{row['id']}: incorrect label coverage")
+            labels[method] = read_judge_labels(label_dir / f"{method}.json", details, rows)
         runs[method] = rows
     for a, b in zip(*runs.values(), strict=True):
         if {k: v for k, v in a.items() if k != axis} != {k: v for k, v in b.items() if k != axis}:

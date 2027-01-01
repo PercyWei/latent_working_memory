@@ -21,7 +21,7 @@ from benchmarks.longmemeval.data import (
 from benchmarks.longmemeval.judge import JUDGE_MODEL, JUDGE_OPTIONS, judge_answer
 
 from . import ROOT
-from .analyze import GUARDS, LME, holm, paired
+from .analyze import GUARDS, LME, _predictions, holm, paired
 from .review import agreement
 
 
@@ -146,22 +146,6 @@ def judge_cached(keys, concurrency=24, judge_provider=None, anchors=None):
                 "Check credentials and service availability, then rerun to resume."
             )
     return labels, len(pending)
-
-
-def _predictions(node, prefix=""):
-    """路径保留完整层级，如 lengths/4096/generation/GL。"""
-    for name, child in node.items():
-        if name == "generation":
-            if not child:
-                raise ValueError(f"empty generation at {prefix}")
-            for condition, result in child.items():
-                yield f"{prefix}generation/{condition}", result["prediction"]
-        elif isinstance(child, dict):
-            if name in ("lengths", "placements") and (
-                not child or any("generation" not in trial for trial in child.values())
-            ):
-                raise ValueError(f"incomplete generation at {prefix}{name}")
-            yield from _predictions(child, f"{prefix}{name}/")
 
 
 def _metadata(keys, labels, new):

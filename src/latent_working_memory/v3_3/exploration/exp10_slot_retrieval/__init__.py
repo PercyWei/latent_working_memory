@@ -17,7 +17,7 @@ def require_single_gpu() -> str:
 
 def decode_batch_size(method: str, size: int | None = None) -> int:
     if size is None:
-        return 64 if method == "lclm" else 32
+        return 64 if method in ("lclm", "pisco", "cocom") else 32
     if size < 1:
         raise ValueError("decode batch size must be positive")
     return size
