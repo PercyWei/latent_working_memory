@@ -272,6 +272,19 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def noninferiority_bounds(rows, groups, effects, family_size):
+    bins = np.unique(groups, return_inverse=True)[1]
+    n = np.bincount(bins)
+    rng = np.random.default_rng(73191)
+    idx = rng.integers(0, len(n), size=(10000, len(n)))
+    denom = n[idx].sum(1)
+    for effect, name in effects:
+        delta = values(rows, name, "f1") - values(rows, "free", "f1")
+        draw = np.bincount(bins, weights=delta)[idx].sum(1) / denom
+        effect["lower"] = float(np.quantile(draw, 0.05))
+        effect["family_lower"] = float(np.quantile(draw, 0.05 / family_size))
+
+
 def coverage_effects(path):
     rows = completed(path)
     split = json.loads((path / "plan.json").read_text())["split"]
@@ -342,16 +355,7 @@ def coverage_effects(path):
             d["p"] = sign_test(x - y, groups)
             add_diagnostics(d, rows, a, b, x, y, groups)
         out[label] = d
-    bins = np.unique(groups, return_inverse=True)[1]
-    n = np.bincount(bins)
-    rng = np.random.default_rng(73191)
-    idx = rng.integers(0, len(n), size=(10000, len(n)))
-    denom = n[idx].sum(1)
-    for key, name in (("free", "drop0"), ("relax", "drop10")):
-        delta = values(rows, name, "f1") - values(rows, "free", "f1")
-        draw = np.bincount(bins, weights=delta)[idx].sum(1) / denom
-        out[key]["lower"] = float(np.quantile(draw, 0.05))
-        out[key]["family_lower"] = float(np.quantile(draw, 0.05 / 8))
+    noninferiority_bounds(rows, groups, ((out["free"], "drop0"), (out["relax"], "drop10")), 8)
     return out
 
 
@@ -2115,6 +2119,124 @@ def same_paper_effects(path):
     return out
 
 
+def future_effects(path):
+    rows = completed(path)
+    refs = {r["id"]: r for r in completed(path.parents[1] / "same-paper" / path.name)}
+    all_docs = {r["document_id"] for r in rows}
+    if len(rows) != 1451 or len(all_docs) != 416 or refs.keys() != {r["id"] for r in rows}:
+        raise ValueError("应当覆盖完整 QASPER test")
+    labels = ("static", "free", "half", "anchor", "drop10", "drop0")
+    fields = ("f1", "done", "abstain")
+    for r in rows:
+        ref = refs[r["id"]]
+        q = r["results"]
+        if (
+            any(
+                r[k] != ref[k]
+                for k in (
+                    "document_id",
+                    "question",
+                    "references",
+                    "group",
+                    "length",
+                    "query_tokens",
+                )
+            )
+            or r["next_id"] != ref["donor_id"]
+            or bool(r["later"]) != (r["next_id"] is not None)
+        ):
+            raise ValueError("题目、后问匹配或标注与原文参考不一致")
+        if r["later"] and any(q["static"][k] != v for k, v in r["later"]["static"].items()):
+            raise ValueError("静态复述在首问和后问的同一道题上答案不同")
+        if (
+            len({q[k]["kv_bytes"] for k in labels}) != 1
+            or q["free"]["kv_bytes"] >= r["store_bytes"]
+        ):
+            raise ValueError("各条件 KV 字节不匹配")
+        a, b, c, d = [q[k]["retained"] for k in ("free", "drop10", "drop0", "anchor")]
+        if b > a + 1e-5 or c > b + 1e-5 or max(d, q["static"]["retained"]) > c + 1e-5:
+            raise ValueError("预存候选上的选位分数不满足最优性")
+        if q["drop10"]["loss"] > 0.100001 or any(
+            q[k]["loss"] for k in ("static", "anchor", "drop0")
+        ):
+            raise ValueError("旧位置丢失超限")
+        q["full"] = ref["results"]["full"]
+    first = [r for r in rows if r["later"]]
+    # 同一个目标题的后问记录已还原到该题所在行。首问和后问各自只用一次。
+    later = [dict(results=r["later"] | {"full": r["results"]["full"]}) for r in first]
+    docs = np.array([r["document_id"] for r in first])
+    if (
+        len(first) != 1419
+        or len(set(docs)) != 384
+        or sorted(r["next_id"] for r in first) != sorted(r["id"] for r in first)
+    ):
+        raise ValueError("后问必须是 384 篇多题论文内的置换")
+    all_keys = (*labels, "full")
+    out = dict(
+        questions=len(first),
+        documents=len(set(docs)),
+        all_questions=len(rows),
+        store_bytes=float(np.mean([r["store_bytes"] for r in first])),
+        read_bytes=float(values(first, "static", "kv_bytes").mean()),
+        choices={
+            k: {f: float(values(first, k, f).mean()) for f in ("loss", "extra", "retained")}
+            for k in labels
+        },
+    )
+    for tag, subset in (("all", rows), ("first", first), ("later", later)):
+        out[tag] = {k: {f: float(values(subset, k, f).mean()) for f in fields} for k in all_keys}
+    out["groups"] = {}
+    for label in ("answerable", "unanswerable", "mixed"):
+        idx = np.array([r["group"] == label for r in first])
+        out["groups"][label] = dict(
+            questions=int(idx.sum()),
+            documents=len(set(docs[idx])),
+            later={
+                k: {f: float(values(later, k, f)[idx].mean()) for f in fields} for k in all_keys
+            },
+        )
+    for key, part, a, b in (
+        ("first0", first, "drop0", "free"),
+        ("first10", first, "drop10", "free"),
+        ("later0", later, "drop0", "free"),
+        ("later10", later, "drop10", "free"),
+        ("anchor", later, "drop0", "anchor"),
+    ):
+        x, y = values(part, a, "f1"), values(part, b, "f1")
+        da, db = [values(part, k, "done").astype(bool) for k in (a, b)]
+        effect = compare(x, y, docs)
+        effect["p"] = sign_test(x - y, docs)
+        effect["adverse"] = bootstrap(np.where(da, x, 0) - np.where(db, y, 1), docs)[0]
+        effect["abstain"] = compare(values(part, a, "abstain"), values(part, b, "abstain"), docs)
+        if part is later:
+            for group in out["groups"]:
+                idx = np.array([r["group"] == group for r in first])
+                effect[group] = compare(x[idx], y[idx], docs[idx])
+        out[key] = effect
+    noninferiority_bounds(first, docs, ((out["first0"], "drop0"), (out["first10"], "drop10")), 4)
+
+    # 每篇论文内后问题号构成一个置换。只在整篇重抽，不按还原后的行计算逐题胜负。
+    out["utility"] = {}
+    for policy in ("drop0", "drop10"):
+        lo, hi = 0.0, 1.0
+        terms = {}
+        for baseline in ("free", "static", "half", "anchor"):
+            x = values(first, policy, "f1") - values(first, baseline, "f1")
+            y = values(later, policy, "f1") - values(later, baseline, "f1")
+            start, slope = float(x.mean()), float(y.mean())
+            if slope > 0:
+                lo = max(lo, -start / slope)
+            elif slope < 0:
+                hi = min(hi, -start / slope)
+            elif start <= 0:
+                lo = 1.0
+            terms[baseline] = bootstrap(x + y, docs)[0] | dict(
+                p=sign_test(x + y, docs), start=start, half=start + 0.5 * slope, slope=slope
+            )
+        out["utility"][policy] = dict(terms=terms, interval=[lo, hi] if lo < hi else None)
+    return out
+
+
 def mutual_rows(rows):
     idx = {r["id"]: i for i, r in enumerate(rows)}
     partner = np.array([idx[r["donor_id"]] for r in rows])
@@ -3048,6 +3170,7 @@ def main():
             "cascade",
             "paper-hard",
             "same-paper",
+            "future",
             "joint",
             "storage",
             "indexed",
@@ -3057,7 +3180,16 @@ def main():
     args = parser.parse_args()
     if (
         args.study
-        in ("papers", "cascade", "paper-hard", "same-paper", "joint", "storage", "indexed")
+        in (
+            "papers",
+            "cascade",
+            "paper-hard",
+            "same-paper",
+            "future",
+            "joint",
+            "storage",
+            "indexed",
+        )
     ) != (args.benchmark == "qasper"):
         parser.error("论文级前缀复用使用 QASPER 官方 test")
     models = MODELS.copy()
@@ -3068,7 +3200,7 @@ def main():
         args.study == "extended" and args.benchmark == "musique"
     ):
         models = [MODELS[0], MODELS[3]]
-    if args.study in ("same-paper", "joint", "storage", "indexed"):
+    if args.study in ("same-paper", "future", "joint", "storage", "indexed"):
         models = MODELS[:2]
     if args.study == "scale":
         models = ["Qwen3-32B"]
@@ -3098,11 +3230,12 @@ def main():
         plan = json.loads((path / "plan.json").read_text())
         if plan["model"] != model:
             raise ValueError(f"模型或评估集错误 {path}")
-        if args.study in ("same-paper", "joint", "storage", "indexed"):
+        if args.study in ("same-paper", "future", "joint", "storage", "indexed"):
             if plan["study"] != args.study or plan["split"] != "test":
                 raise ValueError("须使用 QASPER 同文问题测试")
             stats[model] = {
                 "same-paper": same_paper_effects,
+                "future": future_effects,
                 "joint": joint_effects,
                 "storage": storage_effects,
                 "indexed": indexed_effects,
@@ -3325,6 +3458,7 @@ def main():
             "spare": ("assignment", "counts", "positions"),
             "minimax": ("rank", "pooled"),
             "same-paper": ("assignment", "on_donor"),
+            "future": ("first0", "first10", "later0", "later10", "anchor"),
             "joint": ("fair", "split"),
             "storage": ("shared", "pool", "uniform"),
             "indexed": (),
@@ -3352,11 +3486,19 @@ def main():
             "smoothing",
             "removal",
             "coverage",
+            "future",
         ):
             joint = [{"p": d["p"]} for d in tests]
             holm(joint)
             for d, x in zip(tests, joint, strict=True):
                 d["all_holm"] = x["holm"]
+        if args.study == "future":
+            holm(
+                term
+                for s in stats.values()
+                for policy in s["utility"].values()
+                for term in policy["terms"].values()
+            )
         if args.study == "rank-factors":
             holm(s["assignment"]["change"] for s in stats.values())
         if args.study == "budgets":

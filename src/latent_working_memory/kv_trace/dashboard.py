@@ -1129,6 +1129,7 @@ def layers():
 EXTRA = {
     "papers": "同一篇论文共用 KV · QASPER test",
     "same-paper": "同篇替代问题与头分配 · QASPER test",
+    "future": "首问压缩与未知后问 · QASPER test",
     "joint": "两题同时到达时联合选位 · QASPER test",
     "storage": "相同读取量下的部分共享 · QASPER test",
     "indexed": "双题投影去重与实存 · QASPER test",
@@ -1165,6 +1166,8 @@ EXTRA = {
     "partition-dev": "每层完整覆盖且每位置一份 · MuSiQue dev",
     "partition-train": "每层完整覆盖且每位置一份 · 训练题探索",
     "spare-dev": "独立预存后能重分配的副本 · MuSiQue dev",
+    "coverage-dev": "首问选位与旧位置覆盖 · MuSiQue dev",
+    "coverage-train": "首问选位与旧位置覆盖 · 训练题探索",
     "scale-dev": "Qwen3 32B 复核 · MuSiQue dev",
     "visibility-dev": "从候选读题到全量分配 · MuSiQue dev",
     "candidate-train": "先存候选再读题 · 训练题探索",
@@ -1188,6 +1191,169 @@ EXTRA = {
 }
 
 
+def future_report(results):
+    labels = {
+        "full": "完整文档",
+        "static": "静态复述",
+        "free": "自由重选",
+        "half": "固定前 128",
+        "anchor": "轻量保护",
+        "drop10": "可丢 10%",
+        "drop0": "保全旧位置",
+    }
+    with dashboard_section(
+        "首问压缩后，能否回答同文的下一问",
+        caption="每模型 384 篇论文、1,419 个有向题对。首问只在每头预存的 512 项中选 256 项，后问只访问选好的文档。两次作答互不传递问题或答案。完整文档为独立参照。",
+    ):
+        colors = {
+            "可丢 10% · 首问": "#146456",
+            "可丢 10% · 后问": "#72B5A6",
+            "保全 · 首问": "#225A98",
+            "保全 · 后问": "#7EA9D7",
+        }
+        contrasts = {
+            "first10": "可丢 10% · 首问",
+            "later10": "可丢 10% · 后问",
+            "first0": "保全 · 首问",
+            "later0": "保全 · 后问",
+        }
+        plot(
+            [
+                {"模型": NAMES[m], "序列": label, "ΔF1": 100 * r[k]["mean"]}
+                for m, r in results.items()
+                for k, label in contrasts.items()
+            ],
+            "ΔF1",
+            colors,
+            "与自由重选相比的首问和后问 F1 差",
+        )
+        table = []
+        for m, r in results.items():
+            for name, label in labels.items():
+                first, later = r["first"][name], r["later"][name]
+                table.append(
+                    {
+                        "模型": NAMES[m],
+                        "选择": label,
+                        "首问 F1": 100 * first["f1"],
+                        "后问 F1": 100 * later["f1"],
+                        "后问弃答 %": 100 * later["abstain"],
+                        "后问自然结束 %": 100 * later["done"],
+                        "原位置丢失 %": 100 * r["choices"][name]["loss"]
+                        if name != "full"
+                        else None,
+                        "选位分数保留 %": 100 * r["choices"][name]["retained"]
+                        if name != "full"
+                        else None,
+                    }
+                )
+        st.dataframe(pd.DataFrame(table).round(2), hide_index=True, width="stretch")
+    with dashboard_section(
+        "预设差值和答题类型",
+        caption="四个主差值的对照为自由重选，最后一项对照为轻量保护。按论文重抽。十项检验联合校正。首问非劣要求四项校正的单侧下界高于 −1 分。",
+    ):
+        tests = []
+        for m, r in results.items():
+            for key, label in (contrasts | {"anchor": "保全 − 轻量 · 后问"}).items():
+                d = r[key]
+                tests.append(
+                    {
+                        "模型": NAMES[m],
+                        "比较": label,
+                        "ΔF1": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "联合 p": f"{d['all_holm']:.4g}",
+                        "首问联合下界": 100 * d["family_lower"]
+                        if key.startswith("first")
+                        else None,
+                        "截断最不利": 100 * d["adverse"]["mean"],
+                        **{
+                            title: (100 * d[g]["mean"] if not key.startswith("first") else None)
+                            for g, title in (
+                                ("answerable", "后问可答"),
+                                ("unanswerable", "后问不可答"),
+                                ("mixed", "后问有分歧"),
+                            )
+                        },
+                    }
+                )
+        st.dataframe(pd.DataFrame(tests).round(2), hide_index=True, width="stretch")
+    with dashboard_section(
+        "一个首问加一个可能的后问",
+        caption="每请求总分等于首问 F1 加上后问发生概率乘以后问 F1。假定发生概率独立于问题。每篇论文为一个重采样单位。只计答案质量。",
+    ):
+        p = st.slider("同篇再问一次的概率 %", 0, 100, 100, step=5) / 100
+        policies = [k for k in labels if k != "full"]
+        palette = dict(
+            zip(
+                (labels[k] for k in policies),
+                ("#687988", "#9F5332", "#C9885F", "#8768A7", "#73B09F", "#146456"),
+                strict=True,
+            )
+        )
+        plot(
+            [
+                {
+                    "模型": NAMES[m],
+                    "序列": labels[k],
+                    "预期总分": 100 * (r["first"][k]["f1"] + p * r["later"][k]["f1"]),
+                }
+                for m, r in results.items()
+                for k in policies
+            ],
+            "预期总分",
+            palette,
+            "后问发生概率改变时的两问总分",
+        )
+        st.caption("下表固定每次都有后问，对两个模型的 16 项两问总分差联合校正。")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "模型": NAMES[m],
+                        "策略": labels[k],
+                        "对照": labels[c],
+                        "总分差": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                        "联合 p": f"{d['holm']:.4g}",
+                    }
+                    for m, r in results.items()
+                    for k, v in r["utility"].items()
+                    for c, d in v["terms"].items()
+                ]
+            ).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+    with dashboard_section("逐题对照", caption="同一道题作为首问和作为后问的两份回答。"):
+        m = st.selectbox("模型", list(results), format_func=NAMES.get)
+        items = [r for r in qa_rows(ROOT / "eval" / "future" / m) if r["later"]]
+        idx = st.selectbox(
+            "问题与编号",
+            range(len(items)),
+            format_func=lambda i: f"{items[i]['id']} · {items[i]['question']}",
+        )
+        row = items[idx]
+        prev = next(q for q in items if q["next_id"] == row["id"])
+        st.write("后问所用缓存由这道题选择", prev["question"])
+        st.write("被评分的问题", row["question"])
+        st.caption("参考答案  " + " / ".join(v["answer"] for v in row["references"]))
+        st.dataframe(
+            [
+                {
+                    "选择": labels[name],
+                    "当首问时": d["prediction"],
+                    "首问 F1": round(100 * d["f1"], 2),
+                    "当后问时": row["later"][name]["prediction"],
+                    "后问 F1": round(100 * row["later"][name]["f1"], 2),
+                }
+                for name, d in row["results"].items()
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+
 def mechanisms():
     reports = {stage: ROOT / "compare" / f"{stage}-inference.json" for stage in EXTRA}
     active = [s for s, p in reports.items() if p.is_file()]
@@ -1196,6 +1362,9 @@ def mechanisms():
         return
     stage = st.selectbox("评估设置", active, format_func=EXTRA.get)
     results = read(reports[stage])
+    if stage == "future":
+        future_report(results)
+        return
     if stage.startswith("ruler-"):
         labels = {
             "after": "PPA − PPP",
@@ -1531,8 +1700,20 @@ def mechanisms():
                     "两项 Holm p": f"{d['holm']:.4g}" if "holm" in d else "",
                 }
             )
-    elif stage.startswith(("candidate-", "visibility-", "spare-", "partition-")):
-        if stage.startswith("partition-"):
+    elif stage.startswith(("candidate-", "visibility-", "spare-", "partition-", "coverage-")):
+        if stage.startswith("coverage-"):
+            caption = "每头保留同一组 512 项，选 256 项作答。保全要求复述原配在每层覆盖的每个位置至少留一份，仍允许引入新位置。"
+            labels = {
+                "anchor": "保全 − 轻量",
+                "static": "保全 − 复述",
+                "free": "保全 − 自由",
+                "relax": "可丢 10% − 自由",
+                "free_five": "可丢 5% − 自由",
+                "free_twenty": "可丢 20% − 自由",
+                "novel": "保全 − 固定集合",
+            }
+            primary = ("anchor", "static", "free", "relax")
+        elif stage.startswith("partition-"):
             caption = "每层为每个正文位置恰好保留一份 KV。Q 表示本题，D 表示供题，R 表示复述。标为自由的对照使用同一逐头配额，可重复或遗漏位置。"
             labels = {
                 "donor": "Q − D",
@@ -2219,6 +2400,55 @@ def mechanisms():
                 for k, desc in labels.items()
             ]
             st.dataframe(pd.DataFrame(cells).round(2), hide_index=True, width="stretch")
+    if stage.startswith("coverage-"):
+        with dashboard_section(
+            "收紧最低保留比例的代价",
+            caption="按题平均，每层分别限定旧位置最多丢失的比例。选位分数按预存候选的分数总和归一。下界为相对自由重选的单侧 95% 簇自助下界，已作八项联合校正。",
+        ):
+            detail = []
+            for m, r in results.items():
+                for key, label in (
+                    ("free", "自由重选"),
+                    ("drop20", "可丢 20%"),
+                    ("drop10", "可丢 10%"),
+                    ("drop5", "可丢 5%"),
+                    ("drop0", "保全"),
+                    ("anchor", "轻量"),
+                ):
+                    d = r["means"][key]
+                    effect = {"drop0": "free", "drop10": "relax"}.get(key)
+                    detail.append(
+                        {
+                            "模型": NAMES[m],
+                            "选择": label,
+                            "丢失 %": 100 * d["loss"],
+                            "新增位置": d["extra"],
+                            "选位分数 %": 100 * d["retained"],
+                            "F1": 100 * d["f1"],
+                            "自然结束 %": 100 * d["done"],
+                            "联合下界": 100 * r[effect]["family_lower"] if effect else None,
+                        }
+                    )
+            st.dataframe(pd.DataFrame(detail).round(2), hide_index=True, width="stretch")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "模型": NAMES[m],
+                            "题数": r["questions"],
+                            "候选 MiB": r["store_kv_bytes"] / 2**20,
+                            "索引 MiB": r["index_bytes"] / 2**20,
+                            "读取 MiB": r["means"]["free"]["kv_bytes"] / 2**20,
+                            "问题打分 ms": 1000 * r["score_seconds"],
+                            "四档求解 ms": 1000 * r["path_seconds"],
+                            "轻量 ms": 1000 * r["anchor_seconds"],
+                        }
+                        for m, r in results.items()
+                    ]
+                ).round(3),
+                hide_index=True,
+                width="stretch",
+            )
     if stage.startswith("spare-"):
         with dashboard_section(
             "预存投影能支持多少改变",
