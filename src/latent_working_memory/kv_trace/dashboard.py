@@ -1992,6 +1992,24 @@ def mechanisms():
             st.dataframe(pd.DataFrame(diffs).round(2), hide_index=True, width="stretch")
     if stage.startswith("factors-") or stage == "extended-dev":
         with dashboard_section(
+            "位置集合和副本规则分别如何影响头分配收益",
+            caption="DD 到 QQ 各列固定位置与副本数，比较本题分配相对供体分配的 F1 增量。换集合和换副本规则两列分别把一项从 D 换到 Q，测量增量的变化，对另一项等权平均。两列之差等于 QD 减 DQ。区间为逐项配对估计。",
+        ):
+            shifts = []
+            for m, r in results.items():
+                d = r["interaction_gap"]
+                shifts.append(
+                    {
+                        "模型": NAMES[m],
+                        **{k: 100 * r["on_" + k]["mean"] for k in ("DD", "DQ", "QD", "QQ")},
+                        "换集合": 100 * r["support_assignment"]["mean"],
+                        "换副本规则": 100 * r["copies_assignment"]["mean"],
+                        "两者之差": 100 * d["mean"],
+                        "95% 区间": f"[{100 * d['lo']:.2f}, {100 * d['hi']:.2f}]",
+                    }
+                )
+            st.dataframe(pd.DataFrame(shifts).round(2), hide_index=True, width="stretch")
+        with dashboard_section(
             "八种受控选择的生成效果",
             caption="三个字母依次决定当前层保留哪些位置、每个位置有几份、哪些头读取这些副本。D 只用于评分，最终始终回答真实问题。",
         ):
@@ -2120,6 +2138,27 @@ def mechanisms():
                         }
                     )
             st.dataframe(pd.DataFrame(info).round(2), hide_index=True, width="stretch")
+            with st.expander("只比较原配与交叉分配，两个方向各有多少题"):
+                st.caption(
+                    "上表在所有分配中找任意一对。这里每题只比较同一对选择器，要求双方正常结束，按保留注意力 A 区分高低。最后两列只计 A 至少相差 1 个百分点的题。"
+                )
+                pairs = []
+                for model, panels in bounds.items():
+                    for panel, p in panels.items():
+                        source, k = panel.split("_")
+                        rec = p["fixed_pair"]
+                        pairs.append(
+                            {
+                                "模型": NAMES[model],
+                                "副本": "问题" if source == "question" else "复述",
+                                "K": int(k),
+                                "均结束": rec["finished"],
+                                "相差 ≥1 个百分点": rec["separated"],
+                                "低侧全对、高侧零分": rec["lower_exact"],
+                                "高侧全对、低侧零分": rec["higher_exact"],
+                            }
+                        )
+                st.dataframe(pd.DataFrame(pairs), hide_index=True, width="stretch")
     with dashboard_section("逐题查看"):
         m = st.selectbox("模型", list(results), format_func=NAMES.get)
         samples = qa_rows(ROOT / "eval" / stage / m)
