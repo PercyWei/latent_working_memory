@@ -272,6 +272,67 @@ def recipient_effects(path, subset, orientation=False):
     return out
 
 
+def first_token_effects(path):
+    rows = completed(path)
+    base = completed(path.parents[1] / "alignment-dev64" / path.name)
+    switches = completed(path.parents[1] / "edits-dev" / path.name)
+    pair(rows, base)
+    pair(rows, switches)
+    groups = clusters(rows)
+    codes = [a + b for a in "FNR" for b in "FNR"]
+    for row, source, edit in zip(rows, base, switches, strict=True):
+        outputs = row["results"]
+        for name, key in (("FF", "full"), ("NN", "head"), ("RR", "head_swap"), ("FN", "first")):
+            other = (edit if name == "FN" else source)["results"][key]
+            if any(outputs[name][k] != other[k] for k in ("prediction", "done", "slots")):
+                raise ValueError(f"已知条件未复现 {row['id']} {name}")
+        for a, b in codes:
+            if row["first"][a] == row["first"][b] and outputs[a + b] != outputs[b + b]:
+                raise ValueError("首词 ID 相同、后续读者相同却得到不同结果")
+    scores, em, done = [
+        np.column_stack([values(rows, x, k) for x in codes]) for k in ("f1", "em", "done")
+    ]
+    out = {"questions": len(rows), "clusters": len(set(groups))}
+    out["means"] = {
+        x: {
+            "f1": float(scores[:, i].mean()),
+            "em": float(em[:, i].mean()),
+            "done": float(done[:, i].mean()),
+        }
+        for i, x in enumerate(codes)
+    }
+    eye = dict(zip(codes, np.eye(len(codes)), strict=True))
+    terms = {}
+    for a in "FNR":
+        terms[a + "_fixed"] = eye[a + "N"] - eye[a + "R"]
+    for a, b in ("RN", "NF", "RF"):
+        equal = np.array([r["first"][a] == r["first"][b] for r in rows])
+        delta = values(rows, b + b, "f1") - values(rows, a + a, "f1")
+        out[a + b + "_agreement"] = dict(
+            n=int(equal.sum()),
+            same=bootstrap(equal * delta, groups)[0],
+            different=bootstrap((~equal) * delta, groups)[0],
+        )
+        terms[a + b + "_first"] = (eye[b + a] - eye[a + a] + eye[b + b] - eye[a + b]) / 2
+        terms[a + b + "_reader"] = (eye[a + b] - eye[a + a] + eye[b + b] - eye[b + a]) / 2
+        terms[a + b + "_total"] = eye[b + b] - eye[a + a]
+        terms[a + b + "_interaction"] = eye[b + b] - eye[a + b] - eye[b + a] + eye[a + a]
+    weight = np.column_stack(list(terms.values()))
+    delta, lower, upper = bounded_contrasts(scores, done, weight)
+    for a, b in ("RN", "NF", "RF"):
+        if not np.array_equal(
+            terms[a + b + "_first"] + terms[a + b + "_reader"], terms[a + b + "_total"]
+        ):
+            raise ValueError("首词贡献与读者贡献之和不符")
+    info = bootstrap(np.column_stack((delta, em @ weight, lower, upper)), groups)
+    n = len(terms)
+    for j, k in enumerate(terms):
+        out[k] = info[j] | dict(em=info[n + j], worst=info[2 * n + j], best=info[3 * n + j])
+        if k in ("N_fixed", "F_fixed"):
+            out[k]["p"] = sign_test(delta[:, j], groups)
+    return out
+
+
 def phase_effects(path):
     rows = completed(path)
     groups = clusters(rows)
@@ -1786,6 +1847,7 @@ def main():
             "dominated",
             "extended",
             "phases",
+            "first-token",
             "recipient",
             "orientation",
             "heads",
@@ -1951,6 +2013,14 @@ def main():
             if plan["study"] != "likelihood" or args.benchmark != "musique":
                 raise ValueError("参考似然实验输入有误")
             stats[model] = likelihood_effects(path)
+        elif args.study == "first-token":
+            if (
+                plan["study"] != "first-token"
+                or plan["split"] != "dev"
+                or args.benchmark != "musique"
+            ):
+                raise ValueError("首词交换需要完整 MuSiQue dev")
+            stats[model] = first_token_effects(path)
         elif args.study == "phases":
             if plan["study"] != "phase-assignment" or args.benchmark != "musique":
                 raise ValueError("需要阶段选位结果")
@@ -2000,6 +2070,7 @@ def main():
             "bridge-pairs": (),
             "cycles": ("f1",),
             "phases": ("early_minus_answer",),
+            "first-token": ("N_fixed", "F_fixed"),
             "recipient": ("free", "strict"),
             "orientation": ("strict",),
             "budgets": ("question_256", "replay_256"),

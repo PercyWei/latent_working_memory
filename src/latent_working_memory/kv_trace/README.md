@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 09:17:58 Asia/Shanghai
+最后修订时间：20270101 09:27:39 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -536,6 +536,17 @@ Llama 和 Mistral 批量 12。训练初筛与 `budgets-train` 的批量相同，
   --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/dominated-dev/$model"
 .venv/bin/python -m "$module.inference" --study dominated --benchmark musique \
   --input "$out/eval/dominated-dev" --output "$out/compare/dominated-dev-inference.json"
+```
+
+### 固定第一个生成词元
+
+F 表示全原文、N 为 K=64 原配、R 为同层轮换。第一字母提供首个预测词元的 ID，第二字母负责处理整个问题并从该 ID 继续生成。只改变一个词元，不在两种读者间传递问题状态。九格均从相同的预填开始。需事先完成 `alignment-dev64` 和 `edits-dev`。核对三条对角线和 FN 的文本、停止状态与实际槽数。保持相同批量，Qwen 为 14，Llama 和 Mistral 为 12。
+
+```bash
+.venv/bin/python -m "$module.first_token" --model "$model" --source "$dev" \
+  --split dev --batch 14 --prompt short --limit 32 --output "$out/eval/first-token-dev/$model"
+.venv/bin/python -m "$module.inference" --study first-token --benchmark musique \
+  --input "$out/eval/first-token-dev" --output "$out/compare/first-token-dev-inference.json"
 ```
 
 ### 主答案概率与实际查询
