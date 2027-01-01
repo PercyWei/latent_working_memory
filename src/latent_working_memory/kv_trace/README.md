@@ -2,7 +2,7 @@
 
 创建时间：20270101 02:12:26 Asia/Shanghai
 
-最后修订时间：20270101 11:16:43 Asia/Shanghai
+最后修订时间：20270101 11:43:32 Asia/Shanghai
 
 本目录在冻结的因果语言模型上检验两个问题。固定每个原文位置留下的 KV 副本数后，改变读取它的层或头会怎样？给定子问题都能回答，直接组合能否保持？实验把**位置多重集**、**保留的注意力概率**和**答案表现**分开统计。
 
@@ -34,6 +34,16 @@ profile=$out/compare/profile64/$model.json
 单进程只绑定一张卡。其他模型替换设备、模型名与表中的 batch。模型权重为 BF16，关闭 autocast，标准前向使用 FlashAttention 2。所有压缩条件都在层内按原始顺序收紧缓存，问题从原始位置开始，保留原来的旋转位置编码。完整历史、诊断和多个条件在评估时共存，记录的显存峰值不能解释为压缩后单独部署的显存。
 
 ## 真实问答
+
+### 多种短前缀的读出计时
+
+在相同批量、真实坐标、K=64 和 32 词元协议下，比较原生逐步解码与短前缀 CUDA 图。问题读出与第一个预测使用标准接口，后续各步仍用 FA2 的变长读出，将有效历史和当前词元按原顺序压紧。图保留工作缓冲区，容量 256 包含指令前缀、问题和回答历史。此处测量的是收到已选好文档 KV 后的生成时间。首批和末批可能捕获新图，逐批记录首次捕获、两条路径时间和步数，全部返回词元 ID 及停止标志必须一致。
+
+```bash
+.venv/bin/python -m "$module.short_read" --model "$model" --source "$train" \
+  --split train --count 192 --seed 82201 --batch 14 --prompt short --limit 32 \
+  --output "$out/eval/short-read/$model"
+```
 
 ### 用训练题定位
 
@@ -543,6 +553,19 @@ g++ -std=c++17 -O3 -fopenmp -shared -fPIC "$src/transport.cpp" "$src/minimax.cpp
   --solver "$out/bin/minimax.so" --output "$out/eval/template-dev/$model"
 .venv/bin/python -m "$module.inference" --study template --benchmark musique \
   --input "$out/eval/template-dev" --output "$out/compare/template-dev-inference.json"
+```
+
+### 同一问题、相同副本下的单调预测误差
+
+对每道题，在给定的分配集合中，允许事后单独为这道题选择任意关于保留分数单调不减的 F1 预测函数。最小可能的最大绝对误差为所有分数不升而 F1 上升的两两比较中，最大 F1 增幅的一半。只用覆盖和副本数时，所有分配的输入相同。每题先在分配之间取最大误差，再对题取平均。统计精确匹配与零 F1 互相逆序的题时，要求两条输出均正常停止。
+
+复述与真实问题交叉的实验使用每头 64 槽的四种和 256 槽的六种分配。模板实验只取严格保持复述副本数的六种分配，所有条件完成作答后才用真实问题测量注意力与平滑分数。另列两个或四个分数构成的偏序下有多少对可比。
+
+```bash
+for which in budgets template; do
+  .venv/bin/python -m "$module.isotonic" --input "$out/eval/$which-dev" \
+    --output "$out/compare/isotonic-$which.json"
+done
 ```
 
 ### 三项分解对供题分组和答案上限的敏感性

@@ -130,6 +130,13 @@ def evaluate(tokenizer, model, batch, limit, seed, budget, probe_batch, solve, b
         )
         for row, (rv, tv, d) in zip(rows, measures.tolist(), strict=True):
             row["results"][name].update(replay=rv, template=tv, changed=d, kv_bytes=amount)
+    # P72 只在全部条件均已独立作答后观测真实问题。这个前向不参与分配或解码。
+    raw, smoothed = question_scores(model.model, cache, mask, qm, eligible, input_ids=q)
+    for name, idx in plans.items():
+        a = retained(raw, idx).sum(0)
+        s = retained(smoothed, idx).sum(0)
+        for row, (mass, score) in zip(rows, torch.stack((a, s), 1).tolist(), strict=True):
+            row["results"][name].update(attention=mass, question_fraction=score)
     return rows
 
 
